@@ -1,8 +1,11 @@
-"""Bind C# calls using declaration identity and lexical namespace evidence.
+"""Bind C# calls and type references using declaration identity and lexical namespace evidence.
 
 Raw references survive binding: every pass can revoke a previously inferred
 edge when declarations or usings change. This is a structural binder, not a
 C# compiler; unsupported type expressions and ambiguous declarations stay raw.
+A ``REFERENCES`` edge (a type named in a signature) binds through the same type
+lookup as a constructor call, and stays on its normalized name when it binds to
+nothing, to more than one declaration, or past a base that may declare the name.
 """
 
 from __future__ import annotations
@@ -148,6 +151,7 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
     parents: dict[str, str] = {}
     partial_types: dict[str, str] = {}
     type_files: dict[str, str] = {}
+    nested_names: set[str] = set()
     namespaces = {""}
     for node in nodes:
         extra = _extra(node["extra"])
@@ -169,6 +173,8 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             type_key = _join(parent, name)
             types.setdefault(type_key, []).append(qualified)
             type_files[qualified] = node["file_path"]
+            if parent != namespace:
+                nested_names.add(name)
             if extra.get("csharp_partial"):
                 partial_types[qualified] = type_key
         elif node["kind"] in ("Function", "Method", "Test"):
@@ -185,6 +191,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             "JOIN nodes n ON n.qualified_name = e.source_qualified "
             "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
         )
+    }
+    # By path, so a base list on any part or arity of a type counts.
+    based_paths = {
+        _join(n["parent_name"] or "", n["name"]) for n in nodes if n["qualified_name"] in based
     }
     imports: dict[tuple[str, int], list[tuple[str, dict]]] = {}
     global_imports: dict[str, list[tuple[str, dict]]] = {}
@@ -225,7 +235,9 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return local + global_imports.get(projects[file] or file, [])
         return local
 
-    def type_targets(raw: str, owner: str, scopes: list, file: str) -> list[str]:
+    def type_targets(
+        raw: str, owner: str, scopes: list, file: str, *, signature: bool = False,
+    ) -> list[str]:
         absolute = raw.startswith("global::")
         # Nullable receivers use the underlying declaration for member lookup;
         # the original annotation remains in the call's stored evidence.
@@ -261,6 +273,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 break
             if _join(enclosing, first) in types:
                 return types.get(_join(enclosing, raw), [])
+            if signature and enclosing in based_paths and first in nested_names:
+                # An inherited nested type hides an outer one. Bases are not
+                # searched, so a name one may declare ends the lookup unresolved.
+                return []
         scope_by_namespace = {name: scope for name, scope in scopes}
         for enclosing in _parents(namespace):
             visible = (
@@ -354,6 +370,28 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 return []
         return []
 
+    lookups: dict[tuple, list[str]] = {}
+
+    def reference_targets(row, extra: dict) -> list[str]:
+        scopes = extra.get("csharp_scopes")
+        if not scopes:
+            return []
+        owner = extra.get("csharp_containing_type") or parents.get(
+            row["source_qualified"], scopes[0][0],
+        )
+        # Signatures repeat the same few types, so a file's lookups are shared.
+        key = (extra["csharp_raw_target"], owner, row["file_path"],
+               tuple(tuple(scope) for scope in scopes))
+        if key not in lookups:
+            # Only the number of type arguments matters to the lookup, and a
+            # ``::`` in one (``Box<global::Order>``) does not qualify the type.
+            name, separator, arguments = key[0].partition("<")
+            lookups[key] = type_targets(
+                name + separator + arguments.replace("::", "."),
+                owner, scopes, row["file_path"], signature=True,
+            )
+        return lookups[key]
+
     resolved = 0
     changed = False
     with _binding_transaction(store):
@@ -375,20 +413,46 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if _set_call(store, row, target, extra):
                 resolved += len(candidates) == 1
                 changed = True
+        for row in conn.execute(
+            f"SELECT * FROM edges WHERE kind = 'REFERENCES' AND file_path IN ({csharp_files_sql})",
+        ).fetchall():
+            extra = _extra(row["extra"])
+            raw = extra.get("csharp_raw_target")
+            if row["file_path"] not in files or not isinstance(raw, str):
+                continue
+            candidates = reference_targets(row, extra)
+            # A type that names no declaration, or several, keeps its name.
+            target = candidates[0] if len(candidates) == 1 else raw
+            for key in ("unresolved_targets", "scoped_resolved", "scoped_via"):
+                extra.pop(key, None)
+            if len(candidates) == 1:
+                extra.update(scoped_resolved=True, scoped_via="csharp_namespace")
+            else:
+                extra["unresolved_targets"] = []
+            changed = _write_binding(store, row, target, extra) is not None or changed
     if changed:
         store._invalidate_cache()
     return {"files_indexed": len(files), "calls_resolved": resolved}
 
 
-def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
+def _write_binding(store: GraphStore, row, target: str, extra: dict) -> tuple[str, str] | None:
+    """Store an edge's binding; ``(serialized extra, tier)``, or ``None`` if unchanged."""
     if target == row["target_qualified"] and extra == _extra(row["extra"]):
-        return False
+        return None
     serialized = json.dumps(extra, sort_keys=True)
     tier = "INFERRED" if extra.get("scoped_resolved") else "EXTRACTED"
     store._conn.execute(
         "UPDATE edges SET target_qualified = ?, extra = ?, confidence_tier = ? WHERE id = ?",
         (target, serialized, tier, row["id"]),
     )
+    return serialized, tier
+
+
+def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
+    written = _write_binding(store, row, target, extra)
+    if written is None:
+        return False
+    serialized, tier = written
     # Match old endpoint and evidence: two calls on one line can have mirrors.
     store._conn.execute(
         "UPDATE edges SET source_qualified = ?, extra = ?, confidence_tier = ? "
@@ -407,14 +471,14 @@ def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
 
 
 def restore_csharp_references(store: GraphStore, deleted_files: list[str]) -> None:
-    """Restore raw incoming calls before permanent deletion removes their targets."""
+    """Restore raw incoming calls and references before deletion removes their targets."""
     if not deleted_files:
         return
     deleted = set(deleted_files)
     rows = store._conn.execute(
         "SELECT e.*, n.file_path AS target_file FROM edges e "
         "JOIN nodes n ON e.target_qualified = n.qualified_name "
-        "WHERE e.kind = 'CALLS' AND n.language = 'csharp'",
+        "WHERE e.kind IN ('CALLS', 'REFERENCES') AND n.language = 'csharp'",
     ).fetchall()
     changed = False
     with _binding_transaction(store):
@@ -426,6 +490,9 @@ def restore_csharp_references(store: GraphStore, deleted_files: list[str]) -> No
             extra.pop("scoped_resolved", None)
             extra.pop("scoped_via", None)
             extra["unresolved_targets"] = []
-            changed = _set_call(store, row, raw, extra) or changed
+            if row["kind"] == "REFERENCES":
+                changed = _write_binding(store, row, raw, extra) is not None or changed
+            else:
+                changed = _set_call(store, row, raw, extra) or changed
     if changed:
         store._invalidate_cache()
