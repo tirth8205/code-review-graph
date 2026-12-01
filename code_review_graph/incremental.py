@@ -2138,7 +2138,7 @@ def _inventory_candidates(
         candidates = [
             str(p.relative_to(repo_root))
             for p in repo_root.rglob("*")
-            if (p.is_file() or p.is_symlink())
+            if (p.is_symlink() or p.is_file())
             and p.relative_to(repo_root).as_posix() not in installed
         ]
     return candidates
@@ -2167,9 +2167,13 @@ def _keep_candidate(
     if len(str(full_path)) > 1000 or any(len(p.encode()) > 255 for p in full_path.parts):
         logger.debug("Skipping overlong path: %s", rel_path[:120])
         return False
-    if not full_path.is_file():
+    try:
+        is_file = full_path.is_file()
+        is_symlink = full_path.is_symlink()
+    except OSError as exc:
+        logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
         return False
-    if full_path.is_symlink():
+    if not is_file or is_symlink:
         return False
     if parser.detect_language(full_path) is None:
         return False

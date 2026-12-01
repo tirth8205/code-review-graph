@@ -1,7 +1,9 @@
 """Tests for the incremental graph update module."""
 
+import errno
 import hashlib
 import io
+import logging
 import os
 import subprocess
 import sys
@@ -938,6 +940,95 @@ class TestFullBuild:
             assert store.get_metadata("last_build_type") == "full"
         finally:
             store.close()
+
+    def test_full_build_skips_tracked_symlink_to_unreadable_path(
+        self, tmp_path, caplog
+    ):
+        if sys.platform == "win32" or (
+            hasattr(os, "geteuid") and os.geteuid() == 0
+        ):
+            pytest.skip("chmod 000 does not make the target unreadable here")
+
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        (locked / "x.sh").write_text("#!/bin/sh\n")
+        locked.chmod(0o000)
+        try:
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            (repo / "m.py").write_text("def f():\n    return 1\n")
+            (repo / "link.sh").symlink_to(locked / "x.sh")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+                cwd=repo,
+                check=True,
+            )
+
+            store = GraphStore(tmp_path / "graph.db")
+            try:
+                with caplog.at_level(
+                    logging.WARNING,
+                    logger="code_review_graph.incremental",
+                ):
+                    build_error: PermissionError | None = None
+                    result = None
+                    try:
+                        result = full_build(repo, store)
+                    except PermissionError as exc:
+                        build_error = exc
+
+                    assert build_error is None, (
+                        f"full_build aborted on unreadable symlink: {build_error}"
+                    )
+                    assert result is not None
+
+                assert result["files_parsed"] == 1
+                assert store.get_nodes_by_file(str(repo / "m.py"))
+                assert str(repo / "link.sh") not in store.get_all_files()
+                assert any(
+                    record.levelno == logging.WARNING
+                    and "link.sh" in record.getMessage()
+                    for record in caplog.records
+                )
+            finally:
+                store.close()
+        finally:
+            locked.chmod(0o700)
+
+    def test_keep_candidate_skips_path_on_permission_error(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        def raise_permission_error(_path: Path) -> bool:
+            raise PermissionError(errno.EACCES, "Permission denied", "link.sh")
+
+        monkeypatch.setattr(Path, "is_file", raise_permission_error)
+        with caplog.at_level(
+            logging.WARNING,
+            logger="code_review_graph.incremental",
+        ):
+            kept = incremental_module._keep_candidate(
+                tmp_path,
+                "link.sh",
+                [],
+                MagicMock(),
+            )
+
+        assert kept is False
+        assert any(
+            record.levelno == logging.WARNING and "link.sh" in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_full_build_removes_offline_deleted_directory_tree(self, tmp_path):
         package = tmp_path / "package"
