@@ -31,6 +31,67 @@ class TestCodeParser:
     def test_detect_language_unknown(self):
         assert self.parser.detect_language(Path("foo.txt")) is None
 
+    def test_cpp_inherits_qualified_and_templated_base_classes(
+        self, tmp_path, monkeypatch,
+    ):
+        source = (
+            b"namespace lib { namespace util {\n"
+            b"template <typename D, typename P> class Base "
+            b"{ public: void go(); };\n"
+            b"class Plain {};\n"
+            b"} }\n"
+            b"namespace outer { template<class T> class Mid { "
+            b"template<class U> class Inner {}; }; }\n"
+            b"class A : public lib::util::Base<A, int> {};\n"
+            b"class B : public lib::util::Plain {};\n"
+            b"class C : public Local {};\n"
+            b"template <typename T> class Local2 {};\n"
+            b"class E : public Local2<int> {};\n"
+            b"class GlobalBase {};\n"
+            b"class D : public ::GlobalBase {};\n"
+            b"class F : virtual protected outer::Mid<int>::Inner<double> {};\n"
+            b"class G : Local, lib::util::Plain {};\n"
+        )
+        # The clean validation venv may spend more than the default five seconds
+        # loading the bundled C++ grammar in the probe subprocess.
+        monkeypatch.setenv("CRG_PARSER_LOAD_TIMEOUT_SECONDS", "30")
+        parser = CodeParser()
+        nodes, edges = parser.parse_bytes(Path("inc/h.hpp"), source)
+        inheritance = {
+            (edge.source, edge.target)
+            for edge in edges
+            if edge.kind == "INHERITS"
+        }
+        assert {
+            ("inc/h.hpp::A", "Base"),
+            ("inc/h.hpp::B", "Plain"),
+            ("inc/h.hpp::C", "Local"),
+            ("inc/h.hpp::E", "Local2"),
+            ("inc/h.hpp::D", "GlobalBase"),
+            ("inc/h.hpp::F", "Inner"),
+            ("inc/h.hpp::G", "Local"),
+            ("inc/h.hpp::G", "Plain"),
+        } <= inheritance
+
+        source_path = tmp_path / "inc" / "h.hpp"
+        source_path.parent.mkdir()
+        source_path.write_bytes(source)
+        with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+            built = full_build(tmp_path, store)
+            assert built["errors"] == []
+            from code_review_graph.tools.query import query_graph
+
+            base_result = query_graph(
+                pattern="inheritors_of", target="Base", repo_root=str(tmp_path),
+            )
+            plain_result = query_graph(
+                pattern="inheritors_of", target="Plain", repo_root=str(tmp_path),
+            )
+        assert base_result["status"] == "ok"
+        assert "A" in {item["name"] for item in base_result["results"]}
+        assert plain_result["status"] == "ok"
+        assert "B" in {item["name"] for item in plain_result["results"]}
+
     def test_parse_robot_and_resource_files(self, tmp_path):
         robot = tmp_path / "sample.robot"
         robot.write_text(

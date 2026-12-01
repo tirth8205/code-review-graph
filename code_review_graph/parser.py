@@ -23799,6 +23799,33 @@ class CodeParser:
                     return node.children[i + 1].text.decode("utf-8", errors="replace")
         return None
 
+    @staticmethod
+    def _cpp_base_type_name(node) -> Optional[str]:
+        """Return the leaf class name from a C++ base type AST node."""
+        if node.type == "type_identifier":
+            return node.text.decode("utf-8", errors="replace")
+
+        type_nodes = ("type_identifier", "qualified_identifier", "template_type")
+        if node.type == "template_type":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                return CodeParser._cpp_base_type_name(name)
+        elif node.type == "qualified_identifier":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                return CodeParser._cpp_base_type_name(name)
+            for child in reversed(node.named_children):
+                if child.type in type_nodes:
+                    return CodeParser._cpp_base_type_name(child)
+        elif node.type == "parameter_pack_expansion":
+            if node.named_children:
+                return CodeParser._cpp_base_type_name(node.named_children[0])
+        elif node.type == "dependent_type":
+            for child in reversed(node.named_children):
+                if child.type in type_nodes:
+                    return CodeParser._cpp_base_type_name(child)
+        return None
+
     def _get_bases(self, node, language: str, source: bytes) -> list[str]:
         """Extract base classes / implemented interfaces."""
         bases = []
@@ -23877,12 +23904,13 @@ class CodeParser:
                                     )
                                     break
         elif language == "cpp":
-            # C++: base_class_clause contains type_identifiers
+            # C++ base types may be qualified, templated or both.
             for child in node.children:
                 if child.type == "base_class_clause":
                     for sub in child.children:
-                        if sub.type == "type_identifier":
-                            bases.append(sub.text.decode("utf-8", errors="replace"))
+                        base_name = self._cpp_base_type_name(sub)
+                        if base_name:
+                            bases.append(base_name)
         elif language in ("typescript", "javascript", "tsx"):
             # Classes nest their heritage one level down, under class_heritage
             # (`class C extends B implements I`); interfaces carry
