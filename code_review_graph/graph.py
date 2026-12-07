@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from .parser import CodeParser, EdgeInfo, NodeInfo
     from .shared_parser_facts import SharedPythonFacts
 
-from .build_state import REFRESH_REQUEST_KEY
+from .build_state import REFRESH_REQUEST_KEY, SEED_REFERENCE_KEY
 from .constants import (
     BFS_ENGINE,
     CALLER_TEST_ROUTE_DEPTH,
@@ -1022,6 +1022,7 @@ class GraphStore:
         *,
         read_only: bool | None = None,
         checkout: Path | None = None,
+        view_seed: bool = True,
     ) -> None:
         self.db_path = Path(db_path)
         self.read_only = read_only_requested() if read_only is None else read_only
@@ -1155,6 +1156,25 @@ class GraphStore:
         # Identifies the read transaction currently open on this connection,
         # so a reader cannot roll back a transaction a writer took from it.
         self._active_read_txn: object | None = None
+        self._seed_view = False
+        if view_seed and self.checkout and self.get_metadata(SEED_REFERENCE_KEY):
+            try:
+                self._open_seed_view()
+            except BaseException:
+                self._conn.close()
+                raise
+
+    def _open_seed_view(self) -> None:
+        from .shared_generations import checkout_view
+
+        assert self.checkout is not None and isinstance(self._conn, CheckoutConnection)
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("BEGIN DEFERRED")
+        if ref := self.get_metadata(SEED_REFERENCE_KEY):
+            checkout_view(self._conn, self.checkout, ref)
+            self._seed_view = True
+        else:
+            self._conn.rollback()
 
     @staticmethod
     def has_checkout_schema(conn: sqlite3.Connection) -> bool:
@@ -1177,8 +1197,25 @@ class GraphStore:
             yield
             return
         assert isinstance(self._conn, CheckoutConnection)
-        with self._conn.refresh(bulk=bulk):
-            yield
+        view = self._seed_view
+        if view:
+            # The temporary schema belongs to the pinned read transaction.
+            self._conn.rollback()
+            self._seed_view = False
+        try:
+            with self._conn.refresh(bulk=bulk or bool(self.get_metadata(SEED_REFERENCE_KEY))):
+                if ref := self.get_metadata(SEED_REFERENCE_KEY):
+                    head = self.get_metadata("git_head_sha") or ""
+                    self.seed_generation(self.checkout, ref, head)
+                    self._conn.execute("DELETE FROM metadata WHERE key=?", (SEED_REFERENCE_KEY,))
+                yield
+        except BaseException:
+            if view:
+                try:
+                    self._open_seed_view()
+                except Exception:
+                    logger.exception("Could not reopen the checkout's seed view after rollback")
+            raise
 
     def _read_only_uri(self) -> str:
         """Open SQLite without creating or updating any database sidecar."""
@@ -2165,7 +2202,10 @@ class GraphStore:
             publish_projections(self._conn, self.checkout, ref)
         else:
             _, base, base_ref = seeded_generation
-            seed_projections(self._conn, base, base_ref, self.checkout, ref)
+            seed_projections(
+                self._conn, base, base_ref, self.checkout, ref,
+                reference_only=self.get_metadata(SEED_REFERENCE_KEY) == ref,
+            )
         return digest
 
     def historical_ref_for_checkout(self) -> str | None:
@@ -4450,6 +4490,10 @@ class GraphStore:
 
     def get_file_hashes(self) -> dict[str, str]:
         """Return indexed file paths mapped to the hash last stored for each file."""
+        if self.checkout and not self._seed_view and (ref := self.get_metadata(SEED_REFERENCE_KEY)):
+            from .shared_generations import reference_file_hashes
+
+            return reference_file_hashes(self._conn, self.checkout, ref)
         rows = self._conn.execute(
             "SELECT file_path, file_hash FROM nodes WHERE kind = 'File'"
         ).fetchall()

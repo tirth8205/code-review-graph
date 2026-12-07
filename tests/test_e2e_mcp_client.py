@@ -587,6 +587,13 @@ def test_shared_cli_interns_equivalent_input_manifests_across_worktrees(tmp_path
 @pytest.mark.parametrize("delta", [False, True])
 def test_shared_cli_seeds_only_the_checkout_delta(tmp_path, delta, monkeypatch):
     base = _make_fixture_repo(tmp_path)
+    if not delta:
+        source = base / "pkg" / "service.py"
+        source.write_text(SERVICE_PY.replace(
+            '    return {"total":', '    """Reconcile aerospace invoices."""\n    return {"total":',
+        ) + "\n\ndef invoice_entry(items): return build_invoice(items)\n", encoding="utf-8")
+        _git(base, "add", "pkg/service.py")
+        _git(base, "commit", "-qm", "Document the main entry point")
     target = tmp_path / "peer"
     _git(base, "worktree", "add", "-q", "-b", "peer", str(target))
     env = {**_server_env(tmp_path / "home"), "CRG_SHARED_DB": str(tmp_path / "shared.db")}
@@ -628,6 +635,20 @@ def test_shared_cli_seeds_only_the_checkout_delta(tmp_path, delta, monkeypatch):
                 "SELECT COUNT(*), COUNT(DISTINCT generation_id) FROM crg_generation_bindings",
             ).fetchone() == (2, 1)
         monkeypatch.setenv("CRG_SHARED_DB", str(database))
+        with GraphStore(database, checkout=target, read_only=True, view_seed=False) as store:
+            assert not store.has_nodes()
+        search = json.loads(cli(target, "search", "aerospace"))
+        assert search["search_mode"] == "fts"
+        assert search["results"][0]["name"] == "build_invoice"
+        flows = json.loads(cli(target, "flows"))["flows"]
+        steps = json.loads(cli(target, "flow", "--id", str(flows[0]["id"])))["flow"]["steps"]
+        assert steps and all(Path(step["file"]).is_relative_to(target) for step in steps)
+        communities = json.loads(cli(target, "communities"))["communities"]
+        community_id = str(communities[0]["id"])
+        detail = json.loads(cli(target, "community", "--id", community_id, "--members"))
+        members = [entry["qualified_name"] for entry in detail["community"]["member_details"]]
+        assert members and all(Path(name.partition("::")[0]).is_relative_to(target)
+                               for name in members)
         with GraphStore(database, checkout=target, read_only=True) as store:
             with store.open_generation(
                 "refs/heads/peer", projections=True, require_communities=True,

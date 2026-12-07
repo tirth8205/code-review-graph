@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .build_state import BUILD_COMPLETE, BUILD_STATE_KEY
+from .build_state import BUILD_COMPLETE, BUILD_STATE_KEY, SEED_REFERENCE_KEY
 from .constants import normalize_file_path
 from .errors import GraphStoreError
 from .graph import GraphStore
@@ -18,12 +18,12 @@ from .incremental import (
 )
 from .multi_worktree import discover_worktrees
 from .repository_identity import repository_scopes
-from .shared_generations import git_ref, manifest_at
+from .shared_generations import generation_id, git_ref, manifest_at
 from .shared_sqlite import UnbuiltCheckoutError
 
 _SEED_METADATA = (
     _CPP_IDENTITY_METADATA_KEY, _CSHARP_IDENTITY_METADATA_KEY, _NESTED_SCOPE_METADATA_KEY,
-    "last_updated", "last_build_type", "postprocess_level",
+    "last_updated", "last_build_type", "postprocess_level", "community_detector",
 )
 SEED_PROFILE_KEY = "generation_seed_profile"
 
@@ -54,10 +54,10 @@ def seed_checkout(
             raise GraphStoreError(f"Seed checkout {peer} does not share a Git identity with {root}")
         peers = [peer]
 
-    seed: tuple[Path, str, str, dict[str, str]] | None = None
+    seed: tuple[Path, str, str, dict[str, str], bool] | None = None
     for peer in peers:
         try:
-            candidate = GraphStore(store.db_path, checkout=peer, read_only=True)
+            candidate = GraphStore(store.db_path, checkout=peer, read_only=True, view_seed=False)
         except UnbuiltCheckoutError:
             continue
         with candidate:
@@ -79,7 +79,7 @@ def seed_checkout(
                         if (value := candidate.get_metadata(key)) is not None}
             exact = base_manifest == manifest
             if seed is None or exact:
-                seed = peer, ref, base_head, metadata
+                seed = peer, ref, base_head, metadata, exact
             if exact:
                 break
     if seed is None:
@@ -87,22 +87,31 @@ def seed_checkout(
             raise GraphStoreError(f"Seed checkout {source} has no compatible complete generation")
         return None
 
-    peer, ref, base_head, metadata = seed
-    generation = store.seed_generation(peer, ref, base_head)
+    peer, ref, base_head, metadata, exact = seed
+    generation = (
+        generation_id(store._conn, peer, ref, base_head) if exact
+        else store.seed_generation(peer, ref, base_head)
+    )
     for key, value in metadata.items():
         store.set_metadata(key, value)
 
-    prefix = normalize_file_path(root).rstrip("/") + "/"
-    previous = {path.removeprefix(prefix): digest
-                for path, digest in store.get_file_hashes().items()}
-    changed = sorted(path for path in previous.keys() | files.keys()
-                     if previous.get(path) != files.get(path))
     result: dict[str, Any] = {
         "files_parsed": 0, "files_updated": 0, "changed_files": [], "errors": [],
     }
-    if changed:
-        result = incremental_update(root, store, changed_files=changed, enrich=enrich)
-    else:
+    changed: list[str] = []
+    if not exact:
+        prefix = normalize_file_path(root).rstrip("/") + "/"
+        previous = {path.removeprefix(prefix): digest
+                    for path, digest in store.get_file_hashes().items()}
+        changed = sorted(path for path in previous.keys() | files.keys()
+                         if previous.get(path) != files.get(path))
+        if changed:
+            result = incremental_update(root, store, changed_files=changed, enrich=enrich)
+    if not changed:
         result["seeded_generation"] = (generation, peer, ref)
     _store_vcs_metadata(root, store)
+    if exact:
+        store.set_metadata("repo_root", str(root))
+        target_ref = git_ref(store.get_metadata("git_branch") or "", head)
+        store.set_metadata(SEED_REFERENCE_KEY, target_ref)
     return {**result, "seeded_from": str(peer), "seed_base_commit": base_head}

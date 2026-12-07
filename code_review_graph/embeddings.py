@@ -1643,6 +1643,12 @@ def has_embeddings(graph_store: GraphStore) -> bool:
     Reads the schema first, so the check never creates the ``embeddings``
     table and never resolves a provider.
     """
+    from .build_state import SEED_REFERENCE_KEY
+
+    if graph_store.checkout and (ref := graph_store.get_metadata(SEED_REFERENCE_KEY)):
+        from .shared_generations import reference_has_vectors
+
+        return reference_has_vectors(graph_store._conn, graph_store.checkout, ref)
     has_table = graph_store._conn.execute(
         "SELECT 1 FROM sqlite_master "
         "WHERE type = 'table' AND name = 'embeddings'",

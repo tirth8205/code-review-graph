@@ -290,9 +290,10 @@ main()
         opened: list[Path] = []
         watch = watch_set_module.watch
 
-        def open_store(path: Path, *, checkout: Path) -> GraphStore:
+        def open_store(path: Path, *, checkout: Path, view_seed: bool) -> GraphStore:
             assert not WriteLock(path).acquire(), "shared migration escaped the writer lock"
-            store = GraphStore(path, checkout=checkout)
+            assert view_seed is False
+            store = GraphStore(path, checkout=checkout, view_seed=view_seed)
             assert store.get_metadata("schema_version") == "16"
             opened.append(checkout)
             return store
