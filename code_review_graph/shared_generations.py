@@ -10,10 +10,13 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from sqlite3 import Connection
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .constants import normalize_file_path
 from .errors import GraphStoreError
+
+if TYPE_CHECKING:
+    from .shared_sqlite import CheckoutConnection
 
 _NODE_COLUMNS = (
     "kind", "name", "qualified_name", "file_path", "line_start", "line_end",
@@ -247,24 +250,66 @@ def read(
     return head, built_at, materialize()
 
 
+def generation_id(conn: Connection, root: Path, ref: str, expected_head: str) -> int:
+    """Resolve the generation that the selected binding currently pins."""
+    generation, head, _ = _binding(conn, root, ref)
+    if head != expected_head:
+        raise GraphStoreError(f"Seed generation for {ref} in {root} changed; refresh the base")
+    return generation
+
+
+def reference_file_hashes(conn: Connection, root: Path, ref: str) -> dict[str, str]:
+    """Read the file markers without opening flow or search projections."""
+    generation, _, _ = _binding(conn, root, ref)
+    prefix = _checkout_prefix(root)
+    path_sql = _restored_value(_NODE_COLUMNS.index("file_path"), ":prefix")
+    hash_index = _NODE_COLUMNS.index("file_hash")
+    return dict(conn.execute(
+        f"""
+        SELECT {path_sql}, COALESCE(json_extract(p.data, '$[1][{hash_index}]'), '')
+        FROM crg_generation_members m JOIN crg_generation_payloads p ON p.id=m.payload_id
+        WHERE m.generation_id=:generation AND json_extract(p.data, '$[0]')=:table
+          AND json_extract(p.data, '$[1][0]')='File'
+        """,
+        {"prefix": prefix, "generation": generation, "table": "nodes"},
+    ))
+
+
+def reference_has_vectors(conn: Connection, root: Path, ref: str) -> bool:
+    """Whether the pinned checkout projection already holds vector links."""
+    return conn.execute(
+        "SELECT 1 FROM crg_generation_projection_vectors WHERE checkout=? AND ref=? LIMIT 1",
+        (_checkout_key(root), ref),
+    ).fetchone() is not None
+
+
+def _restored_fields(columns: tuple[str, ...], prefix: str) -> str:
+    return ", ".join(
+        f"{_restored_value(index, prefix)} AS {name}" for index, name in enumerate(columns)
+    )
+
+
+def _restored_value(index: int, prefix: str) -> str:
+    value = f"$[1][{index}]"
+    # Only checkout-relative path markers are encoded as JSON arrays.
+    return (
+        f"CASE json_type(p.data, '{value}') WHEN 'array' "
+        f"THEN {prefix} || json_extract(p.data, '{value}[0]') "
+        f"ELSE json_extract(p.data, '{value}') END"
+    )
+
+
+def _checkout_prefix(root: Path) -> str:
+    return normalize_file_path(root).rstrip("/") + "/"
+
+
 def seed_rows(
     conn: Connection, base: Path, ref: str, expected_head: str, destination: Path,
 ) -> int:
     """Copy immutable rows into the connection's native checkout in SQLite."""
-    generation, head, _ = _binding(conn, base, ref)
-    if head != expected_head:
-        raise GraphStoreError(f"Seed generation for {ref} in {base} changed; refresh the base")
-    prefix = normalize_file_path(destination).rstrip("/") + "/"
+    generation = generation_id(conn, base, ref, expected_head)
+    prefix = _checkout_prefix(destination)
     for kind, columns in (("nodes", _NODE_COLUMNS), ("edges", _EDGE_COLUMNS)):
-        fields = []
-        for index in range(len(columns)):
-            value = f"$[1][{index}]"
-            # Only checkout-relative path markers are encoded as JSON arrays.
-            fields.append(
-                f"CASE json_type(p.data, '{value}') WHEN 'array' "
-                f"THEN :prefix || json_extract(p.data, '{value}[0]') "
-                f"ELSE json_extract(p.data, '{value}') END"
-            )
         conn.execute(
             f"""
             WITH RECURSIVE copies(number) AS (
@@ -274,7 +319,7 @@ def seed_rows(
                        WHERE generation_id=:generation)
             )
             INSERT INTO {kind} ({', '.join(columns)}, updated_at)
-            SELECT {', '.join(fields)}, 0
+            SELECT {_restored_fields(columns, ':prefix')}, 0
             FROM crg_generation_members m
             JOIN crg_generation_payloads p ON p.id=m.payload_id
             JOIN copies ON copies.number<=m.multiplicity
@@ -391,22 +436,86 @@ def manifest_at(conn: Connection, root: Path, ref: str, head: str) -> str | None
 
 def seed_projections(
     conn: Connection, base: Path, base_ref: str, root: Path, ref: str,
+    *, reference_only: bool = False,
 ) -> None:
     """Copy unchanged search and flow state and bind this checkout's vector links."""
     old_checkout, new_checkout = _checkout_key(base), _checkout_key(root)
-    old_prefix = normalize_file_path(base).rstrip("/") + "/"
+    old_prefix = _checkout_prefix(base)
     conn.execute(
         "INSERT INTO crg_generation_projections "
         "SELECT ?, ?, json_insert(data, '$.source_prefix', ?) "
         "FROM crg_generation_projections WHERE checkout=? AND ref=?",
         (new_checkout, ref, old_prefix, old_checkout, base_ref),
     )
-    _publish_vector_projection(conn, new_checkout, ref)
+    if reference_only:
+        conn.execute(
+            "INSERT INTO crg_generation_projection_vectors "
+            "SELECT :target, :ref, CASE WHEN substr(qualified_name, 1, length(:base_prefix)) "
+            "= :base_prefix THEN :prefix || substr(qualified_name, length(:base_prefix)+1) "
+            "ELSE qualified_name END, provider, text_hash, payload_id "
+            "FROM crg_generation_projection_vectors WHERE checkout=:base AND ref=:base_ref",
+            {"target": new_checkout, "ref": ref, "base_prefix": old_prefix,
+             "prefix": _checkout_prefix(root), "base": old_checkout, "base_ref": base_ref},
+        )
+    else:
+        _publish_vector_projection(conn, new_checkout, ref)
+
+
+def checkout_view(conn: CheckoutConnection, root: Path, ref: str) -> None:
+    """Expose one pinned generation through the native checkout query schema."""
+    from .migrations import NODES_FTS_DDL
+
+    generation, _, _ = _binding(conn, root, ref)
+    prefix = conn.execute("SELECT quote(?)", (_checkout_prefix(root),)).fetchone()[0]
+    checkout = conn.execute("SELECT quote(?)", (_checkout_key(root),)).fetchone()[0]
+    quoted_ref = conn.execute("SELECT quote(?)", (ref,)).fetchone()[0]
+    conn.execute("CREATE TEMP TABLE crg_seed_communities (name TEXT PRIMARY KEY, community_id)")
+    for kind, columns in (("nodes", _NODE_COLUMNS), ("edges", _EDGE_COLUMNS)):
+        table = conn.table(kind)
+        selection = f"""
+            SELECT p.id, {_restored_fields(columns, prefix)}, m.multiplicity, 0 AS updated_at
+            FROM crg_generation_members m
+            JOIN crg_generation_payloads p ON p.id=m.payload_id
+            WHERE m.generation_id={int(generation)} AND json_extract(p.data, '$[0]')='{kind}'
+        """
+        if kind == "nodes":
+            sql = f"""
+                WITH graph_rows AS ({selection})
+                SELECT graph_rows.*, m.community_id FROM graph_rows
+                LEFT JOIN crg_seed_communities m ON graph_rows.qualified_name=m.name
+            """
+        else:
+            sql = f"""
+                WITH RECURSIVE copies(number) AS (
+                    VALUES (1) UNION ALL SELECT number + 1 FROM copies
+                    LIMIT (SELECT COALESCE(MAX(multiplicity), 0) FROM crg_generation_members
+                           WHERE generation_id={int(generation)})
+                ), graph_rows AS ({selection})
+                SELECT graph_rows.id * (SELECT MAX(number) FROM copies) + copies.number AS id,
+                       {', '.join(columns)}, updated_at
+                FROM graph_rows JOIN copies ON copies.number<=graph_rows.multiplicity
+            """
+        # The native rewriter would also qualify the payload tag literal 'nodes'.
+        Connection.execute(conn, f'CREATE TEMP VIEW "{table}" AS {sql}')
+    for kind in ("flows", "flow_memberships", "communities"):
+        table = conn.table(kind)
+        conn.execute(f'CREATE TEMP TABLE "{table}" AS SELECT * FROM main."{table}" WHERE 0')
+    conn.execute(f"""
+        CREATE TEMP VIEW "{conn.table('embeddings')}" AS
+        SELECT qualified_name, provider, text_hash, payload_id
+        FROM crg_generation_projection_vectors
+        WHERE checkout={checkout} AND ref={quoted_ref}
+    """)
+    if load_projections(conn, conn, root, ref, reference_view=True):
+        ddl = NODES_FTS_DDL.replace("CREATE VIRTUAL TABLE ", "CREATE VIRTUAL TABLE temp.")
+        conn.execute(ddl.replace("content_rowid='rowid'", "content_rowid='id'"))
+        conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')")
 
 
 def load_projections(
     source: Connection, destination: Connection, root: Path, ref: str,
     *, require_communities: bool = False, destination_root: Path | None = None,
+    reference_view: bool = False,
 ) -> bool:
     """Restore stored flows with IDs remapped to the materialized nodes."""
     table = source.execute(
@@ -420,26 +529,29 @@ def load_projections(
         raise GraphStoreError(f"No published search and flow state for {ref}; build that ref")
     state = json.loads(row[0])
 
-    old_prefix = normalize_file_path(root).rstrip("/") + "/"
-    new_prefix = normalize_file_path(destination_root or root).rstrip("/") + "/"
+    old_prefix = _checkout_prefix(root)
+    new_prefix = _checkout_prefix(destination_root or root)
 
     def qualified(name: str, prefix: str = state.get("source_prefix", old_prefix)) -> str:
         return new_prefix + name[len(prefix):] if name.startswith(prefix) else name
 
-    if require_communities or destination_root is not None:
+    if require_communities or destination_root is not None or reference_view:
         if "communities" not in state:
             raise GraphStoreError(f"No published communities for {ref}; build that ref")
         destination.executemany(
             "INSERT INTO communities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             state.get("communities", ()),
         )
-        destination.executemany(
-            "UPDATE nodes SET community_id=? WHERE qualified_name=?",
-            ((group, qualified(name)) for group, name in state.get("community_members", ())),
+        membership_sql = (
+            "INSERT INTO crg_seed_communities (community_id, name) VALUES (?, ?)"
+            if reference_view else "UPDATE nodes SET community_id=? WHERE qualified_name=?"
         )
-        if state.get("community_detector") is not None:
+        destination.executemany(membership_sql, (
+            (group, qualified(name)) for group, name in state.get("community_members", ())
+        ))
+        if not reference_view and state.get("community_detector") is not None:
             destination.execute(
-                "INSERT INTO metadata VALUES ('community_detector', ?)",
+                "INSERT OR REPLACE INTO metadata VALUES ('community_detector', ?)",
                 (state["community_detector"],),
             )
         if require_communities:
@@ -453,6 +565,8 @@ def load_projections(
             "INSERT OR IGNORE INTO flow_memberships VALUES (?, ?, ?)",
             ((flow[0], node, position) for position, node in enumerate(path)),
         )
+    if reference_view:
+        return bool(state["fts"])
     if source.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='crg_generation_projection_vectors'",
     ).fetchone():

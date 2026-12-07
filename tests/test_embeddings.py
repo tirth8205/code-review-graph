@@ -1570,6 +1570,10 @@ def test_exact_shared_seed_inherits_published_vector_payload(tmp_path, openai_lo
     assert len(rows) == 2
     assert rows[0] == ("refs/heads/main", f"{base.as_posix()}/app.py::inherited", rows[0][2])
     assert rows[1] == ("refs/heads/peer", f"{peer.as_posix()}/app.py::inherited", rows[0][2])
+    search = json.loads(run(peer, "search", "inherited"))
+    assert search["search_mode"] == "hybrid"
+    assert search["results"][0]["name"] == "inherited"
+    assert len(requests) == 2
 
 
 class TestIsLocalhostUrl:

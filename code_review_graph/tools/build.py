@@ -99,14 +99,14 @@ def refresh_shared_watch(root: Path, store: GraphStore, follow: bool | None, cal
     """Publish a watcher update while the caller holds the shared writer lock."""
     profile = _refresh_profile(False, None, "full", None, None, follow)
     request = _refresh_request(root, None, follow, profile)
+    if (completed := store.get_metadata(REFRESH_REQUEST_KEY)) and (
+        json.loads(completed)["request"] == request.request
+        and store.get_metadata(SEED_PROFILE_KEY) == request.seed_profile
+    ):
+        return
     base = store.get_metadata("git_head_sha")
     cold = not base and not store.get_metadata("last_build_type")
     with store.refresh(bulk=cold):
-        if (completed := store.get_metadata(REFRESH_REQUEST_KEY)) and (
-            json.loads(completed)["request"] == request.request
-            and store.get_metadata(SEED_PROFILE_KEY) == request.seed_profile
-        ):
-            return
         store.invalidate_refresh()
         seeded = None
         if cold:

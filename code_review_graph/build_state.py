@@ -39,6 +39,7 @@ import sqlite3
 from typing import Any
 
 REFRESH_REQUEST_KEY = "cooperative_refresh_request"
+SEED_REFERENCE_KEY = "generation_seed_ref"
 BUILD_STATE_KEY = "build_state"
 BUILD_IN_PROGRESS = "in-progress"
 POSTPROCESS_PENDING = "postprocess-pending"

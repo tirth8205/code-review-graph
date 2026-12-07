@@ -1,0 +1,90 @@
+INFO: Config watcher started (kernel events) for /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/watch.json
+INFO: Created graph database (schema v16).
+INFO: Watching /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/sample_repo (graph /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/unused)
+INFO: Watching 1 repositories from one process
+INFO: Watching 3 path(s) under /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/sample_repo; ignored trees are never registered
+INFO: Progress: 3/3 files parsed
+INFO: Python syntax facts: 0 reused, 3 extracted
+INFO: Tree-sitter method scopes: 0 reused, 3 extracted
+INFO: FTS index rebuilt: 7 rows indexed
+INFO: Tip: pip install "code-review-graph[communities]" for finer communities (grouping by file for now).
+INFO: Watching /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/sample_repo for changes... (Ctrl+C to stop)
+INFO: Config file changed, triggering reconciliation
+INFO: Manifest reloaded: 2 repositories
+INFO: Created graph database (schema v16).
+INFO: Watching /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/peer (graph /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/unused)
+INFO: Watching 1 path(s) under /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/peer; ignored trees are never registered
+INFO: Watching /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/peer for changes... (Ctrl+C to stop)
+INFO: Watch stopped.
+Traceback (most recent call last):
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/incremental.py", line 5186, in process
+    with store.refresh():
+         ~~~~~~~~~~~~~^^
+  File "/home/marlonsc/.local/share/uv/python/cpython-3.13.17-linux-x86_64-gnu/lib/python3.13/contextlib.py", line 141, in __enter__
+    return next(self.gen)
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/graph.py", line 1209, in refresh
+    self.seed_generation(self.checkout, ref, head)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/graph.py", line 2278, in seed_generation
+    fts = load_projections(
+        self._conn, self._conn, base, ref, destination_root=self.checkout,
+    )
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/shared_generations.py", line 545, in load_projections
+    destination.execute(
+    ~~~~~~~~~~~~~~~~~~~^
+        "INSERT INTO metadata VALUES ('community_detector', ?)",
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        (state["community_detector"],),
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/shared_sqlite.py", line 95, in execute
+    return super().execute(self._sql(sql), parameters)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.IntegrityError: UNIQUE constraint failed: crg_29a480b9c27de0984395dd1a6d62f51622172ae279e381ee5ad9239862234d97_metadata.key
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/watch_set.py", line 220, in run
+    watch(
+    ~~~~~^
+        watcher.target.repo,
+        ^^^^^^^^^^^^^^^^^^^^
+    ...<3 lines>...
+        startup_lock=startup_lock,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/incremental.py", line 5478, in watch
+    _watch(repo_root, store, on_files_updated, stop_event, follow_symlinks, startup_lock)
+    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/incremental.py", line 5624, in _watch
+    handler.raise_if_failed()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/incremental.py", line 5334, in raise_if_failed
+    processor.raise_if_failed()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/incremental.py", line 5290, in raise_if_failed
+    raise RuntimeError("watch update failed") from self.failure
+RuntimeError: watch update failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/cli.py", line 3414, in _dispatch
+    watch_set(
+    ~~~~~~~~~^
+        Path(args.manifest).expanduser(),
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+        ),
+        ^^
+    )
+    ^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/watch_set.py", line 347, in watch_set
+    raise_failure(watcher)
+    ~~~~~~~~~~~~~^^^^^^^^^
+  File "/home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/code_review_graph/watch_set.py", line 278, in raise_failure
+    raise RuntimeError(f"watch for {watcher.target.repo} failed") from watcher.failure
+RuntimeError: watch for /home/marlonsc/worktrees/code-review-graph/shared-namespace-seed-20261122/.scratch/pytest-of-marlonsc/pytest-2/test_manifest_readiness_accept0/peer failed
