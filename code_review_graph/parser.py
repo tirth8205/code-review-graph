@@ -3927,7 +3927,7 @@ class CodeParser:
     def __init__(self, repo_root: Optional[Path] = None) -> None:
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self._dbt_model_paths_cache: dict[Path, tuple[Path, ...]] = {}
-        self._parsers: dict[str, object] = {}
+        self._parsers: dict[str, Parser] = {}
         self._module_file_cache: dict[str, Optional[str]] = {}
         # Ignore patterns per repository boundary, so a resolver never names
         # a path the build will not index; see :meth:`_path_is_indexed`.
@@ -4008,7 +4008,7 @@ class CodeParser:
                 self._import_types[custom.name] = list(custom.import_node_types)
                 self._call_types[custom.name] = list(custom.call_node_types)
 
-    def _get_parser(self, language: str):  # type: ignore[arg-type]
+    def _get_parser(self, language: str) -> Parser | None:
         if language not in self._parsers:
             # Custom languages map their name onto a packaged grammar.
             custom = self._custom_languages.get(language)
@@ -4878,7 +4878,7 @@ class CodeParser:
                         if attr_name == "lang" and attr_value in ("ts", "typescript"):
                             script_lang = "typescript"
 
-            if not raw_text_node:
+            if not raw_text_node or raw_text_node.text is None:
                 continue
 
             script_source = raw_text_node.text
@@ -5007,7 +5007,7 @@ class CodeParser:
                         ):
                             script_lang = "typescript"
 
-            if not raw_text_node:
+            if not raw_text_node or raw_text_node.text is None:
                 continue
 
             script_source = raw_text_node.text
@@ -19265,7 +19265,7 @@ class CodeParser:
             for name in self._python_annotation_names(child):
                 self._emit_reference_if_known(
                     name, language, file_path, caller, edges,
-                    import_map, defined_names,
+                    imap, dnames,
                     line=child.start_point[0] + 1,
                 )
             return

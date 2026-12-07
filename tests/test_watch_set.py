@@ -331,6 +331,61 @@ main()
         assert not thread.is_alive()
         assert failures == []
 
+    def test_checkout_moving_during_seed_keeps_watching(self, tmp_path, monkeypatch):
+        from code_review_graph.postprocessing import run_post_processing
+        from code_review_graph.tools import build as build_module
+
+        database = tmp_path / "shared.db"
+        monkeypatch.setenv("CRG_SHARED_DB", str(database))
+        primary = tmp_path / "primary"
+        primary.mkdir()
+        (primary / "app.py").write_text("def initial(): return 1\n", encoding="utf-8")
+        for args in (
+            ("init", "-q", "-b", "main"),
+            ("-c", "user.name=t", "-c", "user.email=t@t", "add", "app.py"),
+            ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"),
+            ("worktree", "add", "-q", str(tmp_path / "lane")),
+        ):
+            subprocess.run(["git", *args], cwd=primary, check=True)
+        lane = tmp_path / "lane"
+        cli_main_argv(["build", "--repo", str(primary)])
+        seed = build_module.seed_checkout
+        seeded: list[Path] = []
+
+        def move_checkout(store, **kwargs):
+            result = seed(store, **kwargs)
+            if result is not None and not seeded:
+                seeded.append(store.checkout)
+                (lane / "moved.py").write_text("def moved(): return 2\n", encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(build_module, "seed_checkout", move_checkout)
+        manifest = tmp_path / "seed.json"
+        _write_manifest(manifest, [(lane, tmp_path / "unused")])
+        stop = threading.Event()
+        failures: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                watch_set(manifest, stop_event=stop, on_files_updated=run_post_processing)
+            except BaseException as failure:
+                failures.append(failure)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            _until(lambda: _watching(lane) or bool(failures), "the seeded lane")
+            assert failures == []
+            assert seeded == [lane.resolve()]
+            with GraphStore(database, checkout=lane, read_only=True) as store:
+                names = {node.name for node in store.get_all_nodes() if node.kind == "Function"}
+            assert names == {"initial", "moved"}
+        finally:
+            stop.set()
+            thread.join(timeout=_DEADLINE_SECONDS)
+        assert not thread.is_alive()
+        assert failures == []
+
     def test_unbuilt_graph_is_refused_before_watching(self, tmp_path):
         repo = tmp_path / "unbuilt"
         repo.mkdir()
