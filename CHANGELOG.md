@@ -166,6 +166,12 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- JavaScript and TypeScript `new Mailer()` is now a call to the `Mailer` class,
+  as is `new lib.Mailer()` when `lib` is an imported file of the repository.
+  Before, a class that was only ever constructed had no callers and no tests,
+  and `dead-code` could list it. Built-in classes such as `Map` are left out
+  unless the file imports or declares that name. Rebuild the graph to pick this
+  up.
 
 ## [2.4.0] - 2026-11-10
 

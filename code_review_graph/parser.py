@@ -1886,6 +1886,27 @@ _TEST_RUNNER_NAMES = frozenset({
     "suite",
 })
 
+# Classes the JavaScript runtime, a browser or Node.js provides. ``new Map()``
+# in a file that neither imports nor declares ``Map`` means the runtime's, so it
+# must not be matched by name to a class of the repository.
+_JS_BUILTIN_CONSTRUCTORS = frozenset({
+    "AggregateError", "Array", "ArrayBuffer", "BigInt64Array", "BigUint64Array",
+    "Boolean", "DataView", "Date", "Error", "EvalError", "FinalizationRegistry",
+    "Float32Array", "Float64Array", "Function", "Int16Array", "Int32Array",
+    "Int8Array", "Map", "Number", "Object", "Promise", "Proxy", "RangeError",
+    "ReferenceError", "RegExp", "Set", "SharedArrayBuffer", "String",
+    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet",
+    "AbortController", "Audio", "Blob", "BroadcastChannel", "Buffer",
+    "CustomEvent", "DOMException", "DOMParser", "Event", "EventSource",
+    "EventTarget", "File", "FileReader", "FormData", "Headers", "Image",
+    "IntersectionObserver", "KeyboardEvent", "MessageChannel", "MessageEvent",
+    "MouseEvent", "MutationObserver", "Notification", "PerformanceObserver",
+    "ReadableStream", "Request", "ResizeObserver", "Response", "TextDecoder",
+    "TextEncoder", "TransformStream", "URL", "URLSearchParams", "WebSocket",
+    "Worker", "WritableStream", "XMLHttpRequest",
+})
+
 # Ruby block-style tests: Minitest::Spec, RSpec and ActiveSupport::TestCase.
 # ``before``, ``let`` and ``setup`` count because the calls written in them run
 # for the tests beside them, and the file has no other node to credit them to.
@@ -17312,6 +17333,23 @@ class CodeParser:
         if language != "python" and _is_in_static_dead_guard(child):
             return True
 
+        if child.type == "new_expression" and language in ("javascript", "typescript", "tsx"):
+            target = self._resolve_js_constructor_target(
+                child, file_path, language, import_map or {}, defined_names or set(),
+            )
+            if target:
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=(
+                        self._qualify(enclosing_func, file_path, enclosing_class)
+                        if enclosing_func else file_path
+                    ),
+                    target=target,
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                ))
+            return False
+
         call_name = self._get_call_name(child, language, source)
 
         # For member expressions like describe.only / it.skip / test.each,
@@ -17561,6 +17599,48 @@ class CodeParser:
             ))
 
         return False
+
+    def _resolve_js_constructor_target(
+        self,
+        node,
+        file_path: str,
+        language: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """Return the class a JS/TS ``new X()`` or ``new ns.X()`` constructs.
+
+        ``ns.X`` counts only when ``ns`` is an imported module of this
+        repository that has ``X``: the bare name would also match a class of
+        the repository for ``new THREE.Scene()``. A built-in such as ``Map``
+        counts only when the file imports or declares that name.
+        """
+        constructor = node.child_by_field_name("constructor")
+        if constructor is None:
+            return None
+        if constructor.type == "identifier":
+            name = constructor.text.decode("utf-8", errors="replace")
+            target = self._resolve_call_target(
+                name, file_path, language, import_map, defined_names,
+            )
+            if target == name and name in _JS_BUILTIN_CONSTRUCTORS:
+                return None
+            return target
+        if constructor.type != "member_expression":
+            return None
+        base = constructor.child_by_field_name("object")
+        member = constructor.child_by_field_name("property")
+        if base is None or base.type != "identifier" or member is None:
+            return None
+        module = import_map.get(base.text.decode("utf-8", errors="replace"))
+        module_file = (
+            self._resolve_module_to_file(module, file_path, language) if module else None
+        )
+        if not module_file:
+            return None
+        return self._resolve_exported_symbol(
+            module_file, member.text.decode("utf-8", errors="replace"),
+        )
 
     @staticmethod
     def _get_js_member_call_name(node) -> Optional[str]:
