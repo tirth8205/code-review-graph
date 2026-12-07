@@ -121,7 +121,7 @@ def refresh_shared_watch(
                         _publish_refresh(store, request, {**prior["result"], **postprocess})
             return
         store.invalidate_refresh()
-        seeded = None
+        seeded, moved = None, False
         if cold:
             if callback is not None:
                 seeded = seed_checkout(
@@ -156,8 +156,16 @@ def refresh_shared_watch(
                 result.update(status="ok", build_type="incremental", base_resolved=base)
                 _publish_refresh(store, request, result)
             elif seeded is not None:
-                raise GraphStoreError(f"Checkout changed during seed refresh: {root}")
+                # The seed is kept unpublished; the retry below brings it to
+                # the moved checkout incrementally. Failing here ended the
+                # watch for every repository a manifest names.
+                logger.warning("Checkout changed during seed refresh, re-reconciling: %s", root)
+                moved = True
         _check_watch_cancelled()
+    if moved:
+        refresh_shared_watch(
+            root, store, follow, callback, initialize_embeddings=initialize_embeddings,
+        )
 
 
 def _refresh_request(
