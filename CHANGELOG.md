@@ -35,6 +35,9 @@
 
 ### Fixed
 
+- Go call queries find bare calls to package-level functions in sibling files
+  of the same package when the name has one eligible declaration and is not
+  shadowed. Rebuild existing Go graphs once to record package information.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could

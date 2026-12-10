@@ -45,6 +45,7 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .go_bindings import GO_BARE_CALL_KEY, go_package_evidence
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -1961,6 +1962,7 @@ _SPRING_SCHEDULED_ANNOTATIONS = frozenset({"Scheduled", "Schedules"})
 
 _SPRING_EVENT_LISTENER_ANNOTATIONS = frozenset({"EventListener"})
 _SPRING_EVENT_PUBLISH_METHODS = frozenset({"publishEvent"})
+_GO_PACKAGE_CALL_PREFIX = "__crg_go_package_call__:"
 _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
@@ -4271,6 +4273,10 @@ class CodeParser:
         # File node
         test_file = self._is_test_path(file_path_str)
         file_extra: dict = {}
+        go_call_ids: set[int] = set()
+        if language == "go":
+            file_extra, go_call_ids = go_package_evidence(tree.root_node, Path(file_path_str))
+
         # C#: record the namespace(s) this file declares so query-time
         # fallbacks can resolve namespace-form IMPORTS_FROM targets (from
         # `using X.Y;` directives) back to the declaring file. See: #310
@@ -4298,6 +4304,9 @@ class CodeParser:
         # Pre-scan for import mappings and defined names
         import_map, defined_names = self._collect_file_scope(
             tree.root_node, language, source, file_path_str,
+        )
+        import_map.update(
+            (f"{_GO_PACKAGE_CALL_PREFIX}{node_id}", "") for node_id in go_call_ids
         )
         self._index_ambiguous_method_scopes(tree.root_node, language, import_map)
         if language == "python":
@@ -8048,6 +8057,10 @@ class CodeParser:
 
         is_cpp = any(node.language == "cpp" for node in nodes)
         is_go = any(node.language == "go" for node in nodes)
+        go_package_names: dict[str, bool] = next(
+            (node.extra.get("go_package_names", {}) for node in nodes if node.kind == "File"),
+            {},
+        ) if is_go else {}
 
         def cpp_resolution_extra(
             extra: dict,
@@ -8128,6 +8141,13 @@ class CodeParser:
 
         resolved: list[EdgeInfo] = []
         for edge in edges:
+            if edge.kind == "CALLS" and GO_BARE_CALL_KEY in edge.extra:
+                if edge.extra[GO_BARE_CALL_KEY] and go_package_names.get(edge.target) is True:
+                    # Preserve exact same-file calls in the parser. The graph
+                    # rechecks them when sibling files define the same name.
+                    edge.target = self._qualify(edge.target, file_path, None)
+                resolved.append(edge)
+                continue
             if (
                 edge.kind == "REFERENCES"
                 and edge.extra.get("julia_qualified_def")
@@ -17417,6 +17437,16 @@ class CodeParser:
             # uses this evidence during parsing, and the Spring DI resolver
             # consumes the same metadata for Java injected fields.
             call_extra: dict = {}
+            if language == "go" and child.type == "call_expression":
+                callee = child.child_by_field_name("function")
+                if callee is not None and callee.type == "identifier":
+                    # Same-name calls on one line can have distinct bindings.
+                    call_extra["source_offset"] = child.start_byte
+                    call_extra[GO_BARE_CALL_KEY] = (
+                        call_name
+                        if f"{_GO_PACKAGE_CALL_PREFIX}{child.id}" in (import_map or {})
+                        else False
+                    )
             if language in ("javascript", "typescript", "tsx"):
                 member_call = self._get_js_member_call_name(child)
                 if member_call:
@@ -17544,7 +17574,10 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
-            elif receiver_name or call_extra.get("receiver_form") == "expression":
+            elif (
+                receiver_name or call_extra.get("receiver_form") == "expression"
+                or GO_BARE_CALL_KEY in call_extra
+            ):
                 target = call_name
             else:
                 target = self._resolve_call_target(

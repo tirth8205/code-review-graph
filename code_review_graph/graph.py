@@ -53,6 +53,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
+from .go_bindings import GO_BARE_CALL_KEY
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -1728,6 +1729,26 @@ class GraphStore:
                         "(SELECT qualified_name FROM nodes WHERE file_path = ?)",
                         (file_path,),
                     )
+                if file_path.endswith(".go"):
+                    # A call in a surviving Go file still exists when the
+                    # package declaration it bound to is deleted. Put the
+                    # original spelling back before pruning incoming edges
+                    # so it can bind to a later replacement.
+                    for kind, column, raw_key in _NODE_ENDPOINTS:
+                        if kind == "REFERENCES":
+                            continue
+                        self._conn.execute(
+                            f"UPDATE edges SET {column} = json_extract(extra, ?), "  # nosec B608
+                            "confidence_tier = ?, confidence = ?, "
+                            "target_resolution = ? "
+                            f"WHERE kind = ? AND file_path != ? AND {column} IN ("
+                            "SELECT qualified_name FROM nodes WHERE file_path = ?) "
+                            "AND CASE WHEN json_valid(extra) THEN "
+                            "json_type(extra, ?) = 'text' AND json_type(extra, ?) = 'text' END",
+                            (f"$.{raw_key}", TIER_UNRESOLVED, _SCORE_UNRESOLVED,
+                             RESOLUTION_UNRESOLVED if kind == "CALLS" else None, kind,
+                             file_path, file_path, f"$.{GO_BARE_CALL_KEY}", f"$.{raw_key}"),
+                        )
                 self._conn.execute(
                     "DELETE FROM edges WHERE file_path = ? OR source_qualified IN "
                     "(SELECT qualified_name FROM nodes WHERE file_path = ?) OR "
@@ -3152,6 +3173,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if GO_BARE_CALL_KEY in edge_extra:
+            # Package or lexical scope, not a name-only guess, owns this call.
+            return False
         if "receiver_binding" not in edge_extra:
             owner = _claimed_owner(edge_extra)
             if (
@@ -3966,6 +3990,34 @@ class GraphStore:
                 self._bare_endpoint_context_cache = result
         return result
 
+    @staticmethod
+    def _go_package_index(conn: sqlite3.Connection) -> tuple[
+        dict[str, tuple[str, str]],
+        dict[tuple[str, str], dict[str, list[tuple[str, bool]]]],
+        set[str],
+    ]:
+        """Index literal Go packages and their package-level declarations."""
+        file_packages: dict[str, tuple[str, str]] = {}
+        packages: dict[tuple[str, str], dict[str, list[tuple[str, bool]]]] = {}
+        constrained: set[str] = set()
+        for row in conn.execute(
+            "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'go'",
+        ):
+            extra = _load_edge_extra(row["extra"])
+            package = extra.get("go_package")
+            names = extra.get("go_package_names")
+            if not isinstance(package, str) or not isinstance(names, dict):
+                continue
+            path = row["file_path"]
+            key = (PurePosixPath(path).parent.as_posix(), package)
+            file_packages[path] = key
+            declarations = packages.setdefault(key, {})
+            for name, is_function in names.items():
+                declarations.setdefault(name, []).append((path, is_function is True))
+            if extra.get("go_build_constrained"):
+                constrained.add(path)
+        return file_packages, packages, constrained
+
     def _resolve_bare_endpoints(self, kind: str, endpoint: str) -> int:
         """Resolve a bare edge endpoint only when one candidate has evidence."""
         if endpoint == "target_qualified":
@@ -3973,7 +4025,8 @@ class GraphStore:
             endpoint_column = "target_qualified"
             bare_condition = (
                 "target_qualified NOT LIKE '%::%' "
-                "OR extra LIKE '%\"bare_call_target\"%'"
+                "OR extra LIKE '%\"bare_call_target\"%' "
+                f"OR extra LIKE '%\"{GO_BARE_CALL_KEY}\"%'"
             )
             select_sql = (
                 "SELECT id, source_qualified, target_qualified, file_path, extra "
@@ -3984,7 +4037,8 @@ class GraphStore:
             endpoint_column = "source_qualified"
             bare_condition = (
                 "source_qualified NOT LIKE '%::%' "
-                "OR extra LIKE '%\"bare_tested_by_source\"%'"
+                "OR extra LIKE '%\"bare_tested_by_source\"%' "
+                f"OR extra LIKE '%\"{GO_BARE_CALL_KEY}\"%'"
             )
             select_sql = (
                 "SELECT id, source_qualified, target_qualified, file_path, extra "
@@ -4032,6 +4086,7 @@ class GraphStore:
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
         updates: list[tuple[str, str, int]] = []
+        go_index = None
         for edge in bare_edges:
             raw_extra = edge["extra"]
             if not raw_extra or raw_extra == "{}":
@@ -4059,7 +4114,9 @@ class GraphStore:
                 if INHERITED_ENDPOINT_KEY in edge_extra:
                     # ``_resolve_inherited_endpoints`` owns this edge.
                     continue
-                bare_name = edge_extra.get(raw_key, edge[endpoint])
+                bare_name = edge_extra.get(
+                    GO_BARE_CALL_KEY, edge_extra.get(raw_key, edge[endpoint]),
+                )
                 if not isinstance(bare_name, str):
                     continue
                 # ``Shop::Cart.new`` runs ``Shop::Cart#initialize``.
@@ -4083,16 +4140,55 @@ class GraphStore:
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
                 caller_class = ""
-            class_backed = self._class_backed_candidates(
+            go_call = GO_BARE_CALL_KEY in edge_extra
+            class_backed = None if go_call else self._class_backed_candidates(
                 edge_extra, bare_name, caller_class, caller_language, context_file,
                 inheritance,
             )
-            if class_backed is not None:
+            ambiguity_supported: list[str]
+            if go_call:
+                if go_index is None:
+                    go_index = self._go_package_index(conn)
+                go_files, go_packages, constrained_go_files = go_index
+                package = go_files.get(context_file)
+                declarations = [
+                    (path, is_function)
+                    for path, is_function in go_packages.get(package, {}).get(bare_name, ())
+                    if context_file.endswith("_test.go") or not path.endswith("_test.go")
+                ] if package is not None else []
+                candidates = [
+                    (f"{path}::{bare_name}", path)
+                    for path, is_function in declarations
+                    if is_function and language_lookup.get(f"{path}::{bare_name}") == "go"
+                ]
+                supported = [
+                    qualified
+                    for qualified, path in candidates
+                    if path == context_file or (
+                        path not in constrained_go_files
+                        and context_file not in constrained_go_files
+                    )
+                ] if len(declarations) == 1 else []
+                if not supported and any(
+                    path == context_file for _, path in candidates
+                ) and all(
+                    path == context_file or path in constrained_go_files
+                    for path, _ in declarations
+                ):
+                    # Build-specific alternatives may be mutually exclusive.
+                    # Keep an otherwise exact same-file binding instead of
+                    # treating an alternative source file as a proven duplicate.
+                    supported = [f"{context_file}::{bare_name}"]
+                inherited_through = None
+                ambiguity_supported = [qualified for qualified, _ in candidates] if (
+                    len(declarations) > 1
+                ) else []
+            elif class_backed is not None:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
-                ambiguity_supported: list[str] = []
+                ambiguity_supported = []
             else:
                 inherited_through = None
                 imported_files = import_targets.get(context_file, set())
@@ -4153,7 +4249,7 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
-            managed = raw_key in edge_extra
+            managed = raw_key in edge_extra or (go_call and _is_path_qualified(edge[endpoint]))
             if (
                 len(supported) != 1
                 and not managed
@@ -4162,7 +4258,12 @@ class GraphStore:
             ):
                 continue
             desired_extra = dict(edge_extra)
-            desired_extra[raw_key] = bare_name
+            if go_call and supported == [f"{context_file}::{bare_name}"]:
+                # Preserve the same-file parser's direct tier. The call's raw
+                # spelling is already in GO_BARE_CALL_KEY for future passes.
+                desired_extra.pop(raw_key, None)
+            else:
+                desired_extra[raw_key] = bare_name
             if inherited_through and len(supported) == 1:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
