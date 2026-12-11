@@ -535,11 +535,22 @@ def find_svn_root(start: Path | None = None) -> Optional[Path]:
     return candidate
 
 
+def _enclosing_home(start: Path) -> Path | None:
+    try:
+        home = Path.home().resolve()
+        return home if home in start.resolve().parents else None
+    except (OSError, RuntimeError):
+        return None
+
+
 def find_repo_root(
     start: Path | None = None,
     stop_at: Path | None = None,
 ) -> Optional[Path]:
     """Walk up from ``start`` to find the nearest ``.git`` directory or SVN working copy root.
+
+    When starting below the user's home, do not include home in the Git
+    search. A dotfiles repo there is not the repository for every project.
 
     Args:
         start: Starting directory.  Defaults to ``Path.cwd()``.
@@ -558,14 +569,19 @@ def find_repo_root(
         set) or the filesystem root (when ``stop_at is None``) contains one.
     """
     current = start or Path.cwd()
-    while current != current.parent:
+    home = _enclosing_home(current)
+    while True:
+        if home is not None and current.resolve() == home:
+            if stop_at == current:
+                return None
+            break
         if (current / ".git").exists():
             return current
+        if current == current.parent:
+            break
         if stop_at is not None and current == stop_at:
             return None
         current = current.parent
-    if (current / ".git").exists():
-        return current
     # No Git root found — try SVN
     return find_svn_root(start)
 
@@ -573,8 +589,12 @@ def find_repo_root(
 def detect_vcs(root: Path) -> str:
     """Return the nearest Git or SVN working copy containing *root*."""
     current = root
+    home = _enclosing_home(current)
+    search_git = True
     while True:
-        if (current / ".git").exists():
+        if home is not None and current.resolve() == home:
+            search_git = False
+        if search_git and (current / ".git").exists():
             return "git"
         if (current / ".svn").exists():
             return "svn"
@@ -2124,7 +2144,7 @@ def _inventory_candidates(
     # Prefer Git's tracked-file inventory, augmented with untracked files so
     # a full build and an incremental update see the same source tree.
     vcs = detect_vcs(repo_root)
-    tracked = get_all_tracked_files(repo_root, recurse_submodules)
+    tracked = get_all_tracked_files(repo_root, recurse_submodules) if vcs != "none" else []
     if vcs == "git":
         candidates = list(dict.fromkeys([*tracked, *_get_untracked_files(repo_root)]))
     else:

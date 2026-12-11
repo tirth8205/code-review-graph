@@ -65,6 +65,22 @@ def test_authorizer_accepts_linked_worktree_and_rejects_other_repo(tmp_path: Pat
         authorizer.authorize(str(other))
 
 
+def test_authorizer_does_not_implicitly_select_git_backed_home(tmp_path, monkeypatch):
+    home = _repository(tmp_path)
+    project = home / "project"
+    project.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    monkeypatch.chdir(project)
+
+    with pytest.raises(MultiWorktreeError, match="--repo"):
+        WorktreeAuthorizer(None)
+
+    assert WorktreeAuthorizer(str(home)).primary_root == home
+    monkeypatch.setenv("CRG_REPO_ROOT", str(home))
+    assert WorktreeAuthorizer(None).primary_root == home
+
+
 def test_authorizer_rejects_relative_and_missing_roots(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
     authorizer = WorktreeAuthorizer(str(repo))
