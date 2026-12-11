@@ -35,6 +35,9 @@
 
 ### Fixed
 
+- Running from a folder under a Git-backed home directory no longer
+  installs into or uses a graph for the home dotfiles repository (#1255).
+
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
