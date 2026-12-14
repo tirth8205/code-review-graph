@@ -23,6 +23,7 @@ import uuid
 from collections import deque
 from contextlib import closing
 from functools import partial
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Generator, Iterable, NamedTuple, Optional
 
@@ -2976,24 +2977,52 @@ def _parse_single_file(
         return (rel_path, [], [], str(e), "")
 
 
+# Most files one parse task carries. In a process pool every task costs a
+# pickle round trip, so one task per file made builds about half again slower;
+# 20 is the chunk size ``executor.map`` used before parsing was bounded.
+_PARSE_CHUNK_SIZE = 20
+
+
+def _parse_file_chunk(
+    args_chunk: list[tuple[str, str]],
+) -> list[tuple[str, list, list, str | None, str]]:
+    """Parse a chunk of files in one pool task, in order.
+
+    Module-level so ``ProcessPoolExecutor`` can pickle it.
+    """
+    return [_parse_single_file(args) for args in args_chunk]
+
+
 def _bounded_parse_results(
     executor: Any,
     args_list: list[tuple[str, str]],
     max_outstanding: int,
+    chunk_size: int = _PARSE_CHUNK_SIZE,
 ) -> Generator[tuple[str, list, list, str | None, str], None, None]:
-    """Yield parsed files in input order with a bounded submission window."""
+    """Yield parsed files in input order, holding few results at once.
+
+    ``executor.map`` sent every file to the pool at once, so on a large
+    repository finished results piled up while the single SQLite writer
+    stored them (#1232). Files now go to the pool in chunks of up to
+    ``chunk_size``, with at most ``max_outstanding`` chunks queued or running,
+    so at most ``max_outstanding + 1`` chunks of results are held. A small
+    batch gets smaller chunks, so every slot still has work. Closing the
+    generator cancels the chunks that have not started.
+    """
     if max_outstanding < 1:
         raise ValueError("max_outstanding must be at least 1")
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be at least 1")
 
+    size = max(1, min(chunk_size, len(args_list) // max_outstanding))
     args_iter = iter(args_list)
     pending: deque[concurrent.futures.Future] = deque()
 
     def submit_next() -> bool:
-        try:
-            args = next(args_iter)
-        except StopIteration:
+        chunk = list(islice(args_iter, size))
+        if not chunk:
             return False
-        pending.append(executor.submit(_parse_single_file, args))
+        pending.append(executor.submit(_parse_file_chunk, chunk))
         return True
 
     try:
@@ -3002,11 +3031,11 @@ def _bounded_parse_results(
                 break
 
         while pending:
-            future = pending.popleft()
-            result = future.result()
-            yield result
-            del result
+            chunk_results = pending.popleft().result()
+            # Refill first, so the workers parse while this chunk is stored.
             submit_next()
+            yield from chunk_results
+            del chunk_results
     finally:
         for future in pending:
             future.cancel()

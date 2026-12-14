@@ -1791,11 +1791,14 @@ class TestParallelParsing:
             self.futures = []
             self.submitted = []
 
-        def submit(self, function, args):
-            self.submitted.append(args[0])
+        def submit(self, function, chunk):
+            self.submitted.extend(rel_path for rel_path, _root in chunk)
             error = next(self.errors, None)
             future = TestParallelParsing._TrackedFuture(
-                value=next(self.results, (args[0], [], [], None, "")),
+                value=[
+                    next(self.results, (rel_path, [], [], None, ""))
+                    for rel_path, _root in chunk
+                ],
                 error=error,
             )
             self.futures.append(future)
@@ -1837,7 +1840,8 @@ class TestParallelParsing:
             def submit(self, function, args):
                 self.outstanding += 1
                 self.max_outstanding = max(self.max_outstanding, self.outstanding)
-                self.submitted_files.append(args[0])
+                files_in_task = args if isinstance(args, list) else [args]
+                self.submitted_files.extend(rel_path for rel_path, _root in files_in_task)
                 return TrackingFuture(self.pool.submit(function, args), self)
 
             def map(self, function, iterable, chunksize=1):
@@ -1907,14 +1911,17 @@ class TestParallelParsing:
             executor,
             [(f"mod{i}.py", "/repo") for i in range(5)],
             max_outstanding=2,
+            chunk_size=1,
         )
 
         assert next(results)[0] == "mod0.py"
-        assert executor.submitted == ["mod0.py", "mod1.py"]
+        # Taking mod0 refills the window before mod0 is handed out.
+        assert executor.submitted == ["mod0.py", "mod1.py", "mod2.py"]
         results.close()
 
         assert executor.futures[1].cancelled
-        assert executor.submitted == ["mod0.py", "mod1.py"]
+        assert executor.futures[2].cancelled
+        assert executor.submitted == ["mod0.py", "mod1.py", "mod2.py"]
 
     def test_bounded_parse_results_preserves_parse_errors(self):
         error_result = ("mod0.py", [], [], "parse failed", "")
