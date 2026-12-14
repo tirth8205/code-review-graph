@@ -23967,14 +23967,14 @@ class CodeParser:
                 for fields in body.named_children:
                     if fields.type != "field_declaration_list":
                         continue
-                    for field in fields.named_children:
+                    for field_node in fields.named_children:
                         if (
-                            field.type == "field_declaration"
-                            and field.child_by_field_name("name") is None
+                            field_node.type == "field_declaration"
+                            and field_node.child_by_field_name("name") is None
                         ):
                             # The optional '*' and tag are siblings of the
                             # type; named fields are composition, not embedding.
-                            embedded_types.append(field.child_by_field_name("type"))
+                            embedded_types.append(field_node.child_by_field_name("type"))
             elif body is not None and body.type == "interface_type":
                 for element in body.named_children:
                     if element.type != "type_elem":
