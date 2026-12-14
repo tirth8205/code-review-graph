@@ -4,6 +4,8 @@ xUnit (`[Fact]`, `[Theory]`) and MSTest (`[TestMethod]`, `[DataTestMethod]`)
 give a test method no naming convention to match, so before this the methods
 stayed `Function` nodes: `tests_for` returned nothing for the code they call
 and `detect_changes` listed that code as untested.
+
+From PR #1226 (issue #1223).
 """
 
 import hashlib
