@@ -26,7 +26,7 @@ from fastmcp.prompts import Message
 
 from . import __version__
 from . import incremental as _incremental
-from .constants import MAX_IMPACT_NODES, env_int
+from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
 
 # The graph store and incremental module load with the server anyway (the
 # watch thread needs both), so only the tool and prompt modules are deferred.
@@ -1693,8 +1693,12 @@ def main(
 
     # ``serve --repo`` names the root on purpose, so it may be any folder,
     # the home folder included. A root the server only found from its working
-    # folder, and any root a tool call sends, is checked as usual.
-    trusted_root = trust_repo_root(repo_root) if repo_root and not multi_repo else None
+    # folder, and any root a tool call sends, is checked as usual. So is the
+    # ``--repo`` a multi-worktree router found that way for its child.
+    named = os.environ.get(SERVE_ROOT_NOT_NAMED_ENV, "").strip() in ("", "0")
+    trusted_root = (
+        trust_repo_root(repo_root) if repo_root and named and not multi_repo else None
+    )
     previous_stdio_state = _incremental._MCP_STDIO_ACTIVE
     _incremental._MCP_STDIO_ACTIVE = transport == "stdio"
     previous_instructions = mcp.instructions

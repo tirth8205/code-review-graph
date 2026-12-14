@@ -191,11 +191,97 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
-def _home_folder() -> Path | None:
+def _stat(path: "Path | str") -> os.stat_result | None:
     try:
-        return Path.home().resolve()
-    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        return os.stat(path)
+    except (OSError, ValueError):  # missing, unreadable, or a NUL in the name
         return None
+
+
+def _same_file(a: os.stat_result | None, b: os.stat_result | None) -> bool:
+    """``os.path.samestat``, but never for a file system with no file numbers.
+
+    Some (FAT and exFAT on Windows) report 0 for every file, which would make
+    every folder on the disk look like every other.
+    """
+    if a is None or b is None or not a.st_ino or not b.st_ino:
+        return False
+    return os.path.samestat(a, b)
+
+
+def _same_folder(a: Path, a_stat: os.stat_result | None, b: Path) -> bool:
+    """Whether *a* and *b* are one folder, however each is spelt.
+
+    The spelling alone is not enough. A disk that ignores letter case, a macOS
+    firmlink (``/System/Volumes/Data/Users``), a Windows admin share or a bind
+    mount each give one folder several spellings that ``resolve()`` leaves
+    as they are. The file system's own identity for the folder does not
+    change, so compare that too.
+    """
+    if _path_key(a) == _path_key(b):
+        return True
+    return a_stat is not None and _same_file(a_stat, _stat(b))
+
+
+def _home_folders() -> list[Path]:
+    """The home folders of the account running crg, resolved.
+
+    ``HOME`` (``USERPROFILE`` on Windows) comes first. Whatever started crg
+    can change it, so the account's own home counts too: the one in the
+    account database on POSIX, ``HOMEDRIVE`` plus ``HOMEPATH`` on Windows.
+    """
+    spellings: list[str] = []
+    try:
+        spellings.append(str(Path.home()))
+    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        pass
+    if os.name == "nt":
+        drive = os.environ.get("HOMEDRIVE", "")
+        rest = os.environ.get("HOMEPATH", "")
+        if drive and rest:
+            spellings.append(drive + rest)
+    else:
+        try:
+            import pwd
+
+            spellings.append(pwd.getpwuid(os.getuid()).pw_dir)
+        except (AttributeError, ImportError, KeyError, OSError):  # no entry for this user id
+            pass
+    homes: list[Path] = []
+    for spelling in spellings:
+        if not spelling:
+            continue
+        try:
+            home = Path(spelling).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if all(_path_key(home) != _path_key(seen) for seen in homes):
+            homes.append(home)
+    return homes
+
+
+def _holds_home(resolved: Path, target: os.stat_result | None, home: Path) -> bool:
+    """Whether *resolved* is a folder above *home*, however either is spelt.
+
+    Besides each folder above home, this asks whether *resolved* plus the
+    rest of home's path reaches home itself, which also catches a spelling
+    with no matching parent, such as ``/System/Volumes/Data`` on macOS.
+    """
+    home_stat = _stat(home)
+    for parent in home.parents:
+        if _same_folder(resolved, target, parent):
+            return True
+        if target is None or home_stat is None:
+            continue
+        try:
+            # lstat: a link named like home that points at it does not make
+            # the folder holding the link a folder above home.
+            below = os.lstat(resolved / home.relative_to(parent))
+        except (OSError, ValueError):
+            continue
+        if _same_file(below, home_stat):
+            return True
+    return False
 
 
 def _crg_state_folder() -> Path | None:
@@ -212,33 +298,37 @@ def _broad_root_reason(resolved: Path) -> str | None:
     its own state folder there, which looks like a project marker. So the
     home folder, any folder above it and crg's state folder are never taken
     from a tool call, even when one holds a ``.git`` (a dotfiles repository).
+    Each is matched by what it is on disk, not only by how it is spelt.
     """
-    key = _path_key(resolved)
-    home = _home_folder()
-    if home is not None:
-        if key == _path_key(home):
+    target = _stat(resolved)
+    homes = _home_folders()
+    for home in homes:
+        if _same_folder(resolved, target, home):
             return "is your home folder"
-        if any(key == _path_key(parent) for parent in home.parents):
+    for home in homes:
+        if _holds_home(resolved, target, home):
             return "holds your home folder"
-    if key == _path_key(Path(resolved.anchor)):
+    if _same_folder(resolved, target, Path(resolved.anchor)):
         return "is the top of the file system"
     state = _crg_state_folder()
-    if state is not None and key == _path_key(state):
+    if state is not None and _same_folder(resolved, target, state):
         return "is code-review-graph's own state folder"
     return None
 
 
 def _is_trusted_root(resolved: Path) -> bool:
-    key = _path_key(resolved)
+    """Whether the person running crg named *resolved*, however it is spelt."""
+    target = _stat(resolved)
     named = os.environ.get("CRG_REPO_ROOT", "").strip()
     if named:
         try:
-            if _path_key(Path(named).expanduser().resolve()) == key:
+            if _same_folder(resolved, target, Path(named).expanduser().resolve()):
                 return True
         except (OSError, RuntimeError, ValueError):
             pass
     with _trusted_roots_lock:
-        return key in _trusted_roots
+        keys = list(_trusted_roots)
+    return any(_same_folder(resolved, target, Path(key)) for key in keys)
 
 
 def trust_repo_root(path: "Path | str | None") -> str | None:
@@ -281,13 +371,15 @@ def trusted_repo_root(path: "Path | str | None") -> Iterator[None]:
 
 
 def _is_state_folder(marker: Path) -> bool:
+    """Whether *marker* is crg's own state folder, however it is spelt."""
     state = _crg_state_folder()
     if state is None:
         return False
     try:
-        return _path_key(marker.resolve()) == _path_key(state)
+        resolved = marker.resolve()
     except (OSError, RuntimeError):
         return False
+    return _same_folder(resolved, _stat(resolved), state)
 
 
 def _validate_repo_root(path: "Path | str") -> Path:

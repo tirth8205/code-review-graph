@@ -287,6 +287,12 @@ IMPACT_SCORE_FLOOR = _bounded_float_env(
 )
 
 
+#: Set to 1 by ``serve --multi-worktree`` for a child server whose ``--repo``
+#: the router found from its working folder rather than from ``--repo`` or
+#: ``CRG_REPO_ROOT``. That child then checks its root like any tool-call root.
+SERVE_ROOT_NOT_NAMED_ENV = "CRG_SERVE_ROOT_NOT_NAMED"
+
+
 #: Overrides the per-user state directory that holds ``registry.json``,
 #: ``watch.toml``, ``daemon.pid``, ``daemon-state.json`` and ``logs/``.
 #: Follows the same convention as CRG_DATA_DIR.
