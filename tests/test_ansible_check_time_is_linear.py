@@ -9,6 +9,8 @@ file full of blank lines or long runs of spaces cannot stall ``build``,
 
 Its answers are the same as before for every file it can read in full,
 including the old rule that a key at column 0 counts only after a blank line.
+
+Added in PR #1266.
 """
 
 from __future__ import annotations
