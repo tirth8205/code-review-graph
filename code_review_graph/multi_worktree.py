@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import SERVE_ROOT_NOT_NAMED_ENV, python_cli_args
+from .git_runner import run_git
 from .incremental import find_project_root, get_db_path
 
 logger = logging.getLogger(__name__)
@@ -58,14 +59,13 @@ def _git_env() -> dict[str, str]:
 
 def _run_git(root: Path, *args: str) -> str:
     try:
-        result = subprocess.run(
-            ["git", "-C", str(root), *args],
+        result = run_git(
+            ["-C", str(root), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=_git_env(),
-            stdin=subprocess.DEVNULL,
             timeout=_GIT_TIMEOUT,
             check=False,
         )

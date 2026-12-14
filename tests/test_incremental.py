@@ -19,6 +19,7 @@ from code_review_graph.constants import discovery_timeout
 from code_review_graph.daemon import DaemonConfig, WatchDaemon, WatchRepo
 from code_review_graph.errors import ChangeDiscoveryError
 from code_review_graph.event_resolver import _clear_derived_event_data
+from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import (
     _create_watch_handler,
@@ -862,9 +863,9 @@ class TestGitOperations:
         assert diff_call.kwargs.get("timeout") == 30
         assert "text" not in diff_call.kwargs
         untracked_call = mock_run.call_args_list[1]
-        assert untracked_call.args[0] == [
-            "git", "ls-files", "--others", "--exclude-standard", "-z",
-        ]
+        assert untracked_call.args[0] == git_argv(
+            ["ls-files", "--others", "--exclude-standard", "-z"]
+        )
 
     @patch("code_review_graph.incremental.subprocess.run")
     def test_get_changed_files_fallback(self, mock_run, tmp_path):
@@ -877,7 +878,7 @@ class TestGitOperations:
         assert result == ["staged.py"]
         assert mock_run.call_count == 2
         fallback_call = mock_run.call_args_list[1].args[0]
-        assert fallback_call[:2] == ["git", "status"]
+        assert fallback_call[:len(git_argv(["status"]))] == git_argv(["status"])
         assert "--untracked-files=all" in fallback_call
 
     @patch("code_review_graph.incremental.subprocess.run")

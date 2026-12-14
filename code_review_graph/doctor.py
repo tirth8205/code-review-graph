@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .constants import PY310_CLI_ARGS, PY310_CLI_BOOTSTRAP, SAFE_PATH_CLI_ARGS
+from .git_runner import run_git
 
 OK = "ok"
 INFO = "info"
@@ -176,6 +177,27 @@ def _run_quietly(argv: list[str], cwd: Path | None) -> str | None:
             cwd=str(cwd) if cwd else tempfile.gettempdir(),
             env=env,
             stdin=subprocess.DEVNULL,
+            timeout=_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "") + (result.stderr or "")
+
+
+def _git_quietly(args: list[str], root: Path) -> str | None:
+    """Run ``git <args>`` in ``root`` and return its output, or None when it failed."""
+    try:
+        result = run_git(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(root),
+            env={**os.environ, "NO_COLOR": "1"},
             timeout=_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
@@ -536,7 +558,7 @@ def _live_head(root: Path) -> str | None:
     """The checked-out commit, or None outside git or before the first commit."""
     if not (root / ".git").exists():
         return None
-    output = _run_quietly(["git", "rev-parse", "--verify", "HEAD"], root)
+    output = _git_quietly(["rev-parse", "--verify", "HEAD"], root)
     return output.strip().splitlines()[0] if output and output.strip() else None
 
 
@@ -662,7 +684,7 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
 
 
 def _git_hooks_dir(root: Path) -> Path | None:
-    output = _run_quietly(["git", "rev-parse", "--git-path", "hooks"], root)
+    output = _git_quietly(["rev-parse", "--git-path", "hooks"], root)
     if output and output.strip():
         return root / output.strip().splitlines()[0]
     fallback = root / ".git" / "hooks"
