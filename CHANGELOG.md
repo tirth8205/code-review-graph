@@ -235,7 +235,8 @@
   unused: `callers_of` returned nothing, and a test that built the class got no
   `tests_for` link to it. Types that are not in the repository (such as
   `List<int>`) stay unresolved, and the target-typed `new()` is still not
-  followed. Rebuild the graph to pick this up.
+  followed. Existing graphs reparse their C# files once, on the next update
+  (#1227).
 - `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
   follow links in the wiki folder. A link at a page name is replaced with a
   real page and the file it points at is left alone, a read skips links and

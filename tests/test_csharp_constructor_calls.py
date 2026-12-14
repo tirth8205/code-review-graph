@@ -1,4 +1,4 @@
-"""C# ``new T(...)`` produces a CALLS edge to the type it constructs."""
+"""C# ``new T(...)`` produces a CALLS edge to the type it constructs (PR #1227)."""
 
 import json
 from pathlib import Path
@@ -128,3 +128,34 @@ def test_target_typed_new_is_not_guessed():
     source = b"class C { void Go() { C x = new(); } }"
     _, edges = CodeParser().parse_bytes(Path("T.cs"), source)
     assert [e for e in edges if e.kind == "CALLS"] == []
+
+
+def test_an_older_graph_gains_the_calls_on_the_next_update(tmp_path):
+    # A graph built before this change holds no ``new T()`` edges, and an update
+    # with no changed files must still add them, as a rebuild would.
+    from code_review_graph.graph import GraphStore
+    from code_review_graph.incremental import (
+        CSHARP_IDENTITY_VERSION,
+        full_build,
+        incremental_update,
+    )
+
+    (tmp_path / "Order.cs").write_text("namespace App { public class Order {} }")
+    (tmp_path / "Svc.cs").write_text(
+        "namespace App { class Svc { void Make() { new Order(); } } }",
+    )
+    with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+        full_build(tmp_path, store)
+        assert len(_targets(store, "App.Svc.Make", tmp_path)) == 1
+        store._conn.execute(
+            "DELETE FROM edges WHERE kind = 'CALLS' "
+            "AND json_extract(extra, '$.csharp_call_kind') = 'constructor'",
+        )
+        store._conn.commit()
+        store.set_metadata("csharp_identity_version", "5")
+
+        result = incremental_update(tmp_path, store, changed_files=[])
+
+        assert result.get("identity_rebuild")
+        assert _targets(store, "App.Svc.Make", tmp_path) == ["Order.cs::App.Order"]
+        assert store.get_metadata("csharp_identity_version") == CSHARP_IDENTITY_VERSION
