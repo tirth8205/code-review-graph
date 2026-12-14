@@ -673,7 +673,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_DATA_DIR` | ग्राफ़ डेटाबेस और बनी हुई फ़ाइलों की डायरेक्टरी। `install` ने जो फ़ाइलें लिखीं, उनका रिकॉर्ड रिपॉज़िटरी के `.code-review-graph/` में ही रहता है | - |
 | `CRG_HOME` | हर यूज़र की स्थिति वाला फ़ोल्डर: मल्टी-रिपॉज़िटरी रजिस्ट्री (`registry.json`), डेमॉन की `watch.toml`, उसकी pid और स्थिति फ़ाइलें, और `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | `1` करने पर बनाए गए git हुक जुड़े हुए git worktree में भी चलते हैं | - |
-| `CRG_EMBEDDING_MODEL` | स्थानीय वेक्टर एम्बेडिंग का डिफ़ॉल्ट मॉडल | `all-MiniLM-L6-v2` |
+| `CRG_EMBEDDING_MODEL` | स्थानीय वेक्टर एम्बेडिंग का मॉडल (MCP टूल दूसरा नहीं चुन सकते) | `all-MiniLM-L6-v2` |
 | `CRG_ACCEPT_CLOUD_EMBEDDINGS` | `1` करने पर क्लाउड एम्बेडिंग की बाहर-भेजने वाली चेतावनी दबती है | - |
 | `CRG_ALLOW_REMOTE_CODE` | `trust_remote_code=True` माँगने वाले HuggingFace मॉडल की अनुमति | `0` |
 | `CRG_VECTOR_CACHE` | `1` करने पर डिकोड किए गए एम्बेडिंग वेक्टर सिमैंटिक खोजों के बीच मेमोरी में रहते हैं, हर क्वेरी पर SQLite से सब दोबारा नहीं पढ़े जाते। बदले में RAM (हर कैश किए गए इंडेक्स के लिए वेक्टर × आयाम × 4 बाइट) और हर कैश किए गए डेटाबेस के लिए प्रोसेस चलने तक खुला एक रीड कनेक्शन लगता है: Windows पर खुले रहने तक `graph.db` को हटाया या बदला नहीं जा सकता | - |
