@@ -666,6 +666,7 @@ REVIEWED_RUNTIME_PROGRAMS = {
     ("daemon.py", "_initial_build"),  # code-review-graph build
     ("doctor.py", "_run_quietly"),  # code-review-graph --version, uv tool list
     ("multi_worktree.py", "start"),  # code-review-graph serve
+    ("parser.py", "_run_parser_load_probe"),  # python -c, the grammar load probe
     ("skills.py", "_detect_opencode_major_version"),  # opencode --version
     ("assets/code-review-graph/scripts/crg_readonly.py", "main"),  # code-review-graph
 }

@@ -22,6 +22,7 @@ from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..errors import ChangeDiscoveryError
 from ..flows import get_affected_flows as _get_affected_flows
+from ..git_runner import run_git
 from ..graph import GraphNode, GraphStore, _sanitize_name, edge_to_dict, node_to_dict
 from ..hints import generate_hints, get_session
 from ..incremental import (
@@ -314,8 +315,8 @@ def _git_names(
     for start in range(0, len(names), _GIT_PATH_CHUNK):
         chunk = names[start:start + _GIT_PATH_CHUNK]
         try:
-            result = subprocess.run(
-                ["git", *args] if on_stdin else ["git", *args, *chunk],
+            result = run_git(
+                args if on_stdin else [*args, *chunk],
                 input=b"".join(os.fsencode(name) + b"\0" for name in chunk) if on_stdin else b"",
                 capture_output=True,
                 cwd=str(root),

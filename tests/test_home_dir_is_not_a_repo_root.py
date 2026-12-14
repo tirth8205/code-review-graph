@@ -334,7 +334,7 @@ def _multi_worktree_child_serves(home: Path, monkeypatch, repo_arg: str | None) 
         ))))
 
     monkeypatch.setattr(crg_main.mcp, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["code-review-graph", *command[3:]])
+    monkeypatch.setattr(sys, "argv", ["code-review-graph", *command[command.index("serve"):]])
     cli.main()
     assert len(outcomes) == 2
     assert all(KEY_TEXT not in outcome for outcome in outcomes)
