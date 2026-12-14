@@ -789,6 +789,20 @@ def _resolve_auto_mode(
 
 
 _SIDECAR_GLOBAL = "window.__CRG_GRAPH_DATA__"
+# How the page reads the sidecar's data: once, then it drops the global, so
+# the data does not stay on ``window`` for the life of the page.
+_SIDECAR_READ = (
+    "(function () { var d = window.__CRG_GRAPH_DATA__; "
+    "try { delete window.__CRG_GRAPH_DATA__; } catch (e) {} return d; })()"
+)
+
+
+def sidecar_filename(output_path: str | Path) -> str:
+    """Return the name of the ``--sidecar`` data file written next to *output_path*."""
+    stem = Path(output_path).stem
+    if not _SAFE_SIDECAR_STEM.fullmatch(stem):
+        stem = "graph"
+    return f"{stem}.data.js"
 
 
 def _write_sidecar(
@@ -808,14 +822,11 @@ def _write_sidecar(
     """
     if not sidecar:
         return ("", data_json)
-    stem = output_path.stem
-    if not _SAFE_SIDECAR_STEM.fullmatch(stem):
-        stem = "graph"
-    name = f"{stem}.data.js"
+    name = sidecar_filename(output_path)
     (output_path.parent / name).write_text(
         f"{_SIDECAR_GLOBAL} = {data_json};\n", encoding="utf-8"
     )
-    return (f'<script src="{name}"></script>', _SIDECAR_GLOBAL)
+    return (f'<script src="{name}"></script>', _SIDECAR_READ)
 
 
 def generate_html(

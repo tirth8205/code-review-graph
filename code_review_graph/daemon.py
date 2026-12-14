@@ -33,7 +33,7 @@ else:
     except ImportError:
         tomllib = None  # type: ignore[assignment]
 
-from .constants import crg_home, env_float, release_os_memory
+from .constants import crg_home, env_float, python_cli_args, release_os_memory
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +226,53 @@ class DaemonConfig:
 
 
 # ---------------------------------------------------------------------------
+# Aliases name log files
+# ---------------------------------------------------------------------------
+
+# Elsewhere only "/" separates folders, so a folder named "a\b" or "a:b" there
+# keeps its name as its alias. On Windows both slashes are separators, a colon
+# starts a drive ("C:name") or a stream, and the rest cannot be in a file name.
+_POSIX_ALIAS_FORBIDDEN = frozenset("/\x00")
+_WINDOWS_ALIAS_FORBIDDEN = frozenset('/\\:<>"|?*') | frozenset(map(chr, range(32)))
+# Windows opens these as devices, not files, even with ".log" after them.
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
+)
+_WINDOWS_ALIAS_RULES = os.name == "nt"
+
+
+def check_alias(alias: object) -> None:
+    """Raise ``ValueError`` unless *alias* can name a file in the log folder.
+
+    An alias becomes ``<log_dir>/<alias>.log``, so it must be a plain name:
+    not empty, not "." or "..", and with no path separator. On Windows it
+    must also be a name Windows can give a file.
+    """
+    if not isinstance(alias, str) or not alias.strip():
+        raise ValueError(f"The alias {alias!r} must be a non-empty name")
+    if alias in (".", ".."):
+        raise ValueError(f"The alias {alias!r} must not be '.' or '..'")
+    forbidden = _WINDOWS_ALIAS_FORBIDDEN if _WINDOWS_ALIAS_RULES else _POSIX_ALIAS_FORBIDDEN
+    bad = sorted({ch for ch in alias if ch in forbidden})
+    if bad:
+        shown = " ".join(repr(ch) for ch in bad)
+        raise ValueError(f"The alias {alias!r} must be a plain name, without {shown}")
+    device = alias.split(".", 1)[0].rstrip(" ").upper()
+    if _WINDOWS_ALIAS_RULES and device in _WINDOWS_DEVICE_NAMES:
+        raise ValueError(f"The alias {alias!r} is a name Windows keeps for a device")
+
+
+def watcher_log_path(log_dir: Path, alias: str) -> Path:
+    """The log file for the watcher named *alias*, always directly in *log_dir*."""
+    check_alias(alias)
+    path = log_dir / f"{alias}.log"
+    if path.parent != log_dir or path.name != f"{alias}.log":
+        raise ValueError(f"The alias {alias!r} does not name a file in {log_dir}")
+    return path
+
+
+# ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
 
@@ -292,6 +339,17 @@ def load_config(path: Path | None = None) -> DaemonConfig:
             continue
 
         alias: str = entry.get("alias", "") or repo_path.name
+        try:
+            check_alias(alias)
+        except ValueError as exc:
+            # Keep watching the repo under a name that stays in the log folder.
+            try:
+                check_alias(repo_path.name)
+            except ValueError:
+                logger.warning("Skipping repo %s — %s", repo_path, exc)
+                continue
+            logger.warning("%s; using '%s' for %s", exc, repo_path.name, repo_path)
+            alias = repo_path.name
 
         if alias in seen_aliases:
             logger.warning("Skipping duplicate alias '%s' for repo %s", alias, repo_path)
@@ -403,7 +461,8 @@ def add_repo_to_config(
         The updated :class:`DaemonConfig`.
 
     Raises:
-        ValueError: If the path is not a valid repository directory.
+        ValueError: If the path is not a valid repository directory, or the
+            alias cannot name a log file.
     """
     resolved = Path(repo_path).expanduser().resolve()
 
@@ -419,6 +478,7 @@ def add_repo_to_config(
         raise ValueError(f"No .git, .svn, or .code-review-graph directory in {resolved}")
 
     effective_alias = alias or resolved.name
+    check_alias(effective_alias)
 
     config = load_config(config_path)
 
@@ -1678,21 +1738,19 @@ class WatchDaemon:
             )
             return
 
+        try:
+            log_path = watcher_log_path(self._config.log_dir, repo.alias)
+        except ValueError as exc:
+            logger.error("Not starting a watcher for %s: %s", repo.path, exc)
+            return
         self._config.log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self._config.log_dir / f"{repo.alias}.log"
 
         crg_bin = shutil.which("code-review-graph")
         if crg_bin:
             cmd: list[str] = [crg_bin, "watch", "--repo", repo.path]
         else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "code_review_graph",
-                "watch",
-                "--repo",
-                repo.path,
-            ]
+            # Not a plain ``-m``, which would import from the folder it starts in.
+            cmd = [sys.executable, *python_cli_args(), "watch", "--repo", repo.path]
 
         log_fd = open(log_path, "ab")  # noqa: SIM115
         proc: subprocess.Popen[bytes] | None = None
@@ -1796,14 +1854,8 @@ class WatchDaemon:
         if crg_bin:
             cmd: list[str] = [crg_bin, "build", "--repo", repo.path]
         else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "code_review_graph",
-                "build",
-                "--repo",
-                repo.path,
-            ]
+            # Not a plain ``-m``, which would import from the folder it starts in.
+            cmd = [sys.executable, *python_cli_args(), "build", "--repo", repo.path]
 
         result = subprocess.run(
             cmd,
