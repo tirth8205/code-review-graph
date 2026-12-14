@@ -14,6 +14,7 @@ listens on a real network address.
 
 from __future__ import annotations
 
+import ipaddress
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -27,7 +28,11 @@ from starlette.testclient import TestClient
 
 from code_review_graph import cli
 from code_review_graph import main as crg_main
-from code_review_graph.http_origin_guard import LoopbackOriginGuard, build_http_middleware
+from code_review_graph.http_origin_guard import (
+    LoopbackOriginGuard,
+    build_http_middleware,
+    normalize_allowed_host,
+)
 
 PORT = 5555
 
@@ -127,6 +132,59 @@ class TestCommandLine:
         out = " ".join(capsys.readouterr().out.split())
         assert "--allow-remote" in out
         assert "needs --allow-remote" in out
+        assert "--allow-host" in out
+
+    def test_allow_remote_on_localhost_says_it_changes_nothing(
+        self, tmp_path, started, capsys
+    ):
+        marker, calls = started
+        _serve(tmp_path, "--http", "--allow-remote")
+
+        assert marker.exists()
+        assert calls[0]["host"] == "127.0.0.1"
+        err = capsys.readouterr().err
+        assert "Warning:" not in err
+        assert "Note:" in err
+        assert "--allow-remote" in err
+
+    def test_allow_host_needs_allow_remote(self, tmp_path, started, capsys):
+        marker, _calls = started
+        with pytest.raises(SystemExit) as stopped:
+            _serve(tmp_path, "--http", "--host", "0.0.0.0", "--allow-host", "crg")
+
+        assert stopped.value.code == 2
+        assert not marker.exists()
+        assert "--allow-host requires --allow-remote" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("name", ["crg:5555", "", "*", "a/b", "evil..example", "-crg"])
+    def test_allow_host_takes_only_a_plain_name(self, name, tmp_path, started, capsys):
+        marker, _calls = started
+        with pytest.raises(SystemExit) as stopped:
+            _serve(
+                tmp_path, "--http", "--host", "0.0.0.0", "--allow-remote",
+                "--allow-host", name,
+            )
+
+        assert stopped.value.code == 2
+        assert not marker.exists()
+        assert "--allow-host" in capsys.readouterr().err
+
+    def test_allow_host_names_are_accepted_in_host(self, tmp_path, started, capsys):
+        """A compose service name or a tailnet name works once it is listed."""
+        _marker, calls = started
+        _serve(
+            tmp_path, "--http", "--host", "0.0.0.0", "--allow-remote",
+            "--allow-host", "crg", "--allow-host", "CRG.tail1234.ts.net",
+        )
+        assert "--allow-host" in capsys.readouterr().err
+
+        reached = tmp_path / "reached"
+        middleware = calls[0]["middleware"]
+        assert _post_through(middleware, reached, {"Host": f"crg:{PORT}"}) == 200
+        assert _post_through(middleware, reached, {"Host": "crg.tail1234.ts.net"}) == 200
+        reached.unlink()
+        assert _post_through(middleware, reached, {"Host": "evil.example"}) == 403
+        assert not reached.exists()
 
 
 class TestServerEntryPoint:
@@ -165,6 +223,44 @@ class TestServerEntryPoint:
         assert [m.cls for m in calls[0]["middleware"]] == [LoopbackOriginGuard]
         assert "Warning:" in capsys.readouterr().err
 
+    def test_warning_says_calls_can_name_other_projects(self, tmp_path, started, capsys):
+        """In one-repo mode a call can pass any project folder in repo_root."""
+        crg_main.main(
+            repo_root=str(tmp_path),
+            transport="streamable-http",
+            host="0.0.0.0",
+            port=PORT,
+            allow_remote=True,
+        )
+        err = " ".join(capsys.readouterr().err.split())
+        assert "repo_root" in err
+        assert "--multi-repo" in err
+
+    def test_one_allowed_host_string_is_one_name(self, tmp_path, started):
+        _marker, calls = started
+        crg_main.main(
+            repo_root=str(tmp_path),
+            transport="streamable-http",
+            host="0.0.0.0",
+            port=PORT,
+            allow_remote=True,
+            allowed_hosts="crg",
+        )
+        assert calls[0]["middleware"][0].kwargs["allowed_hosts"] == ("crg",)
+
+    def test_bad_allowed_host_is_refused_before_start(self, tmp_path, started):
+        marker, _calls = started
+        with pytest.raises(ValueError, match="allowed host"):
+            crg_main.main(
+                repo_root=str(tmp_path),
+                transport="streamable-http",
+                host="0.0.0.0",
+                port=PORT,
+                allow_remote=True,
+                allowed_hosts=("crg:5555",),
+            )
+        assert not marker.exists()
+
 
 def _app_behind_checks(bind_host: str, marker: Path) -> Starlette:
     """A tiny app that writes ``marker`` when a request gets past the checks."""
@@ -177,6 +273,18 @@ def _app_behind_checks(bind_host: str, marker: Path) -> Starlette:
         routes=[Route("/mcp", reached, methods=["POST"])],
         middleware=build_http_middleware(bind_host, PORT),
     )
+
+
+def _post_through(middleware: list, marker: Path, headers: dict[str, str]) -> int:
+    """POST to a tiny app behind ``middleware``; the app writes ``marker``."""
+
+    async def reached(_request: Request) -> PlainTextResponse:
+        marker.write_text("reached", encoding="utf-8")
+        return PlainTextResponse("ok")
+
+    app = Starlette(routes=[Route("/mcp", reached, methods=["POST"])], middleware=middleware)
+    with TestClient(app, base_url=f"http://192.168.1.20:{PORT}") as client:
+        return client.post("/mcp", headers=headers).status_code
 
 
 def _post(bind_host: str, marker: Path, headers: dict[str, str]) -> int:
@@ -264,3 +372,77 @@ class TestChecksStayOnForNetworkBinds:
         assert not marker.exists()
         assert _post("127.0.0.1", marker, {"Host": f"localhost:{PORT}"}) == 200
         assert marker.exists()
+
+
+class TestExtraNames:
+    """``--allow-host`` adds names a client may use on a bind beyond localhost."""
+
+    def _middleware(self, bind_host: str) -> list:
+        return build_http_middleware(bind_host, PORT, allowed_hosts=("crg", "crg.local"))
+
+    @pytest.mark.parametrize(
+        "host_header", [f"crg:{PORT}", "CRG:8080", "crg", "crg.local", f"10.0.0.5:{PORT}"]
+    )
+    def test_listed_names_and_ip_addresses_are_accepted(self, tmp_path, host_header):
+        marker = tmp_path / "reached"
+        assert _post_through(self._middleware("0.0.0.0"), marker, {"Host": host_header}) == 200
+        assert marker.exists()
+
+    @pytest.mark.parametrize("host_header", ["evil.example", "crg.evil.example", "xcrg"])
+    def test_other_names_are_still_refused(self, tmp_path, host_header):
+        marker = tmp_path / "reached"
+        assert _post_through(self._middleware("0.0.0.0"), marker, {"Host": host_header}) == 403
+        assert not marker.exists()
+
+    def test_origin_must_still_match_host(self, tmp_path):
+        marker = tmp_path / "reached"
+        middleware = self._middleware("0.0.0.0")
+        refused = {"Host": f"crg:{PORT}", "Origin": "http://evil.example"}
+        assert _post_through(middleware, marker, refused) == 403
+        assert not marker.exists()
+        accepted = {"Host": f"crg:{PORT}", "Origin": f"http://crg:{PORT}"}
+        assert _post_through(middleware, marker, accepted) == 200
+        assert marker.exists()
+
+    def test_loopback_bind_ignores_the_names(self, tmp_path):
+        marker = tmp_path / "reached"
+        assert _post_through(self._middleware("127.0.0.1"), marker, {"Host": f"crg:{PORT}"}) == 403
+        assert not marker.exists()
+
+    @pytest.mark.parametrize(
+        "value, expected", [("crg", "crg"), (" CRG.Local ", "crg.local"), ("10.0.0.5", "10.0.0.5")]
+    )
+    def test_names_are_normalised(self, value, expected):
+        assert normalize_allowed_host(value) == expected
+
+    @pytest.mark.parametrize(
+        "value", ["", "crg:5555", "*", "*.example", "a/b", "evil..example", ".crg", "-crg", "a b"]
+    )
+    def test_values_that_are_not_a_plain_name_are_refused(self, value):
+        with pytest.raises(ValueError, match="allowed host"):
+            normalize_allowed_host(value)
+
+
+class TestMappedLoopbackAddress:
+    """``::ffff:127.0.0.1`` counts as loopback whatever the Python patch release.
+
+    Older patch releases of Python 3.10 to 3.12 report ``is_loopback`` as
+    False for an IPv4-mapped address; newer ones report True. The stand-in
+    below gives the old answer, so the result does not depend on the runner.
+    """
+
+    @pytest.fixture
+    def old_is_loopback(self, monkeypatch):
+        monkeypatch.setattr(
+            ipaddress.IPv6Address, "is_loopback", property(lambda self: int(self) == 1)
+        )
+
+    def test_mapped_loopback_is_loopback(self, old_is_loopback):
+        from code_review_graph.http_origin_guard import is_loopback_bind, is_loopback_host
+
+        assert is_loopback_host("::ffff:127.0.0.1")
+        assert is_loopback_host("[::ffff:127.0.0.1]")
+        assert is_loopback_bind("::ffff:127.0.0.1")
+        assert is_loopback_host("::1")
+        assert not is_loopback_host("::ffff:10.0.0.1")
+        assert not is_loopback_host("::")

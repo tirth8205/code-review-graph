@@ -35,9 +35,10 @@
 - `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`, now
   stops with an error unless you add the new `--allow-remote` flag, and prints
   a warning when you do. The `Host` and `Origin` checks now stay on for that
-  bind too: clients must connect by IP address, by `localhost` or by the
-  `--host` name. If you bind `0.0.0.0` today, for example in a container, add
-  `--allow-remote`.
+  bind too: clients must connect by IP address, by `localhost`, by the
+  `--host` name or by a name given with the new `--allow-host` flag, such as a
+  Compose service name. If you bind `0.0.0.0` today, for example in a
+  container, add `--allow-remote`.
 
 ### Fixed
 

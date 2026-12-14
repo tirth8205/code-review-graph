@@ -25,14 +25,18 @@ Binding an address that is not loopback (``--host 0.0.0.0``) needs
 too. Such a server cannot know every name it is reached by, and a container or
 proxy can map its port, so the rules are looser but still stop rebinding: a
 rebound request always carries a DNS name the page controls, never an IP
-address. ``Host`` must name localhost, an IP address or the name passed to
-``--host``, with any port, and an ``Origin`` must name the same host and port as
-``Host``.
+address. ``Host`` must name localhost, an IP address, the name passed to
+``--host`` or a name passed to ``--allow-host``, with any port, and an
+``Origin`` must name the same host and port as ``Host``.
+
+The class keeps the name :class:`LoopbackOriginGuard` so existing imports keep
+working, though it now guards every bind.
 """
 
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 
 from starlette.middleware import Middleware
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -44,6 +48,7 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 _ALLOWED_ORIGIN_SCHEMES = frozenset({"http", "https"})
 _FORBIDDEN_AUTHORITY_CHARS = frozenset("/\\?#@")
+_NAME_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_")
 
 
 def is_loopback_host(host: str) -> bool:
@@ -54,9 +59,14 @@ def is_loopback_host(host: str) -> bool:
     if value.startswith("[") and value.endswith("]"):
         value = value[1:-1]
     try:
-        return ipaddress.ip_address(value).is_loopback
+        address = ipaddress.ip_address(value)
     except ValueError:
         return False
+    # ``::ffff:127.0.0.1`` is loopback, but older patch releases of Python say
+    # otherwise; check the IPv4 address inside so every version agrees.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
 
 
 def is_loopback_bind(host: str) -> bool:
@@ -77,6 +87,32 @@ def _is_ip_address(host: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def normalize_allowed_host(value: str) -> str:
+    """Return ``value`` as a lowercase name for ``--allow-host``.
+
+    Only a plain name or IP address is taken: no port, no wildcard, no path.
+
+    Raises:
+        ValueError: ``value`` is not a plain host name or IP address.
+    """
+    name = value.strip().lower()
+    if _is_ip_address(name):
+        return name
+    labels = name.split(".")
+    if not name or not all(
+        label
+        and set(label) <= _NAME_LABEL_CHARS
+        and not label.startswith("-")
+        and not label.endswith("-")
+        for label in labels
+    ):
+        raise ValueError(
+            f"not a valid allowed host name: {value!r} (give a plain name such as "
+            "crg or crg.example.com, with no port or wildcard)"
+        )
+    return name
 
 
 def _normalize_port(value: str) -> str | None:
@@ -153,22 +189,35 @@ class LoopbackOriginGuard:
     """Reject cross-origin and rebound-``Host`` requests.
 
     On a loopback bind, ``Host`` and ``Origin`` must name loopback on the bound
-    port. On any other bind, ``Host`` must name localhost, an IP address or the
-    bound host name, with any port, and ``Origin`` must match ``Host``.
+    port. On any other bind, ``Host`` must name localhost, an IP address, the
+    bound host name or one of ``allowed_hosts``, with any port, and ``Origin``
+    must match ``Host``.
 
     Args:
         app: The wrapped ASGI application.
         host: The address the server is bound to.
         port: The port the server is bound to.
+        allowed_hosts: Extra names accepted in ``Host`` on a bind that is not
+            loopback (``serve --allow-host``). A loopback bind ignores them.
     """
 
-    def __init__(self, app: ASGIApp, *, host: str, port: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        host: str,
+        port: int,
+        allowed_hosts: Iterable[str] = (),
+    ) -> None:
         self.app = app
         self.loopback = is_loopback_bind(host)
         self.port = str(port)
-        name = host.strip().lower()
+        names = {normalize_allowed_host(name) for name in allowed_hosts}
+        bound = host.strip().lower()
         # A bind by name (``--host devbox.lan``) accepts that name in Host too.
-        self.bound_name = name if name and not _is_ip_address(name) else None
+        if bound and not _is_ip_address(bound):
+            names.add(bound)
+        self.allowed_names = frozenset(names)
 
     def _authority_allowed(
         self,
@@ -193,7 +242,7 @@ class LoopbackOriginGuard:
         host, _port = split_host_port(value)
         if not host:
             return False
-        return is_loopback_host(host) or _is_ip_address(host) or host == self.bound_name
+        return is_loopback_host(host) or _is_ip_address(host) or host in self.allowed_names
 
     def _origin_allowed(self, origin: str, host_header: str) -> bool:
         scheme, separator, authority = origin.partition("://")
@@ -249,10 +298,16 @@ class LoopbackOriginGuard:
         await send({"type": "http.response.body", "body": body})
 
 
-def build_http_middleware(host: str, port: int) -> list[Middleware]:
+def build_http_middleware(
+    host: str, port: int, *, allowed_hosts: Iterable[str] = ()
+) -> list[Middleware]:
     """Return the ASGI middleware stack for the ``serve --http`` transport.
 
     Shared by the server entry point and the tests so both exercise the same
     configuration.
     """
-    return [Middleware(LoopbackOriginGuard, host=host, port=port)]
+    return [
+        Middleware(
+            LoopbackOriginGuard, host=host, port=port, allowed_hosts=tuple(allowed_hosts)
+        )
+    ]

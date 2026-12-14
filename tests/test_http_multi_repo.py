@@ -261,6 +261,7 @@ class TestServeCommand:
             tools=None,
             multi_repo=True,
             allow_remote=False,
+            allowed_hosts=(),
         )
 
     @pytest.mark.parametrize(

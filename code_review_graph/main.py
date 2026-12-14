@@ -16,7 +16,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -1622,16 +1622,34 @@ def _apply_tool_filter(tools: str | None = None) -> None:
 
 
 
-def _remote_bind_warning(host: str, port: int) -> str:
+def _remote_bind_warning(
+    host: str, port: int, *, multi_repo: bool = False, allowed_hosts: Iterable[str] = ()
+) -> str:
     """The warning ``serve --http --allow-remote`` prints for a bind beyond localhost."""
     shown = f"[{host}]" if ":" in host else host
+    if multi_repo:
+        reach = "Calls can name any registered repository."
+    else:
+        reach = (
+            "Calls are not kept to the served repository: repo_root can name any "
+            "folder on this machine that holds .git, .svn or .code-review-graph "
+            "(use --multi-repo to keep calls to registered repositories)."
+        )
+    ways = ["an IP address", "localhost", "the --host name", *allowed_hosts]
     return (
         f"Warning: the MCP server is listening on {shown}:{port}, which is not "
         "localhost. Anyone who can reach it can run every tool, including the ones "
-        "that write files and load models, and there is no login. Use this only on "
-        "a network you trust. Clients must connect by IP address, by localhost or "
-        "by the --host name; other host names are refused."
+        f"that write files and load models, and there is no login. {reach} Use this "
+        f"only on a network you trust. Clients must connect by {', '.join(ways[:-1])} "
+        f"or {ways[-1]}; add other names with --allow-host."
     )
+
+
+#: Printed when ``--allow-remote`` is given but the bind is localhost anyway.
+_ALLOW_REMOTE_UNUSED_NOTE = (
+    "Note: the server listens on localhost only, so --allow-remote changes nothing. "
+    "Pass --host (for example 0.0.0.0) to listen beyond localhost."
+)
 
 
 def main(
@@ -1644,6 +1662,7 @@ def main(
     port: int | None = None,
     multi_repo: bool = False,
     allow_remote: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> None:
     """Run the MCP server (stdio or HTTP).
 
@@ -1669,9 +1688,17 @@ def main(
             must then name one in ``repo_root``; there is no default (#607).
         allow_remote: Allow an HTTP ``host`` that is not localhost. Anyone who
             can reach it can run every tool, so it is refused without this.
+        allowed_hosts: Extra names clients may use in ``Host`` on such a bind,
+            such as a container service name (``serve --allow-host``).
     """
     global _default_repo_root, _multi_repo
-    from .http_origin_guard import is_loopback_bind
+    from .http_origin_guard import is_loopback_bind, normalize_allowed_host
+
+    # Check the names before any global state changes. One bare string is one
+    # name, not a list of letters.
+    if isinstance(allowed_hosts, str):
+        allowed_hosts = (allowed_hosts,)
+    extra_names = tuple(dict.fromkeys(normalize_allowed_host(name) for name in allowed_hosts))
 
     remote_bind = (
         transport == "streamable-http" and host is not None and not is_loopback_bind(host)
@@ -1761,12 +1788,17 @@ def main(
             from .http_origin_guard import build_http_middleware
 
             if remote_bind:
-                print(_remote_bind_warning(host, port), file=sys.stderr, flush=True)
+                warning = _remote_bind_warning(
+                    host, port, multi_repo=multi_repo, allowed_hosts=extra_names
+                )
+                print(warning, file=sys.stderr, flush=True)
+            elif allow_remote:
+                print(_ALLOW_REMOTE_UNUSED_NOTE, file=sys.stderr, flush=True)
             mcp.run(
                 transport="streamable-http",
                 host=host,
                 port=port,
-                middleware=build_http_middleware(host, port),
+                middleware=build_http_middleware(host, port, allowed_hosts=extra_names),
             )
         else:
             raise ValueError(f"unsupported transport: {transport!r}")

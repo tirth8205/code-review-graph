@@ -197,9 +197,18 @@ current, run the daemon (`code-review-graph daemon`). Without `--multi-repo`,
 `serve --http` listens on localhost. A `--host` that is not localhost, such as
 `0.0.0.0` in a container, is refused unless you add `--allow-remote`. Then
 anyone who can reach the port can run every tool, with no login, and the server
-prints a warning saying so. The `Host` and `Origin` checks stay on: clients must
+prints a warning saying so. Without `--multi-repo`, a call can also pass any
+project folder on the machine (one with `.git`, `.svn` or `.code-review-graph`)
+in `repo_root`, not only the served one; `--multi-repo` keeps calls to
+registered repositories. The `Host` and `Origin` checks stay on: clients must
 connect by IP address, by `localhost` or by the `--host` name, and a browser
-`Origin` must match the address it connects to.
+`Origin` must match the address it connects to. To connect by another name,
+such as a Compose service name, a `.local` name or a name a proxy passes on,
+add `--allow-host NAME` once for each name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
 
 `--multi-worktree` is an opt-in stdio mode for parallel reviews. The server
 starts one regular `serve --repo <root>` child lazily for the primary checkout

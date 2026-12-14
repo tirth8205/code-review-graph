@@ -23,6 +23,7 @@ the same licence.
 - The Streamable HTTP MCP transport (`serve --http`) binds to 127.0.0.1 by default and then
   checks the `Host` and `Origin` headers. It binds an address that is not localhost only
   with `--allow-remote`. The server is then open to that network with no login, so anyone
-  who can reach it can run every tool. The header checks stay on.
+  who can reach it can run every tool, and, without `--multi-repo`, name any project folder
+  on the machine in `repo_root`. The header checks stay on.
 
 **Warranty:** provided as is, without warranty of any kind, as stated in the MIT licence.
