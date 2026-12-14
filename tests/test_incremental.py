@@ -1,5 +1,6 @@
 """Tests for the incremental graph update module."""
 
+import concurrent.futures
 import hashlib
 import io
 import os
@@ -182,6 +183,15 @@ class TestParseExecutorSelection:
         assert incremental_module._stdin_is_interactive() is False
         assert incremental_module._select_executor_kind() == "thread"
 
+    def test_http_mcp_uses_threads(self, monkeypatch):
+        """Other requests run while a build does; a pool would move the working folder."""
+        monkeypatch.delenv("CRG_PARSE_EXECUTOR", raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_STDIO_ACTIVE", False, raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_HTTP_ACTIVE", True, raising=False)
+        monkeypatch.setattr(incremental_module.sys, "platform", "linux")
+
+        assert incremental_module._select_executor_kind() == "thread"
+
     def test_explicit_process_override_wins_in_stdio_mcp(self, monkeypatch):
         monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
         monkeypatch.setattr(
@@ -189,6 +199,121 @@ class TestParseExecutorSelection:
         )
 
         assert incremental_module._select_executor_kind() == "process"
+
+
+class TestPoolWorkersStartOutsideRepo:
+    """Fresh worker interpreters must not start in the repository being parsed."""
+
+    def test_children_that_read_pythonsafepath_need_no_folder_change(
+        self, tmp_path, monkeypatch
+    ):
+        """Python 3.11+ reads PYTHONSAFEPATH, so the working folder can stay."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: True,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+            assert os.environ["PYTHONSAFEPATH"] == "1"
+        assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_new_interpreters_read_safe_path_from_311(self):
+        expected = sys.version_info >= (3, 11) and (
+            bool(sys.flags.safe_path) or not sys.flags.ignore_environment
+        )
+        assert incremental_module._new_interpreters_read_safe_path() is expected
+
+    def test_spawn_works_from_a_private_empty_folder_then_returns(
+        self, tmp_path, monkeypatch
+    ):
+        """Python 3.10 has no PYTHONSAFEPATH, so the working folder must move."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PYTHONSAFEPATH", "keep-me")
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            inside = Path(os.getcwd())
+            assert inside.resolve() != tmp_path.resolve()
+            assert list(inside.iterdir()) == []
+            if os.name == "posix":
+                assert inside.stat().st_mode & 0o777 == 0o700
+            assert os.environ["PYTHONSAFEPATH"] == "1"
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert os.environ["PYTHONSAFEPATH"] == "keep-me"
+        assert not inside.exists()
+
+    def test_falls_back_to_the_interpreter_folder_without_a_temp_folder(
+        self, tmp_path, monkeypatch
+    ):
+        """A read-only or full temp folder must not stop the build."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+
+        def no_temp(*_args, **_kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(incremental_module.tempfile, "mkdtemp", no_temp)
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            inside = Path(os.getcwd()).resolve()
+            assert inside != tmp_path.resolve()
+            assert inside == Path(incremental_module._interpreter_folder()).resolve()
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert inside.is_dir()
+
+    def test_parses_with_threads_when_no_folder_outside_the_repo_is_usable(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+
+        def no_temp(*_args, **_kwargs):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(incremental_module.tempfile, "mkdtemp", no_temp)
+        monkeypatch.setattr(incremental_module, "_interpreter_folder", lambda: None)
+        spawn = incremental_module.multiprocessing.get_context("spawn")
+        monkeypatch.setattr(
+            incremental_module.multiprocessing, "get_context", lambda *_args: spawn,
+        )
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._parse_executor(2) as executor:
+            assert isinstance(executor, concurrent.futures.ThreadPoolExecutor)
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+
+    def test_restores_after_an_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with pytest.raises(RuntimeError):
+            with incremental_module._pool_workers_start_outside_repo("forkserver"):
+                raise RuntimeError("worker failed")
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_fork_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with incremental_module._pool_workers_start_outside_repo("fork"):
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+            assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_thread_executor_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._parse_executor(2) as executor:
+            assert executor.submit(os.getcwd).result() == os.getcwd()
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
 
 
 class TestFindRepoRoot:

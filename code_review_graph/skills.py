@@ -30,6 +30,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 from . import install_plan, jsonc
 from ._legacy_instructions import LEGACY_INSTRUCTION_SECTIONS
+from .constants import PY310_CLI_ARGS, SAFE_PATH_CLI_ARGS, python_cli_args
 
 logger = logging.getLogger(__name__)
 
@@ -536,10 +537,15 @@ def _detect_cli_launcher() -> list[str]:
     3. **uvx or a uv tool** – this copy runs from ``uvx`` or ``uv tool install``,
        and ``uvx`` is on PATH → ``uvx code-review-graph``
     4. **Anything else** – the interpreter running now
-       → ``sys.executable -m code_review_graph``
+       → ``sys.executable -P -m code_review_graph`` (Python 3.11+), or
+       ``sys.executable -c <bootstrap>`` on 3.10 (see
+       :func:`~code_review_graph.constants.python_cli_args`)
 
     Step 4 is always safe: ``sys.executable`` is the exact interpreter running
-    this copy, in any virtual environment, conda env or system Python. Up to
+    this copy, in any virtual environment, conda env or system Python. Neither
+    form puts the folder it starts in on ``sys.path``: MCP servers and hooks
+    start in the repository being worked on, and a plain ``-m`` would import a
+    ``code_review_graph`` package or any other module found there first. Up to
     2.4.0 step 3 picked ``uvx`` whenever it was on PATH, which could start an
     older ``uv tool`` copy than the one ``pip`` had just installed.
     """
@@ -549,7 +555,7 @@ def _detect_cli_launcher() -> list[str]:
         return ["uv", "run", "code-review-graph"]
     if _running_from_uv_tool() and shutil.which("uvx"):
         return ["uvx", "code-review-graph"]
-    return [sys.executable, "-m", "code_review_graph"]
+    return [sys.executable, *python_cli_args()]
 
 
 def _detect_serve_command() -> tuple[str, list[str]]:
@@ -617,8 +623,12 @@ _GENERATED_SERVE_ARGV: dict[tuple[str, ...], frozenset[str]] = {
     ("serve",): frozenset({"code-review-graph"}),
     # ``poetry run ...`` / ``uv run ...``
     ("run", "code-review-graph", "serve"): frozenset({"poetry", "uv"}),
-    # ``<interpreter> -m code_review_graph serve``
+    # ``<interpreter> -m code_review_graph serve``, before ``-P``
     ("-m", "code_review_graph", "serve"): frozenset({"python"}),
+    # ``<interpreter> -P -m code_review_graph serve`` (Python 3.11+)
+    (*SAFE_PATH_CLI_ARGS, "serve"): frozenset({"python"}),
+    # ``<interpreter> -c <bootstrap> serve`` (Python 3.10)
+    (*PY310_CLI_ARGS, "serve"): frozenset({"python"}),
 }
 
 # ``python``, ``python3``, ``python3.12``, ``pythonw`` and nothing else.
@@ -1883,17 +1893,28 @@ def _sh_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+_PLAIN_SHELL_WORD_RE = re.compile(r"\A[A-Za-z0-9_./=-]+\Z")
+
+
+def _sh_words(words: Iterable[str]) -> str:
+    """Join ``words`` for a POSIX shell, quoting only those that need it."""
+    return " ".join(
+        word if _PLAIN_SHELL_WORD_RE.match(word) else _sh_single_quote(word) for word in words
+    )
+
+
 def _hook_launcher() -> list[str]:
     """Return the command line hooks use to start the copy running now.
 
     ``uvx`` when :func:`_detect_cli_launcher` picks it. Otherwise the running
     interpreter by its absolute path, also inside a Poetry or uv project: a
     hook can run in any folder, where ``poetry run`` or ``uv run`` would find
-    another project, or none.
+    another project, or none. The interpreter leaves that folder off
+    ``sys.path`` (see :func:`~code_review_graph.constants.python_cli_args`).
     """
     if _detect_cli_launcher()[0] == "uvx":
         return ["uvx", "code-review-graph"]
-    return [sys.executable, "-m", "code_review_graph"]
+    return [sys.executable, *python_cli_args()]
 
 
 def _hook_program() -> _HookProgram:
@@ -1903,7 +1924,7 @@ def _hook_program() -> _HookProgram:
         return _UVX_HOOK_PROGRAM
     # Forward slashes, which the POSIX shells that run hooks on Windows accept.
     exe = _sh_single_quote(Path(launcher[0]).as_posix())
-    return _HookProgram(f"[ -x {exe} ]", f"{exe} -m code_review_graph")
+    return _HookProgram(f"[ -x {exe} ]", f"{exe} {_sh_words(launcher[1:])}")
 
 
 def _hook_chain(
@@ -2809,8 +2830,14 @@ _PINNED_EXE_RE = r"'(?:[^']|'\"'\"')*'"
 _PINNED_GUARD_RE = (
     rf"(?:\[ -x (?P<exe>{_PINNED_EXE_RE}) \]|{re.escape(_UVX_HOOK_PROGRAM.guard)})"
 )
+# How the pinned interpreter runs this package: ``-P -m`` (3.11+), the 3.10
+# bootstrap, or the plain ``-m`` that hooks carried before either.
+_PINNED_CLI_ARGS_RE = "|".join(
+    re.escape(_sh_words(args))
+    for args in (SAFE_PATH_CLI_ARGS, PY310_CLI_ARGS, ("-m", "code_review_graph"))
+)
 _PINNED_COMMAND_RE = (
-    rf"(?(exe)(?P=exe) -m code_review_graph|{re.escape(_UVX_HOOK_PROGRAM.command)})"
+    rf"(?(exe)(?P=exe) (?:{_PINNED_CLI_ARGS_RE})|{re.escape(_UVX_HOOK_PROGRAM.command)})"
 )
 _PINNED_SENTINEL = _HookProgram("\x00guard\x00", "\x00command\x00")
 

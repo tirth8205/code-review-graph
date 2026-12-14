@@ -306,8 +306,8 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `install`: `poetry run code-review-graph` or `uv run code-review-graph`
   inside a Poetry or uv project, `uvx code-review-graph` only when `install`
   itself ran from `uvx` or a `uv tool` install, and otherwise
-  `<python> -m code_review_graph`, with the full path of the Python that ran
-  `install`. Hooks name that Python (or `uvx`) and fall back to
+  `<python> -P -m code_review_graph` (on Python 3.10, a one-line `-c`
+  start-up), with the full path of the Python that ran `install`. Hooks name that Python (or `uvx`) and fall back to
   `code-review-graph` on PATH when it is gone, as on a teammate's machine.
   Run `install` again after you move or upgrade the package.
 - `install` keeps a record of the files it writes inside the repository in
@@ -323,7 +323,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the
   graph's schema, whether it was built at HEAD and whether the last build
-  finished, and the git and editor hooks and the copy each one runs. Each
+  finished, and the git and editor hooks and the copy each one runs. An MCP
+  entry or hook that starts the package with `-m` but no `-P`, as older
+  releases wrote, fails: `install` rewrites it. Each
   failed check has a `Fix:` line. It ends with `All good.` (exit 0) or a count
   such as `1 problem found.` (exit 1), so it also fails when there is no graph
   yet.

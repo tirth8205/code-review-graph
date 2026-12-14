@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .constants import python_cli_args
 from .incremental import find_project_root, get_db_path
 
 logger = logging.getLogger(__name__)
@@ -190,14 +191,12 @@ class _Child:
         verified_root = self.router.authorizer.authorize(str(self.root))
         if verified_root != self.root:
             raise MultiWorktreeError("worktree root changed during child startup")
-        bootstrap = (
-            "import runpy,sys; sys.path.pop(0); "
-            "runpy.run_module('code_review_graph', run_name='__main__')"
-        )
+        # The child starts in the worktree, so it must not look there for
+        # modules, not even for what it imports first (``runpy`` is not built
+        # into Python 3.10). PYTHONPATH below makes it import this copy.
         command = [
             sys.executable,
-            "-c",
-            bootstrap,
+            *python_cli_args(),
             "serve",
             "--repo",
             str(self.root),

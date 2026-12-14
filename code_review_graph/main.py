@@ -1714,7 +1714,9 @@ def main(
     _apply_tool_filter(tools)
 
     previous_stdio_state = _incremental._MCP_STDIO_ACTIVE
+    previous_http_state = _incremental._MCP_HTTP_ACTIVE
     _incremental._MCP_STDIO_ACTIVE = transport == "stdio"
+    _incremental._MCP_HTTP_ACTIVE = transport == "streamable-http"
     previous_instructions = mcp.instructions
     _multi_repo = multi_repo
     if multi_repo:
@@ -1781,6 +1783,7 @@ def main(
                 watch_store.close()
         finally:
             _incremental._MCP_STDIO_ACTIVE = previous_stdio_state
+            _incremental._MCP_HTTP_ACTIVE = previous_http_state
             _multi_repo = False
             mcp.instructions = previous_instructions
 
