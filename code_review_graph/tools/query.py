@@ -31,6 +31,7 @@ from ..graph import (
     GraphStore,
     _compatible_edge_languages,
     _sanitize_name,
+    _unescape_name,
     edge_to_dict,
     import_scope_ancestors,
     node_to_dict,
@@ -265,6 +266,9 @@ def _exact_name_candidates(
     symbols have the name, they are the answer.
     """
     exact = store.get_nodes_by_name(target)
+    if not exact and (stored := _unescape_name(target)) != target:
+        # A name a tool showed with its hidden characters escaped.
+        exact = store.get_nodes_by_name(stored)
     real = [
         candidate
         for candidate in exact
@@ -273,6 +277,24 @@ def _exact_name_candidates(
     if real:
         return real, len(exact) - len(real)
     return exact, 0
+
+
+def _node_for_target(store: GraphStore, root: Path, target: str) -> GraphNode | None:
+    """Find the node a qualified name means, as given or relative to *root*.
+
+    A name a tool showed with its hidden characters escaped is read back when
+    the name as given finds nothing.
+    """
+    for name in dict.fromkeys((target, _unescape_name(target))):
+        node = store.get_node(name)
+        if node is None:
+            # Only the path part is a path: the symbol in ``a.xsl::match=/``
+            # must keep the slash that normalising would strip.
+            path, separator, symbol = name.partition("::")
+            node = store.get_node(f"{normalize_file_path(root / path)}{separator}{symbol}")
+        if node is not None:
+            return node
+    return None
 
 
 def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
@@ -284,7 +306,10 @@ def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
     """
     qualified = node.qualified_name
     prefix = f"{normalize_file_path(root)}/"
-    if len(qualified) > _SANITIZED_NAME_MAX and qualified.startswith(prefix):
+    if (
+        len(_sanitize_name(qualified, max_len=None)) > _SANITIZED_NAME_MAX
+        and qualified.startswith(prefix)
+    ):
         qualified = qualified[len(prefix):]
     return _sanitize_name(qualified)
 
@@ -567,10 +592,16 @@ def _route_endpoint_candidates(
     store: GraphStore, root: Path, graph: _RouteGraph, name: str,
 ) -> tuple[list[GraphNode], int]:
     """Return the nodes *name* could mean and how many there are in all."""
-    for key in (name, normalize_file_path(root / name)):
+    stored = _unescape_name(name)
+    for key in dict.fromkeys((
+        name, normalize_file_path(root / name),
+        stored, normalize_file_path(root / stored),
+    )):
         if (node := graph.node(key)) is not None:
             return [node], 1
-    exact = store.get_nodes_by_name(name)
+    exact = store.get_nodes_by_name(name) or (
+        store.get_nodes_by_name(stored) if stored != name else []
+    )
     real = [
         candidate
         for candidate in exact
@@ -1147,13 +1178,7 @@ def query_graph(
         same_name_tests = 0
         raw_config_target = pattern == "consumers_of" and "::" not in target
         if pattern != "file_summary" and not raw_config_target:
-            node = store.get_node(target)
-            if not node:
-                # Only the path part is a path: the symbol in ``a.xsl::match=/``
-                # must keep the slash that normalising would strip.
-                target_path, separator, symbol = target.partition("::")
-                abs_target = f"{normalize_file_path(root / target_path)}{separator}{symbol}"
-                node = store.get_node(abs_target)
+            node = _node_for_target(store, root, target)
             if not node:
                 exact_candidates: list[GraphNode] = []
                 qualified_tail_candidates = []
@@ -1718,15 +1743,17 @@ def query_graph(
                 add_result(row, edge)
 
         results_omitted = max(0, total_results - len(results))
+        # A resolved bare name leaves the stored qualified name in target.
+        shown_target = _sanitize_name(target, max_len=None)
         if pattern in _CALL_SITE_PATTERNS:
             summary = (
                 f"Found {total_results} call site(s) across {distinct_nodes} "
-                f"node(s) for {pattern}('{target}')"
+                f"node(s) for {pattern}('{shown_target}')"
             )
         else:
             summary = (
                 f"Found {total_results} result(s) "
-                f"for {pattern}('{target}')"
+                f"for {pattern}('{shown_target}')"
             )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
@@ -1770,7 +1797,7 @@ def query_graph(
             minimal_response: dict[str, Any] = {
                 "status": "ok",
                 "pattern": pattern,
-                "target": target,
+                "target": shown_target,
                 "description": _QUERY_PATTERNS[pattern],
                 "summary": summary,
                 "result_count": total_results,
@@ -1787,7 +1814,7 @@ def query_graph(
         response: dict[str, Any] = {
             "status": "ok",
             "pattern": pattern,
-            "target": target,
+            "target": shown_target,
             "description": _QUERY_PATTERNS[pattern],
             "summary": summary,
             "result_count": total_results,
@@ -1912,7 +1939,7 @@ def _neighbor_entry(node: GraphNode) -> dict[str, Any]:
 def _stored_qualified_name(store: GraphStore, hit: dict[str, Any]) -> str | None:
     """Return the name edges are keyed on; a hit's own may be cut for display."""
     qname = hit.get("qualified_name")
-    if not qname or len(qname) < _SANITIZED_NAME_MAX:
+    if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
         return qname
     for node in store.get_nodes_by_file(hit.get("file_path") or ""):
         if (
@@ -2386,7 +2413,7 @@ def traverse_graph_func(
             if seen_at is None:
                 entry = {
                     "name": _sanitize_name(node.name),
-                    "qualified_name": node.qualified_name,
+                    "qualified_name": _selectable_qualified_name(node, root),
                     "kind": node.kind,
                     "file": node.file_path,
                     "depth": cur_depth,

@@ -166,6 +166,13 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- Names that tools return now show characters that draw nothing or change the
+  order text is shown in (tag characters, zero-width characters, direction
+  overrides and isolates, C1 controls, variation selectors) as visible
+  `\u{...}` escapes, so a name reads the same to a person and to an AI tool. A
+  name sent back in that form still finds its node. Search signatures, the
+  names in review guidance and `traverse_graph_tool` qualified names are
+  escaped too.
 
 ## [2.4.0] - 2026-11-10
 

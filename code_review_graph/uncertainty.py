@@ -195,9 +195,10 @@ def _clean(text: str) -> str:
     """Make attacker-controlled source text safe to embed in one line.
 
     ``_sanitize_name`` is the project's established defence: it strips ASCII
-    control characters and caps length. It deliberately keeps tabs and
-    newlines, which would let a crafted node name break this single-line
-    advisory into fake extra lines, so they are collapsed here as well.
+    control characters, escapes characters that draw nothing, and caps
+    length. It deliberately keeps tabs and newlines, which would let a
+    crafted node name break this single-line advisory into fake extra lines,
+    so they are collapsed here as well.
     """
     cleaned = _sanitize_name(text, max_len=MAX_CONFIDENCE_CHARS)
     return _WHITESPACE.sub(" ", cleaned).strip()
