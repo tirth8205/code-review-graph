@@ -5651,9 +5651,13 @@ class CodeParser:
         for cell_idx, cell in enumerate(raw_cells if isinstance(raw_cells, list) else []):
             if not isinstance(cell, dict) or cell.get("cell_type") != "code":
                 continue
-            lines = cell.get("source", [])
-            if isinstance(lines, str):
-                lines = lines.splitlines(keepends=True)
+            raw_source = cell.get("source")
+            if isinstance(raw_source, str):
+                lines = raw_source.splitlines(keepends=True)
+            elif isinstance(raw_source, list):
+                lines = [ln for ln in raw_source if isinstance(ln, str)]
+            else:
+                lines = []
             if not lines:
                 continue
 
