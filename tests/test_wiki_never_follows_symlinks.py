@@ -229,50 +229,50 @@ def test_description_with_a_line_break_stays_on_one_line(store):
 # ---------------------------------------------------------------------------
 
 
-def _secret(outside: Path, name: str = "secret.md") -> Path:
+def _outside_page(outside: Path, name: str = "secret.md") -> Path:
     path = outside / name
     path.write_text("TOKEN=outside\n", encoding="utf-8")
     return path
 
 
 def test_read_skips_a_linked_slug_page(wiki, outside):
-    _symlink(_secret(outside), wiki / "core.md")
+    _symlink(_outside_page(outside), wiki / "core.md")
 
     assert get_wiki_page(wiki, "core") is None
 
 
 def test_read_skips_a_linked_exact_name(wiki, outside):
-    _symlink(_secret(outside, "notes.txt"), wiki / "notes.txt")
+    _symlink(_outside_page(outside, "notes.txt"), wiki / "notes.txt")
 
     assert get_wiki_page(wiki, "notes.txt") is None
 
 
 def test_read_skips_a_linked_partial_match(wiki, outside):
-    _symlink(_secret(outside), wiki / "my-core-page.md")
+    _symlink(_outside_page(outside), wiki / "my-core-page.md")
 
     assert get_wiki_page(wiki, "core") is None
 
 
 def test_partial_match_still_finds_a_real_page_next_to_a_link(wiki, outside):
-    _symlink(_secret(outside), wiki / "a-core-link.md")
+    _symlink(_outside_page(outside), wiki / "a-core-link.md")
     (wiki / "b-core-page.md").write_text("# Real\n", encoding="utf-8")
 
     assert get_wiki_page(wiki, "core") == "# Real\n"
 
 
 def test_read_refuses_names_that_leave_the_wiki(wiki, tmp_path, outside):
-    secret = _secret(outside)
+    page = _outside_page(outside)
     (tmp_path / "data" / "beside.md").write_text("beside\n", encoding="utf-8")
 
     assert get_wiki_page(wiki, "../beside.md") is None
     assert get_wiki_page(wiki, "../../outside/secret.md") is None
-    assert get_wiki_page(wiki, str(secret)) is None
-    assert get_wiki_page(wiki, str(secret.resolve())) is None
+    assert get_wiki_page(wiki, str(page)) is None
+    assert get_wiki_page(wiki, str(page.resolve())) is None
 
 
 def test_read_through_a_linked_wiki_folder_returns_nothing(tmp_path, outside):
-    _secret(outside, "core.md")
-    _secret(outside, "secret.md")
+    _outside_page(outside, "core.md")
+    _outside_page(outside, "secret.md")
     data = tmp_path / "data"
     data.mkdir()
     _symlink(outside, data / "wiki", is_dir=True)
@@ -320,7 +320,7 @@ def test_generate_wiki_tool_leaves_a_linked_index_target_alone(
 def test_get_wiki_page_tool_does_not_read_a_linked_page(repo, outside):
     wiki = repo / ".code-review-graph" / "wiki"
     wiki.mkdir(parents=True)
-    _symlink(_secret(outside), wiki / "core.md")
+    _symlink(_outside_page(outside), wiki / "core.md")
 
     result = docs_module.get_wiki_page_func("core", repo_root=str(repo))
 
@@ -329,9 +329,9 @@ def test_get_wiki_page_tool_does_not_read_a_linked_page(repo, outside):
 
 
 def test_wiki_tools_refuse_a_linked_data_folder(repo, communities, outside):
-    _secret(outside, "core.md")
+    _outside_page(outside, "core.md")
     (outside / "wiki").mkdir()
-    _secret(outside / "wiki", "core.md")
+    _outside_page(outside / "wiki", "core.md")
     _symlink(outside, repo / ".code-review-graph", is_dir=True)
 
     read = docs_module.get_wiki_page_func("core", repo_root=str(repo))
