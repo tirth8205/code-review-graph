@@ -178,6 +178,10 @@
   names that leave the folder, and a `wiki` or `.code-review-graph` folder that
   is itself a link is refused. A line break in a community's description no
   longer starts a new line on its page.
+- `build` and `update` no longer crash with `BrokenProcessPool` on a C# repository
+  where a nested class calls a member through a field of its outer class. The
+  parallel parser could not pass that call back to the main process. Setting
+  `CRG_PARSE_EXECUTOR=thread` is no longer needed as a workaround.
 - The check that tells Ansible YAML from other YAML reads only the first 64 KiB
   of a file and looks at each line once. A small YAML file full of blank lines
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
