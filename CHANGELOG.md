@@ -166,6 +166,10 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
+  alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
+  also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
+  way to the folder name, and `logs --repo` takes only an alias, not a path.
 
 ## [2.4.0] - 2026-11-10
 

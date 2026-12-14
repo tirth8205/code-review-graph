@@ -417,6 +417,12 @@ path = "/home/user/project-b"
 alias = "project-b"
 ```
 
+An alias names the repo's log file, `<log_dir>/<alias>.log`, so it must be a
+plain name: no `/`, and not `.` or `..`. On Windows it also cannot hold `\`,
+`:` or any other character a file name cannot have, or be a device name such
+as `CON` or `NUL`. If an alias in `watch.toml` breaks these rules, the daemon
+uses the folder name instead and logs a warning.
+
 The daemon spawns one `code-review-graph watch` child process per repo with
 `subprocess.Popen`. It polls the config file and starts or stops children as
 repos are added or removed. A health check every 30 seconds restarts dead
