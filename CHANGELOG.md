@@ -187,6 +187,13 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- A function passed by name as a JSX prop value, such as
+  `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
+  component that passes it, so `dead-code` no longer reports it and
+  `references_to` finds the component. This covers functions declared at the
+  top of the file, exported functions and imported names; a handler defined
+  inside the component, or a top-level arrow function that is not exported, is
+  not covered yet. Run `build` to pick it up (#1235, PR #1237).
 
 ## [2.4.0] - 2026-11-10
 
