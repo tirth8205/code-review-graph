@@ -298,8 +298,8 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `install`: `poetry run code-review-graph` or `uv run code-review-graph`
   inside a Poetry or uv project, `uvx code-review-graph` only when `install`
   itself ran from `uvx` or a `uv tool` install, and otherwise
-  `<python> -m code_review_graph`, with the full path of the Python that ran
-  `install`. Hooks name that Python (or `uvx`) and fall back to
+  `<python> -P -m code_review_graph` (on Python 3.10, a one-line `-c`
+  start-up), with the full path of the Python that ran `install`. Hooks name that Python (or `uvx`) and fall back to
   `code-review-graph` on PATH when it is gone, as on a teammate's machine.
   Run `install` again after you move or upgrade the package.
 - `install` keeps a record of the files it writes inside the repository in

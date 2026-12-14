@@ -7,15 +7,19 @@ and updates the graph accordingly. Also supports CLI invocation for hooks.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import fnmatch
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -23,7 +27,7 @@ import uuid
 from collections import deque
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, NamedTuple, Optional
 
 from . import install_plan
 from .build_state import advance_to_postprocess_pending
@@ -68,6 +72,12 @@ _MAX_PARSE_WORKERS = env_int("CRG_PARSE_WORKERS", min(os.cpu_count() or 4, 8))
 # redirected CLI builds also have non-TTY stdin, but do not share the MCP
 # transport's file-descriptor lifetime problem.
 _MCP_STDIO_ACTIVE = False
+
+# Set only while the in-process FastMCP server is using the HTTP transport. Its
+# requests run on other threads, so a build there must not change the working
+# folder or environment of the whole process, which a process pool does (see
+# ``_pool_workers_start_outside_repo``). It parses with threads instead.
+_MCP_HTTP_ACTIVE = False
 
 # Each process-pool worker runs this module in its own process, while each
 # thread-pool worker needs isolated parser state.  A thread-local cache covers
@@ -120,12 +130,14 @@ def _select_executor_kind() -> str:
     Defaults to ``process`` (the original behavior, fastest on Linux/macOS).
     Auto-switches to ``thread`` for an active MCP stdio server on every
     platform, where ``ProcessPoolExecutor`` workers can inherit the transport
-    pipe/socket and prevent EOF shutdown. The older Windows non-TTY fallback
-    remains for direct integrations that predate the explicit transport flag
-    (issues #46, #136, PR #615). On Windows, stdin redirected from the
-    ``NUL`` device counts as non-interactive even though ``isatty()`` is
-    True for it, because a caller that kills such a run leaves its pool
-    workers behind as orphans.
+    pipe/socket and prevent EOF shutdown, and for an MCP HTTP server, whose
+    other requests must not see the working folder change while a process
+    pool runs (see ``_pool_workers_start_outside_repo``). The older Windows
+    non-TTY fallback remains for direct integrations that predate the
+    explicit transport flag (issues #46, #136, PR #615). On Windows, stdin
+    redirected from the ``NUL`` device counts as non-interactive even though
+    ``isatty()`` is True for it, because a caller that kills such a run
+    leaves its pool workers behind as orphans.
 
     Override explicitly with ``CRG_PARSE_EXECUTOR={process,thread}``.
 
@@ -137,18 +149,75 @@ def _select_executor_kind() -> str:
     explicit = os.environ.get("CRG_PARSE_EXECUTOR", "").strip().lower()
     if explicit in ("process", "thread"):
         return explicit
-    if _MCP_STDIO_ACTIVE:
+    if _MCP_STDIO_ACTIVE or _MCP_HTTP_ACTIVE:
         return "thread"
     if sys.platform == "win32" and not _stdin_is_interactive():
         return "thread"
     return "process"
 
 
-def _make_executor(max_workers: int):
-    """Construct the parallel-parse executor selected by [_select_executor_kind]."""
+# The working folder and PYTHONSAFEPATH are process-wide; one pool at a time.
+_POOL_START_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _pool_workers_start_outside_repo(start_method: str) -> Iterator[None]:
+    """Keep the interpreters a process pool starts from importing the repository's modules.
+
+    Spawn and forkserver workers, and the helper processes multiprocessing
+    starts with them, run ``python -c ...`` in this process's working folder,
+    which is usually the repository being parsed. ``-c`` puts that folder first
+    on ``sys.path``, so a ``multiprocessing/`` package in the repository would
+    be imported in place of the standard library's. While the pool runs, this
+    process works from a new empty folder only this user can write to (a shared
+    temporary folder would not do: anyone could add modules there) and sets
+    ``PYTHONSAFEPATH`` (read from Python 3.11), then puts both back. Workers
+    take the folder from this process, so they parse from there too; every
+    path they are given is absolute. Fork workers start no interpreter, so
+    nothing changes for them.
+    """
+    if start_method == "fork":
+        yield
+        return
+    with _POOL_START_LOCK:
+        private_dir = tempfile.mkdtemp(prefix="crg-parse-")
+        try:
+            previous_cwd: str | None = os.getcwd()
+        except OSError:
+            previous_cwd = None
+        previous_safe_path = os.environ.get("PYTHONSAFEPATH")
+        os.environ["PYTHONSAFEPATH"] = "1"
+        try:
+            os.chdir(private_dir)
+            yield
+        finally:
+            if previous_safe_path is None:
+                os.environ.pop("PYTHONSAFEPATH", None)
+            else:
+                os.environ["PYTHONSAFEPATH"] = previous_safe_path
+            if previous_cwd is not None:
+                try:
+                    os.chdir(previous_cwd)
+                except OSError as exc:
+                    logger.warning(
+                        "Could not return to %s after parsing: %s", previous_cwd, exc,
+                    )
+            shutil.rmtree(private_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _parse_executor(max_workers: int) -> Iterator[concurrent.futures.Executor]:
+    """Yield the parallel-parse executor selected by [_select_executor_kind]."""
     if _select_executor_kind() == "thread":
-        return concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    return concurrent.futures.ProcessPoolExecutor(max_workers=max_workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+            yield threads
+        return
+    context = multiprocessing.get_context()
+    with _pool_workers_start_outside_repo(context.get_start_method()):
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers, mp_context=context,
+        ) as processes:
+            yield processes
 
 logger = logging.getLogger(__name__)
 
@@ -3070,7 +3139,7 @@ def full_build(
         # CRG_PARSE_EXECUTOR env.
         _prewarm_parser_probes(parser, files)
         args_list = [(rel_path, str(repo_root)) for rel_path in files]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
             for i, (rel_path, nodes, edges, error, fhash) in enumerate(
                 executor.map(_parse_single_file, args_list, chunksize=20),
                 1,
@@ -3541,7 +3610,7 @@ def incremental_update(
         # See full-build comment above for executor kind rationale.
         _prewarm_parser_probes(parser, to_parse)
         args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
             for rel_path, nodes, edges, error, fhash in executor.map(
                 _parse_single_file,
                 args_list,

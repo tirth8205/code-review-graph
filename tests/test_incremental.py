@@ -182,6 +182,15 @@ class TestParseExecutorSelection:
         assert incremental_module._stdin_is_interactive() is False
         assert incremental_module._select_executor_kind() == "thread"
 
+    def test_http_mcp_uses_threads(self, monkeypatch):
+        """Other requests run while a build does; a pool would move the working folder."""
+        monkeypatch.delenv("CRG_PARSE_EXECUTOR", raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_STDIO_ACTIVE", False, raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_HTTP_ACTIVE", True, raising=False)
+        monkeypatch.setattr(incremental_module.sys, "platform", "linux")
+
+        assert incremental_module._select_executor_kind() == "thread"
+
     def test_explicit_process_override_wins_in_stdio_mcp(self, monkeypatch):
         monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
         monkeypatch.setattr(
@@ -189,6 +198,49 @@ class TestParseExecutorSelection:
         )
 
         assert incremental_module._select_executor_kind() == "process"
+
+
+class TestPoolWorkersStartOutsideRepo:
+    """Fresh worker interpreters must not start in the repository being parsed."""
+
+    def test_spawn_works_from_a_private_empty_folder_then_returns(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PYTHONSAFEPATH", "keep-me")
+        with incremental_module._pool_workers_start_outside_repo("spawn"):
+            inside = Path(os.getcwd())
+            assert inside.resolve() != tmp_path.resolve()
+            assert list(inside.iterdir()) == []
+            if os.name == "posix":
+                assert inside.stat().st_mode & 0o777 == 0o700
+            assert os.environ["PYTHONSAFEPATH"] == "1"
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert os.environ["PYTHONSAFEPATH"] == "keep-me"
+        assert not inside.exists()
+
+    def test_restores_after_an_error(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with pytest.raises(RuntimeError):
+            with incremental_module._pool_workers_start_outside_repo("forkserver"):
+                raise RuntimeError("worker failed")
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_fork_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with incremental_module._pool_workers_start_outside_repo("fork"):
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+            assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_thread_executor_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._parse_executor(2) as executor:
+            assert executor.submit(os.getcwd).result() == os.getcwd()
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
 
 
 class TestFindRepoRoot:

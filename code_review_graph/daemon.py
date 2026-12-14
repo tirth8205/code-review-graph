@@ -33,7 +33,7 @@ else:
     except ImportError:
         tomllib = None  # type: ignore[assignment]
 
-from .constants import crg_home, env_float, release_os_memory
+from .constants import crg_home, env_float, python_cli_args, release_os_memory
 
 logger = logging.getLogger(__name__)
 
@@ -1685,14 +1685,8 @@ class WatchDaemon:
         if crg_bin:
             cmd: list[str] = [crg_bin, "watch", "--repo", repo.path]
         else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "code_review_graph",
-                "watch",
-                "--repo",
-                repo.path,
-            ]
+            # Not a plain ``-m``, which would import from the folder it starts in.
+            cmd = [sys.executable, *python_cli_args(), "watch", "--repo", repo.path]
 
         log_fd = open(log_path, "ab")  # noqa: SIM115
         proc: subprocess.Popen[bytes] | None = None
@@ -1796,14 +1790,8 @@ class WatchDaemon:
         if crg_bin:
             cmd: list[str] = [crg_bin, "build", "--repo", repo.path]
         else:
-            cmd = [
-                sys.executable,
-                "-m",
-                "code_review_graph",
-                "build",
-                "--repo",
-                repo.path,
-            ]
+            # Not a plain ``-m``, which would import from the folder it starts in.
+            cmd = [sys.executable, *python_cli_args(), "build", "--repo", repo.path]
 
         result = subprocess.run(
             cmd,

@@ -272,5 +272,6 @@ jobs:
           tests/test_tools.py
           tests/test_watch_robustness.py
           tests/test_wiki.py
+          tests/test_repo_code_never_runs_on_build.py
           tests/test_skills.py::TestInstallCodexHooks
           tests/test_skills.py::TestInstallCursorHooks
