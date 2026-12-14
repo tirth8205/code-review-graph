@@ -10,6 +10,7 @@ Usage:
     code-review-graph watch
     code-review-graph status
     code-review-graph serve [--auto-watch] [--http] [--host ADDR] [--port PORT] [--multi-repo]
+                            [--allow-remote] [--allow-host NAME]
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
@@ -961,6 +962,16 @@ def _positive_int(value: str) -> int:
     if parsed == 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return parsed
+
+
+def _allowed_host_arg(value: str) -> str:
+    """Parse ``serve --allow-host``; a port, wildcard or path is a usage error."""
+    from .http_origin_guard import normalize_allowed_host
+
+    try:
+        return normalize_allowed_host(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _detail_sections_arg(value: str) -> tuple[str, ...]:
@@ -2580,7 +2591,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--host",
         default=None,
         metavar="ADDR",
-        help="Bind address for --http (default: 127.0.0.1)",
+        help=(
+            "Bind address for --http (default: 127.0.0.1); an address that is not "
+            "localhost needs --allow-remote"
+        ),
     )
     serve_cmd.add_argument(
         "--port",
@@ -2595,6 +2609,26 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Serve every registered repository from one server; "
             "each tool call must name one in repo_root"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=(
+            "With --http, allow a --host that is not localhost. Anyone who can "
+            "reach the server can then run every tool; there is no login"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-host",
+        action="append",
+        type=_allowed_host_arg,
+        default=None,
+        metavar="NAME",
+        help=(
+            "With --allow-remote, also accept NAME in the Host header, such as a "
+            "container service name (repeatable). IP addresses, localhost and the "
+            "--host name are always accepted"
         ),
     )
 
@@ -2839,6 +2873,19 @@ def _dispatch() -> None:
                 _SUBCOMMANDS["serve"].error("--port requires --http")
             if args.host is not None and not args.http:
                 _SUBCOMMANDS["serve"].error("--host requires --http")
+            if args.allow_remote and not args.http:
+                _SUBCOMMANDS["serve"].error("--allow-remote requires --http")
+            if args.allow_host and not args.allow_remote:
+                _SUBCOMMANDS["serve"].error("--allow-host requires --allow-remote")
+            if args.http and args.host is not None and not args.allow_remote:
+                from .http_origin_guard import is_loopback_bind
+
+                if not is_loopback_bind(args.host):
+                    _SUBCOMMANDS["serve"].error(
+                        f"--host {args.host!r} is not localhost, so anyone who can "
+                        "reach it could run every tool; add --allow-remote to do "
+                        "this on purpose"
+                    )
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
@@ -2896,6 +2943,8 @@ def _dispatch() -> None:
                     port=port,
                     tools=args.tools,
                     multi_repo=multi_repo,
+                    allow_remote=args.allow_remote,
+                    allowed_hosts=tuple(args.allow_host or ()),
                 )
             elif multi_repo:
                 serve_main(tools=args.tools, multi_repo=True)
