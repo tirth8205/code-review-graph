@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
 from code_review_graph.refactor import find_dead_code
@@ -154,3 +154,34 @@ def test_constructed_class_has_a_caller_and_a_test_and_is_not_dead(build, tmp_pa
     dead = {item["name"] for item in find_dead_code(store)}
     assert "Mailer" not in dead
     assert "Unused" in dead
+
+
+def test_an_update_to_the_module_alone_matches_a_rebuild(build, tmp_path):
+    """``new lib.X()`` links only while lib.ts has ``X``, so an update that
+    re-reads lib.ts alone must leave the same calls as a full build."""
+    use = (
+        'import * as lib from "./lib";\n'
+        "export function f() { return [new lib.Mailer(), new lib.Gone()]; }\n"
+    )
+    store = build({"lib.ts": "export class Mailer {}\nexport class Gone {}\n", "use.ts": use})
+    root = tmp_path.resolve().as_posix() + "/"
+
+    def calls(graph: GraphStore) -> list[tuple[str, str]]:
+        return sorted(
+            (e.source_qualified.replace(root, ""), e.target_qualified.replace(root, ""))
+            for e in graph.get_all_edges() if e.kind == "CALLS"
+        )
+
+    assert calls(store) == [("use.ts::f", "lib.ts::Gone"), ("use.ts::f", "lib.ts::Mailer")]
+
+    (tmp_path / "lib.ts").write_text("export class Mailer {}\n", encoding="utf-8")
+    incremental_update(tmp_path, store, changed_files=["lib.ts"])
+    run_post_processing(store)
+
+    rebuilt = GraphStore(tmp_path / "rebuilt.db")
+    try:
+        full_build(tmp_path, rebuilt)
+        run_post_processing(rebuilt)
+        assert calls(store) == calls(rebuilt) == [("use.ts::f", "lib.ts::Mailer")]
+    finally:
+        rebuilt.close()
