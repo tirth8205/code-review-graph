@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .constants import GIT_TIMEOUT
+from .git_runner import run_git
 from .graph import _sanitize_name
 from .incremental import _load_ignore_patterns, _should_ignore
 from .parser import normalize_file_path
@@ -329,12 +330,11 @@ def _untracked_sources(root: Path, store: GraphStore) -> int | None:
     way. A clean tree returns before the graph's file inventory is read.
     """
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "."],
+        result = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
             capture_output=True,
             cwd=str(root),
             timeout=GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None

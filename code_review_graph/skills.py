@@ -30,6 +30,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 from . import install_plan, jsonc
 from ._legacy_instructions import LEGACY_INSTRUCTION_SECTIONS
+from .git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -2448,14 +2449,13 @@ def _git_hooks_dir(repo_root: Path) -> Path | None:
     ``.git/hooks`` lookup as the fallback when git itself is unavailable.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-path", "hooks"],
+        result = run_git(
+            ["rev-parse", "--git-path", "hooks"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             cwd=str(repo_root),
             timeout=10,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0 and result.stdout.strip():
             # Output is relative to repo_root (".git/hooks", a core.hooksPath

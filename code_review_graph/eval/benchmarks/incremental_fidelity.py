@@ -39,13 +39,14 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from ...git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -576,13 +577,12 @@ _GIT_IDENTITY = (
 
 
 def _git(tree: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(
-        ["git", *_GIT_IDENTITY, *args],
+    proc = run_git(
+        [*_GIT_IDENTITY, *args],
         cwd=str(tree),
         capture_output=True,
         text=True,
         timeout=120,
-        stdin=subprocess.DEVNULL,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -592,12 +592,11 @@ def _git(tree: Path, *args: str, check: bool = True) -> str:
 
 
 def _tracked_files(repo_path: Path) -> list[str]:
-    proc = subprocess.run(
-        ["git", "ls-files", "-z"],
+    proc = run_git(
+        ["ls-files", "-z"],
         cwd=str(repo_path),
         capture_output=True,
         timeout=120,
-        stdin=subprocess.DEVNULL,
     )
     if proc.returncode != 0:
         return []

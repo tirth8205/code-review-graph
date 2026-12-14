@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..git_runner import enclosing_bare_git_dir, run_git
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import find_project_root, get_db_path
 from ..parser import normalize_file_path
@@ -36,15 +37,14 @@ def _read_live_git_head(root: Path) -> str | None:
     if not (root / ".git").exists():
         return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--verify", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(root),
             timeout=_PROVENANCE_GIT_TIMEOUT_SECONDS,
-            stdin=subprocess.DEVNULL,
             check=False,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -180,6 +180,10 @@ def _validate_repo_root(path: "Path | str") -> Path:
     Ensures the path is an existing directory that contains a ``.git``,
     ``.svn``, or ``.code-review-graph`` directory, preventing arbitrary
     file-system traversal via the ``repo_root`` parameter.
+
+    A folder git would read as a bare repository, or one inside it, is
+    refused too: a clone can commit a bare repository's files, and git would
+    then take that folder's ``config`` as the repository's own.
     """
     resolved = Path(path).resolve()
     if not resolved.is_dir():
@@ -196,6 +200,12 @@ def _validate_repo_root(path: "Path | str") -> Path:
             f"repo_root does not look like a project root "
             f"(no .git, .svn, or .code-review-graph directory found): "
             f"{resolved}"
+        )
+    bare = enclosing_bare_git_dir(resolved)
+    if bare is not None:
+        raise ValueError(
+            f"repo_root is inside a folder Git reads as a bare repository ({bare}); "
+            "pass the folder of a checkout instead"
         )
     return resolved
 

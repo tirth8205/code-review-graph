@@ -260,6 +260,7 @@ jobs:
           tests/test_windows_compat.py
           tests/test_daemon.py
           tests/test_changes.py
+          tests/test_git_ignores_repo_programs.py
           tests/test_communities.py
           tests/test_flows.py
           tests/test_graph.py

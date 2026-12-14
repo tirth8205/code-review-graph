@@ -62,8 +62,20 @@ def _resolve_repo(raw: str | None) -> Path:
                 return parent
         raise ValueError(f"No repository marker found at or above: {root}")
     try:
+        # This script is copied out on its own, so it cannot import
+        # code_review_graph.git_runner; these are the same settings. They stop
+        # the repository's config starting a program, and git refusing a bare
+        # repository it finds by walking up.
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "safe.bareRepository=explicit",
+                "rev-parse",
+                "--show-toplevel",
+            ],
             cwd=Path.cwd(),
             stdin=subprocess.DEVNULL,
             capture_output=True,

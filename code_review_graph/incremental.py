@@ -37,6 +37,7 @@ from .constants import (
 )
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
+from .git_runner import run_git
 from .graph import GraphStore
 from .locking import WriteLock, write_lock_path
 
@@ -1043,26 +1044,24 @@ def _git_branch_info(repo_root: Path) -> tuple[str, str]:
     branch = ""
     sha = ""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             branch = result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError, UnicodeDecodeError):
         pass
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+        result = run_git(
+            ["rev-parse", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             sha = result.stdout.strip()
@@ -1166,12 +1165,11 @@ def _commit_object_exists(repo_root: Path, ref: str) -> bool:
     if not ref or ref.startswith("-") or not _SAFE_GIT_REF.fullmatch(ref):
         return False
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1252,15 +1250,14 @@ def resolve_review_base(
         return base
 
     try:
-        symbolic = subprocess.run(
-            ["git", "rev-parse", "--symbolic-full-name", "--verify", base],
+        symbolic = run_git(
+            ["rev-parse", "--symbolic-full-name", "--verify", base],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         symbolic_ref = symbolic.stdout.strip()
         if symbolic.returncode != 0 or not symbolic_ref.startswith(
@@ -1268,15 +1265,14 @@ def resolve_review_base(
         ):
             return base
 
-        result = subprocess.run(
-            ["git", "merge-base", base, "HEAD"],
+        result = run_git(
+            ["merge-base", base, "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         resolved = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", resolved):
@@ -1378,12 +1374,11 @@ def get_changed_files(
     try:
         # --name-status (not --name-only): renames/copies must report BOTH
         # paths, or the old path never reaches the purge loop (issue #684).
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", base, "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", base, "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             if strict:
@@ -1587,9 +1582,8 @@ def get_staged_and_unstaged(
             repo_root, timeout=timeout, require_vcs=require_vcs,
         )
     try:
-        result = subprocess.run(
+        result = run_git(
             [
-                "git",
                 "status",
                 "--porcelain=v1",
                 "-z",
@@ -1600,7 +1594,6 @@ def get_staged_and_unstaged(
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git status failed while discovering working-tree files")
@@ -1658,12 +1651,11 @@ def _git_is_shallow(repo_root: Path, timeout: float) -> bool:
     as "not shallow", the same answer as before this check existed.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
+        result = run_git(
+            ["rev-parse", "--is-shallow-repository"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1677,12 +1669,11 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
     the folder is not a repository at all. Only the first is an answer.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1696,8 +1687,8 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
 def _empty_tree(repo_root: Path, timeout: float) -> str:
     """Return the id of the empty tree in this repository's hash format."""
     try:
-        result = subprocess.run(
-            ["git", "hash-object", "-t", "tree", "--stdin"],
+        result = run_git(
+            ["hash-object", "-t", "tree", "--stdin"],
             capture_output=True,
             input=b"",
             cwd=str(repo_root),
@@ -1881,12 +1872,11 @@ def files_hold_commits(
         return False
     repo_root = _canonical_repo_root(repo_root)
     try:
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         logger.debug("git diff failed while checking graph freshness", exc_info=True)
@@ -1949,18 +1939,17 @@ def get_all_tracked_files(
     # inventory because that spelling does not exist on disk. With -z the
     # paths arrive raw and NUL-separated, and a newline in a path is no
     # longer a record separator either.
-    cmd = ["git", "ls-files", "-z"]
+    cmd = ["ls-files", "-z"]
     if recurse_submodules:
         cmd.append("--recurse-submodules")
 
     try:
-        result = subprocess.run(
+        result = run_git(
             cmd,
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return [f for f in result.stdout.split("\0") if f]
     except (FileNotFoundError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -2028,12 +2017,11 @@ def _get_untracked_files(
     if timeout is None:
         timeout = _GIT_TIMEOUT
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        result = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git ls-files failed while discovering untracked files")
