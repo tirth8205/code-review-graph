@@ -73,6 +73,17 @@ _LOCK_ERRORS = (
 )
 
 
+class EmbeddingModelError(CodeReviewGraphError, ValueError):
+    """The local embedding model was not loaded, and the message says why.
+
+    Raised for a bare model name that matches a folder in the working
+    directory, as written or as ``sentence-transformers/<name>``, and for
+    weights that need ``torch.load`` on torch older than 2.6. Also a
+    ``ValueError``, which callers already catch for a bad provider or model
+    setting.
+    """
+
+
 def is_lock_error(exc: BaseException) -> bool:
     """True when SQLite refused because another process holds the write lock."""
     return isinstance(exc, sqlite3.OperationalError) and any(
@@ -83,6 +94,7 @@ def is_lock_error(exc: BaseException) -> bool:
 __all__ = [
     "ChangeDiscoveryError",
     "CodeReviewGraphError",
+    "EmbeddingModelError",
     "GraphRootMismatchError",
     "GraphStoreError",
     "WikiPathError",
