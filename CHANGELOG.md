@@ -172,6 +172,11 @@
   names that leave the folder, and a `wiki` or `.code-review-graph` folder that
   is itself a link is refused. A line break in a community's description no
   longer starts a new line on its page.
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file and looks at each line once. A small YAML file full of blank lines
+  or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
+  Spring `application.yml`, could take hours and stall `build`, `update`, the
+  hooks and the MCP server. Files up to 64 KiB get the same answer as before.
 
 ## [2.4.0] - 2026-11-10
 
