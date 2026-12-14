@@ -3476,14 +3476,14 @@ def _dispatch() -> None:
 
         elif args.command == "wiki":
             from .incremental import get_data_dir
-            from .wiki import generate_wiki
+            from .wiki import generate_wiki, wiki_dir_for
 
             if getattr(args, "data_dir", None):
                 data_dir = Path(args.data_dir).expanduser().resolve()
                 data_dir.mkdir(parents=True, exist_ok=True)
             else:
                 data_dir = get_data_dir(repo_root)
-            wiki_dir = data_dir / "wiki"
+            wiki_dir = wiki_dir_for(data_dir)
             result = generate_wiki(store, wiki_dir, force=args.force)
             total = result["pages_generated"] + result["pages_updated"] + result["pages_unchanged"]
             print(

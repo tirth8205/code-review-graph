@@ -166,6 +166,12 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
+  follow links in the wiki folder. A link at a page name is replaced with a
+  real page and the file it points at is left alone, a read skips links and
+  names that leave the folder, and a `wiki` or `.code-review-graph` folder that
+  is itself a link is refused. A line break in a community's description no
+  longer starts a new line on its page.
 
 ## [2.4.0] - 2026-11-10
 
