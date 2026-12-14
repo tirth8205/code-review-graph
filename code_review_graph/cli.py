@@ -2589,7 +2589,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--multi-repo",
         action="store_true",
         help=(
-            "With --http, serve every registered repository from one server; "
+            "Serve every registered repository from one server; "
             "each tool call must name one in repo_root"
         ),
     )
@@ -2836,8 +2836,6 @@ def _dispatch() -> None:
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
-            if not args.http:
-                serve_parser.error("--multi-repo requires --http")
             if multi_worktree:
                 serve_parser.error("--multi-repo cannot be combined with --multi-worktree")
             if args.repo:
@@ -2893,6 +2891,8 @@ def _dispatch() -> None:
                     tools=args.tools,
                     multi_repo=multi_repo,
                 )
+            elif multi_repo:
+                serve_main(tools=args.tools, multi_repo=True)
             else:
                 serve_main(repo_root=args.repo, auto_watch=auto_watch, tools=args.tools)
         else:
@@ -3480,14 +3480,14 @@ def _dispatch() -> None:
 
         elif args.command == "wiki":
             from .incremental import get_data_dir
-            from .wiki import generate_wiki
+            from .wiki import generate_wiki, wiki_dir_for
 
             if getattr(args, "data_dir", None):
                 data_dir = Path(args.data_dir).expanduser().resolve()
                 data_dir.mkdir(parents=True, exist_ok=True)
             else:
                 data_dir = get_data_dir(repo_root)
-            wiki_dir = data_dir / "wiki"
+            wiki_dir = wiki_dir_for(data_dir)
             result = generate_wiki(store, wiki_dir, force=args.force)
             total = result["pages_generated"] + result["pages_updated"] + result["pages_unchanged"]
             print(
