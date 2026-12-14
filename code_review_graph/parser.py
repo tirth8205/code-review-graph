@@ -1986,6 +1986,10 @@ _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
 _JS_IMPORT_ORIGINAL_PREFIX_KEY = "__crg_js_import_original__:"
+# Marks a JS/TS local name bound to a whole module (``import * as ns`` or
+# ``const ns = require(...)``), not to one of its exports. Only such a name
+# makes ``new ns.X()`` mean the module's own ``X``.
+_JS_NAMESPACE_IMPORT_KEY = "__crg_js_namespace_import__:"
 # Marks a Python local name bound to a MODULE rather than to a symbol inside
 # one (``from . import cli``). The value is that module's file; a reference to
 # the name belongs to the file node, not to ``<file>::<name>``.
@@ -17657,10 +17661,13 @@ class CodeParser:
     ) -> Optional[str]:
         """Return the class a JS/TS ``new X()`` or ``new ns.X()`` constructs.
 
-        ``ns.X`` counts only when ``ns`` is an imported module of this
-        repository that has ``X``: the bare name would also match a class of
-        the repository for ``new THREE.Scene()``. A built-in such as ``Map``
-        counts only when the file imports or declares that name.
+        ``ns.X`` counts only when ``ns`` is a whole imported module of this
+        repository (``import * as ns`` or ``const ns = require(...)``) that
+        has ``X``: the bare name would also match a class of the repository
+        for ``new THREE.Scene()``, and ``import { Foo }`` binds one export, so
+        ``new Foo.Bar()`` is not the module's ``Bar``. A built-in such as
+        ``Map`` counts only when the file imports it or declares it as more
+        than a type.
         """
         constructor = node.child_by_field_name("constructor")
         if constructor is None:
@@ -17670,7 +17677,10 @@ class CodeParser:
             target = self._resolve_call_target(
                 name, file_path, language, import_map, defined_names,
             )
-            if target == name and name in _JS_BUILTIN_CONSTRUCTORS:
+            if name in _JS_BUILTIN_CONSTRUCTORS and (
+                target == name
+                or (name in defined_names and self._js_declares_only_a_type(node, name))
+            ):
                 return None
             return target
         if constructor.type != "member_expression":
@@ -17679,7 +17689,9 @@ class CodeParser:
         member = constructor.child_by_field_name("property")
         if base is None or base.type != "identifier" or member is None:
             return None
-        module = import_map.get(base.text.decode("utf-8", errors="replace"))
+        module = import_map.get(
+            f"{_JS_NAMESPACE_IMPORT_KEY}{base.text.decode('utf-8', errors='replace')}",
+        )
         module_file = (
             self._resolve_module_to_file(module, file_path, language) if module else None
         )
@@ -17688,6 +17700,41 @@ class CodeParser:
         return self._resolve_exported_symbol(
             module_file, member.text.decode("utf-8", errors="replace"),
         )
+
+    @staticmethod
+    def _js_declares_only_a_type(node, name: str) -> bool:
+        """Whether the file around *node* declares *name* only as a TS type.
+
+        ``type Response = ...`` and ``interface Headers {}`` put the name in
+        ``defined_names``, but a type cannot be constructed. A class, function,
+        enum or variable of the same name is a value, so it still counts.
+        """
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        is_type = False
+        for child in root.children:
+            declaration = (
+                child.child_by_field_name("declaration")
+                if child.type == "export_statement" else child
+            )
+            if declaration is None:
+                continue
+            if declaration.type in ("lexical_declaration", "variable_declaration"):
+                names = [
+                    declarator.child_by_field_name("name")
+                    for declarator in declaration.named_children
+                    if declarator.type == "variable_declarator"
+                ]
+            else:
+                names = [declaration.child_by_field_name("name")]
+            if not any(n is not None and n.text.decode("utf-8", errors="replace") == name
+                       for n in names):
+                continue
+            if declaration.type not in ("interface_declaration", "type_alias_declaration"):
+                return False
+            is_type = True
+        return is_type
 
     @staticmethod
     def _get_js_member_call_name(node) -> Optional[str]:
@@ -21158,7 +21205,9 @@ class CodeParser:
             if name is None:
                 continue
             if name.type == "identifier":
-                import_map[name.text.decode("utf-8", errors="replace")] = module
+                local_name = name.text.decode("utf-8", errors="replace")
+                import_map[local_name] = module
+                import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                 continue
             if name.type != "object_pattern":
                 continue
@@ -21378,7 +21427,9 @@ class CodeParser:
             elif child.type == "namespace_import":
                 for sub in child.children:
                     if sub.type == "identifier":
-                        import_map[sub.text.decode("utf-8", errors="replace")] = module
+                        local_name = sub.text.decode("utf-8", errors="replace")
+                        import_map[local_name] = module
+                        import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                         break
             elif child.type == "named_imports":
                 for spec in child.children:
