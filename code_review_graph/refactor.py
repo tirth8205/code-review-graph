@@ -29,7 +29,13 @@ from .constants import (
     INHERITED_THROUGH_KEY,
 )
 from .flows import _has_framework_decorator, _has_override_decorator, _matches_entry_name
-from .graph import GraphNode, GraphStore, _compatible_edge_languages, _sanitize_name
+from .graph import (
+    GraphNode,
+    GraphStore,
+    _compatible_edge_languages,
+    _sanitize_name,
+    _unescape_name,
+)
 from .parser import _STORYBOOK_FILE_RE, CodeParser, normalize_file_path
 from .parser import is_test_file as _is_test_file
 from .parser import repo_relative_path as _repo_relative
@@ -1644,7 +1650,18 @@ def _rename_target(store: GraphStore, old_name: str) -> Optional[GraphNode]:
     preview's ``qualified_name`` says which. There is no fuzzy fallback:
     the edits rename the node's own name, so asking for ``helper`` must
     never rename ``helper_count``.
+
+    Tools show hidden characters in a name as ``\\u{...}`` escapes; a name
+    given in that form is read back when the name as given finds nothing.
     """
+    node = _exact_rename_target(store, old_name)
+    if node is None and (stored := _unescape_name(old_name)) != old_name:
+        node = _exact_rename_target(store, stored)
+    return node
+
+
+def _exact_rename_target(store: GraphStore, old_name: str) -> Optional[GraphNode]:
+    """The node *old_name* names exactly, as written; see :func:`_rename_target`."""
     node = store.get_node(old_name)
     if node is None and "::" in old_name:
         root = store.get_repo_root()

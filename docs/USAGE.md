@@ -13,7 +13,7 @@ code-review-graph doctor     # optional: check the copies, the graph and the hoo
 
 `install` finds which AI coding tools are on this machine and sets up only those: an MCP server entry for each, hooks and skills where the platform supports them, and graph instructions in the platform's rules file (`CLAUDE.md`, `AGENTS.md`, and others). It then names the tools it did not find (`Not found here, so not set up: ...`); `install --platform NAME` sets one up anyway. `--no-hooks`, `--no-skills` and `--no-instructions` skip those steps. `--dry-run` shows what each file would become, as one diff per file, and writes nothing. Without it, `install` lists the files it will change and asks about the instruction files before it writes anything; `--yes` answers yes for you, and Ctrl-C at the question stops with nothing written. With no terminal, as when an AI agent runs it, it takes the default answer, yes, and says so. Restart the editor or tool afterwards.
 
-The MCP entry and the hooks run the copy of code-review-graph that ran `install`. Inside a Poetry or uv project that is `poetry run code-review-graph` or `uv run code-review-graph`. When `install` itself ran from `uvx` or a `uv tool` install, it is `uvx code-review-graph`. Otherwise it is the full path of the Python that ran `install`, with `-m code_review_graph`. Hooks name that Python (or `uvx`) and fall back to `code-review-graph` on PATH when it is gone, as on a teammate's machine. So run `install` from the environment you want to use, and again after you move or upgrade the package. `code-review-graph doctor` shows which copy each one runs and exits 1 when one is out of step; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+The MCP entry and the hooks run the copy of code-review-graph that ran `install`. Inside a Poetry or uv project that is `poetry run code-review-graph` or `uv run code-review-graph`. When `install` itself ran from `uvx` or a `uv tool` install, it is `uvx code-review-graph`. Otherwise it is the full path of the Python that ran `install`, with `-P -m code_review_graph` (on Python 3.10, a one-line `-c` start-up), so the folder it starts in is not searched for modules. Hooks name that Python (or `uvx`) and fall back to `code-review-graph` on PATH when it is gone, as on a teammate's machine. So run `install` from the environment you want to use, and again after you move or upgrade the package. `code-review-graph doctor` shows which copy each one runs and exits 1 when one is out of step; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 `--steering` is off by default and only for Claude Code. It adds a hook that puts graph context, such as callers, callees, flows and tests, beside each `Grep`, `Glob`, `grep` or `rg` command and `Read`. That steers the model towards the graph, but it changes what the model sees on every one of those calls: on Flask, about 0.12 seconds and up to about 220 tokens each. `--no-steering` removes only that hook, and `uninstall` removes it too. A failed lookup never stops the tool call.
 
@@ -174,7 +174,7 @@ pip install "code-review-graph[embeddings]"
 ```
 Then run `code-review-graph embed` or the `embed_graph_tool` MCP tool to compute vectors. `semantic_search_nodes_tool` uses vector similarity when matching embeddings exist and falls back to keyword/FTS search otherwise. Pass `include_source=True` to get each hit's source lines with it, so you need not open the files. Add `expand_neighbors=True` as well to also get the direct callers and callees of the top three hits. `max_source_lines` (1 to 60, default 60) caps each snippet. Source is not attached when `detail_level="minimal"`.
 
-Providers: local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax, and Voyage AI. Local embeddings read `CRG_EMBEDDING_MODEL`; OpenAI-compatible providers read `CRG_OPENAI_BASE_URL`, `CRG_OPENAI_API_KEY` and `CRG_OPENAI_MODEL`; Voyage reads `VOYAGE_API_KEY` and optionally `CRG_VOYAGE_MODEL`. Cloud providers print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set. The full variable list is in the [README](../README.md#environment-variables).
+Providers: local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax, and Voyage AI. Local embeddings read `CRG_EMBEDDING_MODEL`, and MCP tools use only that model; `code-review-graph embed --model` can name another, as a Hugging Face ID or a folder written as `./path`. On torch older than 2.6 (Intel Macs stop at 2.2), a local model must keep all its weights in safetensors format. OpenAI-compatible providers read `CRG_OPENAI_BASE_URL`, `CRG_OPENAI_API_KEY` and `CRG_OPENAI_MODEL`; Voyage reads `VOYAGE_API_KEY` and optionally `CRG_VOYAGE_MODEL`. Cloud providers print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set. The full variable list is in the [README](../README.md#environment-variables).
 
 Embedding text includes the first paragraph of each function or class docstring. For a graph created by an older release, run a full build once before re-embedding so every file gains that metadata.
 
@@ -213,7 +213,7 @@ Writes one markdown page per detected community, plus an index, to `.code-review
 ```bash
 code-review-graph register /path/to/other/repo --alias mylib
 ```
-Then use `cross_repo_search_tool` to search every registered repository, or pass `repos=["mylib"]` to search a subset. `code-review-graph serve --http --multi-repo` runs one HTTP server for every registered repository; each tool call must then name one in `repo_root`.
+Then use `cross_repo_search_tool` to search every registered repository, or pass `repos=["mylib"]` to search a subset. `code-review-graph serve --multi-repo` serves registered repositories over stdio. Add `--http` to use Streamable HTTP. Each tool with a `repo_root` parameter requires a registered repository's absolute path.
 
 `code-review-graph repos` lists each repository's registered `data_dir`, marking
 missing directories with `[MISSING]`. If a registered directory disappears and
@@ -313,6 +313,12 @@ Extension-less scripts are detected by shebang for bash/sh/zsh/ksh/dash/ash, Pyt
 Languages not covered can be added through a `.code-review-graph/languages.toml` file. See [CUSTOM_LANGUAGES.md](CUSTOM_LANGUAGES.md).
 
 ## What Gets Indexed
+
+YAML templates under a Helm chart's `templates/` directory that access
+`.Values` or `$.Values` gain a file-level dependency on their chart's
+`values.yaml`. Use `importers_of` or impact analysis to find the templates
+affected by an edit to those defaults. Rebuild an existing graph to index
+templates it has already parsed.
 
 Terraform provider aliases have distinct names (`provider.aws.west`), while the default
 provider retains `provider.aws`. Resource/data `provider` selections and module `providers`

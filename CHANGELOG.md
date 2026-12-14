@@ -4,6 +4,12 @@
 
 ### Added
 
+- `serve --multi-repo` works over stdio, so an editor opened at a folder of
+  repositories can serve their registered graphs without picking the workspace
+  folder by default (#311).
+- Helm YAML templates that access .Values are linked to their chart's default
+  values.yaml file for import queries and impact analysis.
+
 - `install` keeps a record of the files it writes inside the repository, in
   `.code-review-graph/install-manifest.json`, even when `--data-dir` or
   `CRG_DATA_DIR` keeps the graph somewhere else. Each install adds to it and
@@ -32,8 +38,52 @@
   `detail_level="minimal"` drops source, so a search with
   `include_source=True` and `get_review_context_tool` stay at standard. Run
   `install` again for the new text.
+- Dependency minimums are raised to `mcp>=1.30.0`, `fastmcp>=3.4.10` and
+  `anyio>=4.14.2`, the oldest releases with bug fixes the server needs. mcp
+  2.0 to 2.1.1 and fastmcp 4.0 to 4.1.1 lack the same fixes and are now left
+  out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3,
+  dnspython and joserfc. On Python 3.10 the lock keeps the last Pillow,
+  filelock and dnspython that install there.
+- MCP tool calls can no longer choose the local embedding model. With the
+  local provider, `model` on `semantic_search_nodes_tool` and
+  `embed_graph_tool`, and `embedding_model` on `build_or_update_graph_tool`
+  and `run_postprocess_tool`, must be the model `CRG_EMBEDDING_MODEL` sets
+  (default `all-MiniLM-L6-v2`): search ignores another name with a warning,
+  and the other tools return an error. The CLI flags still take any model.
+  Search loads no model when no stored vector was made by it. A bare model
+  name is refused when a folder in the working directory matches it, as
+  written or as `sentence-transformers/<name>`; to load that folder, write
+  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or newer, except on Intel
+  Macs, which have none; on older torch a local model must keep all its
+  weights in safetensors format. Spaces around `CRG_EMBEDDING_MODEL` are now
+  ignored.
+- `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`, now
+  stops with an error unless you add the new `--allow-remote` flag, and prints
+  a warning when you do. The `Host` and `Origin` checks now stay on for that
+  bind too: clients must connect by IP address, by `localhost`, by the
+  `--host` name or by a name given with the new `--allow-host` flag, such as a
+  Compose service name. If you bind `0.0.0.0` today, for example in a
+  container, add `--allow-remote`.
 
 ### Fixed
+
+- A build no longer imports Python modules from the repository it parses. The
+  grammar check and the parse workers started a new Python in the repository
+  folder, which looks there first, so a file such as
+  `tree_sitter_language_pack.py` or `multiprocessing/__init__.py` in the
+  repository was loaded in place of the installed one. They now leave that
+  folder off the import path. For the same reason the
+  MCP entry, the hooks and the daemon run `python -P -m code_review_graph`
+  (on Python 3.10, a one-line `-c` start-up), and an MCP server over HTTP
+  parses with threads. Run `install` again to update the entry and the hooks;
+  `doctor` now fails on an entry or hook that still runs a plain
+  `python -m code_review_graph`. The multi-worktree server's children, the
+  helper Python a local embedding model's progress bars start, and the GitHub
+  Action's `pip install` step no longer look in the working folder either.
+- Action review comments label PHP test gaps as estimates because Laravel's
+  service container and HTTP routes can hide coverage.
+- JavaScript and TypeScript flows stay visible when a test is the only indexed
+  caller of their entry point, including React component calls from TSX tests.
 
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
@@ -46,6 +96,8 @@
   the hooks.
 - The git pre-commit hook runs `update --quiet`, so a commit shows only the
   short review from `detect-changes --brief`, not the update log.
+- `detect-changes --data-dir PATH` reads an existing graph from the given
+  directory for one invocation without updating the registry.
 - `install` (and `install --platform all`) writes MCP entries, skills, hooks
   and instruction files only for the tools it finds on this machine. Claude
   Code, OpenCode, Qoder and CodeBuddy Code used to count as found everywhere,
@@ -78,6 +130,17 @@
   `.code-review-graph/install-manifest.json`, until Git tracks them. Your first
   review now shows your change, not `.mcp.json` and hook scripts. A file you
   commit counts like any other.
+- Every git command the tools, hooks and `build` run now turns off these
+  keys in the repository's config: `core.fsmonitor`, `diff.external`,
+  textconv drivers, `gpg.program` for `log.showSignature` and the hooks in
+  `core.hooksPath` (`rev-parse` keeps the real hooks folder, so `install`
+  still finds it). Your own `core.fsmonitor=true` in the global or system
+  config still turns on Git's built-in monitor. In a partial clone, Git no
+  longer fetches a missing object while a tool runs, so a diff that needs one
+  fails until you fetch it (for example with `git backfill`). A `repo_root`
+  that Git could read as a bare repository, such as a bare repository's files
+  committed inside a checkout, is refused on every Git version, and so is a
+  review base that starts with `-`.
 - `get_minimal_context_tool` no longer says `stale_graph` right after a commit the
   pre-commit hook updated. When every file changed since the graph's commit has
   the same content in the graph, the graph counts as current.
@@ -166,6 +229,51 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
+  follow links in the wiki folder. A link at a page name is replaced with a
+  real page and the file it points at is left alone, a read skips links and
+  names that leave the folder, and a `wiki` or `.code-review-graph` folder that
+  is itself a link is refused. A line break in a community's description no
+  longer starts a new line on its page.
+- A tool call can no longer use your home folder, a folder above it or
+  code-review-graph's own state folder as `repo_root`, however the path is
+  spelt (letter case, a macOS firmlink, a share path); `serve --repo`,
+  `CRG_REPO_ROOT` and the CLI still can. `get_review_context_tool` now shows
+  source only for files the graph holds or Git tracks, never for files Git
+  ignores.
+- Node, community and flow names that tools and the opt-in search hook return
+  now show characters that draw nothing or change the order text is shown in
+  (tag characters, zero-width characters, direction overrides and isolates, C1
+  controls, variation selectors) as visible `\u{...}` escapes, so a name reads
+  the same to a person and to an AI tool. Search signatures, unresolved call
+  and import targets, and the qualified names from `traverse_graph_tool` and
+  `path_to` are escaped too. A name sent back in that form still finds its
+  node in `query_graph_tool` and in `refactor_tool` renames. Source snippets,
+  file paths and the qualified names the analysis tools return (hubs, bridges,
+  gaps, surprising connections, question targets) still hold the text as
+  stored.
+- `build` and `update` no longer crash with `BrokenProcessPool` on a C# repository
+  where a nested class calls a member through a field of its outer class. The
+  parallel parser could not pass that call back to the main process. Setting
+  `CRG_PARSE_EXECUTOR=thread` is no longer needed as a workaround.
+- `visualize --serve` now serves only `graph.html`, its D3 copy and, with
+  `--sidecar`, its data file, on 127.0.0.1. It no longer lists the data folder
+  or serves `graph.db` and the other files there. It refuses requests whose
+  `Host` is not `localhost`, `127.0.0.1` or `[::1]` (any port, so forwarded
+  ports still work), whose `Origin` is another page, and requests made by
+  other web pages, except opening the page in a tab or a frame. A tunnel or
+  proxy that passes on its own host name is now refused: make it send
+  `Host: localhost`, or open `graph.html` as a file. The sidecar page drops
+  `window.__CRG_GRAPH_DATA__` once it has read it.
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file and looks at each line once. A small YAML file full of blank lines
+  or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
+  Spring `application.yml`, could take hours and stall `build`, `update`, the
+  hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
+  alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
+  also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
+  way to the folder name, and `logs --repo` takes only an alias, not a path.
 
 ## [2.4.0] - 2026-11-10
 
