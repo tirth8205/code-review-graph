@@ -3285,17 +3285,41 @@ def _is_ansible_path(path: Path) -> bool:
     return bool(parts & _ANSIBLE_PATH_COMPONENTS) or path.name.lower() in _ANSIBLE_PLAYBOOK_NAMES
 
 
+# The Ansible check reads at most this much of a file. The keys it looks for
+# sit near the top of a real playbook or tasks file.
+_ANSIBLE_SNIFF_BYTES = 64 * 1024
+
+# Keys that mark a file as Ansible on their own.
+_ANSIBLE_PLAY_MARKERS: frozenset[str] = frozenset({
+    "hosts", "tasks", "handlers", "import_playbook",
+})
+
+_ANSIBLE_FQCN_KEY = re.compile(r"ansible\.\w+\.\w+")
+
+
+def _yaml_line_key(body: str) -> str | None:
+    """Return the key before the first ``:`` of *body*, or None.
+
+    *body* is a line with its indent removed. ``"shell : ls"`` gives
+    ``"shell"``; a body with no ``:`` gives None.
+    """
+    colon = body.find(":")
+    if colon <= 0:
+        return None
+    return body[:colon].rstrip()
+
+
 def _is_ansible_content(source: bytes) -> bool:
     """Lightweight byte-scan: does this YAML look like an Ansible file?
 
     Checks that the file is a top-level list and contains at least one
     Ansible-specific structural marker (hosts, tasks, handlers, import_playbook,
     or a known module key / FQCN pattern).
+
+    Only the first ``_ANSIBLE_SNIFF_BYTES`` are read, and each line is looked
+    at once, so the time taken grows in step with the size of that head.
     """
-    try:
-        text = source.decode("utf-8", errors="replace")
-    except Exception:
-        return False
+    text = source[:_ANSIBLE_SNIFF_BYTES].decode("utf-8", errors="replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped == "---":
@@ -3305,16 +3329,33 @@ def _is_ansible_content(source: bytes) -> bool:
         break
     else:
         return False
-    has_hosts = bool(re.search(r"^\s+hosts\s*:", text, re.MULTILINE))
-    has_tasks = bool(re.search(r"^\s+tasks\s*:", text, re.MULTILINE))
-    has_handlers = bool(re.search(r"^\s+handlers\s*:", text, re.MULTILINE))
-    has_import_pb = bool(re.search(r"^\s+import_playbook\s*:", text, re.MULTILINE))
-    has_name = bool(re.search(r"^\s+-?\s*name\s*:", text, re.MULTILINE))
-    has_module = any(
-        re.search(rf"^\s+{re.escape(k)}\s*:", text, re.MULTILINE)
-        for k in _ANSIBLE_MODULE_KEYS
-    ) or bool(re.search(r"^\s+ansible\.\w+\.\w+\s*:", text, re.MULTILINE))
-    return has_hosts or has_import_pb or has_tasks or has_handlers or (has_name and has_module)
+    # A key counts when its line is indented, or when it sits at column 0
+    # straight after a blank line. That is what the earlier patterns
+    # (``^\s+key\s*:`` over the whole text) matched, so the answers stay the
+    # same. Only ``name`` may follow a ``-`` list marker.
+    has_name = has_module = False
+    prev_blank = False
+    for line in text.split("\n"):
+        body = line.lstrip()
+        if not body:
+            prev_blank = True
+            continue
+        counts = prev_blank or len(body) < len(line)
+        prev_blank = False
+        if not counts:
+            continue
+        key = _yaml_line_key(body)
+        if key in _ANSIBLE_PLAY_MARKERS:
+            return True
+        if key == "name" or (body[0] == "-" and _yaml_line_key(body[1:].lstrip()) == "name"):
+            has_name = True
+        elif key is not None and (
+            key in _ANSIBLE_MODULE_KEYS or _ANSIBLE_FQCN_KEY.fullmatch(key)
+        ):
+            has_module = True
+        if has_name and has_module:
+            return True
+    return False
 
 
 def _ansible_file_type(path: Path) -> str:
