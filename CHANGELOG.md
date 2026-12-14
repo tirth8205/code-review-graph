@@ -78,6 +78,8 @@
   `python -m code_review_graph`. The multi-worktree server's children, the
   helper Python a local embedding model's progress bars start, and the GitHub
   Action's `pip install` step no longer look in the working folder either.
+- Action review comments label PHP test gaps as estimates because Laravel's
+  service container and HTTP routes can hide coverage.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
