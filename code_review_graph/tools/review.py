@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
+import subprocess
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -15,6 +17,7 @@ from ..changes import (  # noqa: F401
     parse_diff_ranges,
     parse_git_diff_ranges,
 )
+from ..constants import discovery_timeout
 from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..errors import ChangeDiscoveryError
@@ -267,6 +270,98 @@ def _diff_hunks(root: Path, base: str) -> dict[str, list[tuple[int, int]]]:
     except (OSError, ValueError) as exc:  # pragma: no cover - defensive
         logger.warning("Diff hunk lookup failed: %s", exc)
         return {}
+
+
+#: Paths per Git call, well under every platform's command-line limit.
+_GIT_PATH_CHUNK = 200
+
+
+def _git_path_in_root(root: Path, name: str) -> str | None:
+    """*name* as a POSIX path relative to *root*, or None if it is not under it."""
+    candidate = Path(name)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        relative = Path(os.path.normpath(candidate)).relative_to(root)
+    except ValueError:
+        try:
+            relative = candidate.resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            return None
+    text = relative.as_posix()
+    return None if text in ("", ".") else text
+
+
+def _git_names(
+    root: Path,
+    args: list[str],
+    names: list[str],
+    *,
+    on_stdin: bool = False,
+    ok_codes: tuple[int, ...] = (0,),
+) -> set[str]:
+    """The paths one Git query printed for *names*, or none if Git failed.
+
+    *on_stdin* sends the names NUL-separated on standard input rather than
+    as arguments, which is how ``check-ignore`` takes them.
+    """
+    found: set[str] = set()
+    for start in range(0, len(names), _GIT_PATH_CHUNK):
+        chunk = names[start:start + _GIT_PATH_CHUNK]
+        try:
+            result = subprocess.run(
+                ["git", *args] if on_stdin else ["git", *args, *chunk],
+                input=b"".join(os.fsencode(name) + b"\0" for name in chunk) if on_stdin else b"",
+                capture_output=True,
+                cwd=str(root),
+                timeout=discovery_timeout(),
+                check=False,
+            )
+        # ValueError: a name the file system cannot spell, which Git cannot hold.
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.debug("git %s failed while choosing review snippets: %s", args, exc)
+            continue
+        if result.returncode not in ok_codes:
+            continue
+        found.update(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
+    return found
+
+
+def _graph_holds(store: GraphStore, root: Path, git_path: str) -> bool:
+    """Whether the graph has nodes for exactly this file."""
+    for spelling in (normalize_file_path(root / git_path), git_path):
+        if next(store.iter_nodes_by_file(spelling), None) is not None:
+            return True
+    return False
+
+
+def _snippet_files(store: GraphStore, root: Path, files: list[str]) -> set[str]:
+    """The names in *files* whose text a review may send back.
+
+    ``changed_files`` can name any path, and being under the root is not
+    enough: a stray key, ``.env`` file or note is not part of the project. A
+    file is read only when Git tracks it, or when the graph holds it and Git
+    does not ignore it. Without Git, only files the graph holds are read.
+    """
+    names_by_path: dict[str, list[str]] = {}
+    for name in files:
+        git_path = _git_path_in_root(root, name)
+        if git_path is not None:
+            names_by_path.setdefault(git_path, []).append(name)
+    if not names_by_path:
+        return set()
+    paths = list(names_by_path)
+    tracked = set(paths) & _git_names(
+        root, ["--literal-pathspecs", "ls-files", "-z", "--"], paths,
+    )
+    held = [path for path in paths if path not in tracked and _graph_holds(store, root, path)]
+    # check-ignore exits 1 when it finds nothing ignored. If Git cannot say,
+    # the graph's word stands: it was built from the files Git did not ignore.
+    ignored = _git_names(
+        root, ["check-ignore", "-z", "--stdin"], held, on_stdin=True, ok_codes=(0, 1),
+    ) if held else set()
+    allowed = tracked | {path for path in held if path not in ignored}
+    return {name for path in allowed for name in names_by_path[path]}
 
 
 def _file_regions(
@@ -647,6 +742,7 @@ def get_review_context(
             regions_by_file: dict[str, list[tuple[int, int]]] = {}
             snippets: dict[str, str] = {}
             followed = followed_files(store)
+            readable = _snippet_files(store, root, shown_files)
             for rel_path in shown_files:
                 full_path = root / rel_path
                 if not full_path.is_file():
@@ -655,6 +751,9 @@ def get_review_context(
                     # Never read outside the repository, unless through a
                     # symlinked folder the graph was asked to follow.
                     snippets[rel_path] = "(outside the repository)"
+                    continue
+                if rel_path not in readable:
+                    snippets[rel_path] = "(not in the graph or tracked by Git)"
                     continue
                 try:
                     lines = full_path.read_text(

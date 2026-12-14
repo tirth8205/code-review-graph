@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..constants import crg_home
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import find_project_root, get_db_path
 from ..parser import normalize_file_path
@@ -174,23 +179,157 @@ _BUILTIN_CALL_NAMES: set[str] = {
 }
 
 
+#: Roots the person running crg named: ``serve --repo``, a CLI ``--repo`` or
+#: the folder a CLI command ran in. Only these may be one of the broad folders
+#: :func:`_broad_root_reason` names. A root that came in a tool call never is.
+_trusted_roots: dict[str, int] = {}
+_trusted_roots_lock = threading.Lock()
+
+
+def _path_key(path: Path) -> str:
+    """Compare paths the way the file system does: Windows ignores case."""
+    return os.path.normcase(str(path))
+
+
+def _home_folder() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        return None
+
+
+def _crg_state_folder() -> Path | None:
+    try:
+        return crg_home().resolve()
+    except (KeyError, OSError, RuntimeError):
+        return None
+
+
+def _broad_root_reason(resolved: Path) -> str | None:
+    """Why *resolved* is too broad to be a root a tool call names, if it is.
+
+    The home folder holds keys and settings, not one project, and crg makes
+    its own state folder there, which looks like a project marker. So the
+    home folder, any folder above it and crg's state folder are never taken
+    from a tool call, even when one holds a ``.git`` (a dotfiles repository).
+    """
+    key = _path_key(resolved)
+    home = _home_folder()
+    if home is not None:
+        if key == _path_key(home):
+            return "is your home folder"
+        if any(key == _path_key(parent) for parent in home.parents):
+            return "holds your home folder"
+    if key == _path_key(Path(resolved.anchor)):
+        return "is the top of the file system"
+    state = _crg_state_folder()
+    if state is not None and key == _path_key(state):
+        return "is code-review-graph's own state folder"
+    return None
+
+
+def _is_trusted_root(resolved: Path) -> bool:
+    key = _path_key(resolved)
+    named = os.environ.get("CRG_REPO_ROOT", "").strip()
+    if named:
+        try:
+            if _path_key(Path(named).expanduser().resolve()) == key:
+                return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+    with _trusted_roots_lock:
+        return key in _trusted_roots
+
+
+def trust_repo_root(path: "Path | str | None") -> str | None:
+    """Let *path* be served even if it is the home folder.
+
+    Only for a root the person running crg named, never for one a tool call
+    sent. Returns a token for :func:`release_repo_root`, or None for no path.
+    """
+    if not path:
+        return None
+    try:
+        key = _path_key(Path(path).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    with _trusted_roots_lock:
+        _trusted_roots[key] = _trusted_roots.get(key, 0) + 1
+    return key
+
+
+def release_repo_root(token: str | None) -> None:
+    """Undo one :func:`trust_repo_root`."""
+    if token is None:
+        return
+    with _trusted_roots_lock:
+        count = _trusted_roots.get(token, 0) - 1
+        if count > 0:
+            _trusted_roots[token] = count
+        else:
+            _trusted_roots.pop(token, None)
+
+
+@contextmanager
+def trusted_repo_root(path: "Path | str | None") -> Iterator[None]:
+    """:func:`trust_repo_root` for the length of a ``with`` block."""
+    token = trust_repo_root(path)
+    try:
+        yield
+    finally:
+        release_repo_root(token)
+
+
+def _is_state_folder(marker: Path) -> bool:
+    state = _crg_state_folder()
+    if state is None:
+        return False
+    try:
+        return _path_key(marker.resolve()) == _path_key(state)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _validate_repo_root(path: "Path | str") -> Path:
     """Validate that a path is a plausible project root.
 
     Ensures the path is an existing directory that contains a ``.git``,
     ``.svn``, or ``.code-review-graph`` directory, preventing arbitrary
     file-system traversal via the ``repo_root`` parameter.
+
+    Unless the person running crg named the root themselves (see
+    :func:`trust_repo_root` and ``CRG_REPO_ROOT``), it may also not be the
+    home folder, a folder above it or crg's state folder, and crg's state
+    folder does not count as a ``.code-review-graph`` marker: crg makes
+    ``~/.code-review-graph`` itself.
     """
     resolved = Path(path).resolve()
+    trusted = _is_trusted_root(resolved)
+    if not trusted:
+        reason = _broad_root_reason(resolved)
+        if reason is not None:
+            raise ValueError(
+                f"repo_root {reason}, not a project root: {resolved}. Pass the "
+                "project's own folder as repo_root. To serve this folder on "
+                "purpose, start the server with --repo or set CRG_REPO_ROOT."
+            )
     if not resolved.is_dir():
         raise ValueError(
             f"repo_root is not an existing directory: {resolved}"
         )
+    marker = resolved / ".code-review-graph"
     has_vcs = (
         (resolved / ".git").exists()
         or (resolved / ".svn").exists()
-        or (resolved / ".code-review-graph").exists()
+        or (marker.exists() and (trusted or not _is_state_folder(marker)))
     )
+    if not has_vcs and marker.exists():
+        raise ValueError(
+            f"repo_root holds only code-review-graph's own state folder, "
+            f"so it is not a project root: {resolved}. Pass the project's own "
+            "folder as repo_root. To serve this folder on purpose, start the "
+            "server with --repo or set CRG_REPO_ROOT."
+        )
     if not has_vcs:
         raise ValueError(
             f"repo_root does not look like a project root "

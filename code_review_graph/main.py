@@ -153,6 +153,10 @@ def _resolve_repo_root(repo_root: Optional[str]) -> Optional[str]:
     All MCP tools that accept ``repo_root`` should use this helper so
     ``serve --repo <X>`` applies consistently, including
     ``get_docs_section_tool``. See: #222.
+
+    Whichever root wins, the tool body still runs ``_validate_repo_root``.
+    That refuses the home folder, any folder above it and crg's state
+    folder, unless ``serve --repo`` or ``CRG_REPO_ROOT`` named that root.
     """
     if _multi_repo:
         return _registered_repo_root(repo_root)
@@ -1685,6 +1689,12 @@ def main(
         _default_repo_root = str(root)
     _apply_tool_filter(tools)
 
+    from .tools._common import release_repo_root, trust_repo_root
+
+    # ``serve --repo`` names the root on purpose, so it may be any folder,
+    # the home folder included. A root the server only found from its working
+    # folder, and any root a tool call sends, is checked as usual.
+    trusted_root = trust_repo_root(repo_root) if repo_root and not multi_repo else None
     previous_stdio_state = _incremental._MCP_STDIO_ACTIVE
     _incremental._MCP_STDIO_ACTIVE = transport == "stdio"
     previous_instructions = mcp.instructions
@@ -1755,6 +1765,7 @@ def main(
             _incremental._MCP_STDIO_ACTIVE = previous_stdio_state
             _multi_repo = False
             mcp.instructions = previous_instructions
+            release_repo_root(trusted_root)
 
 
 if __name__ == "__main__":

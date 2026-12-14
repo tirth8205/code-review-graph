@@ -2804,10 +2804,12 @@ def _dispatch() -> None:
             )
             raise SystemExit(1)
         from .context_history import recorded_as
+        from .tools._common import trusted_repo_root
 
         # ``impact`` and ``architecture`` run the MCP tool bodies; the
         # context history log names the command that was typed instead.
-        with recorded_as(args.command):
+        # The root came from the command line, so it may be any folder.
+        with recorded_as(args.command), trusted_repo_root(repo_root):
             _run_graph_tool_command(args, repo_root)
         return
 
@@ -3090,16 +3092,18 @@ def _dispatch() -> None:
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
         _ensure_project_marker(repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.build import run_postprocess
 
-        result = run_postprocess(
-            flows=not getattr(args, "no_flows", False),
-            communities=not getattr(args, "no_communities", False),
-            fts=not getattr(args, "no_fts", False),
-            repo_root=str(repo_root),
-            wait_for_lock=getattr(args, "wait", False),
-            **embedding_refresh_kwargs,
-        )
+        with trusted_repo_root(repo_root):
+            result = run_postprocess(
+                flows=not getattr(args, "no_flows", False),
+                communities=not getattr(args, "no_communities", False),
+                fts=not getattr(args, "no_fts", False),
+                repo_root=str(repo_root),
+                wait_for_lock=getattr(args, "wait", False),
+                **embedding_refresh_kwargs,
+            )
         _exit_if_contended(result)
         parts = []
         if result.get("flows_detected"):
@@ -3124,14 +3128,16 @@ def _dispatch() -> None:
     if args.command == "embed":
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.docs import embed_graph
 
-        result = embed_graph(
-            repo_root=str(repo_root),
-            model=args.model,
-            provider=args.provider,
-            wait_for_lock=args.wait,
-        )
+        with trusted_repo_root(repo_root):
+            result = embed_graph(
+                repo_root=str(repo_root),
+                model=args.model,
+                provider=args.provider,
+                wait_for_lock=args.wait,
+            )
         _exit_if_contended(result)
         if result.get("status") == "error":
             logging.error(result.get("error", "embed_graph failed"))
@@ -3190,7 +3196,11 @@ def _dispatch() -> None:
         _handle_data_dir_option(args, repo_root)
 
     if args.command in ("build", "update"):
-        _handle_build_update(args, repo_root, embedding_refresh_kwargs)
+        from .tools._common import trusted_repo_root
+
+        # The root came from the command line, so it may be any folder.
+        with trusted_repo_root(repo_root):
+            _handle_build_update(args, repo_root, embedding_refresh_kwargs)
         return
 
     legacy_pending = False

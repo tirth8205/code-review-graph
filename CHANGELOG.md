@@ -166,6 +166,11 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- A tool call can no longer use your home folder, a folder above it or
+  code-review-graph's own state folder as `repo_root`; `serve --repo`,
+  `CRG_REPO_ROOT` and the CLI still can. `get_review_context_tool` now shows
+  source only for files the graph holds or Git tracks, never for files Git
+  ignores.
 
 ## [2.4.0] - 2026-11-10
 

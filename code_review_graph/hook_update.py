@@ -218,12 +218,16 @@ def run_update_hook(existing_only: bool = False) -> None:
 
 
 def _update_repo(repo_root: Path) -> None:
+    from .tools._common import trusted_repo_root
     from .tools.build import build_or_update_graph
 
+    # The host's session folder, or a graph that already exists, picked this
+    # repository. No tool call did, so it may be any folder.
     try:
-        result = build_or_update_graph(
-            full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
-        )
+        with trusted_repo_root(repo_root):
+            result = build_or_update_graph(
+                full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
+            )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
