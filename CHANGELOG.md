@@ -59,6 +59,8 @@
   the hooks.
 - The git pre-commit hook runs `update --quiet`, so a commit shows only the
   short review from `detect-changes --brief`, not the update log.
+- `detect-changes --data-dir PATH` reads an existing graph from the given
+  directory for one invocation without updating the registry.
 - `install` (and `install --platform all`) writes MCP entries, skills, hooks
   and instruction files only for the tools it finds on this machine. Claude
   Code, OpenCode, Qoder and CodeBuddy Code used to count as found everywhere,
@@ -179,6 +181,11 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file and looks at each line once. A small YAML file full of blank lines
+  or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
+  Spring `application.yml`, could take hours and stall `build`, `update`, the
+  hooks and the MCP server. Files up to 64 KiB get the same answer as before.
 
 ## [2.4.0] - 2026-11-10
 
