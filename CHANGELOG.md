@@ -187,6 +187,10 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- A Jupyter notebook with `null` where the format expects an object, such as
+  `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
+  text, is parsed instead of failing. `build` used to leave the notebook out
+  of the graph, and `update` kept its old functions (#1265).
 
 ## [2.4.0] - 2026-11-10
 
