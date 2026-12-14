@@ -174,8 +174,8 @@
   the same code gives the same graph whatever order its files are read in.
 - Java records are now indexed as classes. Their methods, compact constructors
   and nested types belong to the record instead of to the file, and the
-  interfaces a record implements appear as inheritance. Rebuild the graph to
-  pick this up.
+  interfaces a record implements appear as inheritance. A graph built before
+  reparses its Java files that mention `record` once, on the next update.
 - `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
   follow links in the wiki folder. A link at a page name is replaced with a
   real page and the file it points at is left alone, a read skips links and
