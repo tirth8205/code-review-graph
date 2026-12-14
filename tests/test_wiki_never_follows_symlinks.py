@@ -10,6 +10,8 @@ refused, and a read never returns what a link points at.
 
 Every test that makes a symlink is skipped where the platform will not let
 the user create one (Windows without the privilege).
+
+Added in PR #1268.
 """
 
 from __future__ import annotations
