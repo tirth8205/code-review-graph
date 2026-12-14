@@ -32,6 +32,8 @@ from .constants import (
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
     CPP_BASE_SCOPE_KEY,
+    CPP_ENCLOSING_CLASSES_KEY,
+    CPP_LOCAL_SCOPE,
     CPP_NAMESPACE_KEY,
     IMPACT_DEFAULT_EDGE_DIRECTION,
     IMPACT_DEFAULT_EDGE_WEIGHT,
@@ -220,15 +222,19 @@ def _compatible_edge_languages(language: str) -> tuple[str, ...]:
 def _cpp_scope_chain(node: GraphNode) -> list[str] | None:
     """The namespaces and enclosing classes around a C++ class, outermost first.
 
-    None when it is not known: a node from another language, or a C++ class
-    parsed before its namespace was recorded. An anonymous namespace is left
-    out, as it is reached through the one around it.
+    None when it is not known: a node from another language, a C++ class parsed
+    before its namespace and classes were recorded, or one inside a class with
+    no plain name. ``parent_name`` holds only the innermost class, so it cannot
+    stand in. An anonymous namespace is left out, as it is reached through the
+    one around it.
     """
-    namespace = (node.extra or {}).get(CPP_NAMESPACE_KEY)
-    if node.language != "cpp" or not isinstance(namespace, str):
+    extra = node.extra or {}
+    namespace = extra.get(CPP_NAMESPACE_KEY)
+    classes = extra.get(CPP_ENCLOSING_CLASSES_KEY)
+    if node.language != "cpp" or not isinstance(namespace, str) or not isinstance(classes, str):
         return None
     chain = [part for part in namespace.split(".") if part and part != "(anonymous)"]
-    return chain + [part for part in (node.parent_name or "").split(".") if part]
+    return chain + [part for part in classes.split(".") if part]
 
 
 def cpp_base_scope_admits(edge_extra: dict, node: GraphNode, derived: GraphNode) -> bool:
@@ -240,14 +246,14 @@ def cpp_base_scope_admits(edge_extra: dict, node: GraphNode, derived: GraphNode)
     ``lib::util::Plain`` or ``util::Plain``, but never ``ext::util::Plain``. A
     leading ``::`` must name the whole chain. A namespace alias, an inline
     namespace or a ``using`` directive is not followed, so such a base finds
-    nothing rather than the wrong class (#943). An edge with no scope is
-    admitted unchanged.
+    nothing rather than the wrong class (#943). No qualified name reaches a
+    class declared in a function. An edge with no scope is admitted unchanged.
     """
     scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
     if not isinstance(scope, str) or not scope:
         return True
     chain = _cpp_scope_chain(node)
-    if chain is None:
+    if chain is None or CPP_LOCAL_SCOPE in chain:
         return False
     written = [part for part in scope.split("::") if part]
     if scope.startswith("::"):

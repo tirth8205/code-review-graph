@@ -35,6 +35,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
     CPP_BASE_SCOPE_KEY,
+    CPP_ENCLOSING_CLASSES_KEY,
+    CPP_LOCAL_SCOPE,
     CPP_NAMESPACE_KEY,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
@@ -16689,8 +16691,12 @@ class CodeParser:
         if language == "cpp":
             # What a qualified base (``lib::util::Base``) is checked against.
             # Empty for the global namespace, so a missing key can only mean a
-            # node parsed before it was recorded.
+            # node parsed before it was recorded. ``parent_name`` holds only the
+            # innermost class, so the whole chain of classes is kept too.
             extra[CPP_NAMESPACE_KEY] = self._cpp_lexical_namespace(child) or ""
+            enclosing_classes = self._cpp_enclosing_classes(child)
+            if enclosing_classes is not None:
+                extra[CPP_ENCLOSING_CLASSES_KEY] = enclosing_classes
         # TypeScript interfaces and type aliases share kind Class but have no
         # runtime body, so changes.py must not report them as test gaps (#1109).
         if language in ("typescript", "tsx") and child.type in (
@@ -23604,6 +23610,29 @@ class CodeParser:
             ancestor = ancestor.parent
         classes.reverse()
         return classes
+
+    @staticmethod
+    def _cpp_enclosing_classes(node) -> Optional[str]:
+        """The classes around a C++ class inside its namespace, dotted.
+
+        ``Server.Conn`` for ``Listener`` in ``struct Server { struct Conn {
+        struct Listener {}; }; }``, ``""`` for none, and ``(local)`` where a
+        function holds it. None when a class around it has no plain name
+        (``struct Server::Conn``, a specialisation, an anonymous struct), as
+        the chain is then not known.
+        """
+        parts: list[str] = []
+        ancestor = node.parent
+        while ancestor is not None:
+            if ancestor.type in ("class_specifier", "struct_specifier", "union_specifier"):
+                name = ancestor.child_by_field_name("name")
+                if name is None or name.type != "type_identifier":
+                    return None
+                parts.append(name.text.decode("utf-8", errors="replace"))
+            elif ancestor.type in ("function_definition", "lambda_expression"):
+                parts.append(CPP_LOCAL_SCOPE)
+            ancestor = ancestor.parent
+        return ".".join(reversed(parts))
 
     def _cpp_function_identity(
         self,

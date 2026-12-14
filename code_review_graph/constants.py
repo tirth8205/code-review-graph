@@ -352,6 +352,16 @@ CPP_BASE_SCOPE_KEY = "cpp_base_scope"
 #: parsed before it was recorded, whose namespace is not known.
 CPP_NAMESPACE_KEY = "cpp_namespace"
 
+#: ``nodes.extra`` key on a C++ class: the classes around it inside its
+#: namespace, outermost first and dotted (``Server.Conn``), ``""`` for none, and
+#: ``(local)`` where a function holds it. No key means the chain is not known:
+#: a class around it has no plain name, or the node was parsed before this.
+CPP_ENCLOSING_CLASSES_KEY = "cpp_enclosing_classes"
+
+#: The part of ``cpp_enclosing_classes`` that stands for a function. It is not
+#: a C++ name, so no written scope can match it.
+CPP_LOCAL_SCOPE = "(local)"
+
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
 IMPORT_SCOPE_PACKAGE = "package"
