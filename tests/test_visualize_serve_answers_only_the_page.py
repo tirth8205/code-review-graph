@@ -13,6 +13,8 @@ opening the page in a tab or a frame. Every answer carries
 The tests bind any free port instead of 8765 and only ever talk to
 127.0.0.1. The "private" file is a harmless marker written in the test's own
 temp folder.
+
+Added in PR #1267.
 """
 
 from __future__ import annotations
