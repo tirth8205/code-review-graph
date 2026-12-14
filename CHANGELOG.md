@@ -268,6 +268,10 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
+  alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
+  also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
+  way to the folder name, and `logs --repo` takes only an alias, not a path.
 
 ## [2.4.0] - 2026-11-10
 
