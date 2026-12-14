@@ -1,4 +1,4 @@
-"""JSX attribute values that are bare identifiers produce REFERENCES edges (#1235)."""
+"""JSX attribute values that are bare identifiers produce REFERENCES edges (#1235, PR #1237)."""
 
 import tempfile
 from pathlib import Path
