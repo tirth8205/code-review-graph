@@ -10,7 +10,6 @@ import contextlib
 import logging
 import os
 import re
-import secrets
 import sqlite3
 import stat
 import unicodedata
@@ -122,7 +121,7 @@ def _replace_file(path: Path, content: str) -> None:
     new file is made with mode ``0o666`` less the umask, as ``write_text``
     would, and line endings follow the platform as they did before.
     """
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY
     fd = os.open(tmp, flags, 0o666)
     try:
