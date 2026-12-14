@@ -43,7 +43,11 @@
   `items.map(r => ...)` or `onClick={e => ...}`) are no longer indexed as
   standalone `Function` nodes named after their parameter or body identifier or
   reported as dead code; calls inside them stay attributed to their enclosing
-  function.
+  function (#1236). Code a test calls from `it("...", done => ...)` now counts
+  as tested. JavaScript class fields such as `handleClick = (e) => ...` become
+  `Function` nodes, as they already did in TypeScript. Run `build` to clear
+  the old nodes from a graph you already have; `update` only re-reads files
+  that changed.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
