@@ -210,6 +210,12 @@
   names that leave the folder, and a `wiki` or `.code-review-graph` folder that
   is itself a link is refused. A line break in a community's description no
   longer starts a new line on its page.
+- A tool call can no longer use your home folder, a folder above it or
+  code-review-graph's own state folder as `repo_root`, however the path is
+  spelt (letter case, a macOS firmlink, a share path); `serve --repo`,
+  `CRG_REPO_ROOT` and the CLI still can. `get_review_context_tool` now shows
+  source only for files the graph holds or Git tracks, never for files Git
+  ignores.
 - `build` and `update` no longer crash with `BrokenProcessPool` on a C# repository
   where a nested class calls a member through a field of its outer class. The
   parallel parser could not pass that call back to the main process. Setting

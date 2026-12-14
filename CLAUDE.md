@@ -74,7 +74,8 @@ uv run code-review-graph --help             # full command list
 
 - No `eval()`, `exec()`, `pickle` or `yaml.unsafe_load()`.
 - No `shell=True` in subprocess calls.
-- `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph`, which blocks path traversal through `repo_root`.
+- `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph`, which blocks path traversal through `repo_root`. A root from a tool call may also not be the home folder (`HOME` or the account's own home), a folder above it or crg's state folder (`crg_home()`), and that state folder is not a project marker. These are matched by file identity, not spelling, so a case-changed path, a firmlink or a share path to the same folder is refused too. Only `serve --repo`, `CRG_REPO_ROOT`, the CLI's own root and the hook update may name such a folder; `serve --multi-worktree` passes that trust to its children only when it had one of those.
+- `get_review_context` reads source only for files Git tracks, or files the graph holds that Git does not ignore, judged by the file each path really leads to.
 - `_sanitize_name()` strips control characters and caps names at 256 characters.
 - `escH()` in `visualization.py` escapes HTML entities including quotes and backticks; `</script>` is escaped inside embedded JSON.
 - D3.js is bundled and loaded with an SRI hash; the CDN fallback carries the same hash.

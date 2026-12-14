@@ -30,8 +30,9 @@ code-review-graph is a local development tool. It:
 | Vector | Mitigation |
 |--------|------------|
 | SQL injection | All queries use parameterised `?` placeholders |
-| Path traversal | `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph` |
-| Multi-worktree routing | `serve --multi-worktree` permits only the primary checkout and active linked worktrees from the same Git common directory; each root is handled by a separate child server |
+| Path traversal | `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph`. A `repo_root` from a tool call may not be the home folder (`HOME` or the account's own home), a folder above it or code-review-graph's state folder (`~/.code-review-graph`, or `CRG_HOME`), and that state folder does not count as a project marker. Folders are matched by file identity, so another spelling of the same folder (letter case, a macOS firmlink, a Windows share path, a bind mount) is refused too. Only `serve --repo`, `CRG_REPO_ROOT` and the CLI's own root may name such a folder |
+| Review source | `get_review_context_tool` returns source only for files Git tracks, or files the graph holds that Git does not ignore, judged by the file each path really leads to |
+| Multi-worktree routing | `serve --multi-worktree` permits only the primary checkout and active linked worktrees from the same Git common directory; each root is handled by a separate child server, which trusts its root as named by the user only when the router itself had `--repo` or `CRG_REPO_ROOT` |
 | Multi-repo routing | `serve --http --multi-repo` refuses a tool call whose `repo_root` is missing, relative or not in the registry, so it never answers from a repository the client did not name |
 | Prompt injection | `_sanitize_name()` strips control characters and caps names at 256 characters |
 | XSS (visualization) | `escH()` escapes HTML entities; `</script>` is escaped inside embedded JSON |

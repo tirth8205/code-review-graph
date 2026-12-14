@@ -26,7 +26,7 @@ from fastmcp.prompts import Message
 
 from . import __version__
 from . import incremental as _incremental
-from .constants import MAX_IMPACT_NODES, env_int
+from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
 
 # The graph store and incremental module load with the server anyway (the
 # watch thread needs both), so only the tool and prompt modules are deferred.
@@ -153,6 +153,10 @@ def _resolve_repo_root(repo_root: Optional[str]) -> Optional[str]:
     All MCP tools that accept ``repo_root`` should use this helper so
     ``serve --repo <X>`` applies consistently, including
     ``get_docs_section_tool``. See: #222.
+
+    Whichever root wins, the tool body still runs ``_validate_repo_root``.
+    That refuses the home folder, any folder above it and crg's state
+    folder, unless ``serve --repo`` or ``CRG_REPO_ROOT`` named that root.
     """
     if _multi_repo:
         return _registered_repo_root(repo_root)
@@ -1713,6 +1717,16 @@ def main(
         _default_repo_root = str(root)
     _apply_tool_filter(tools)
 
+    from .tools._common import release_repo_root, trust_repo_root
+
+    # ``serve --repo`` names the root on purpose, so it may be any folder,
+    # the home folder included. A root the server only found from its working
+    # folder, and any root a tool call sends, is checked as usual. So is the
+    # ``--repo`` a multi-worktree router found that way for its child.
+    named = os.environ.get(SERVE_ROOT_NOT_NAMED_ENV, "").strip() in ("", "0")
+    trusted_root = (
+        trust_repo_root(repo_root) if repo_root and named and not multi_repo else None
+    )
     previous_stdio_state = _incremental._MCP_STDIO_ACTIVE
     previous_http_state = _incremental._MCP_HTTP_ACTIVE
     _incremental._MCP_STDIO_ACTIVE = transport == "stdio"
@@ -1786,6 +1800,7 @@ def main(
             _incremental._MCP_HTTP_ACTIVE = previous_http_state
             _multi_repo = False
             mcp.instructions = previous_instructions
+            release_repo_root(trusted_root)
 
 
 if __name__ == "__main__":

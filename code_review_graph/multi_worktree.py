@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .constants import python_cli_args
+from .constants import SERVE_ROOT_NOT_NAMED_ENV, python_cli_args
 from .incremental import find_project_root, get_db_path
 
 logger = logging.getLogger(__name__)
@@ -113,10 +113,25 @@ def _listed_worktree_roots(primary_root: Path) -> set[Path]:
     return roots
 
 
+def _root_named_in_environment() -> bool:
+    """Whether ``CRG_REPO_ROOT`` picks the root, as :func:`find_project_root` reads it."""
+    named = os.environ.get("CRG_REPO_ROOT", "").strip()
+    if not named:
+        return False
+    try:
+        return Path(named).expanduser().resolve().exists()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 class WorktreeAuthorizer:
     """Authorize the primary checkout and its currently linked worktrees."""
 
     def __init__(self, repo_root: str | None) -> None:
+        # A root found from the working folder is not one the user named, so
+        # the children may not serve it if it is the home folder (see
+        # ``tools._common._validate_repo_root``).
+        self.root_named = bool(repo_root) or _root_named_in_environment()
         raw_root = repo_root or str(find_project_root())
         self.primary_root, self.primary_common = _canonical_git_identity(raw_root)
 
@@ -215,6 +230,10 @@ class _Child:
             if key not in _CHILD_ENV_DROPPED and not key.startswith("GIT_")
         }
         env["PYTHONPATH"] = str(_PACKAGE_ROOT)
+        # Every child gets ``--repo``, which a plain ``serve`` takes as named by
+        # the user. Say when it was only found, so the child does not trust it.
+        if not self.router.authorizer.root_named:
+            env[SERVE_ROOT_NOT_NAMED_ENV] = "1"
         self.process = subprocess.Popen(
             command,
             cwd=str(self.root),
