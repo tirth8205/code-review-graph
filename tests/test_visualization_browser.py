@@ -14,11 +14,12 @@ origin, so the same-origin ``<script src="d3.v7.min.js" integrity="...">`` is
 *blocked* ("the resource requires the request to be CORS enabled to check the
 integrity") and the page falls back to the d3js.org CDN — i.e. a ``file://``
 open needs the network. ``code-review-graph visualize --serve`` publishes the
-same directory over HTTP, where the integrity check passes against the
-same-origin copy and nothing leaves the machine. The local ``http.server``
-below mirrors that supported path, which is also the only way these tests can
-be offline and deterministic. ``test_file_url_open_needs_the_cdn`` pins the
-``file://`` limitation so a future fix is noticed.
+page over HTTP, where the integrity check passes against the same-origin
+copy and nothing leaves the machine. The pages below are served by the same
+server ``--serve`` runs (``visualize_server.make_server``), which is also the
+only way these tests can be offline and deterministic.
+``test_file_url_open_needs_the_cdn`` pins the ``file://`` limitation so a
+future fix is noticed.
 
 Every page in this module runs behind a ``page.route`` guard that aborts any
 request leaving the test's own origin, so no test can silently depend on the
@@ -33,11 +34,9 @@ Run them with::
 
 from __future__ import annotations
 
-import functools
 import json
 import threading
-from contextlib import contextmanager
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -45,6 +44,7 @@ import pytest
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
 from code_review_graph.visualization import generate_html
+from code_review_graph.visualize_server import make_server
 
 pytest.importorskip(
     "playwright",
@@ -176,42 +176,55 @@ def _build_store(db_path: Path) -> GraphStore:
     return store
 
 
-class _QuietHandler(SimpleHTTPRequestHandler):
-    """SimpleHTTPRequestHandler without the per-request stderr logging."""
+@contextmanager
+def _served(html_path: Path, *, sidecar: bool = False):
+    """Serve one page with the ``visualize --serve`` server on a free port.
 
-    def log_message(self, format: str, *args: object) -> None:
-        return
-
-
-@pytest.fixture(scope="module")
-def graph_site(tmp_path_factory):
-    """Generate the auto- and community-mode pages and serve them locally.
-
-    Returns ``(base_url, {"auto": "<url>", "community": "<url>"})``. The
-    server is bound to 127.0.0.1 on an ephemeral port, so the tests never
-    touch the network and never collide with a port already in use.
+    Yields ``(base_url, page_url)``. The server is bound to 127.0.0.1, so the
+    tests never touch the network and never collide with a port in use.
     """
-    root = tmp_path_factory.mktemp("viz-browser")
-    store = _build_store(root / "graph.db")
-    try:
-        for mode in ("auto", "community"):
-            mode_dir = root / mode
-            mode_dir.mkdir()
-            generate_html(store, mode_dir / "graph.html", mode=mode)
-    finally:
-        store.close()
-
-    handler = functools.partial(_QuietHandler, directory=str(root))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = make_server(html_path, sidecar=sidecar, port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        yield base_url, {m: f"{base_url}/{m}/graph.html" for m in ("auto", "community")}
+        yield base_url, f"{base_url}/{html_path.name}"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=30)
+
+
+#: The pages ``graph_site`` serves: ``(mode, sidecar)`` for each.
+_SITE_PAGES = {
+    "auto": ("auto", False),
+    "community": ("community", False),
+    "sidecar": ("full", True),
+}
+
+
+@pytest.fixture(scope="module")
+def graph_site(tmp_path_factory):
+    """Generate the auto-, community- and sidecar-mode pages and serve each one.
+
+    Returns ``{"auto": (base_url, page_url), "community": ..., "sidecar": ...}``.
+    Each page has its own server, as ``visualize --serve`` serves one page.
+    """
+    root = tmp_path_factory.mktemp("viz-browser")
+    store = _build_store(root / "graph.db")
+    try:
+        for name, (mode, sidecar) in _SITE_PAGES.items():
+            page_dir = root / name
+            page_dir.mkdir()
+            generate_html(store, page_dir / "graph.html", mode=mode, sidecar=sidecar)
+    finally:
+        store.close()
+
+    with ExitStack() as stack:
+        yield {
+            name: stack.enter_context(_served(root / name / "graph.html", sidecar=sidecar))
+            for name, (_mode, sidecar) in _SITE_PAGES.items()
+        }
 
 
 @pytest.fixture(scope="module")
@@ -384,16 +397,16 @@ def _open(chromium_browser, base_url: str, url: str):
 
 @pytest.fixture
 def full_page(chromium, graph_site):
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["auto"]) as probe:
+    base_url, url = graph_site["auto"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
         yield probe
 
 
 @pytest.fixture
 def community_page(chromium, graph_site):
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["community"]) as probe:
+    base_url, url = graph_site["community"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
         yield probe
 
@@ -668,8 +681,8 @@ def test_page_renders_offline_from_the_vendored_d3(chromium, graph_site):
     graph painted, and the only subresource fetched is the same-origin
     ``d3.v7.min.js`` written next to the HTML.
     """
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["auto"]) as probe:
+    base_url, url = graph_site["auto"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
 
         assert probe.page.evaluate("() => typeof window.d3") == "object"
@@ -679,6 +692,20 @@ def test_page_renders_offline_from_the_vendored_d3(chromium, graph_site):
         foreign = [url for url in probe.requests if not url.startswith(base_url)]
         assert foreign == [], f"page reached outside its origin: {foreign}"
         assert any(url.endswith("/d3.v7.min.js") for url in probe.requests)
+        probe.assert_no_errors()
+
+
+def test_sidecar_page_renders_from_the_served_data_file(chromium, graph_site):
+    """``visualize --sidecar --serve``: the page loads ``graph.data.js`` from
+    the same server, draws the graph, and leaves no copy of the data on
+    ``window``."""
+    base_url, url = graph_site["sidecar"]
+    with _open(chromium, base_url, url) as probe:
+        probe.wait_for_layout()
+
+        assert probe.node_groups.count() == TOTAL_NODES
+        assert any(request.endswith("/graph.data.js") for request in probe.requests)
+        assert probe.page.evaluate("() => '__CRG_GRAPH_DATA__' in window") is False
         probe.assert_no_errors()
 
 

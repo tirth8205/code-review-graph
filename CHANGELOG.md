@@ -166,6 +166,11 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- `visualize --serve` now serves only `graph.html`, its D3 copy and, with
+  `--sidecar`, its data file, on 127.0.0.1. It no longer lists the data folder
+  or serves `graph.db` and the other files there. It refuses a request whose
+  `Host` or `Origin` is not this server, and one another web page makes. The
+  sidecar page drops `window.__CRG_GRAPH_DATA__` once it has read it.
 
 ## [2.4.0] - 2026-11-10
 

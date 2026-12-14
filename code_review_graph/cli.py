@@ -2154,7 +2154,10 @@ def build_parser() -> argparse.ArgumentParser:
     vis_cmd.add_argument(
         "--serve",
         action="store_true",
-        help="Start a local HTTP server to view the visualisation (localhost:8765)",
+        help=(
+            "Serve the visualisation on localhost:8765 (only the page, its D3 "
+            "copy and its --sidecar file)"
+        ),
     )
     vis_group = vis_cmd.add_argument_group(
         "neighbourhood view",
@@ -3455,22 +3458,11 @@ def _dispatch() -> None:
                 if getattr(args, "sidecar", False):
                     print(f"Payload sidecar: {html_path.parent / 'graph.data.js'}")
                 if getattr(args, "serve", False):
-                    import functools
-                    import http.server
+                    from .visualize_server import serve_page
 
-                    serve_dir = html_path.parent
-                    port = 8765
-                    http_handler = functools.partial(
-                        http.server.SimpleHTTPRequestHandler,
-                        directory=str(serve_dir),
-                    )
-                    print(f"Serving at http://localhost:{port}/graph.html")
-                    print("Press Ctrl+C to stop.")
-                    with http.server.HTTPServer(("localhost", port), http_handler) as httpd:
-                        try:
-                            httpd.serve_forever()
-                        except KeyboardInterrupt:
-                            print("\nServer stopped.")
+                    # Serves only the page, its D3 copy and this run's
+                    # sidecar, never the rest of the data folder.
+                    serve_page(html_path, sidecar=getattr(args, "sidecar", False))
                 else:
                     print("Open in browser to explore.")
 
