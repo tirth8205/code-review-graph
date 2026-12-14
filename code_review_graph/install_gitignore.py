@@ -24,6 +24,7 @@ from pathlib import Path, PurePath, PurePosixPath
 
 from . import codex_skill, skills
 from . import install_plan as planned_files
+from .git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -204,8 +205,8 @@ def plan(
 def _git(repo_root: Path, args: list[str], stdin: str | None = None) -> str | None:
     try:
         # Always feed stdin, even empty, so git never reads the caller's stdin.
-        result = subprocess.run(
-            ["git", *args],
+        result = run_git(
+            args,
             cwd=str(repo_root),
             input=stdin or "",
             capture_output=True,

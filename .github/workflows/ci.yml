@@ -259,7 +259,9 @@ jobs:
           python -m pytest --tb=short -q
           tests/test_windows_compat.py
           tests/test_daemon.py
+          tests/test_daemon_logs_stay_in_log_dir.py
           tests/test_changes.py
+          tests/test_git_ignores_repo_programs.py
           tests/test_communities.py
           tests/test_flows.py
           tests/test_graph.py
@@ -272,5 +274,6 @@ jobs:
           tests/test_tools.py
           tests/test_watch_robustness.py
           tests/test_wiki.py
+          tests/test_repo_code_never_runs_on_build.py
           tests/test_skills.py::TestInstallCodexHooks
           tests/test_skills.py::TestInstallCursorHooks

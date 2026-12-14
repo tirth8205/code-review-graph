@@ -300,7 +300,7 @@ def find_knowledge_gaps(
         if size < 3:
             thin.append({
                 "community_id": cid,
-                "name": str(c["name"]),
+                "name": _sanitize_name(str(c["name"])),
                 "size": size,
             })
 
@@ -332,7 +332,7 @@ def find_knowledge_gaps(
         if len(files) == 1 and size >= 3:
             single_file.append({
                 "community_id": cid,
-                "name": str(c["name"]),
+                "name": _sanitize_name(str(c["name"])),
                 "size": size,
                 "file": next(iter(files)),
             })
