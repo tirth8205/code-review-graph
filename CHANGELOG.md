@@ -187,6 +187,13 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `build` and `update` no longer run out of memory on a large repository.
+  Every file was sent to the parse workers at once, so parsed files piled up
+  while the graph was written one file at a time; an `update` of a Firefox
+  checkout was killed at about 4.5 GiB. Files now go to the workers in chunks
+  of up to 20, with at most two chunks per worker waiting, so memory no
+  longer grows with the size of the repository (#1232, PR #1233 by
+  @Bakul2006; thanks to @geeknik for the report and the first patch).
 
 ## [2.4.0] - 2026-11-10
 
