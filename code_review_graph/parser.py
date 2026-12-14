@@ -45,6 +45,7 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .helm import VALUES_LINE_KEY, template_values_line
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -773,6 +774,18 @@ def _parser_load_timeout_seconds() -> float:
     return timeout
 
 
+def _language_pack_parent() -> str | None:
+    """Return the folder the parent imports ``tree_sitter_language_pack`` from."""
+    try:
+        spec = importlib.util.find_spec("tree_sitter_language_pack")
+    except (ImportError, OSError, ValueError):
+        return None
+    module_file = spec.origin if spec is not None else None
+    if not module_file:
+        return None
+    return str(Path(module_file).resolve().parent.parent)
+
+
 def _parser_probe_env() -> dict[str, str]:
     """Build the environment for a disposable grammar-load probe.
 
@@ -780,18 +793,15 @@ def _parser_probe_env() -> dict[str, str]:
     grammar cannot take down the parent. The child must still be able to
     import the same ``tree_sitter_language_pack`` the parent can see
     (venv site-packages, ``pip install --user``, or a non-standard
-    ``sys.path`` entry). Isolated mode (``python -I``) is intentionally
-    avoided for this reason (#760, #807).
+    ``sys.path`` entry). Isolated mode (``python -I``) would also ignore
+    ``PYTHONPATH`` and the user site, so it is not used (#760, #807). The
+    child leaves the working folder off ``sys.path`` instead and starts in
+    :func:`_parser_probe_cwd`; see :func:`_parser_probe_command`.
     """
     env = os.environ.copy()
-    try:
-        spec = importlib.util.find_spec("tree_sitter_language_pack")
-    except (ImportError, OSError, ValueError):
+    pack_parent = _language_pack_parent()
+    if pack_parent is None:
         return env
-    module_file = spec.origin if spec is not None else None
-    if not module_file:
-        return env
-    pack_parent = str(Path(module_file).resolve().parent.parent)
     existing = env.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]
     if pack_parent not in parts:
@@ -827,22 +837,57 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
     return None
 
 
+# ``python -c`` puts the folder it starts in first on ``sys.path``, and a build
+# usually starts in the repository it parses, so a ``tree_sitter_language_pack``
+# or ``tree_sitter`` module there would be imported instead of the installed
+# one. The probe passes ``-P`` where it exists (3.11+), drops that entry as its
+# first statement for 3.10 (``sys`` is built in, so no file can stand in for
+# it), and starts in :func:`_parser_probe_cwd`, never in the repository.
+_PARSER_PROBE_CODE = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '':\n"
+    "    del sys.path[0]\n"
+    "from tree_sitter_language_pack import get_parser\n"
+    "get_parser(sys.argv[1])\n"
+)
+
+
+def _parser_probe_command(grammar: str) -> list[str]:
+    """Return the probe's command line; see ``_PARSER_PROBE_CODE``."""
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe_path, "-c", _PARSER_PROBE_CODE, grammar]
+
+
+def _parser_probe_cwd() -> str | None:
+    """Return a folder for the probe to start in that the parsed repository is not.
+
+    The folder holding the installed language pack, else the interpreter's
+    own prefix. None (start where the parent is) only when none exists; the
+    probe still leaves that folder off ``sys.path``.
+    """
+    for candidate in (
+        _language_pack_parent(),
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
     """Probe one native grammar in a disposable interpreter process."""
-    code = (
-        "from tree_sitter_language_pack import get_parser\n"
-        "import sys\n"
-        "get_parser(sys.argv[1])\n"
-    )
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", code, grammar],
+            _parser_probe_command(grammar),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=timeout_seconds,
             check=False,
             env=_parser_probe_env(),
+            cwd=_parser_probe_cwd(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _PARSER_PROBE_FAILURE_DETAILS[grammar] = str(exc)
@@ -4189,6 +4234,22 @@ class CodeParser:
         actually parsed (issue #746).
         """
         nodes, edges = self._extract_bytes(path, source)
+        if (
+            path.suffix.lower() in (".yaml", ".yml")
+            and "templates" in path.parent.parts
+            and len(source) <= self._MAX_GENERIC_YAML_BYTES
+            and b".Values" in source
+            and (values_line := template_values_line(source)) is not None
+        ):
+            # Unrendered Go actions often make the YAML invalid. Keep the
+            # source file so the chart resolver can attach its dependency.
+            if not nodes:
+                file_path = normalize_file_path(path)
+                nodes.append(NodeInfo(
+                    kind="File", name=file_path, file_path=file_path, line_start=1,
+                    line_end=source.count(b"\n") + 1, language="yaml",
+                ))
+            nodes[0].extra[VALUES_LINE_KEY] = values_line
         # Every node from a test file is test code, whatever its kind: the
         # test classes, the fixtures and the private helpers as much as the
         # test functions.  Marking them here rather than at each of the ~40
