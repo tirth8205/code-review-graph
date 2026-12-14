@@ -380,6 +380,17 @@ mcp = FastMCP(
 )
 
 
+def _model_refusal(provider: Optional[str], model: Optional[str]) -> Optional[str]:
+    """Why this call may not name *model*; the local model is the user's to set."""
+    from .embeddings import tool_model_refusal
+
+    return tool_model_refusal(provider, model)
+
+
+def _refused(reason: str) -> dict:
+    return {"status": "error", "error": reason, "summary": reason}
+
+
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False})
 async def build_or_update_graph_tool(
     full_rebuild: bool = False,
@@ -420,6 +431,7 @@ async def build_or_update_graph_tool(
             the result sets embeddings_refresh_skipped; run embed_graph_tool first.
         embedding_model: Exact model for an explicit post-build embedding
             refresh. Must be supplied with embedding_provider. Default: disabled.
+            For "local", only the CRG_EMBEDDING_MODEL name is accepted.
     """
     # The blocking full_build / incremental_update work runs on a worker
     # thread via _offload so the stdio event loop stays responsive. Without
@@ -428,6 +440,10 @@ async def build_or_update_graph_tool(
     # only event-loop thread. See #46, #136, #262. (Kept out of the docstring:
     # it ships to the model every session and says nothing about when to call.)
     root = _resolve_repo_root(repo_root)
+    if embedding_provider and embedding_model:
+        refusal = _model_refusal(embedding_provider, embedding_model)
+        if refusal:
+            return _refused(refusal)
     return await _offload(
         "build_or_update_graph_tool",
         lambda: build_or_update_graph(
@@ -474,8 +490,13 @@ async def run_postprocess_tool(
             the result sets embeddings_refresh_skipped; run embed_graph_tool first.
         embedding_model: Exact model for an explicit embedding refresh.
             Must be supplied with embedding_provider. Default: disabled.
+            For "local", only the CRG_EMBEDDING_MODEL name is accepted.
     """
     root = _resolve_repo_root(repo_root)
+    if embedding_provider and embedding_model:
+        refusal = _model_refusal(embedding_provider, embedding_model)
+        if refusal:
+            return _refused(refusal)
     return await _offload(
         "run_postprocess_tool",
         lambda: run_postprocess(
@@ -713,9 +734,10 @@ async def semantic_search_nodes_tool(
         limit: Maximum results. Default: 20. At most 100, or 5 with
                detail_level "minimal". ``total`` counts the matches ranked.
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model for query vectors. Must match the model used
-               during embed_graph. Falls back to CRG_EMBEDDING_MODEL env var
-               (local), CRG_OPENAI_MODEL (openai), or CRG_VOYAGE_MODEL (voyage).
+        model: Cloud providers: the model that made the vectors, falling back
+               to CRG_OPENAI_MODEL (openai) or CRG_VOYAGE_MODEL (voyage). The
+               local model is always CRG_EMBEDDING_MODEL; another name is
+               ignored with a warning.
         provider: Embedding provider: "local" (default), "openai", "google",
                   "minimax", or "voyage". Must match the provider used during
                   embed_graph.
@@ -731,7 +753,10 @@ async def semantic_search_nodes_tool(
                           (1-60). Default: 60.
     """
     root = _resolve_repo_root(repo_root)
-    return await _offload(
+    refusal = _model_refusal(provider, model)
+    if refusal:
+        model = None
+    result = await _offload(
         "semantic_search_nodes_tool",
         lambda: semantic_search_nodes(
             query=query, kind=kind, limit=limit, repo_root=root,
@@ -741,6 +766,9 @@ async def semantic_search_nodes_tool(
         ),
         root,
     )
+    if refusal:
+        result.setdefault("warnings", []).append(refusal)
+    return result
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True})
@@ -757,10 +785,10 @@ async def embed_graph_tool(
 
     Args:
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model. Local: a HuggingFace ID or path (default
-               all-MiniLM-L6-v2); openai / google / voyage: that provider's
-               model ID. Falls back to CRG_EMBEDDING_MODEL, CRG_OPENAI_MODEL
-               or CRG_VOYAGE_MODEL.
+        model: openai / google / voyage: that provider's model ID, falling
+               back to CRG_OPENAI_MODEL or CRG_VOYAGE_MODEL. The local model is
+               always CRG_EMBEDDING_MODEL (default all-MiniLM-L6-v2); another
+               name is refused.
         provider: "local" (default), "openai", "google", "minimax", or
                   "voyage". "openai" accepts any OpenAI-compatible endpoint
                   and needs CRG_OPENAI_BASE_URL + CRG_OPENAI_API_KEY;
@@ -772,6 +800,9 @@ async def embed_graph_tool(
     # Windows. See #46, #136, #262. (Kept out of the docstring: it ships to
     # the model in every session and tells it nothing about when to call.)
     root = _resolve_repo_root(repo_root)
+    refusal = _model_refusal(provider, model)
+    if refusal:
+        return _refused(refusal)
     return await _offload(
         "embed_graph_tool",
         lambda: embed_graph(

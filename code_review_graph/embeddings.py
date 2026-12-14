@@ -22,12 +22,15 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from . import __version__ as _crg_version
 from .constants import release_os_memory
+from .errors import EmbeddingModelError
 from .graph import GraphNode, GraphStore, node_to_dict
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,11 @@ class EmbeddingProvider(ABC):
 LOCAL_DEFAULT_MODEL = "all-MiniLM-L6-v2"
 
 
+def configured_local_model() -> str:
+    """The local model this process uses: ``CRG_EMBEDDING_MODEL``, else the default."""
+    return (os.environ.get("CRG_EMBEDDING_MODEL") or "").strip() or LOCAL_DEFAULT_MODEL
+
+
 # Process-wide cache and initialization lock for sentence-transformer models.
 # The dependency import itself touches process-global Torch state, so one lock
 # must cover availability checks, imports, and model construction across every
@@ -83,6 +91,13 @@ LOCAL_DEFAULT_MODEL = "all-MiniLM-L6-v2"
 # torch DLL / OpenMP init runs inside an executor thread).
 _MODEL_CACHE: dict[str, Any] = {}
 _MODEL_INIT_LOCK = threading.RLock()
+# A tool call can only load the configured model, so the cache needs room for
+# that one and a model named on the command line. The oldest goes first.
+_MODEL_CACHE_LIMIT = 2
+
+# ``torch.load(weights_only=True)`` reads pickle weights safely from 2.6 on.
+_SAFE_TORCH_LOAD = (2, 6)
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 def clear_model_cache() -> None:
@@ -108,9 +123,7 @@ def prewarm_local_embeddings(model_name: str | None = None) -> None:
         model_name: Optional override; falls back to the ``CRG_EMBEDDING_MODEL``
             environment variable and then to ``LOCAL_DEFAULT_MODEL``.
     """
-    resolved = model_name or os.environ.get(
-        "CRG_EMBEDDING_MODEL", LOCAL_DEFAULT_MODEL
-    )
+    resolved = model_name or configured_local_model()
     try:
         LocalEmbeddingProvider(resolved)._get_model()
     except ImportError:
@@ -119,11 +132,81 @@ def prewarm_local_embeddings(model_name: str | None = None) -> None:
         logger.warning("prewarm_local_embeddings(%s) skipped: %s", resolved, exc)
 
 
+def _names_a_path(name: str) -> bool:
+    """True when *name* is written as a path (./x, /x, ~/x, C:\\x), not a Hub ID."""
+    return (
+        name.startswith((".", "/", "~"))
+        or "\\" in name
+        or bool(_WINDOWS_DRIVE.match(name))
+    )
+
+
+def _local_model_source(name: str) -> str:
+    """What to hand sentence-transformers for the model called *name*.
+
+    sentence-transformers loads a folder whenever the name exists on disk,
+    relative to the working directory, and imports Python files listed in it.
+    An MCP server usually runs inside the repository it reads, so a bare
+    Hugging Face ID such as ``all-MiniLM-L6-v2`` could pick up a folder of the
+    same name there. A name written as a path is a folder the user chose; a
+    bare name that also exists on disk is refused.
+    """
+    if _names_a_path(name):
+        return os.path.expanduser(name)
+    if os.path.exists(name):
+        raise EmbeddingModelError(
+            f"Embedding model '{name}' matches a file or folder in the working "
+            f"directory ({os.getcwd()}), so it was not loaded. To load that "
+            f"folder, write it as './{name}' or give its full path."
+        )
+    return name
+
+
+def _torch_loads_pickle_safely(version: str) -> bool:
+    match = re.match(r"(\d+)\.(\d+)", version)
+    return bool(match) and (int(match[1]), int(match[2])) >= _SAFE_TORCH_LOAD
+
+
+def _loaded_torch() -> Any:
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch
+
+
+@contextmanager
+def _pickle_weights_refused() -> Iterator[None]:
+    """On torch older than 2.6, make ``torch.load`` refuse while a model loads.
+
+    ``use_safetensors`` covers the transformer weights, but
+    sentence-transformers' own modules fall back to ``pytorch_model.bin``
+    through ``torch.load``, which reads pickle data safely only from torch 2.6.
+    """
+    torch = _loaded_torch()
+    if torch is None or _torch_loads_pickle_safely(str(getattr(torch, "__version__", ""))):
+        yield
+        return
+
+    original = torch.load
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise EmbeddingModelError(
+            "This embedding model stores weights in a format that torch "
+            f"{torch.__version__} cannot read safely. Upgrade torch to 2.6 or "
+            "newer, or choose a model with safetensors weights."
+        )
+
+    torch.load = refuse
+    try:
+        yield
+    finally:
+        torch.load = original
+
+
 class LocalEmbeddingProvider(EmbeddingProvider):
     def __init__(self, model_name: str | None = None) -> None:
-        self._model_name = model_name or os.environ.get(
-            "CRG_EMBEDDING_MODEL", LOCAL_DEFAULT_MODEL
-        )
+        self._model_name = model_name or configured_local_model()
         self._model = None  # Lazy-loaded
 
     def _get_model(self):
@@ -148,14 +231,18 @@ class LocalEmbeddingProvider(EmbeddingProvider):
 
             try:
                 from sentence_transformers import SentenceTransformer
-                # Check environment variable, default to False to prevent RCE
+
+                source = _local_model_source(self._model_name)
+                # Code shipped with a model runs only when the user opts in.
                 _rce_val = os.environ.get("CRG_ALLOW_REMOTE_CODE", "0")
                 allow_remote_code = _rce_val.lower() in ("1", "true", "yes")
 
-                model = SentenceTransformer(
-                    self._model_name,
-                    trust_remote_code=allow_remote_code,
-                )
+                with _pickle_weights_refused():
+                    model = SentenceTransformer(
+                        source,
+                        trust_remote_code=allow_remote_code,
+                        model_kwargs={"use_safetensors": True},
+                    )
             except ImportError:
                 raise ImportError(
                     "sentence-transformers not installed. "
@@ -164,6 +251,8 @@ class LocalEmbeddingProvider(EmbeddingProvider):
 
             # Publish only a fully constructed model. Failed attempts leave
             # both the provider and shared cache empty so a waiter can retry.
+            while len(_MODEL_CACHE) >= _MODEL_CACHE_LIMIT:
+                _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
             _MODEL_CACHE[self._model_name] = model
             self._model = model
         return self._model
@@ -878,6 +967,44 @@ def _warn_cloud_egress(provider_name: str) -> None:
 _VALID_PROVIDERS = {"local", "openai", "google", "minimax", "voyage"}
 
 
+def _requested_provider(provider: str | None) -> str:
+    """The provider ``get_provider`` picks for *provider*, without building it.
+
+    When no provider is named but OpenAI-compatible env vars are configured,
+    the openai provider is used, so MCP tool calls that omit the optional
+    ``provider`` parameter still use the configured backend (#551).
+    """
+    if (
+        provider is None
+        and os.environ.get("CRG_OPENAI_API_KEY")
+        and os.environ.get("CRG_OPENAI_BASE_URL")
+    ):
+        return "openai"
+    return (provider.strip().lower() if provider else "") or "local"
+
+
+def tool_model_refusal(provider: str | None, model: str | None) -> str | None:
+    """Why an MCP tool call may not use *model*, or None when it may.
+
+    The local provider hands the model name to sentence-transformers, which
+    can run code shipped with a model. So a tool call never chooses it: the
+    local model is the one ``CRG_EMBEDDING_MODEL`` names (or the default), and
+    a call may only repeat that name. A cloud provider's model is an ID sent
+    to the endpoint the user configured, so it passes. The CLI does not call
+    this: its flags carry the model the user typed.
+    """
+    if not model or _requested_provider(provider) != "local":
+        return None
+    configured = configured_local_model()
+    if model == configured:
+        return None
+    return (
+        "MCP tools use only the local embedding model set by CRG_EMBEDDING_MODEL "
+        f"(now '{configured}'). Leave the model out, or set CRG_EMBEDDING_MODEL "
+        "where the server runs to use another one."
+    )
+
+
 def get_provider(
     provider: str | None = None,
     model: str | None = None,
@@ -900,8 +1027,10 @@ def get_provider(
                   Cloud providers emit a one-time stderr warning before use
                   unless ``CRG_ACCEPT_CLOUD_EMBEDDINGS=1`` is set. See: #174
         model: Model name/path to use. For local provider this is any
-               sentence-transformers compatible model. Falls back to
-               CRG_EMBEDDING_MODEL env var, then to all-MiniLM-L6-v2.
+               sentence-transformers compatible model, as a Hugging Face ID or
+               a folder written as a path (./x, /x, ~/x). Falls back to
+               CRG_EMBEDDING_MODEL env var, then to all-MiniLM-L6-v2. MCP
+               tools pass only the configured model; see tool_model_refusal.
                For Google provider this is a Gemini model ID.
                For OpenAI provider this overrides CRG_OPENAI_MODEL.
                For Voyage provider this overrides CRG_VOYAGE_MODEL.
@@ -917,16 +1046,7 @@ def get_provider(
             "Valid: local, openai, google, minimax, voyage"
         )
 
-    # When no explicit provider is given but OpenAI-compatible env vars are
-    # configured, default to the openai provider so MCP tool calls that omit
-    # the optional `provider` parameter still use the configured backend
-    # (#551).
-    if (
-        provider is None
-        and os.environ.get("CRG_OPENAI_API_KEY")
-        and os.environ.get("CRG_OPENAI_BASE_URL")
-    ):
-        name = "openai"
+    name = _requested_provider(provider)
 
     if name == "openai":
         api_key = os.environ.get("CRG_OPENAI_API_KEY")
@@ -1332,6 +1452,10 @@ class EmbeddingStore:
             return []
 
         provider_name = self.provider.name
+        # Stored rows name the model that made them. When none was made by
+        # this one, nothing can match, so the model is not loaded at all.
+        if not self.has_vectors_for(provider_name):
+            return []
         query_vec = self.provider.embed_query(query)
 
         try:
@@ -1571,6 +1695,13 @@ class EmbeddingStore:
 
     def count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
+
+    def has_vectors_for(self, provider_name: str) -> bool:
+        """True when at least one stored vector was made by *provider_name*."""
+        row = self._conn.execute(
+            "SELECT 1 FROM embeddings WHERE provider = ? LIMIT 1", (provider_name,),
+        ).fetchone()
+        return row is not None
 
 
 def embed_all_nodes(graph_store: GraphStore, embedding_store: EmbeddingStore) -> int:

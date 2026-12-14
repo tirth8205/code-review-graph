@@ -671,7 +671,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_DATA_DIR` | 存放图谱数据库和生成产物的目录。`install` 对其所写文件的记录仍放在仓库的 `.code-review-graph/` 中 | - |
 | `CRG_HOME` | 存放每个用户状态的文件夹：多仓库注册表（`registry.json`）、守护进程的 `watch.toml`、它的 pid 和状态文件，以及 `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | 设为 `1` 时允许生成的 git 钩子在链接的 git worktree 中运行 | - |
-| `CRG_EMBEDDING_MODEL` | 本地向量嵌入的默认模型 | `all-MiniLM-L6-v2` |
+| `CRG_EMBEDDING_MODEL` | 本地向量嵌入的模型（MCP 工具无法另选） | `all-MiniLM-L6-v2` |
 | `CRG_ACCEPT_CLOUD_EMBEDDINGS` | 设为 `1` 可抑制云端嵌入的出网警告 | - |
 | `CRG_ALLOW_REMOTE_CODE` | 允许需要 `trust_remote_code=True` 的 HuggingFace 模型 | `0` |
 | `CRG_VECTOR_CACHE` | 设为 `1` 时，在多次语义搜索之间把解码后的嵌入向量保留在内存中，不再每次查询都从 SQLite 全部重新读取。代价是内存（每个缓存的索引占 向量数 × 维度 × 4 字节），以及每个缓存的数据库在进程存续期间保持打开的一个读取连接：在 Windows 上，连接打开期间无法删除或替换 `graph.db` | - |

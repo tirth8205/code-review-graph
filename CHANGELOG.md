@@ -32,6 +32,17 @@
   `detail_level="minimal"` drops source, so a search with
   `include_source=True` and `get_review_context_tool` stay at standard. Run
   `install` again for the new text.
+- MCP tool calls can no longer choose the local embedding model. With the
+  local provider, `model` on `semantic_search_nodes_tool` and
+  `embed_graph_tool`, and `embedding_model` on `build_or_update_graph_tool`
+  and `run_postprocess_tool`, must be the model `CRG_EMBEDDING_MODEL` sets
+  (default `all-MiniLM-L6-v2`): search ignores another name with a warning,
+  and the other tools return an error. The CLI flags still take any model.
+  Search loads no model when no stored vector was made by it. Local models
+  load with `use_safetensors`, a bare model name that matches a folder in the
+  working directory is refused (write `./name` to load that folder), and the
+  `embeddings` extra needs torch 2.6 or newer; on Intel Macs, which have no
+  such torch, weights that need `torch.load` are refused.
 
 ### Fixed
 

@@ -40,7 +40,7 @@ code-review-graph is a local development tool. It:
 | Tool approval | Tools that only read carry the MCP hint `readOnlyHint: true`, so a client may run them without asking. The five that write (`build_or_update_graph_tool`, `run_postprocess_tool`, `embed_graph_tool`, `generate_wiki_tool`, `apply_refactor_tool`) carry `readOnlyHint: false` and `destructiveHint: true` |
 | Supply chain | Core dependency ranges have upper bounds, and CI tests the lowest version each core range allows; the communities, eval, wiki and enrichment extras have lower bounds only, and no extra is tested at its lowest version; `uv.lock` records SHA256 hashes |
 | CDN tampering | D3.js is bundled and loaded with a Subresource Integrity hash; the CDN fallback carries the same hash |
-| Remote model code | The local embedding model loads with `trust_remote_code` off; only `CRG_ALLOW_REMOTE_CODE=1` turns it on |
+| Embedding model loading | The local embedding model comes only from `CRG_EMBEDDING_MODEL` (default `all-MiniLM-L6-v2`) or a CLI flag; an MCP tool call cannot name another, and search loads no model when no stored vector was made by it. It loads with `trust_remote_code` off (only `CRG_ALLOW_REMOTE_CODE=1` turns it on) and `use_safetensors` on. A bare model name that matches a folder in the working directory is refused, and on torch older than 2.6 weights that need `torch.load` are refused |
 | API key leakage | Cloud embedding credentials are read from environment variables only |
 
 ### Optional Network Calls

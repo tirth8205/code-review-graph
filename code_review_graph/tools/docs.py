@@ -8,6 +8,7 @@ from typing import Any
 
 from ..constants import read_only_requested
 from ..embeddings import EmbeddingStore, embed_all_nodes
+from ..errors import EmbeddingModelError
 from ..incremental import _prepare_db_path, find_project_root, get_db_path
 from ._common import (
     _get_store,
@@ -47,8 +48,10 @@ def embed_graph(
 
     Args:
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model name. For local: HuggingFace ID or path;
-               for openai: model ID (e.g. ``text-embedding-3-small``);
+        model: Embedding model name. For local: a Hugging Face ID, or a
+               folder written as a path (``./x``, ``/x``, ``~/x``); MCP tools
+               pass only CRG_EMBEDDING_MODEL here (see ``tool_model_refusal``).
+               For openai: model ID (e.g. ``text-embedding-3-small``);
                for google: Gemini model ID; for voyage: Voyage model ID
                (e.g. ``voyage-code-3``). Falls back to CRG_EMBEDDING_MODEL /
                CRG_OPENAI_MODEL / CRG_VOYAGE_MODEL env vars as appropriate.
@@ -110,7 +113,11 @@ def embed_graph(
                         )
                     return {"status": "error", "error": err}
 
-                newly_embedded = embed_all_nodes(store, emb_store)
+                try:
+                    newly_embedded = embed_all_nodes(store, emb_store)
+                except EmbeddingModelError as exc:
+                    logger.error("embed_graph: %s", exc)
+                    return {"status": "error", "error": str(exc)}
                 total = emb_store.count()
                 search_status = (
                     "Semantic search is now active."
