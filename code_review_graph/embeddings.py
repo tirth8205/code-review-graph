@@ -98,6 +98,8 @@ _MODEL_CACHE_LIMIT = 2
 # ``torch.load(weights_only=True)`` reads pickle weights safely from 2.6 on.
 _SAFE_TORCH_LOAD = (2, 6)
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+# sentence-transformers tries a name with no "/" as "<this>/<name>" too.
+_HUB_ORGANIZATION = "sentence-transformers"
 
 
 def clear_model_cache() -> None:
@@ -146,19 +148,25 @@ def _local_model_source(name: str) -> str:
 
     sentence-transformers loads a folder whenever the name exists on disk,
     relative to the working directory, and imports Python files listed in it.
+    A name with no "/" that does not exist becomes
+    ``sentence-transformers/<name>``, and that is looked up on disk as well.
     An MCP server usually runs inside the repository it reads, so a bare
-    Hugging Face ID such as ``all-MiniLM-L6-v2`` could pick up a folder of the
-    same name there. A name written as a path is a folder the user chose; a
-    bare name that also exists on disk is refused.
+    Hugging Face ID such as ``all-MiniLM-L6-v2`` could pick up a folder there
+    under either spelling. A name written as a path is a folder the user
+    chose; a bare name that exists on disk under either spelling is refused.
     """
     if _names_a_path(name):
         return os.path.expanduser(name)
-    if os.path.exists(name):
-        raise EmbeddingModelError(
-            f"Embedding model '{name}' matches a file or folder in the working "
-            f"directory ({os.getcwd()}), so it was not loaded. To load that "
-            f"folder, write it as './{name}' or give its full path."
-        )
+    spellings = [name]
+    if "/" not in name:
+        spellings.append(f"{_HUB_ORGANIZATION}/{name}")
+    for spelling in spellings:
+        if os.path.exists(spelling):
+            raise EmbeddingModelError(
+                f"Embedding model '{name}' matches '{spelling}' in the working "
+                f"directory ({os.getcwd()}), so it was not loaded. To load that "
+                f"folder, write it as './{spelling}' or give its full path."
+            )
     return name
 
 
@@ -167,24 +175,30 @@ def _torch_loads_pickle_safely(version: str) -> bool:
     return bool(match) and (int(match[1]), int(match[2])) >= _SAFE_TORCH_LOAD
 
 
-def _loaded_torch() -> Any:
+def _torch_too_old_for_pickle() -> Any:
+    """The torch module when it is older than 2.6, else None.
+
+    Older torch cannot read pickle weights safely even with
+    ``weights_only=True``; from 2.6 on it can.
+    """
     try:
         import torch
     except ImportError:
+        return None
+    if _torch_loads_pickle_safely(str(getattr(torch, "__version__", ""))):
         return None
     return torch
 
 
 @contextmanager
-def _pickle_weights_refused() -> Iterator[None]:
-    """On torch older than 2.6, make ``torch.load`` refuse while a model loads.
+def _pickle_weights_refused(torch: Any) -> Iterator[None]:
+    """Make *torch*'s ``torch.load`` refuse while a model loads.
 
     ``use_safetensors`` covers the transformer weights, but
     sentence-transformers' own modules fall back to ``pytorch_model.bin``
-    through ``torch.load``, which reads pickle data safely only from torch 2.6.
+    through ``torch.load``. Does nothing when *torch* is None.
     """
-    torch = _loaded_torch()
-    if torch is None or _torch_loads_pickle_safely(str(getattr(torch, "__version__", ""))):
+    if torch is None:
         yield
         return
 
@@ -237,11 +251,16 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 _rce_val = os.environ.get("CRG_ALLOW_REMOTE_CODE", "0")
                 allow_remote_code = _rce_val.lower() in ("1", "true", "yes")
 
-                with _pickle_weights_refused():
+                # torch 2.6 and later read pickle weights safely, so a model
+                # with only pytorch_model.bin still loads there. Older torch
+                # gets safetensors weights or nothing.
+                old_torch = _torch_too_old_for_pickle()
+                weights: dict[str, Any] = (
+                    {"model_kwargs": {"use_safetensors": True}} if old_torch else {}
+                )
+                with _pickle_weights_refused(old_torch):
                     model = SentenceTransformer(
-                        source,
-                        trust_remote_code=allow_remote_code,
-                        model_kwargs={"use_safetensors": True},
+                        source, trust_remote_code=allow_remote_code, **weights,
                     )
             except ImportError:
                 raise ImportError(

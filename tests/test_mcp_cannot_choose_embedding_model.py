@@ -3,15 +3,16 @@
 The ``model`` argument of ``semantic_search_nodes_tool`` and
 ``embed_graph_tool``, and ``embedding_model`` on ``build_or_update_graph_tool``
 and ``run_postprocess_tool``, used to reach ``SentenceTransformer()`` as given.
-A tool call could so load any Hugging Face repository, or any folder on disk,
+A tool call could load any Hugging Face repository, or any folder on disk,
 and sentence-transformers runs Python files it finds in a folder it loads.
 
 Now the local model comes only from ``CRG_EMBEDDING_MODEL`` (or the default);
 a tool call may repeat that name and nothing else, while the CLI flags still
 pass the model the user typed. Search loads no model when no stored vector was
-made by it. Every load asks for safetensors weights, a bare model name that
-matches a folder in the working directory is refused, and on torch older than
-2.6 a model whose weights need ``torch.load`` is refused.
+made by it. A bare model name is refused when a folder in the working
+directory matches it, either as written or as ``sentence-transformers/<name>``,
+the form sentence-transformers also looks for. On torch older than 2.6 a load
+asks for safetensors weights and refuses weights that need ``torch.load``.
 """
 
 from __future__ import annotations
@@ -94,6 +95,21 @@ def st(clean_env, monkeypatch) -> _Recorder:
     module.SentenceTransformer = recorder  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "sentence_transformers", module)
     return recorder
+
+
+def _fake_torch(monkeypatch, version: str) -> tuple[ModuleType, list[str]]:
+    """Put a torch of *version* in place; the list records each ``torch.load``."""
+    loaded: list[str] = []
+    module = ModuleType("torch")
+    module.__version__ = version  # type: ignore[attr-defined]
+
+    def load(path, *args, **kwargs):
+        loaded.append(path)
+        return {}
+
+    module.load = load  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", module)
+    return module, loaded
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -210,6 +226,24 @@ class TestToolCalls:
         assert result["search_mode"] in ("fts", "keyword")
         assert st.names == []
 
+    def test_a_prefixed_folder_in_the_repo_is_never_loaded(self, st, repo, monkeypatch):
+        # sentence-transformers reads ./sentence-transformers/<name> for a bare
+        # name, and the server usually runs inside the repository it reads.
+        (repo / "sentence-transformers" / LOCAL_DEFAULT_MODEL).mkdir(parents=True)
+        _store_vectors(repo, f"local:{LOCAL_DEFAULT_MODEL}")
+        monkeypatch.chdir(repo)
+
+        found = _call(
+            crg_main.semantic_search_nodes_tool, query="hello", repo_root=str(repo),
+        )
+        embedded = _call(crg_main.embed_graph_tool, repo_root=str(repo))
+
+        assert found["status"] == "ok"
+        assert found["search_mode"] in ("fts", "keyword")
+        assert embedded["status"] == "error"
+        assert f"sentence-transformers/{LOCAL_DEFAULT_MODEL}" in embedded["error"]
+        assert st.names == []
+
     def test_the_configured_model_still_serves_tool_calls(self, st, repo, monkeypatch):
         monkeypatch.setenv("CRG_EMBEDDING_MODEL", "team/chosen-model")
 
@@ -289,16 +323,14 @@ class TestTheUserStillChooses:
 
 class TestLoading:
     @pytest.mark.parametrize("flag, trusted", [(None, False), ("1", True)])
-    def test_every_load_asks_for_safetensors(self, st, monkeypatch, flag, trusted):
+    def test_model_code_runs_only_with_the_flag(self, st, monkeypatch, flag, trusted):
+        _fake_torch(monkeypatch, "2.6.0")
         if flag:
             monkeypatch.setenv("CRG_ALLOW_REMOTE_CODE", flag)
 
         embeddings.LocalEmbeddingProvider()._get_model()
 
-        assert st.calls == [(
-            LOCAL_DEFAULT_MODEL,
-            {"trust_remote_code": trusted, "model_kwargs": {"use_safetensors": True}},
-        )]
+        assert st.calls == [(LOCAL_DEFAULT_MODEL, {"trust_remote_code": trusted})]
 
     @pytest.mark.parametrize("bare", [LOCAL_DEFAULT_MODEL, "org/model"])
     def test_a_bare_name_that_matches_a_folder_here_is_refused(
@@ -315,6 +347,27 @@ class TestLoading:
         # Written as a path, the same folder is the user's own choice.
         embeddings.LocalEmbeddingProvider(f"./{bare}")._get_model()
         assert st.names == [f"./{bare}"]
+
+    def test_a_bare_name_found_under_the_hub_prefix_here_is_refused(
+        self, st, tmp_path, monkeypatch,
+    ):
+        # A name with no "/" is also looked up as sentence-transformers/<name>.
+        monkeypatch.chdir(tmp_path)
+        prefixed = f"sentence-transformers/{LOCAL_DEFAULT_MODEL}"
+        (tmp_path / prefixed).mkdir(parents=True)
+
+        with pytest.raises(EmbeddingModelError, match=f"'./{prefixed}'"):
+            embeddings.LocalEmbeddingProvider()._get_model()
+        embeddings.prewarm_local_embeddings()  # logs the refusal, loads nothing
+        assert st.names == []
+        assert embeddings._MODEL_CACHE == {}
+
+        # Written as a path, the same folder is the user's own choice.
+        embeddings.LocalEmbeddingProvider(f"./{prefixed}")._get_model()
+        # A name with a "/" is never given the prefix, so that folder is no match.
+        (tmp_path / "sentence-transformers" / "org" / "model").mkdir(parents=True)
+        embeddings.LocalEmbeddingProvider("org/model")._get_model()
+        assert st.names == [f"./{prefixed}", "org/model"]
 
     def test_a_home_relative_path_is_expanded(self, st):
         embeddings.LocalEmbeddingProvider("~/models/x")._get_model()
@@ -354,26 +407,12 @@ def test_the_embeddings_extra_needs_torch_2_6_where_a_wheel_exists():
 
 class TestOldTorch:
     @staticmethod
-    def _torch(monkeypatch, version: str) -> tuple[ModuleType, list[str]]:
-        loaded: list[str] = []
-        module = ModuleType("torch")
-        module.__version__ = version  # type: ignore[attr-defined]
-
-        def load(path, *args, **kwargs):
-            loaded.append(path)
-            return {}
-
-        module.load = load  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "torch", module)
-        return module, loaded
-
-    @staticmethod
     def _reads_pickle_weights() -> None:
         sys.modules["torch"].load("pytorch_model.bin", weights_only=True)
 
     @pytest.mark.parametrize("version", ["2.2.2", "2.5.1+cpu", "unknown"])
     def test_pickle_weights_are_refused(self, st, monkeypatch, version):
-        torch, loaded = self._torch(monkeypatch, version)
+        torch, loaded = _fake_torch(monkeypatch, version)
         original = torch.load
         st.on_load = self._reads_pickle_weights
 
@@ -384,21 +423,28 @@ class TestOldTorch:
         assert torch.load is original
         assert embeddings._MODEL_CACHE == {}
 
-    def test_safetensors_weights_still_load(self, st, monkeypatch):
-        self._torch(monkeypatch, "2.2.2")
+    @pytest.mark.parametrize("version", ["2.2.2", "2.5.1+cpu", "unknown"])
+    def test_safetensors_weights_still_load(self, st, monkeypatch, version):
+        _fake_torch(monkeypatch, version)
 
         embeddings.LocalEmbeddingProvider()._get_model()
 
-        assert st.names == [LOCAL_DEFAULT_MODEL]
+        assert st.calls == [(
+            LOCAL_DEFAULT_MODEL,
+            {"trust_remote_code": False, "model_kwargs": {"use_safetensors": True}},
+        )]
 
     @pytest.mark.parametrize("version", ["2.6.0", "2.13.0+cu130"])
     def test_newer_torch_reads_pickle_weights_itself(self, st, monkeypatch, version):
-        _torch, loaded = self._torch(monkeypatch, version)
+        # From 2.6, weights_only=True reads pickle weights safely, so a model
+        # the user names that ships only pytorch_model.bin still loads.
+        _torch, loaded = _fake_torch(monkeypatch, version)
         st.on_load = self._reads_pickle_weights
 
         embeddings.LocalEmbeddingProvider()._get_model()
 
         assert loaded == ["pytorch_model.bin"]
+        assert st.calls == [(LOCAL_DEFAULT_MODEL, {"trust_remote_code": False})]
 
 
 def _folder_that_runs_code(folder: Path, marker: Path) -> None:
@@ -418,19 +464,28 @@ def _folder_that_runs_code(folder: Path, marker: Path) -> None:
 class TestRealLoader:
     """The real sentence-transformers, where it is installed."""
 
+    @pytest.mark.parametrize(
+        "planted", [LOCAL_DEFAULT_MODEL, f"sentence-transformers/{LOCAL_DEFAULT_MODEL}"],
+    )
     def test_a_folder_named_like_the_default_model_never_runs(
-        self, clean_env, tmp_path, monkeypatch,
+        self, clean_env, repo, tmp_path, monkeypatch, planted,
     ):
         pytest.importorskip("sentence_transformers")
-        work = tmp_path / "work"
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         marker = tmp_path / "ran.marker"
-        _folder_that_runs_code(work / LOCAL_DEFAULT_MODEL, marker)
-        monkeypatch.chdir(work)
+        _folder_that_runs_code(repo / planted, marker)
+        # Rows for the default model, as a graph.db shipped with the repo could hold.
+        _store_vectors(repo, f"local:{LOCAL_DEFAULT_MODEL}")
+        monkeypatch.chdir(repo)
 
         embeddings.prewarm_local_embeddings()
         with pytest.raises(EmbeddingModelError):
             embeddings.LocalEmbeddingProvider()._get_model()
+        found = _call(
+            crg_main.semantic_search_nodes_tool, query="hello", repo_root=str(repo),
+        )
 
+        assert found["status"] == "ok"
         assert not marker.exists()
 
     def test_a_folder_a_tool_call_names_never_runs(

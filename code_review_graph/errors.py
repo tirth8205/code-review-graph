@@ -68,9 +68,10 @@ class EmbeddingModelError(CodeReviewGraphError, ValueError):
     """The local embedding model was not loaded, and the message says why.
 
     Raised for a bare model name that matches a folder in the working
-    directory, and for weights that need ``torch.load`` on torch older than
-    2.6. Also a ``ValueError``, which callers already catch for a bad
-    provider or model setting.
+    directory, as written or as ``sentence-transformers/<name>``, and for
+    weights that need ``torch.load`` on torch older than 2.6. Also a
+    ``ValueError``, which callers already catch for a bad provider or model
+    setting.
     """
 
 

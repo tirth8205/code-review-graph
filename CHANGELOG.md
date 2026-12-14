@@ -38,11 +38,13 @@
   and `run_postprocess_tool`, must be the model `CRG_EMBEDDING_MODEL` sets
   (default `all-MiniLM-L6-v2`): search ignores another name with a warning,
   and the other tools return an error. The CLI flags still take any model.
-  Search loads no model when no stored vector was made by it. Local models
-  load with `use_safetensors`, a bare model name that matches a folder in the
-  working directory is refused (write `./name` to load that folder), and the
-  `embeddings` extra needs torch 2.6 or newer; on Intel Macs, which have no
-  such torch, weights that need `torch.load` are refused.
+  Search loads no model when no stored vector was made by it. A bare model
+  name is refused when a folder in the working directory matches it, as
+  written or as `sentence-transformers/<name>`; to load that folder, write
+  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or newer, except on Intel
+  Macs, which have none; on older torch a local model must keep all its
+  weights in safetensors format. Spaces around `CRG_EMBEDDING_MODEL` are now
+  ignored.
 
 ### Fixed
 
