@@ -846,6 +846,7 @@ class TestApplyRefactor:
         assert retry["edits_applied"] == 3
         assert (tmp_path / "a.py").read_bytes() == b"def new_func():\r\n    return 1\r\n"
         assert (tmp_path / "b.py").read_bytes() == b"\xef\xbb\xbffrom a import new_func\n"
+        assert (tmp_path / "c.py").read_bytes() == b"from a import new_func\n"
 
     def test_apply_refactor_restores_a_partially_written_file(self, tmp_path, monkeypatch):
         """A write that fails part-way (a full disk) is undone as well."""
