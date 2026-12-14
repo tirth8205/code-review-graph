@@ -34,6 +34,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
+    CPP_BASE_SCOPE_KEY,
+    CPP_NAMESPACE_KEY,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
@@ -16637,6 +16639,11 @@ class CodeParser:
                 )
             if any(c.type == "modifier" and c.text == b"partial" for c in child.children):
                 extra["csharp_partial"] = True
+        if language == "cpp":
+            # What a qualified base (``lib::util::Base``) is checked against.
+            cpp_namespace = self._cpp_lexical_namespace(child)
+            if cpp_namespace:
+                extra[CPP_NAMESPACE_KEY] = cpp_namespace
         # TypeScript interfaces and type aliases share kind Class but have no
         # runtime body, so changes.py must not report them as test gaps (#1109).
         if language in ("typescript", "tsx") and child.type in (
@@ -16757,10 +16764,17 @@ class CodeParser:
             line=child.start_point[0] + 1,
         ))
 
-        # Inheritance edges
-        bases = self._get_bases(child, language, source)
-        for base in bases:
+        # Inheritance edges. A C++ base keeps its leaf name as the target, like
+        # an unqualified one, and the scope it was written under goes on the
+        # edge, so ``ext::Plain`` is not read as the repository's ``mine::Plain``.
+        bases_with_scope: list[tuple[str, Optional[str]]] = (
+            self._cpp_bases(child) if language == "cpp"
+            else [(base, None) for base in self._get_bases(child, language, source)]
+        )
+        for base, cpp_scope in bases_with_scope:
             inheritance_extra = {}
+            if cpp_scope:
+                inheritance_extra[CPP_BASE_SCOPE_KEY] = cpp_scope
             if language == "java" and import_map is not None:
                 inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
             edges.append(EdgeInfo(
@@ -23826,6 +23840,48 @@ class CodeParser:
                     return CodeParser._cpp_base_type_name(child)
         return None
 
+    @staticmethod
+    def _cpp_base_scope(node) -> Optional[str]:
+        """The scope a C++ base is written under, template arguments dropped.
+
+        ``lib::util`` for ``lib::util::Base<A, int>``, ``outer::Mid`` for
+        ``outer::Mid<int>::Inner``, ``::`` for ``::Root``, ``::lib`` for
+        ``::lib::Plain``. None for an unqualified base.
+        """
+        type_nodes = ("type_identifier", "qualified_identifier", "template_type")
+        while node is not None and node.type in ("parameter_pack_expansion", "dependent_type"):
+            if node.type == "parameter_pack_expansion":
+                node = node.named_children[0] if node.named_children else None
+            else:
+                node = next(
+                    (c for c in reversed(node.named_children) if c.type in type_nodes), None,
+                )
+        parts: list[str] = []
+        absolute = False
+        while node is not None and node.type == "qualified_identifier":
+            scope = node.child_by_field_name("scope")
+            if scope is None:
+                absolute = True
+            else:
+                if scope.type == "template_type":
+                    scope = scope.child_by_field_name("name") or scope
+                parts.append(scope.text.decode("utf-8", errors="replace"))
+            node = node.child_by_field_name("name")
+        if not parts and not absolute:
+            return None
+        return ("::" if absolute else "") + "::".join(parts)
+
+    def _cpp_bases(self, node) -> list[tuple[str, Optional[str]]]:
+        """(leaf name, written scope) for each base of a C++ class."""
+        bases: list[tuple[str, Optional[str]]] = []
+        for child in node.children:
+            if child.type == "base_class_clause":
+                for sub in child.children:
+                    base_name = self._cpp_base_type_name(sub)
+                    if base_name:
+                        bases.append((base_name, self._cpp_base_scope(sub)))
+        return bases
+
     def _get_bases(self, node, language: str, source: bytes) -> list[str]:
         """Extract base classes / implemented interfaces."""
         bases = []
@@ -23905,12 +23961,7 @@ class CodeParser:
                                     break
         elif language == "cpp":
             # C++ base types may be qualified, templated or both.
-            for child in node.children:
-                if child.type == "base_class_clause":
-                    for sub in child.children:
-                        base_name = self._cpp_base_type_name(sub)
-                        if base_name:
-                            bases.append(base_name)
+            bases.extend(base_name for base_name, _ in self._cpp_bases(node))
         elif language in ("typescript", "javascript", "tsx"):
             # Classes nest their heritage one level down, under class_heritage
             # (`class C extends B implements I`); interfaces carry

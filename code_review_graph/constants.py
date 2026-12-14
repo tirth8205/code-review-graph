@@ -341,6 +341,16 @@ INHERITED_ENDPOINT_KEY = "inherited_endpoint"
 #: resolver bound it to a method that class inherits.
 INHERITED_THROUGH_KEY = "inherited_through"
 
+#: ``edges.extra`` key on a C++ ``INHERITS`` edge whose base was written under a
+#: scope: ``lib::util`` for ``lib::util::Base<A, int>``, ``::`` for ``::Root``.
+#: The target keeps the leaf name, so this says which class of that name it can
+#: mean. See ``cpp_base_scope_admits`` in tools/query.py and #943.
+CPP_BASE_SCOPE_KEY = "cpp_base_scope"
+
+#: ``nodes.extra`` key on a C++ class declared inside a namespace, dotted:
+#: ``lib.util``. No key means the global namespace, or a graph built before it.
+CPP_NAMESPACE_KEY = "cpp_namespace"
+
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
 IMPORT_SCOPE_PACKAGE = "package"
