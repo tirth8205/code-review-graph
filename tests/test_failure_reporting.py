@@ -36,6 +36,7 @@ from code_review_graph.errors import (
     GraphStoreError,
     is_lock_error,
 )
+from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import CorruptGraphDatabaseError, GraphStore
 from code_review_graph.incremental import (
     assert_graph_serves_root,
@@ -126,6 +127,37 @@ def test_a_newer_schema_is_refused_with_both_versions(tmp_path):
     assert f"v{LATEST_VERSION + 5}" in message
     assert f"v{LATEST_VERSION}" in message
     assert "newer" in message
+
+
+def test_a_newer_schema_names_this_copy_and_how_to_find_the_others(tmp_path):
+    """"Upgrade code-review-graph" did not say which copy (developer-experience review, item 13).
+
+    The usual cause is two installs: the MCP entry runs one, the shell another.
+    The refusal names the running version and where it lives, and points at
+    the command that lists every copy.
+    """
+    from pathlib import Path
+
+    import code_review_graph
+    from code_review_graph import __version__
+
+    db = _built_db(tmp_path)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', ?)",
+        (str(LATEST_VERSION + 1),),
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(GraphStoreError) as caught:
+        GraphStore(db)
+    message = str(caught.value)
+    package_dir = Path(code_review_graph.__file__).resolve().parent
+    assert f"This is code-review-graph {__version__} at {package_dir}." in message
+    assert "code-review-graph doctor" in message
+    # The sample in docs/TROUBLESHOOTING.md quotes this part word for word.
+    assert f"this build understands v{LATEST_VERSION})." in message
 
 
 def test_an_empty_file_is_still_a_new_database(tmp_path):
@@ -366,7 +398,7 @@ def test_a_base_ref_that_does_not_resolve_is_not_an_unrunnable_git(git_repo):
     with patch("code_review_graph.incremental.subprocess.run", side_effect=fake_run):
         assert get_changed_files(git_repo, "HEAD~1", require_vcs=True) == ["tracked.py", "new.py"]
     assert len(calls) == 2
-    assert calls[1][:2] == ["git", "status"]
+    assert calls[1][:len(git_argv(["status"]))] == git_argv(["status"])
     assert "--untracked-files=all" in calls[1]
 
 

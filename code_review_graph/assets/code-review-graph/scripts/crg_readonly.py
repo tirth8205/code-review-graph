@@ -12,12 +12,22 @@ from pathlib import Path
 
 QUERY_PATTERNS = (
     "callers_of",
+    "references_to",
     "callees_of",
     "imports_of",
     "importers_of",
     "children_of",
     "tests_for",
     "inheritors_of",
+    "triggers_of",
+    "triggered_by",
+    "publishers_of",
+    "listeners_of",
+    "advises",
+    "advised_by",
+    "handlers_of",
+    "endpoints_for",
+    "consumers_of",
     "file_summary",
     "path_to",
 )
@@ -52,8 +62,20 @@ def _resolve_repo(raw: str | None) -> Path:
                 return parent
         raise ValueError(f"No repository marker found at or above: {root}")
     try:
+        # This script is copied out on its own, so it cannot import
+        # code_review_graph.git_runner. It carries the runner's settings that
+        # matter here: no fsmonitor program, and no bare repository found by
+        # walking up. rev-parse runs no hooks and fetches nothing.
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "safe.bareRepository=explicit",
+                "rev-parse",
+                "--show-toplevel",
+            ],
             cwd=Path.cwd(),
             stdin=subprocess.DEVNULL,
             capture_output=True,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import logging
 import sqlite3
-import subprocess
 from datetime import date
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from code_review_graph.eval.benchmarks import (
     search_quality,
     token_efficiency,
 )
+from code_review_graph.git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ DEFAULT_REPOS = Path("evaluate/test_repos")
 
 def _require_yaml():
     if yaml is None:
-        raise ImportError("pyyaml is required: pip install code-review-graph[eval]")
+        raise ImportError('pyyaml is required: pip install "code-review-graph[eval]"')
 
 
 def _validate_config(config: object, path: Path) -> dict:
@@ -91,8 +91,8 @@ def _assert_standalone_repo(repo_path: Path) -> None:
     developer's working tree instead of the test repo, discarding uncommitted
     work and resetting tracked files to an old commit.
     """
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+    proc = run_git(
+        ["rev-parse", "--show-toplevel"],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
@@ -129,8 +129,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
 
     if repo_path.exists():
         _assert_standalone_repo(repo_path)
-        proc = subprocess.run(
-            ["git", "fetch", "--all", "--tags"],
+        proc = run_git(
+            ["fetch", "--all", "--tags"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
@@ -140,8 +140,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
                 f"git fetch failed in {repo_path}: {proc.stderr.strip()}"
             )
     else:
-        proc = subprocess.run(
-            ["git", "clone", config["url"], str(repo_path)],
+        proc = run_git(
+            ["clone", config["url"], str(repo_path)],
             capture_output=True,
             text=True,
         )
@@ -152,8 +152,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
 
     commit = config.get("commit", "HEAD")
     if commit != "HEAD":
-        proc = subprocess.run(
-            ["git", "checkout", commit],
+        proc = run_git(
+            ["checkout", commit],
             cwd=str(repo_path),
             capture_output=True,
             text=True,

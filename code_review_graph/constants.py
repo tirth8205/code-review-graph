@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 from pathlib import Path, PurePath
 
 logger = logging.getLogger(__name__)
@@ -287,12 +288,16 @@ IMPACT_SCORE_FLOOR = _bounded_float_env(
 )
 
 
+#: Set to 1 by ``serve --multi-worktree`` for a child server whose ``--repo``
+#: the router found from its working folder rather than from ``--repo`` or
+#: ``CRG_REPO_ROOT``. That child then checks its root like any tool-call root.
+SERVE_ROOT_NOT_NAMED_ENV = "CRG_SERVE_ROOT_NOT_NAMED"
+
+
 #: Overrides the per-user state directory that holds ``registry.json``,
 #: ``watch.toml``, ``daemon.pid``, ``daemon-state.json`` and ``logs/``.
 #: Follows the same convention as CRG_DATA_DIR.
 CRG_HOME_ENV = "CRG_HOME"
-
-_DEFAULT_CRG_HOME = Path.home() / ".code-review-graph"
 
 
 def crg_home() -> Path:
@@ -309,7 +314,42 @@ def crg_home() -> Path:
     override = os.environ.get(CRG_HOME_ENV, "").strip()
     if override:
         return Path(override).expanduser()
-    return _DEFAULT_CRG_HOME
+    return Path.home() / ".code-review-graph"
+
+
+# ---------------------------------------------------------------------------
+# Starting this package's CLI with a Python interpreter
+# ---------------------------------------------------------------------------
+#
+# ``python -m`` puts the folder it starts in first on ``sys.path``. Hooks, MCP
+# servers and the daemon start in the repository being worked on, so a module
+# file there (``code_review_graph/``, ``json.py``) would be imported in place
+# of the installed one. ``-P`` (Python 3.11+) leaves that folder out. Python
+# 3.10 has no ``-P``, so there a one-line bootstrap drops the empty entry that
+# ``-c`` puts first, before anything else is imported. It holds no quotes, so
+# it fits in a single-quoted shell word as it is.
+
+#: ``<python> -P -m code_review_graph``, for Python 3.11 and later.
+SAFE_PATH_CLI_ARGS: tuple[str, ...] = ("-P", "-m", "code_review_graph")
+
+#: The bootstrap Python 3.10 runs with ``-c``.
+PY310_CLI_BOOTSTRAP = (
+    "import sys; sys.path[0] or sys.path.pop(0); "
+    "from code_review_graph.cli import main; main()"
+)
+
+#: ``<python> -c <bootstrap>``, for Python 3.10.
+PY310_CLI_ARGS: tuple[str, ...] = ("-c", PY310_CLI_BOOTSTRAP)
+
+
+def python_cli_args() -> tuple[str, ...]:
+    """Return the words after ``sys.executable`` that start this package's CLI.
+
+    Neither form puts the working folder on ``sys.path``.
+    """
+    if sys.version_info >= (3, 11):
+        return SAFE_PATH_CLI_ARGS
+    return PY310_CLI_ARGS
 
 
 # ---------------------------------------------------------------------------
@@ -424,3 +464,27 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: Python ``from . import sibling``: the edge to the package is only the route to
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
+
+#: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
+#: ``query`` command both take these, so a new one reaches both.
+QUERY_PATTERNS = {
+    "callers_of": "Find all functions that call a given function",
+    "references_to": "Find all nodes that reference a given symbol",
+    "callees_of": "Find all functions called by a given function",
+    "imports_of": "Find all imports of a given file or module",
+    "importers_of": "Find all files that import a given file or module",
+    "children_of": "Find all nodes contained in a file or class",
+    "tests_for": "Find all tests for a given function or class",
+    "inheritors_of": "Find all classes that inherit from a given class",
+    "triggers_of": "Find methods invoked by a scheduler or other trigger",
+    "triggered_by": "Find schedulers or other triggers that invoke a method",
+    "publishers_of": "Find methods that publish an event",
+    "listeners_of": "Find methods that listen for an event",
+    "advises": "Find methods an AOP advice targets via its pointcut",
+    "advised_by": "Find AOP advice methods that intercept a given method",
+    "handlers_of": "Find methods that handle an endpoint",
+    "endpoints_for": "Find endpoints handled by a method",
+    "consumers_of": "Find classes that consume a Spring configuration property",
+    "file_summary": "Get a summary of all nodes in a file",
+    "path_to": "Find how a given symbol or file reaches another",
+}

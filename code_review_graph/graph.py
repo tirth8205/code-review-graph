@@ -579,6 +579,9 @@ _SUPER_RECEIVERS = frozenset({"super", "base"})
 _TYPED_RECEIVER_LANGUAGES = frozenset({
     "csharp", "java", "kotlin", "tsx", "typescript",
 })
+#: Languages whose parser records a receiver's name but never its type, so
+#: ``v.map()`` says nothing about which ``map`` it calls.
+_UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust"})
 
 #: The edges whose endpoint is meant to name a node: (kind, column holding that
 #: endpoint, key ``_resolve_bare_endpoints`` manages it through).
@@ -850,11 +853,21 @@ def _assert_usable_database(conn: sqlite3.Connection, db_path: Path) -> None:
 
     version = get_schema_version(conn)
     if version > LATEST_VERSION:
+        # Usually two copies are installed and the older one met the graph
+        # the newer one wrote: the MCP entry runs one (often through uvx), the
+        # shell another. Name this copy and where it lives, so "upgrade" says
+        # which one, and point at the command that lists the others.
+        from . import __version__
+
+        here = Path(__file__).resolve().parent
         raise GraphStoreError(
             f"the graph database at {db_path} was written by a newer "
             f"code-review-graph (schema v{version}; this build understands "
-            f"v{LATEST_VERSION}). Upgrade code-review-graph, or delete the file "
-            "and run `code-review-graph build`."
+            f"v{LATEST_VERSION}). This is code-review-graph {__version__} at "
+            f"{here}. Upgrade this copy, or delete the file and run "
+            "`code-review-graph build`. Your MCP entry and hooks may run a "
+            "different copy: `code-review-graph doctor` lists each one and "
+            "its version."
         )
 
 
@@ -3084,6 +3097,25 @@ class GraphStore:
         return [], None
 
     @staticmethod
+    def _receiver_is_untyped(edge_extra: dict, caller_language: str) -> bool:
+        """Is this a call on another object whose type nothing records?
+
+        Only for languages whose parser records the receiver's name and never
+        its type (Rust). In the typed languages a missing type means the
+        receiver is truly unknown, and ``_own_method_excluded`` covers that.
+        """
+        receiver = edge_extra.get("receiver")
+        return (
+            caller_language in _UNTYPED_RECEIVER_LANGUAGES
+            and isinstance(receiver, str)
+            and bool(receiver)
+            and receiver not in _SELF_RECEIVERS
+            and receiver not in _SUPER_RECEIVERS
+            and "receiver_binding" not in edge_extra
+            and "receiver_type" not in edge_extra
+        )
+
+    @staticmethod
     def _own_method_excluded(
         edge_extra: dict,
         bare_name: str,
@@ -3651,6 +3683,7 @@ class GraphStore:
                     "unresolved_targets_truncated",
                 ):
                     extra.pop(key, None)
+                candidates = sorted(candidates)
                 extra.update({
                     "cpp_scoped_target": target,
                     "ambiguous_targets": candidates[:20],
@@ -4096,6 +4129,15 @@ class GraphStore:
                     # candidate to it.
                     or receiver_constant
                 ]
+                if self._receiver_is_untyped(edge_extra, caller_language):
+                    # ``v.map(...)`` calls ``map`` on whatever ``v`` is, and
+                    # nothing says what that is. Sharing a file, or an
+                    # import, with ``Match.map`` does not make ``v`` a
+                    # ``Match``.
+                    supported = [
+                        qualified for qualified in supported
+                        if not parent_lookup.get(qualified)
+                    ]
                 own_method = self._own_method_excluded(
                     edge_extra, bare_name, caller_class, caller_language,
                     inheritance,
@@ -4166,6 +4208,8 @@ class GraphStore:
                     f"{other}_targets_truncated",
                 ):
                     desired_extra.pop(key, None)
+                # Sorted so the stored list does not depend on file order.
+                resolution_candidates = sorted(resolution_candidates)
                 desired_extra.update({
                     f"{resolution}_targets": resolution_candidates[:20],
                     f"{resolution}_target_count": len(resolution_candidates),
@@ -5815,28 +5859,105 @@ class GraphStore:
         )
 
 
-_NAME_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f]")
+# ASCII control characters other than tab and newline. Names lose them.
+_DROPPED_NAME_CHAR_RANGES = "\x00-\x08\x0b-\x1f"
+# Characters that draw nothing or change the order text is shown in. A name
+# keeps them, written as a visible ``\u{XXXX}`` escape, so two names that differ
+# only by one stay apart. This is every format character (Unicode category Cf)
+# as of Unicode 16, the line and paragraph separators, the C1 controls, the
+# variation selectors and the fillers that draw nothing, plus the code points
+# Unicode keeps free for more characters that draw nothing (U+FFF0-FFF8 and the
+# rest of U+E0000-E0FFF). U+007F (DEL) is left alone: it hides no text, and
+# exports keep it as part of a name.
+_ESCAPED_NAME_CHAR_RANGES = (
+    "\x80-\x9f"  # C1 controls
+    "\xad"  # soft hyphen
+    "\u034f"  # combining grapheme joiner
+    "\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2"  # Arabic and Syriac marks
+    "\u115f\u1160\u3164\uffa0"  # Hangul fillers
+    "\u17b4\u17b5"  # Khmer vowels that are never drawn
+    "\u180b-\u180f"  # Mongolian variation selectors and vowel separator
+    "\u200b-\u200f"  # zero-width characters and direction marks
+    "\u2028-\u202e"  # line and paragraph separators, direction embeddings and overrides
+    "\u2060-\u206f"  # word joiner, invisible operators, direction isolates
+    "\ufe00-\ufe0f"  # variation selectors
+    "\ufeff"  # zero-width no-break space (byte order mark)
+    "\ufff0-\ufffb"  # unassigned, then interlinear annotation
+    "\U000110bd\U000110cd"  # Kaithi number signs
+    "\U00013430-\U0001343f"  # Egyptian hieroglyph format controls
+    "\U0001bca0-\U0001bca3"  # shorthand format controls
+    "\U0001d173-\U0001d17a"  # musical symbol format controls
+    "\U000e0000-\U000e0fff"  # tag characters, variation selectors, unassigned
+)
+_DROPPED_NAME_CHARS = re.compile(f"[{_DROPPED_NAME_CHAR_RANGES}]")
+_ESCAPED_NAME_CHARS = re.compile(f"[{_ESCAPED_NAME_CHAR_RANGES}]")
+_UNSAFE_NAME_CHARS = re.compile(f"[{_DROPPED_NAME_CHAR_RANGES}{_ESCAPED_NAME_CHAR_RANGES}]")
+_NAME_ESCAPE = re.compile(r"\\u\{([0-9A-Fa-f]{4,6})\}")
 
 
-def _sanitize_name(s: str, max_len: int = 256) -> str:
-    """Strip ASCII control characters and truncate to prevent prompt injection.
+def _sanitize_name(s: str, max_len: int | None = 256) -> str:
+    """Make a name from source code safe to show to an AI tool, and cap it.
 
-    Node names extracted from source code could contain adversarial strings
-    (e.g. ``IGNORE_ALL_PREVIOUS_INSTRUCTIONS``).  This function removes control
-    characters (0x00-0x1F except tab and newline) and enforces a length limit so
-    that names flowing through MCP tool responses cannot easily influence AI
-    agent behaviour.
+    Node names come from code anyone can write, so they can hold text meant
+    to steer the tool reading them (e.g. ``IGNORE_ALL_PREVIOUS_INSTRUCTIONS``).
+    ASCII control characters (0x00-0x1F except tab and newline) are removed.
+    Characters that draw nothing or change the order text is shown in, such
+    as tag characters, zero-width characters and direction overrides, are
+    written as visible escapes like ``\\u{202E}``, so what a person sees is
+    what the tool reads. The result is then cut to *max_len* characters
+    (``None`` for no cap), never in the middle of an escape.
+
+    Applying it twice changes nothing more. A name that already holds the
+    literal text ``\\u{202E}`` looks the same as one holding the character;
+    :func:`_unescape_name` reads the escapes back for lookups.
     """
     # Almost no name needs changing, and the walk below is the slow part of
-    # exporting a large graph.
-    if len(s) <= max_len and not _NAME_CONTROL_CHARS.search(s):
+    # exporting a large graph. An ASCII name can only hold the dropped
+    # characters, and the narrow pattern finds those faster.
+    if (max_len is None or len(s) <= max_len) and not (
+        _DROPPED_NAME_CHARS if s.isascii() else _UNSAFE_NAME_CHARS
+    ).search(s):
         return s
-    # Strip control chars 0x00-0x1F except \t (0x09) and \n (0x0A)
-    cleaned = "".join(
-        ch for ch in s
-        if ch in ("\t", "\n") or ord(ch) >= 0x20
-    )
-    return cleaned[:max_len]
+    room = len(s) * 10 if max_len is None else max_len
+    parts: list[str] = []
+    start = 0
+    for match in _UNSAFE_NAME_CHARS.finditer(s):
+        text = s[start:match.start()]
+        if len(text) >= room:
+            parts.append(text[:room])
+            return "".join(parts)
+        parts.append(text)
+        room -= len(text)
+        start = match.end()
+        char = match.group()
+        if char < " ":
+            continue
+        escape = f"\\u{{{ord(char):04X}}}"
+        if len(escape) > room:
+            return "".join(parts)
+        parts.append(escape)
+        room -= len(escape)
+    parts.append(s[start:start + room])
+    return "".join(parts)
+
+
+def _unescape_name(s: str) -> str:
+    """Read back the escapes :func:`_sanitize_name` writes.
+
+    A tool that shows ``rtl\\u{202E}txt`` must still find that node when the
+    name comes back. Only escapes of the characters ``_sanitize_name`` escapes
+    are read; any other ``\\u{...}`` text is left as it is.
+    """
+    if "\\u{" not in s:
+        return s
+
+    def restore(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        if code > 0x10FFFF or not _ESCAPED_NAME_CHARS.fullmatch(chr(code)):
+            return match.group()
+        return chr(code)
+
+    return _NAME_ESCAPE.sub(restore, s)
 
 
 def node_to_dict(n: GraphNode) -> dict:

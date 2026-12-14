@@ -131,8 +131,15 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install dependencies
         run: pip install -e ".[dev,browser-test]"
+      # The browser comes from Playwright's own download. Its extra Ubuntu
+      # packages (mostly fonts) come from the runner's mirror, which sometimes
+      # fails to resolve and then hangs for minutes; the hosted image already
+      # has the libraries Chromium needs, so cap that part and carry on.
       - name: Install Chromium
-        run: python -m playwright install --with-deps chromium
+        run: |
+          python -m playwright install chromium
+          timeout 180 python -m playwright install-deps chromium \
+            || echo "::warning::Ubuntu packages for Chromium did not install; using the image's own"
       # No coverage flag: this job runs a handful of end-to-end page tests and
       # would fail the 65% floor on its own.
       - name: Run browser tests
@@ -252,7 +259,9 @@ jobs:
           python -m pytest --tb=short -q
           tests/test_windows_compat.py
           tests/test_daemon.py
+          tests/test_daemon_logs_stay_in_log_dir.py
           tests/test_changes.py
+          tests/test_git_ignores_repo_programs.py
           tests/test_communities.py
           tests/test_flows.py
           tests/test_graph.py
@@ -265,5 +274,6 @@ jobs:
           tests/test_tools.py
           tests/test_watch_robustness.py
           tests/test_wiki.py
+          tests/test_repo_code_never_runs_on_build.py
           tests/test_skills.py::TestInstallCodexHooks
           tests/test_skills.py::TestInstallCursorHooks

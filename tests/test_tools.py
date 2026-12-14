@@ -1631,6 +1631,121 @@ class TestSanitizeName:
         assert "\x00" not in d["name"]
         assert "\x00" not in d["qualified_name"]
 
+    # Characters that draw nothing or change the order text is shown in. A
+    # name holding them reads one way to a person and another way to a model,
+    # so each must reach the client as visible text, never raw.
+    HIDDEN = {
+        "tag characters": "\U000e0001\U000e0073\U000e0061\U000e0079\U000e007f",
+        "direction embeddings and overrides": "\u202a\u202b\u202c\u202d\u202e",
+        "direction isolates": "\u2066\u2067\u2068\u2069",
+        "direction marks": "\u200e\u200f\u061c",
+        "zero-width characters": "\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\ufeff",
+        "C1 controls": "\x80\x85\x9b\x9f",
+        "line and paragraph separators": "\u2028\u2029",
+        "variation selectors": "\ufe00\ufe0f\U000e0100\U000e01ef",
+        "soft hyphen and invisible fillers": "\xad\u034f\u115f\u1160\u180e\u3164\uffa0",
+        "interlinear annotation": "\ufff9\ufffa\ufffb",
+    }
+
+    @staticmethod
+    def _escape(char: str) -> str:
+        return f"\\u{{{ord(char):04X}}}"
+
+    @pytest.mark.parametrize("label", sorted(HIDDEN))
+    def test_hidden_characters_are_shown_as_escapes(self, label):
+        hidden = self.HIDDEN[label]
+        result = _sanitize_name(f"safe{hidden}Helper")
+        assert not set(result) & set(hidden), (label, ascii(result))
+        assert result == "safe" + "".join(self._escape(c) for c in hidden) + "Helper"
+
+    def test_one_tag_character_alone_still_changes_the_name(self):
+        """A name whose only odd character is a tag character takes the slow path."""
+        assert _sanitize_name("helper\U000e0041") == "helper\\u{E0041}"
+
+    def test_escaping_keeps_names_apart(self):
+        assert _sanitize_name("a\u200bb") != _sanitize_name("ab")
+        assert _sanitize_name("a\u202eb") != _sanitize_name("a\u202db")
+
+    def test_escaping_is_stable_when_applied_twice(self):
+        once = _sanitize_name("rtl\u202etxt" + "\U000e0041" * 10)
+        assert _sanitize_name(once) == once
+
+    def test_cap_applies_after_escaping_and_never_splits_an_escape(self):
+        name = "a" * 250 + "\u202e" + "b" * 10
+        result = _sanitize_name(name)
+        assert len(result) <= 256
+        assert result == "a" * 250, ascii(result)
+        tags = "\U000e0041" * 100
+        result = _sanitize_name(tags)
+        assert len(result) <= 256
+        assert result == "\\u{E0041}" * (256 // len("\\u{E0041}"))
+        assert _sanitize_name("ab\u200bcd", max_len=11) == "ab\\u{200B}c"
+        assert _sanitize_name("ab\u200bcd", max_len=9) == "ab"
+
+    def test_no_cap_when_max_len_is_none(self):
+        name = "x" * 400 + "\u202e"
+        assert _sanitize_name(name, max_len=None) == "x" * 400 + "\\u{202E}"
+
+    def test_control_characters_are_still_dropped_not_escaped(self):
+        assert _sanitize_name("ctrl\x00\x07\x1b\x1fname") == "ctrlname"
+        assert _sanitize_name("del\x7fkept") == "del\x7fkept"
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "AuthService.login",
+            "ユーザー認証",
+            "تسجيل_الدخول",
+            "Пользователь.войти",
+            "App\\Models\\User",
+            "$scope.$apply",
+            "it('works with tabs\tand\nnewlines')",
+            "émoji ✅ test",
+            "a\\u{202E}b",
+        ],
+    )
+    def test_ordinary_names_do_not_change(self, name):
+        assert _sanitize_name(name) == name
+
+    def test_every_format_character_is_escaped(self):
+        """Every Cf, Zl and Zp character and C1 control this Python knows of is escaped.
+
+        A failure on a newer Python means Unicode added a format character;
+        add it to the escaped set in graph.py.
+        """
+        import sys
+        import unicodedata
+
+        missed = [
+            hex(cp)
+            for cp in range(0x80, sys.maxunicode + 1)
+            if unicodedata.category(chr(cp)) in ("Cf", "Zl", "Zp", "Cc")
+            and _sanitize_name(chr(cp)) == chr(cp)
+        ]
+        assert not missed, missed
+
+    @pytest.mark.parametrize(
+        "char",
+        ["\ufff0", "\ufff8", "\U000e0080", "\U000e00ff", "\U000e01f0", "\U000e0fff"],
+    )
+    def test_unassigned_characters_kept_for_nothing_drawn_are_escaped(self, char):
+        """Code points Unicode keeps free for characters that draw nothing.
+
+        They are not assigned yet, so the category check above cannot see them,
+        but renderers already draw nothing for them.
+        """
+        assert _sanitize_name(f"a{char}b") == f"a{self._escape(char)}b"
+
+    def test_escaped_names_are_read_back(self):
+        from code_review_graph.graph import _unescape_name
+
+        for hidden in self.HIDDEN.values():
+            name = f"safe{hidden}Helper"
+            assert _unescape_name(_sanitize_name(name)) == name
+        # Only escapes this module writes are read back.
+        assert _unescape_name("a\\u{0041}b") == "a\\u{0041}b"
+        assert _unescape_name("App\\Models\\User") == "App\\Models\\User"
+
 
 class TestFlowTools:
     """Tests for flow-related MCP tool functions."""
@@ -2546,7 +2661,7 @@ class TestGetMinimalContext:
 
         assert result["status"] == "not_ready"
         assert result["reason"] == "missing_graph"
-        assert result["next_tool_suggestions"] == ["build_or_update_graph"]
+        assert result["next_tool_suggestions"] == ["build_or_update_graph_tool"]
         assert not db_path.exists()
         assert not db_path.parent.exists()
 
@@ -2624,7 +2739,7 @@ class TestGetMinimalContext:
 
         assert result["status"] == "not_ready"
         assert result["reason"] == "empty_graph"
-        assert result["next_tool_suggestions"] == ["build_or_update_graph"]
+        assert result["next_tool_suggestions"] == ["build_or_update_graph_tool"]
 
     def test_graph_built_at_another_commit_returns_not_ready(self, monkeypatch):
         from code_review_graph.tools.context import get_minimal_context
@@ -2640,7 +2755,7 @@ class TestGetMinimalContext:
 
         assert result["status"] == "not_ready"
         assert result["reason"] == "stale_graph"
-        assert result["next_tool_suggestions"] == ["build_or_update_graph"]
+        assert result["next_tool_suggestions"] == ["build_or_update_graph_tool"]
 
     def test_output_is_compact(self):
         import json
@@ -2659,7 +2774,7 @@ class TestGetMinimalContext:
         result = get_minimal_context(
             task="review PR #42", repo_root=str(self.root),
         )
-        assert "detect_changes" in result["next_tool_suggestions"]
+        assert "detect_changes_tool" in result["next_tool_suggestions"]
 
     def test_task_routing_debug(self):
         from code_review_graph.tools.context import get_minimal_context
@@ -2667,7 +2782,7 @@ class TestGetMinimalContext:
         result = get_minimal_context(
             task="debug login bug", repo_root=str(self.root),
         )
-        assert "semantic_search_nodes" in result["next_tool_suggestions"]
+        assert "semantic_search_nodes_tool" in result["next_tool_suggestions"]
 
     def test_task_routing_refactor(self):
         from code_review_graph.tools.context import get_minimal_context
@@ -2675,7 +2790,7 @@ class TestGetMinimalContext:
         result = get_minimal_context(
             task="refactor auth module", repo_root=str(self.root),
         )
-        assert "refactor" in result["next_tool_suggestions"]
+        assert "refactor_tool" in result["next_tool_suggestions"]
 
 
 class TestGraphProvenance:

@@ -14,11 +14,12 @@ origin, so the same-origin ``<script src="d3.v7.min.js" integrity="...">`` is
 *blocked* ("the resource requires the request to be CORS enabled to check the
 integrity") and the page falls back to the d3js.org CDN — i.e. a ``file://``
 open needs the network. ``code-review-graph visualize --serve`` publishes the
-same directory over HTTP, where the integrity check passes against the
-same-origin copy and nothing leaves the machine. The local ``http.server``
-below mirrors that supported path, which is also the only way these tests can
-be offline and deterministic. ``test_file_url_open_needs_the_cdn`` pins the
-``file://`` limitation so a future fix is noticed.
+page over HTTP, where the integrity check passes against the same-origin
+copy and nothing leaves the machine. The pages below are served by the same
+server ``--serve`` runs (``visualize_server.make_server``), which is also the
+only way these tests can be offline and deterministic.
+``test_file_url_open_needs_the_cdn`` pins the ``file://`` limitation so a
+future fix is noticed.
 
 Every page in this module runs behind a ``page.route`` guard that aborts any
 request leaving the test's own origin, so no test can silently depend on the
@@ -33,18 +34,19 @@ Run them with::
 
 from __future__ import annotations
 
-import functools
 import json
 import threading
-from contextlib import contextmanager
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
+from code_review_graph import visualize_server
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
 from code_review_graph.visualization import generate_html
+from code_review_graph.visualize_server import make_server
 
 pytest.importorskip(
     "playwright",
@@ -176,42 +178,55 @@ def _build_store(db_path: Path) -> GraphStore:
     return store
 
 
-class _QuietHandler(SimpleHTTPRequestHandler):
-    """SimpleHTTPRequestHandler without the per-request stderr logging."""
+@contextmanager
+def _served(html_path: Path, *, sidecar: bool = False):
+    """Serve one page with the ``visualize --serve`` server on a free port.
 
-    def log_message(self, format: str, *args: object) -> None:
-        return
-
-
-@pytest.fixture(scope="module")
-def graph_site(tmp_path_factory):
-    """Generate the auto- and community-mode pages and serve them locally.
-
-    Returns ``(base_url, {"auto": "<url>", "community": "<url>"})``. The
-    server is bound to 127.0.0.1 on an ephemeral port, so the tests never
-    touch the network and never collide with a port already in use.
+    Yields ``(base_url, page_url)``. The server is bound to 127.0.0.1, so the
+    tests never touch the network and never collide with a port in use.
     """
-    root = tmp_path_factory.mktemp("viz-browser")
-    store = _build_store(root / "graph.db")
-    try:
-        for mode in ("auto", "community"):
-            mode_dir = root / mode
-            mode_dir.mkdir()
-            generate_html(store, mode_dir / "graph.html", mode=mode)
-    finally:
-        store.close()
-
-    handler = functools.partial(_QuietHandler, directory=str(root))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = make_server(html_path, sidecar=sidecar, port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        yield base_url, {m: f"{base_url}/{m}/graph.html" for m in ("auto", "community")}
+        yield base_url, f"{base_url}/{html_path.name}"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=30)
+
+
+#: The pages ``graph_site`` serves: ``(mode, sidecar)`` for each.
+_SITE_PAGES = {
+    "auto": ("auto", False),
+    "community": ("community", False),
+    "sidecar": ("full", True),
+}
+
+
+@pytest.fixture(scope="module")
+def graph_site(tmp_path_factory):
+    """Generate the auto-, community- and sidecar-mode pages and serve each one.
+
+    Returns ``{"auto": (base_url, page_url), "community": ..., "sidecar": ...}``.
+    Each page has its own server, as ``visualize --serve`` serves one page.
+    """
+    root = tmp_path_factory.mktemp("viz-browser")
+    store = _build_store(root / "graph.db")
+    try:
+        for name, (mode, sidecar) in _SITE_PAGES.items():
+            page_dir = root / name
+            page_dir.mkdir()
+            generate_html(store, page_dir / "graph.html", mode=mode, sidecar=sidecar)
+    finally:
+        store.close()
+
+    with ExitStack() as stack:
+        yield {
+            name: stack.enter_context(_served(root / name / "graph.html", sidecar=sidecar))
+            for name, (_mode, sidecar) in _SITE_PAGES.items()
+        }
 
 
 @pytest.fixture(scope="module")
@@ -284,7 +299,9 @@ class _Probe:
         ``fx``/``fy`` and resetting the transform to the identity makes the
         geometry exact, keeps every node clear of the fixed panels, and lets the
         clicks below be genuine mouse events with Playwright's full actionability
-        checks rather than synthesised DOM events.
+        checks rather than synthesised DOM events. It waits two frames first,
+        so the ``fitGraph()`` queued when the layout ended has started and the
+        interrupt below stops it, instead of it zooming in afterwards.
         """
         self.page.evaluate(_FREEZE_LAYOUT_JS, CLEAR_BOX)
 
@@ -316,7 +333,8 @@ _LAYOUT_SETTLED_JS = """
 """
 
 _FREEZE_LAYOUT_JS = """
-(box) => {
+async (box) => {
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
   const d3 = window.d3;
   const all = (window.nodes || window.currentNodes || []).slice();
   all.sort((a, b) => (
@@ -381,16 +399,16 @@ def _open(chromium_browser, base_url: str, url: str):
 
 @pytest.fixture
 def full_page(chromium, graph_site):
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["auto"]) as probe:
+    base_url, url = graph_site["auto"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
         yield probe
 
 
 @pytest.fixture
 def community_page(chromium, graph_site):
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["community"]) as probe:
+    base_url, url = graph_site["community"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
         yield probe
 
@@ -502,6 +520,118 @@ def test_legend_edge_toggle_hides_that_edge_type(full_page):
 
 
 # ---------------------------------------------------------------------------
+# Community filter, detail panel and keyboard focus (crg-nf8.1)
+# ---------------------------------------------------------------------------
+
+# mod0_func_0 calls into mod1, and mod2_func_0 calls into mod0.
+MOD0_CALLS = 2
+# At zoom 1 only File and Class labels show; Function labels wait for k > 1.
+LABELS_AT_ZOOM_ONE = 2 * FILE_COUNT
+
+_SHOWN_NODE_COUNT_JS = """
+() => Array.from(document.querySelectorAll("#graph-svg g.nodes g.node-g"))
+  .filter((g) => g.getAttribute("display") !== "none").length
+"""
+
+_SHOWN_LABEL_COUNT_JS = """
+() => Array.from(document.querySelectorAll("#graph-svg g.labels text.node-label"))
+  .filter((t) => t.getAttribute("display") !== "none").length
+"""
+
+_ZOOM_TO_ONE_JS = """
+() => window.svg.call(window.zoomBehavior.transform, window.d3.zoomIdentity)
+"""
+
+
+def _community_box(probe, cid: int):
+    return probe.page.locator(f'#community-legend input[data-cid="{cid}"]')
+
+
+def test_hiding_a_community_hides_its_edges(full_page):
+    """An edge with a hidden end must go too, or it points at nothing."""
+    full_page.page.locator("#btn-community").click()
+    _community_box(full_page, 0).uncheck()
+
+    assert full_page.page.evaluate(_SHOWN_NODE_COUNT_JS) == TOTAL_NODES - NODES_PER_FILE
+    assert full_page.edge_lines.count() == TOTAL_EDGES - CONTAINS_PER_FILE - MOD0_CALLS
+
+    _community_box(full_page, 0).check()
+    assert full_page.edge_lines.count() == TOTAL_EDGES
+    full_page.assert_no_errors()
+
+
+def test_showing_a_community_again_brings_back_its_labels(full_page):
+    """Labels follow the community filter both ways, and zooming keeps it."""
+    full_page.freeze_layout()
+    shown = lambda: full_page.page.evaluate(_SHOWN_LABEL_COUNT_JS)  # noqa: E731
+    assert shown() == LABELS_AT_ZOOM_ONE
+
+    full_page.page.locator("#btn-community").click()
+    _community_box(full_page, 0).uncheck()
+    assert shown() == LABELS_AT_ZOOM_ONE - 2
+    # A zoom redraws the labels; it must not bring back a hidden community's.
+    full_page.page.evaluate(_ZOOM_TO_ONE_JS)
+    assert shown() == LABELS_AT_ZOOM_ONE - 2
+
+    _community_box(full_page, 0).check()
+    assert shown() == LABELS_AT_ZOOM_ONE
+
+    # Turning community colours off hides the checkboxes, so it clears the
+    # filter too: nothing may stay hidden with no way to bring it back.
+    _community_box(full_page, 0).uncheck()
+    full_page.page.locator("#btn-community").click()
+    assert full_page.page.evaluate(_SHOWN_NODE_COUNT_JS) == TOTAL_NODES
+    assert full_page.edge_lines.count() == TOTAL_EDGES
+    assert shown() == LABELS_AT_ZOOM_ONE
+    full_page.assert_no_errors()
+
+
+def test_escape_closes_the_detail_panel_and_brings_back_the_legend(full_page):
+    """Escape must undo everything opening the panel did, legend included."""
+    full_page.freeze_layout()
+    node = full_page.node_by_qualified_name("src/mod0.py::mod0_func_3")
+    panel = full_page.page.locator("#detail-panel")
+    legend = full_page.page.locator("#legend")
+
+    node.click()
+    assert panel.is_visible()
+    assert not legend.is_visible()
+    full_page.page.keyboard.press("Escape")
+    assert not panel.is_visible()
+    assert legend.is_visible()
+
+    # Escape on a focused node goes through the node's own handler.
+    node.click()
+    assert not legend.is_visible()
+    node.focus()
+    full_page.page.keyboard.press("Escape")
+    assert not panel.is_visible()
+    assert legend.is_visible()
+    full_page.assert_no_errors()
+
+
+def test_keyboard_focus_puts_the_tooltip_beside_the_node(full_page):
+    """A focus event has no pointer position, so the node itself is the anchor."""
+    full_page.freeze_layout()
+    node = full_page.node_by_qualified_name(f"src/mod1.py::{UNIQUE_SYMBOL}")
+    node.focus()
+
+    tooltip = full_page.page.locator("#tooltip")
+    assert "visible" in (tooltip.get_attribute("class") or "")
+    style = full_page.page.evaluate(
+        "() => [document.getElementById('tooltip').style.left,"
+        " document.getElementById('tooltip').style.top]"
+    )
+    assert all(v.endswith("px") and "NaN" not in v for v in style), style
+    box = node.bounding_box()
+    tip = tooltip.bounding_box()
+    node_x = box["x"] + box["width"] / 2
+    node_y = box["y"] + box["height"] / 2
+    assert abs(tip["x"] - node_x) < 60 and abs(tip["y"] - node_y) < 60, (tip, box)
+    full_page.assert_no_errors()
+
+
+# ---------------------------------------------------------------------------
 # Aggregated (community) page
 # ---------------------------------------------------------------------------
 
@@ -553,8 +683,8 @@ def test_page_renders_offline_from_the_vendored_d3(chromium, graph_site):
     graph painted, and the only subresource fetched is the same-origin
     ``d3.v7.min.js`` written next to the HTML.
     """
-    base_url, urls = graph_site
-    with _open(chromium, base_url, urls["auto"]) as probe:
+    base_url, url = graph_site["auto"]
+    with _open(chromium, base_url, url) as probe:
         probe.wait_for_layout()
 
         assert probe.page.evaluate("() => typeof window.d3") == "object"
@@ -565,6 +695,93 @@ def test_page_renders_offline_from_the_vendored_d3(chromium, graph_site):
         assert foreign == [], f"page reached outside its origin: {foreign}"
         assert any(url.endswith("/d3.v7.min.js") for url in probe.requests)
         probe.assert_no_errors()
+
+
+def test_sidecar_page_renders_from_the_served_data_file(chromium, graph_site):
+    """``visualize --sidecar --serve``: the page loads ``graph.data.js`` from
+    the same server, draws the graph, and leaves no copy of the data on
+    ``window``."""
+    base_url, url = graph_site["sidecar"]
+    with _open(chromium, base_url, url) as probe:
+        probe.wait_for_layout()
+
+        assert probe.node_groups.count() == TOTAL_NODES
+        assert any(request.endswith("/graph.data.js") for request in probe.requests)
+        assert probe.page.evaluate("() => '__CRG_GRAPH_DATA__' in window") is False
+        probe.assert_no_errors()
+
+
+@contextmanager
+def _outer_page(html: str):
+    """Serve *html* at ``http://localhost:<free port>/`` as another site's page."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://localhost:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
+
+
+def test_served_page_renders_in_a_frame_on_another_site(chromium, graph_site, monkeypatch):
+    """Editors' built-in browsers show a localhost URL in a frame on their own
+    origin. The served page must draw there, and the outer page still cannot
+    read the frame. ``localhost`` and ``127.0.0.1`` are different sites, so the
+    frame below is a cross-site one."""
+    base_url, url = graph_site["sidecar"]
+    seen: list[tuple[str, dict[str, str]]] = []
+    real_judge = visualize_server.judge_request
+
+    def recording_judge(method, target, headers, **kwargs):
+        seen.append((target, dict(headers)))
+        return real_judge(method, target, headers, **kwargs)
+
+    monkeypatch.setattr(visualize_server, "judge_request", recording_judge)
+    outer_html = f'<!DOCTYPE html><iframe src="{url}" width="1280" height="800"></iframe>'
+    with _outer_page(outer_html) as outer_origin:
+        page = chromium.new_page(viewport=VIEWPORT)
+        probe = _Probe(page)
+
+        def only_the_two_origins(route) -> None:
+            if route.request.url.startswith((base_url, outer_origin)):
+                route.continue_()
+            else:
+                route.abort()
+
+        page.route("**/*", only_the_two_origins)
+        try:
+            page.goto(outer_origin + "/", wait_until="load", timeout=LAYOUT_TIMEOUT_MS)
+            frame = page.frame(url=url)
+            assert frame is not None, f"the frame never loaded: {[f.url for f in page.frames]}"
+            frame.wait_for_function(_LAYOUT_SETTLED_JS, timeout=LAYOUT_TIMEOUT_MS)
+            assert frame.locator("#graph-svg g.nodes g.node-g").count() == TOTAL_NODES
+
+            page_loads = [headers for target, headers in seen if target == "/graph.html"]
+            assert page_loads, "the page request never reached the server"
+            assert page_loads[0].get("sec-fetch-site") == "cross-site"
+            assert page_loads[0].get("sec-fetch-dest") == "iframe"
+            assert any(target == "/graph.data.js" for target, _ in seen)
+            assert page.evaluate(
+                "() => document.querySelector('iframe').contentDocument === null"
+            )
+            probe.assert_no_errors()
+        finally:
+            page.close()
 
 
 def test_file_url_open_needs_the_cdn(chromium, graph_site, tmp_path):

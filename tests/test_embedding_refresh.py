@@ -654,9 +654,11 @@ class TestRefreshWiring:
 
         return build, postprocess
 
-    def test_mcp_build_and_postprocess_forward_exact_scope(self):
+    def test_mcp_build_and_postprocess_forward_exact_scope(self, monkeypatch):
         from code_review_graph import main as crg_main
 
+        # An MCP call may name only the configured local model.
+        monkeypatch.setenv("CRG_EMBEDDING_MODEL", "test-model")
         build, postprocess = self._invoke_mcp_tools_with_embedding_scope(crg_main)
 
         assert build.call_args.kwargs["embedding_provider"] == "local"
@@ -664,14 +666,14 @@ class TestRefreshWiring:
         assert postprocess.call_args.kwargs["embedding_provider"] == "local"
         assert postprocess.call_args.kwargs["embedding_model"] == "test-model"
 
-    def test_cli_build_forwards_exact_scope(self):
+    def test_cli_build_forwards_exact_scope(self, tmp_path):
         from code_review_graph import cli
 
         argv = [
             "code-review-graph",
             "build",
             "--repo",
-            "repo-root",
+            str(tmp_path),
             "--embedding-provider",
             "local",
             "--embedding-model",
@@ -698,7 +700,7 @@ class TestRefreshWiring:
         build.assert_called_once_with(
             full_rebuild=True,
             recover_corrupt=True,
-            repo_root=str(Path("repo-root").resolve()),
+            repo_root=str(tmp_path.resolve()),
             postprocess="full",
             wait_for_lock=False,
             embedding_provider="local",

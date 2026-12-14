@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import logging
 import statistics
-import subprocess
 from pathlib import Path
 
+from ...git_runner import run_git
 from ...parser import normalize_file_path
 
 logger = logging.getLogger(__name__)
@@ -34,15 +34,15 @@ MODE_CO_CHANGE = "co-change (same commit, seed excluded)"
 
 def _get_changed_files(repo_path: Path, sha: str) -> list[str]:
     """Get list of changed files for a commit."""
-    result = subprocess.run(
-        ["git", "diff", "--name-only", f"{sha}~1", sha],
+    result = run_git(
+        ["diff", "--name-only", f"{sha}~1", sha],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
-        result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
+        result = run_git(
+            ["diff", "--name-only", "HEAD~1", "HEAD"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,

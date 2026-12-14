@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .git_runner import enclosing_bare_git_dir, run_git
+
 # Keys an edit tool uses for the file it changed: ``file_path`` for Claude
 # Code's Edit, Write and MultiEdit, ``notebook_path`` for its NotebookEdit.
 _FILE_PATH_KEYS = ("file_path", "notebook_path")
@@ -62,14 +64,13 @@ def _payload_file(payload: Any, cwd: Path | None) -> Path | None:
 
 def _git(directory: Path, *args: str) -> str | None:
     try:
-        result = subprocess.run(
-            ["git", *args],
+        result = run_git(
+            args,
             cwd=directory,
             check=True,
             capture_output=True,
             text=True,
             timeout=5,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -77,9 +78,18 @@ def _git(directory: Path, *args: str) -> str | None:
 
 
 def _toplevel(directory: Path) -> Path | None:
-    """Return the work tree that holds ``directory``: the innermost one."""
+    """Return the work tree that holds ``directory``: the innermost one.
+
+    A work tree whose repository is a bare one found by walking up is not
+    used, on any git version: see :func:`enclosing_bare_git_dir`.
+    """
     root = _git(directory, "rev-parse", "--show-toplevel")
-    return Path(root).resolve() if root else None
+    if not root:
+        return None
+    resolved = Path(root).resolve()
+    if enclosing_bare_git_dir(directory) is not None or enclosing_bare_git_dir(resolved):
+        return None
+    return resolved
 
 
 def _superproject(repo_root: Path) -> Path | None:
@@ -146,21 +156,24 @@ def _existing_dir(path: Path) -> Path | None:
     return None
 
 
-def _repo_for_file(path: Path, session_repo: Path | None) -> Path | None:
+def _repo_for_file(
+    path: Path, session_repo: Path | None, existing_only: bool = False
+) -> Path | None:
     """Pick the graph to update for an edit to ``path``.
 
     The repository that holds the file is the answer when it already has a
     graph, or when it is the session's own repository, which is updated (and
-    built on first use) exactly as before. Any other repository is left alone,
-    so an edit somewhere else on disk cannot start a build there. A submodule
-    with no graph of its own hands the edit to its superproject, whose graph
-    can hold the submodule's files.
+    built on first use) exactly as before, unless ``existing_only`` says to
+    build nothing. Any other repository is left alone, so an edit somewhere
+    else on disk cannot start a build there. A submodule with no graph of its
+    own hands the edit to its superproject, whose graph can hold the
+    submodule's files.
     """
     start = _existing_dir(path.parent)
     repo = _toplevel(start) if start is not None else None
     seen: set[Path] = set()
     while repo is not None and repo not in seen:
-        if repo == session_repo or _has_graph(repo):
+        if (repo == session_repo and not existing_only) or _has_graph(repo):
             return repo
         seen.add(repo)
         repo = _superproject(repo)
@@ -168,8 +181,12 @@ def _repo_for_file(path: Path, session_repo: Path | None) -> Path | None:
 
 
 def _read_payload() -> Any:
+    """Read the event JSON as bytes, so json finds the UTF-8 hosts write.
+
+    On Windows a text-mode stdin decodes a pipe with the ANSI code page.
+    """
     try:
-        return json.load(sys.stdin)
+        return json.loads(getattr(sys.stdin, "buffer", sys.stdin).read())
     except (json.JSONDecodeError, OSError, ValueError):
         return None
 
@@ -184,34 +201,43 @@ def _hook_repo() -> Path | None:
     return _session_repo(_read_payload())
 
 
-def _update_target(payload: Any) -> Path | None:
+def _update_target(payload: Any, existing_only: bool = False) -> Path | None:
     """The repository an edit hook should update, or None to do nothing."""
     session_repo = _session_repo(payload)
     edited = _payload_file(payload, _payload_cwd(payload))
     if edited is None:
+        if existing_only and session_repo is not None and not _has_graph(session_repo):
+            return None
         return session_repo
-    return _repo_for_file(edited, session_repo)
+    return _repo_for_file(edited, session_repo, existing_only)
 
 
-def run_update_hook() -> None:
+def run_update_hook(existing_only: bool = False) -> None:
     """Update the graph of the repository that holds the edited file.
 
     Without a file path in the payload (a shell command, for example) the
-    repository named by a valid payload ``cwd`` is updated, as before.
+    repository named by a valid payload ``cwd`` is updated, as before. With
+    ``existing_only`` a repository with no graph is left alone rather than
+    built: the Codex hook asks for that, as Codex builds a graph only when the
+    user asks for one.
     """
-    repo_root = _update_target(_read_payload())
+    repo_root = _update_target(_read_payload(), existing_only)
     if repo_root is None:
         return
     _update_repo(repo_root)
 
 
 def _update_repo(repo_root: Path) -> None:
+    from .tools._common import trusted_repo_root
     from .tools.build import build_or_update_graph
 
+    # The host's session folder, or a graph that already exists, picked this
+    # repository. No tool call did, so it may be any folder.
     try:
-        result = build_or_update_graph(
-            full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
-        )
+        with trusted_repo_root(repo_root):
+            result = build_or_update_graph(
+                full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
+            )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

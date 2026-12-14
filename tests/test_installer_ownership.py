@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import skills, uninstall
+from code_review_graph.constants import PY310_CLI_ARGS, SAFE_PATH_CLI_ARGS
 
 # The two losses that motivated this file, quoted from the reports.
 TEAM_HOOK_COMMAND = "code-review-graph build --repo /srv/mono && notify-team"
@@ -121,6 +122,94 @@ def test_user_hook_commands_are_not_claimed(command: str) -> None:
 )
 def test_generated_hook_commands_are_claimed(command: str) -> None:
     assert skills._is_generated_hook_command(command) is True
+
+
+# Hooks name the copy that ran install. A reinstall from another copy, or an
+# uninstall, must still know them as ours, whichever way that copy's Python
+# ran the package: a plain ``-m`` before the start folder was kept off
+# ``sys.path``, ``-P -m`` on 3.11+, or the 3.10 bootstrap.
+_OTHER_PYTHON = "'/other venv/it'\"'\"'s/python3'"
+_OTHER_COPY = skills._HookProgram(
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} -m code_review_graph"
+)
+_OTHER_COPY_SAFE_PATH = skills._HookProgram(
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} {skills._sh_words(SAFE_PATH_CLI_ARGS)}"
+)
+_OTHER_COPY_PY310 = skills._HookProgram(
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} {skills._sh_words(PY310_CLI_ARGS)}"
+)
+_PINNED_PROGRAMS = pytest.mark.parametrize(
+    "program",
+    [_OTHER_COPY, _OTHER_COPY_SAFE_PATH, _OTHER_COPY_PY310, skills._UVX_HOOK_PROGRAM],
+    ids=["interpreter-m", "interpreter-safe-path", "interpreter-py310", "uvx"],
+)
+
+
+def _all_commands(config: dict) -> list[str]:
+    return [
+        hook["command"]
+        for groups in config["hooks"].values()
+        for group in groups
+        for hook in group["hooks"]
+    ]
+
+
+@_PINNED_PROGRAMS
+def test_hooks_that_name_any_copy_are_claimed(program: skills._HookProgram) -> None:
+    commands = _all_commands(skills.generate_hooks_config(Path("/r"), program=program))
+    commands += _all_commands(skills.generate_codex_hooks_config(Path("/r"), program=program))
+    for command in commands:
+        assert skills._is_generated_hook_command(command), command
+    steering = _all_commands(skills.generate_steering_hooks_config(program))
+    assert [skills._is_steering_hook_command(command) for command in steering] == [True]
+    assert not any(skills._is_generated_hook_command(command) for command in steering)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The copy's test and the copy it then runs must be the same one.
+        "if [ -x '/a/python' ]; then '/b/python' -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+        # Something added to the generated line makes it the user's.
+        "if [ -x '/a/python' ]; then '/a/python' -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true; notify-team",
+        "if [ -x '/a/python' ]; then '/a/python' -m code_review_graph build;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph build; fi; cat >/dev/null || true",
+        # An unquoted path is not a shape install writes.
+        "if [ -x /a/python ]; then /a/python -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+        # Nor is any other interpreter option.
+        "if [ -x '/a/python' ]; then '/a/python' -X dev -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+        "if [ -x '/a/python' ]; then '/b/python' -P -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+    ],
+)
+def test_hand_edited_pinned_hooks_are_not_claimed(command: str) -> None:
+    assert skills._is_generated_hook_command(command) is False
+
+
+@_PINNED_PROGRAMS
+def test_reinstall_replaces_hooks_that_name_another_copy(
+    tmp_path: Path, program: skills._HookProgram
+) -> None:
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps(skills.generate_hooks_config(tmp_path, program=program)), encoding="utf-8"
+    )
+
+    skills.install_hooks(tmp_path)
+
+    data = _read_jsonc(settings)
+    assert _all_commands(data) == _all_commands(skills.generate_hooks_config(tmp_path))
 
 
 def test_install_twice_under_a_home_with_a_space_leaves_one_cursor_hook(
@@ -332,6 +421,16 @@ def test_hand_written_server_entries_are_not_claimed(entry: dict) -> None:
             "command": "/opt/previous-release/bin/python3.9",
             "args": ["-m", "code_review_graph", "serve"],
             "cwd": "/previous/checkout",
+        },
+        {
+            "command": "/venv/bin/python3.12",
+            "args": [*SAFE_PATH_CLI_ARGS, "serve"],
+            "cwd": "/checkout",
+        },
+        {"command": "/venv/bin/python3.10", "args": [*PY310_CLI_ARGS, "serve"]},
+        {
+            "type": "local",
+            "command": ["/venv/bin/python3", *SAFE_PATH_CLI_ARGS, "serve", "--repo", "/r"],
         },
         {"type": "local", "command": ["uvx", "code-review-graph", "serve", "--repo", "/r"]},
         {"command": "uvx", "args": ["code-review-graph", "serve"], "env": []},
@@ -981,7 +1080,7 @@ def test_uninstall_names_a_hand_edited_block_once(tmp_path: Path) -> None:
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.write_text(
         "#!/bin/sh\n"
-        + skills._GIT_HOOK_BLOCK
+        + skills._git_hook_block()
         + f"{skills._GIT_HOOK_NOTE}\n"
         + "if command -v code-review-graph >/dev/null 2>&1; then\n"
         + "    code-review-graph update --hand-edited || true\n"
