@@ -37,10 +37,12 @@ from __future__ import annotations
 import json
 import threading
 from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
+from code_review_graph import visualize_server
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
 from code_review_graph.visualization import generate_html
@@ -707,6 +709,79 @@ def test_sidecar_page_renders_from_the_served_data_file(chromium, graph_site):
         assert any(request.endswith("/graph.data.js") for request in probe.requests)
         assert probe.page.evaluate("() => '__CRG_GRAPH_DATA__' in window") is False
         probe.assert_no_errors()
+
+
+@contextmanager
+def _outer_page(html: str):
+    """Serve *html* at ``http://localhost:<free port>/`` as another site's page."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://localhost:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
+
+
+def test_served_page_renders_in_a_frame_on_another_site(chromium, graph_site, monkeypatch):
+    """Editors' built-in browsers show a localhost URL in a frame on their own
+    origin. The served page must draw there, and the outer page still cannot
+    read the frame. ``localhost`` and ``127.0.0.1`` are different sites, so the
+    frame below is a cross-site one."""
+    base_url, url = graph_site["sidecar"]
+    seen: list[tuple[str, dict[str, str]]] = []
+    real_judge = visualize_server.judge_request
+
+    def recording_judge(method, target, headers, **kwargs):
+        seen.append((target, dict(headers)))
+        return real_judge(method, target, headers, **kwargs)
+
+    monkeypatch.setattr(visualize_server, "judge_request", recording_judge)
+    outer_html = f'<!DOCTYPE html><iframe src="{url}" width="1280" height="800"></iframe>'
+    with _outer_page(outer_html) as outer_origin:
+        page = chromium.new_page(viewport=VIEWPORT)
+        probe = _Probe(page)
+
+        def only_the_two_origins(route) -> None:
+            if route.request.url.startswith((base_url, outer_origin)):
+                route.continue_()
+            else:
+                route.abort()
+
+        page.route("**/*", only_the_two_origins)
+        try:
+            page.goto(outer_origin + "/", wait_until="load", timeout=LAYOUT_TIMEOUT_MS)
+            frame = page.frame(url=url)
+            assert frame is not None, f"the frame never loaded: {[f.url for f in page.frames]}"
+            frame.wait_for_function(_LAYOUT_SETTLED_JS, timeout=LAYOUT_TIMEOUT_MS)
+            assert frame.locator("#graph-svg g.nodes g.node-g").count() == TOTAL_NODES
+
+            page_loads = [headers for target, headers in seen if target == "/graph.html"]
+            assert page_loads, "the page request never reached the server"
+            assert page_loads[0].get("sec-fetch-site") == "cross-site"
+            assert page_loads[0].get("sec-fetch-dest") == "iframe"
+            assert any(target == "/graph.data.js" for target, _ in seen)
+            assert page.evaluate(
+                "() => document.querySelector('iframe').contentDocument === null"
+            )
+            probe.assert_no_errors()
+        finally:
+            page.close()
 
 
 def test_file_url_open_needs_the_cdn(chromium, graph_site, tmp_path):

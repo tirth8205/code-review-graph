@@ -1,6 +1,6 @@
 """Host/Origin validation for the opt-in ``serve --http`` MCP endpoint.
 
-The module-level checks (``loopback_authority_allowed``,
+The module-level checks (``split_host_port``, ``is_loopback_host`` and
 ``loopback_origin_allowed``) also back the ``visualize --serve`` page server in
 ``visualize_server.py``.
 

@@ -4,9 +4,10 @@ The server used to publish the whole data folder, which holds ``graph.db``,
 exports and anything else kept there, with a folder listing and no check on
 the ``Host`` or ``Origin`` headers. It now answers ``graph.html``, the D3 copy
 next to it and, with ``--sidecar``, the page's data file; every other path is
-a 404. Each request must carry a loopback ``Host`` on the server's port, a
-loopback ``Origin`` when it has one, and must not be a load from another web
-page (``Sec-Fetch-Site``). Every answer carries
+a 404. Each request must name a loopback host in ``Host`` (on any port, so a
+forwarded port still works), carry an ``Origin`` only when it is the page's
+own, and must not be a load from another web page (``Sec-Fetch-Site``), except
+opening the page in a tab or a frame. Every answer carries
 ``Cross-Origin-Resource-Policy: same-origin`` and ``nosniff``.
 
 The tests bind any free port instead of 8765 and only ever talk to
@@ -272,26 +273,57 @@ def test_cli_refuses_a_foreign_host_or_origin(
     assert same_origin.status == 200
 
 
-def test_cli_checks_the_host_header_and_its_port(
+def test_cli_checks_the_host_name_on_any_port(
     tmp_path, isolated_env, any_free_port, monkeypatch,
 ):
+    """Only the host name matters: a page that points its own name at 127.0.0.1
+    still sends that name, while a forwarded port (``ssh -L 9000:...``, an
+    editor's port forward, a local proxy on port 80) sends a loopback name on
+    another port.
+    """
     repo, data_dir = _repo_with_graph(tmp_path)
     answers = _serve_via_cli(
         monkeypatch,
         _serve_args(repo, data_dir),
         [
             ("/graph.html", {"Host": None}),
-            ("/graph.html", {"Host": "localhost:1"}),
-            ("/graph.html", {"Host": "localhost"}),
             ("/graph.html", {"Host": "rebound.example"}),
+            ("/graph.html", {"Host": "rebound.example:{port}"}),
             ("/graph.html", {"Host": "127.0.0.1.rebound.example:{port}"}),
             ("/graph.html", {"Host": "127.0.0.1:{port}"}),
             ("/graph.html", {"Host": "[::1]:{port}"}),
             ("/graph.html", {"Host": "LOCALHOST:{port}"}),
+            ("/graph.html", {"Host": "localhost:9000"}),
+            ("/graph.html", {"Host": "localhost"}),
         ],
     )
     statuses = [answer.status for answer in answers]
-    assert statuses == [403, 403, 403, 403, 403, 200, 200, 200]
+    assert statuses == [403, 403, 403, 403, 200, 200, 200, 200, 200]
+
+
+def test_cli_serves_the_page_through_a_forwarded_port(
+    tmp_path, isolated_env, any_free_port, monkeypatch,
+):
+    """Behind ``ssh -L 9000:localhost:8765`` the page and its loads say port 9000."""
+    repo, data_dir = _repo_with_graph(tmp_path)
+    forwarded = {"Host": "localhost:9000", "Origin": "http://localhost:9000"}
+    own_load = {**forwarded, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "script"}
+    page, d3, sidecar, other_port = _serve_via_cli(
+        monkeypatch,
+        _serve_args(repo, data_dir, "--sidecar"),
+        [
+            ("/graph.html", {"Host": "localhost:9000"}),
+            ("/d3.v7.min.js", own_load),
+            ("/graph.data.js", own_load),
+            # A page on another local port is not the forwarded page.
+            ("/graph.data.js", {"Host": "localhost:9000", "Origin": "http://localhost:3000"}),
+        ],
+    )
+    assert page.status == 200
+    assert page.body == (data_dir / "graph.html").read_bytes()
+    assert d3.status == 200
+    assert sidecar.status == 200
+    assert other_port.status == 403
 
 
 def test_cli_checks_the_origin_header(
@@ -341,6 +373,7 @@ def test_cli_refuses_other_methods(
 def test_cli_marks_every_answer_same_origin_only(
     tmp_path, isolated_env, any_free_port, monkeypatch,
 ):
+    """Same-origin loads only, but no frame block: editors show the page in a frame."""
     repo, data_dir = _repo_with_graph(tmp_path)
     answers = _serve_via_cli(
         monkeypatch,
@@ -357,7 +390,7 @@ def test_cli_marks_every_answer_same_origin_only(
         assert answer.headers["x-content-type-options"] == "nosniff"
         assert answer.headers["cache-control"] == "no-store"
         assert answer.headers["referrer-policy"] == "no-referrer"
-        assert answer.headers["x-frame-options"] == "DENY"
+        assert "x-frame-options" not in answer.headers
 
 
 def test_cli_refuses_loads_from_other_sites(
@@ -393,8 +426,14 @@ def test_cli_refuses_loads_from_other_sites(
                 "Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "no-cors",
                 "Sec-Fetch-Dest": "script",
             }),
-            # Another site framing the page.
+            # An editor's built-in browser shows the page in a frame; the
+            # page that holds the frame cannot read it.
             ("/graph.html", {
+                "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+            }),
+            # Another site framing D3 rather than the page.
+            ("/d3.v7.min.js", {
                 "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
             }),
@@ -411,7 +450,7 @@ def test_cli_refuses_loads_from_other_sites(
         ],
     )
     statuses = [answer.status for answer in answers]
-    assert statuses == [200, 200, 200, 403, 403, 403, 403, 403]
+    assert statuses == [200, 200, 200, 403, 403, 200, 403, 403, 403]
 
 
 def test_cli_serves_the_sidecar_only_to_its_own_page(
@@ -485,7 +524,7 @@ def routes(tmp_path) -> dict[str, Path]:
 def _judge(routes, path="/graph.html", method="GET", **headers: str):
     wanted = {"host": f"localhost:{PORT}"}
     wanted.update({name.replace("_", "-"): value for name, value in headers.items()})
-    return judge_request(method, path, wanted, port=PORT, routes=routes)
+    return judge_request(method, path, wanted, routes=routes)
 
 
 def test_page_routes_are_a_fixed_list(tmp_path):
@@ -506,23 +545,25 @@ def test_judge_sends_the_mapped_file(routes, tmp_path):
     assert verdict.file == tmp_path / "graph.html"
 
 
-@pytest.mark.parametrize("host", [None, "", "localhost:1", "localhost", "evil.example:8765",
-                                  "localhost:8765, evil.example", "0.0.0.0:8765"])
+@pytest.mark.parametrize("host", [None, "", "rebound.example:8765", "other.example",
+                                  "localhost:8765, other.example", "0.0.0.0:8765",
+                                  "localhost.:8765", "app.localhost:8765", "localhost:99999"])
 def test_judge_refuses_a_bad_host(routes, host):
     headers = {} if host is None else {"host": host}
-    verdict = judge_request("GET", "/graph.html", headers, port=PORT, routes=routes)
+    verdict = judge_request("GET", "/graph.html", headers, routes=routes)
     assert verdict.status == 403
     assert verdict.file is None
 
 
 @pytest.mark.parametrize("host", ["localhost:8765", "127.0.0.1:8765", "127.0.0.2:8765",
-                                  "[::1]:8765"])
-def test_judge_takes_a_loopback_host(routes, host):
-    verdict = judge_request("GET", "/graph.html", {"host": host}, port=PORT, routes=routes)
+                                  "[::1]:8765", "localhost:9000", "localhost",
+                                  "127.0.0.1:80"])
+def test_judge_takes_a_loopback_host_on_any_port(routes, host):
+    verdict = judge_request("GET", "/graph.html", {"host": host}, routes=routes)
     assert verdict.status == 200
 
 
-@pytest.mark.parametrize("origin", ["null", "", "http://evil.example", "http://localhost:1",
+@pytest.mark.parametrize("origin", ["null", "", "http://rebound.example", "http://localhost:1",
                                     "https://localhost:8765", "file://", "http://localhost"])
 def test_judge_refuses_a_foreign_origin(routes, origin):
     assert _judge(routes, origin=origin).status == 403
@@ -533,11 +574,28 @@ def test_judge_takes_its_own_origin(routes):
     assert _judge(routes, origin=f"http://127.0.0.1:{PORT}").status == 200
 
 
+@pytest.mark.parametrize(("host", "origin", "status"), [
+    ("localhost:9000", "http://localhost:9000", 200),
+    ("127.0.0.1:9000", "http://localhost:9000", 200),
+    ("localhost", "http://localhost", 200),
+    ("localhost", "http://localhost:80", 200),
+    ("localhost:9000", f"http://localhost:{PORT}", 403),
+    ("localhost:9000", "http://localhost:3000", 403),
+    ("localhost", "http://localhost:3000", 403),
+    ("localhost:9000", "http://rebound.example:9000", 403),
+])
+def test_judge_wants_the_origin_on_the_port_the_host_names(routes, host, origin, status):
+    """The Origin must be the page the browser asked this server for, whatever the port."""
+    verdict = judge_request("GET", "/graph.html", {"host": host, "origin": origin},
+                            routes=routes)
+    assert verdict.status == status
+
+
 def test_judge_checks_the_host_before_the_path_or_method(routes):
     """A refused host learns nothing, not even which paths exist."""
     for method, path in [("GET", "/graph.db"), ("POST", "/graph.html"), ("GET", "/graph.html")]:
-        verdict = judge_request(method, path, {"host": "evil.example:8765"},
-                                port=PORT, routes=routes)
+        verdict = judge_request(method, path, {"host": "rebound.example:8765"},
+                                routes=routes)
         assert verdict.status == 403
 
 
@@ -557,8 +615,22 @@ def test_judge_lets_another_site_open_the_page_in_a_tab(routes):
     assert _judge(routes, "/", sec_fetch_dest="document", **navigate).status == 200
     assert _judge(routes, sec_fetch_dest="document", **navigate).status == 200
     assert _judge(routes, **navigate).status == 200
-    assert _judge(routes, sec_fetch_dest="iframe", **navigate).status == 403
     assert _judge(routes, "/graph.data.js", sec_fetch_dest="document", **navigate).status == 403
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_judge_lets_an_editor_show_the_page_in_a_frame(routes, site):
+    """Editors' built-in browsers frame a localhost URL; the outer page cannot read it."""
+    navigate = {"sec_fetch_site": site, "sec_fetch_mode": "navigate"}
+    assert _judge(routes, sec_fetch_dest="iframe", **navigate).status == 200
+    assert _judge(routes, "/", sec_fetch_dest="frame", **navigate).status == 200
+    # Only the page: D3 and the data file are never framed for another site.
+    assert _judge(routes, "/d3.v7.min.js", sec_fetch_dest="iframe", **navigate).status == 403
+    assert _judge(routes, "/graph.data.js", sec_fetch_dest="iframe", **navigate).status == 403
+    # Embedding the page as an object or loading it as a script stays refused.
+    assert _judge(routes, sec_fetch_dest="object", **navigate).status == 403
+    assert _judge(routes, sec_fetch_dest="script", sec_fetch_site=site,
+                  sec_fetch_mode="no-cors").status == 403
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE"])

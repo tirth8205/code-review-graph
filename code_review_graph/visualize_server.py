@@ -13,14 +13,19 @@ is no folder listing. Only ``GET`` and ``HEAD`` are answered.
 
 Each request must also:
 
-* name a loopback host on the server's own port in ``Host`` (``localhost``,
-  ``127.0.0.1`` or ``[::1]``), so a web page that points its own host name at
-  127.0.0.1 is refused;
-* send no ``Origin``, or this server's own ``http://`` origin;
+* name a loopback host in ``Host`` (``localhost``, ``127.0.0.1`` or
+  ``[::1]``), so a web page that points its own host name at 127.0.0.1 is
+  refused. Any port is accepted, because a forwarded port
+  (``ssh -L 9000:localhost:8765``, an editor's port forward, a local proxy on
+  port 80) names another one. A tunnel or proxy that passes on an outside host
+  name is refused; it must send a loopback ``Host``;
+* send no ``Origin``, or the ``http://`` origin of the ``Host`` it names, so a
+  page on another local port is refused;
 * not come from another web page. Browsers mark such loads with
   ``Sec-Fetch-Site: cross-site`` or ``same-site`` (a page on another
-  localhost port is ``same-site``). The one load allowed from another site is
-  opening the page itself in a tab, which does not let that site read it.
+  localhost port is ``same-site``). The loads allowed from another site are
+  opening the page itself in a tab or a frame (editors' built-in browsers
+  show a localhost page in a frame). Neither lets that site read the page.
 
 Every answer, refusals included, carries
 ``Cross-Origin-Resource-Policy: same-origin`` and ``nosniff``, so a browser
@@ -41,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
-from .http_origin_guard import loopback_authority_allowed, loopback_origin_allowed
+from .http_origin_guard import is_loopback_host, loopback_origin_allowed, split_host_port
 from .visualization import D3_LOCAL_FILENAME, sidecar_filename
 
 #: The port ``visualize --serve`` listens on.
@@ -53,6 +58,8 @@ _METHODS = ("GET", "HEAD")
 _ORIGIN_SCHEMES = frozenset({"http"})
 _OWN_SITE = frozenset({"same-origin", "none"})
 _OTHER_SITE = frozenset({"same-site", "cross-site"})
+#: How another site may open the page: in a tab, or in a frame.
+_PAGE_DESTS = frozenset({"document", "iframe", "frame"})
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -64,7 +71,6 @@ RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("Cache-Control", "no-store"),
     ("Referrer-Policy", "no-referrer"),
-    ("X-Frame-Options", "DENY"),
 )
 
 
@@ -104,7 +110,7 @@ def _site_allowed(headers: Mapping[str, str], *, opens_page: bool) -> bool:
     return (
         opens_page
         and headers.get("sec-fetch-mode") == "navigate"
-        and headers.get("sec-fetch-dest", "document") == "document"
+        and headers.get("sec-fetch-dest", "document") in _PAGE_DESTS
     )
 
 
@@ -113,7 +119,6 @@ def judge_request(
     target: str,
     headers: Mapping[str, str],
     *,
-    port: int,
     routes: Mapping[str, Path],
 ) -> Verdict:
     """Decide the answer to one request without touching the disk.
@@ -122,14 +127,12 @@ def judge_request(
     with ``", "``, which none of the checks accepts. The ``Host`` check comes
     first, so a refused host learns nothing about paths or methods.
     """
-    own_port = str(port)
-    if not loopback_authority_allowed(
-        headers.get("host"), port=own_port, implicit_port="80"
-    ):
+    host, host_port = split_host_port(headers.get("host") or "")
+    if not is_loopback_host(host):
         return Verdict(403)
     origin = headers.get("origin")
     if origin is not None and not loopback_origin_allowed(
-        origin, port=own_port, schemes=_ORIGIN_SCHEMES
+        origin, port=host_port or "80", schemes=_ORIGIN_SCHEMES
     ):
         return Verdict(403)
     path = target.split("?", 1)[0].split("#", 1)[0]
@@ -154,13 +157,7 @@ class _PageHandler(BaseHTTPRequestHandler):
             name.lower(): ", ".join(self.headers.get_all(name) or [])
             for name in self.headers.keys()
         }
-        verdict = judge_request(
-            self.command,
-            self.path,
-            headers,
-            port=self.server.server_address[1],
-            routes=self.server.routes,
-        )
+        verdict = judge_request(self.command, self.path, headers, routes=self.server.routes)
         if verdict.status != 200 or verdict.file is None:
             self._send_plain(verdict.status)
             return

@@ -168,9 +168,13 @@
   the same code gives the same graph whatever order its files are read in.
 - `visualize --serve` now serves only `graph.html`, its D3 copy and, with
   `--sidecar`, its data file, on 127.0.0.1. It no longer lists the data folder
-  or serves `graph.db` and the other files there. It refuses a request whose
-  `Host` or `Origin` is not this server, and one another web page makes. The
-  sidecar page drops `window.__CRG_GRAPH_DATA__` once it has read it.
+  or serves `graph.db` and the other files there. It refuses requests whose
+  `Host` is not `localhost`, `127.0.0.1` or `[::1]` (any port, so forwarded
+  ports still work), whose `Origin` is another page, and requests made by
+  other web pages, except opening the page in a tab or a frame. A tunnel or
+  proxy that passes on its own host name is now refused: make it send
+  `Host: localhost`, or open `graph.html` as a file. The sidecar page drops
+  `window.__CRG_GRAPH_DATA__` once it has read it.
 
 ## [2.4.0] - 2026-11-10
 
