@@ -350,6 +350,8 @@ class TestRealEntryPoints:
     def test_mcp_tools_return_the_skip(self, tmp_path, monkeypatch):
         from code_review_graph import main as crg_main
 
+        # An MCP call may name only the configured local model.
+        monkeypatch.setenv("CRG_EMBEDDING_MODEL", PAIR["embedding_model"])
         build_tool = getattr(
             crg_main.build_or_update_graph_tool, "fn", crg_main.build_or_update_graph_tool,
         )

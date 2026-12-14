@@ -23,6 +23,7 @@ import pytest
 
 from code_review_graph.changes import parse_git_diff_ranges
 from code_review_graph.errors import ChangeDiscoveryError
+from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import (
     _commit_object_exists,
@@ -208,11 +209,13 @@ def test_discovery_keeps_unstaged_edits_when_base_does_not_resolve(
 def _git_output_with_a_name_that_is_not_utf8():
     """Git's answers plus an untracked file named in raw bytes (macOS refuses to make one)."""
     real_run = subprocess.run
+    untracked = git_argv(["ls-files", "--others"])
+    status = git_argv(["status"])
 
     def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["git", "ls-files", "--others"]:
+        if cmd[:len(untracked)] == untracked:
             return subprocess.CompletedProcess(cmd, 0, stdout=b"notes-\xff.py\0")
-        if cmd[:2] == ["git", "status"]:
+        if cmd[:len(status)] == status:
             real = real_run(cmd, **kwargs)
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=real.stdout + b"?? notes-\xff.py\0",
@@ -463,10 +466,11 @@ def test_review_base_falls_back_when_merge_base_is_unavailable(
 ) -> None:
     """Shallow or incomplete history must retain the caller's original base."""
     real_run = subprocess.run
+    merge_base = git_argv(["merge-base"])
 
     def fail_merge_base(*args, **kwargs):
         command = args[0]
-        if command[:2] == ["git", "merge-base"]:
+        if command[:len(merge_base)] == merge_base:
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="no ancestor")
         return real_run(*args, **kwargs)
 

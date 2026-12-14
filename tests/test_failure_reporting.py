@@ -36,6 +36,7 @@ from code_review_graph.errors import (
     GraphStoreError,
     is_lock_error,
 )
+from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import CorruptGraphDatabaseError, GraphStore
 from code_review_graph.incremental import (
     assert_graph_serves_root,
@@ -397,7 +398,7 @@ def test_a_base_ref_that_does_not_resolve_is_not_an_unrunnable_git(git_repo):
     with patch("code_review_graph.incremental.subprocess.run", side_effect=fake_run):
         assert get_changed_files(git_repo, "HEAD~1", require_vcs=True) == ["tracked.py", "new.py"]
     assert len(calls) == 2
-    assert calls[1][:2] == ["git", "status"]
+    assert calls[1][:len(git_argv(["status"]))] == git_argv(["status"])
     assert "--untracked-files=all" in calls[1]
 
 
