@@ -15,8 +15,10 @@ these tests also pin the chunking.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,7 @@ from code_review_graph.incremental import full_build, incremental_update
 
 
 class _CountingExecutor:
-    """Wrap a real pool and record how many files each task carries."""
+    """Wrap the real parse pool and record how many files each task carries."""
 
     def __init__(self, pool: concurrent.futures.Executor) -> None:
         self._pool = pool
@@ -40,11 +42,21 @@ class _CountingExecutor:
     def __getattr__(self, name: str):
         return getattr(self._pool, name)
 
-    def __enter__(self) -> _CountingExecutor:
-        return self
 
-    def __exit__(self, *exc: object) -> None:
-        self._pool.shutdown(wait=True)
+def _count_parse_tasks(monkeypatch) -> list[_CountingExecutor]:  # noqa: ANN001
+    """Wrap the pool ``_parse_executor`` picks, so its real kind still runs."""
+    executors: list[_CountingExecutor] = []
+    real_parse_executor = incremental._parse_executor
+
+    @contextlib.contextmanager
+    def counting_parse_executor(max_workers: int) -> Iterator[_CountingExecutor]:
+        with real_parse_executor(max_workers) as pool:
+            executor = _CountingExecutor(pool)
+            executors.append(executor)
+            yield executor
+
+    monkeypatch.setattr(incremental, "_parse_executor", counting_parse_executor)
+    return executors
 
 
 def _write_modules(root: Path, count: int) -> list[str]:
@@ -132,16 +144,7 @@ def test_process_pool_build_sends_chunks_of_twenty_and_matches_serial(
     monkeypatch.delenv("CRG_SERIAL_PARSE")
     monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
     monkeypatch.setattr(incremental, "_MAX_PARSE_WORKERS", 2)
-    executors: list[_CountingExecutor] = []
-
-    def make_executor(max_workers: int) -> _CountingExecutor:
-        executor = _CountingExecutor(
-            concurrent.futures.ProcessPoolExecutor(max_workers=max_workers),
-        )
-        executors.append(executor)
-        return executor
-
-    monkeypatch.setattr(incremental, "_make_executor", make_executor)
+    executors = _count_parse_tasks(monkeypatch)
     with GraphStore(pool_root / "graph.db") as store:
         result = full_build(pool_root, store)
         pool_rows = _graph_rows(store, pool_root)
@@ -149,6 +152,7 @@ def test_process_pool_build_sends_chunks_of_twenty_and_matches_serial(
     assert result["errors"] == []
     assert result["files_parsed"] == len(names)
     assert len(executors) == 1
+    assert isinstance(executors[0]._pool, concurrent.futures.ProcessPoolExecutor)
     assert executors[0].task_sizes == [20] * 5
     assert pool_rows == serial_rows
     assert serial_rows[0], "the serial build stored nothing"
@@ -163,16 +167,7 @@ def test_small_update_still_spreads_over_every_worker(tmp_path, monkeypatch):
         monkeypatch.delenv("CRG_SERIAL_PARSE")
         monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")
         monkeypatch.setattr(incremental, "_MAX_PARSE_WORKERS", 8)
-        executors: list[_CountingExecutor] = []
-
-        def make_executor(max_workers: int) -> _CountingExecutor:
-            executor = _CountingExecutor(
-                concurrent.futures.ThreadPoolExecutor(max_workers=max_workers),
-            )
-            executors.append(executor)
-            return executor
-
-        monkeypatch.setattr(incremental, "_make_executor", make_executor)
+        executors = _count_parse_tasks(monkeypatch)
         for name in names:
             with (tmp_path / name).open("a", encoding="utf-8") as handle:
                 handle.write("\n\ndef extra():\n    return 0\n")
