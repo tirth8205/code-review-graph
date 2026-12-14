@@ -7,6 +7,8 @@
 - `serve --multi-repo` works over stdio, so an editor opened at a folder of
   repositories can serve their registered graphs without picking the workspace
   folder by default (#311).
+- Helm YAML templates that access .Values are linked to their chart's default
+  values.yaml file for import queries and impact analysis.
 
 - `install` keeps a record of the files it writes inside the repository, in
   `.code-review-graph/install-manifest.json`, even when `--data-dir` or
