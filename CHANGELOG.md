@@ -42,6 +42,19 @@
   out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3,
   dnspython and joserfc. On Python 3.10 the lock keeps the last Pillow,
   filelock and dnspython that install there.
+- MCP tool calls can no longer choose the local embedding model. With the
+  local provider, `model` on `semantic_search_nodes_tool` and
+  `embed_graph_tool`, and `embedding_model` on `build_or_update_graph_tool`
+  and `run_postprocess_tool`, must be the model `CRG_EMBEDDING_MODEL` sets
+  (default `all-MiniLM-L6-v2`): search ignores another name with a warning,
+  and the other tools return an error. The CLI flags still take any model.
+  Search loads no model when no stored vector was made by it. A bare model
+  name is refused when a folder in the working directory matches it, as
+  written or as `sentence-transformers/<name>`; to load that folder, write
+  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or newer, except on Intel
+  Macs, which have none; on older torch a local model must keep all its
+  weights in safetensors format. Spaces around `CRG_EMBEDDING_MODEL` are now
+  ignored.
 
 ### Fixed
 

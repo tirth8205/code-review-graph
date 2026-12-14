@@ -66,6 +66,10 @@ crg-daemon = "code_review_graph.daemon_cli:main"
 [project.optional-dependencies]
 embeddings = [
     "sentence-transformers>=3.0.0,<7",
+    # torch 2.6 is the first that reads pickle weights safely with
+    # weights_only=True. Intel Macs have no wheel that new, so they keep the
+    # older torch, and the loader there refuses weights that need torch.load.
+    "torch>=2.6,<3; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "numpy>=1.26,<3",
 ]
 google-embeddings = [

@@ -2035,7 +2035,8 @@ def build_parser() -> argparse.ArgumentParser:
     embed_cmd.add_argument(
         "--model",
         default=None,
-        help="Embedding model. For local: HuggingFace ID (default all-MiniLM-L6-v2); "
+        help="Embedding model. For local: a Hugging Face ID or a folder written "
+             "as ./path (default: CRG_EMBEDDING_MODEL, else all-MiniLM-L6-v2); "
              "for openai/google/minimax/voyage: provider-specific model ID.",
     )
     embed_cmd.add_argument(
