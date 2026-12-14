@@ -2447,6 +2447,14 @@ def _git_hooks_dir(repo_root: Path) -> Path | None:
     submodules and ``core.hooksPath`` are honoured, with the legacy
     ``.git/hooks`` lookup as the fallback when git itself is unavailable.
     """
+    from .incremental import _enclosing_home, detect_vcs
+
+    if _enclosing_home(repo_root) is not None and detect_vcs(repo_root) != "git":
+        logger.warning(
+            "No git hooks directory found at %s — skipping git hook install.", repo_root
+        )
+        return None
+
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--git-path", "hooks"],

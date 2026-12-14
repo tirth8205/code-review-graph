@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .incremental import find_project_root, get_db_path
+from .incremental import _enclosing_home, find_project_root, get_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +118,12 @@ class WorktreeAuthorizer:
     def __init__(self, repo_root: str | None) -> None:
         raw_root = repo_root or str(find_project_root())
         self.primary_root, self.primary_common = _canonical_git_identity(raw_root)
+        home = _enclosing_home(Path(raw_root)) if not repo_root else None
+        if home is not None and home.is_relative_to(self.primary_root):
+            raise MultiWorktreeError(
+                "No Git repository below the home directory. "
+                "Pass --repo to serve the home repository explicitly."
+            )
 
     def authorize(self, raw_root: object) -> Path:
         if not isinstance(raw_root, str) or not raw_root:

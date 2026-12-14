@@ -282,6 +282,37 @@ class TestFindProjectRoot:
         assert find_project_root(inner, stop_at=inner) == inner
 
 
+@pytest.mark.parametrize(
+    "find_root,falls_back_to_start", [(find_repo_root, False), (find_project_root, True)],
+)
+def test_dotfiles_repo_is_not_an_implicit_root(
+    tmp_path, monkeypatch, find_root, falls_back_to_start,
+):
+    home = tmp_path / "home"
+    project = home / "project"
+    sub = project / "src"
+    sub.mkdir(parents=True)
+    (home / ".git").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+
+    assert find_root(sub) == (sub if falls_back_to_start else None)
+    assert find_root(home) == home
+    (project / ".git").mkdir()
+    assert find_root(sub) == project
+
+
+def test_find_project_root_can_explicitly_override_to_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    (home / ".git").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("CRG_REPO_ROOT", str(home))
+
+    assert find_project_root(project) == home
+
+
 class TestGetDbPath:
     def test_creates_directory_and_db_path(self, tmp_path):
         db_path = get_db_path(tmp_path)

@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -71,6 +72,107 @@ def test_get_version_returns_dev_when_both_sources_fail(monkeypatch, caplog):
         version = cli._get_version()
 
     assert version == "dev"
+
+
+@pytest.fixture
+def git_backed_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("CRG_DATA_DIR", raising=False)
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    subprocess.run(["git", "init", "-q"], cwd=home, check=True)
+    (home / "outside.py").write_text("def outside():\n    pass\n", encoding="utf-8")
+    return home
+
+
+class TestDotfilesRepository:
+    @staticmethod
+    def _run(*args):
+        with patch.object(sys, "argv", ["code-review-graph", *args]):
+            cli.main()
+
+    def test_build_from_plain_subdirectory(self, git_backed_home, monkeypatch, capsys):
+        home = git_backed_home
+        project = home / "project"
+        project.mkdir()
+        (project / "inside.py").write_text("def inside():\n    pass\n", encoding="utf-8")
+        (project / "ignored.py").write_text("def ignored():\n    pass\n", encoding="utf-8")
+        (home / ".gitignore").write_text("project/ignored.py\n", encoding="utf-8")
+        monkeypatch.chdir(project)
+
+        self._run("build", "--skip-postprocess")
+
+        assert (project / ".code-review-graph" / "graph.db").is_file()
+        assert not (home / ".code-review-graph").exists()
+        assert "Full build: 2 files" in capsys.readouterr().out
+        self._run("status", "--json")
+        status = json.loads(capsys.readouterr().out)
+        assert status["files"] == 2
+        assert status["vcs"] == "none"
+
+    def test_status_without_graph_looks_in_plain_subdirectory(
+        self, git_backed_home, monkeypatch, capsys,
+    ):
+        project = git_backed_home / "project"
+        project.mkdir()
+        monkeypatch.chdir(project)
+
+        with pytest.raises(SystemExit) as exc:
+            self._run("status")
+
+        assert exc.value.code == 1
+        assert str(project / ".code-review-graph" / "graph.db") in capsys.readouterr().err
+        assert not (project / ".code-review-graph").exists()
+
+    def test_build_from_nested_git_subdirectory(self, git_backed_home, monkeypatch, capsys):
+        home = git_backed_home
+        repo = home / "repo"
+        src = repo / "src"
+        src.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        (src / "inside.py").write_text("def inside():\n    pass\n", encoding="utf-8")
+        monkeypatch.chdir(src)
+
+        self._run("build", "--skip-postprocess")
+        assert (repo / ".code-review-graph" / "graph.db").is_file()
+        assert not (src / ".code-review-graph").exists()
+        assert not (home / ".code-review-graph").exists()
+        capsys.readouterr()
+        self._run("status", "--json")
+        status = json.loads(capsys.readouterr().out)
+        assert status["files"] == 1
+        assert status["vcs"] == "git"
+
+    def test_explicit_home_repo(self, git_backed_home, monkeypatch, capsys):
+        home = git_backed_home
+        project = home / "project"
+        project.mkdir()
+        monkeypatch.chdir(project)
+
+        self._run("build", "--repo", str(home), "--skip-postprocess")
+        assert (home / ".code-review-graph" / "graph.db").is_file()
+        assert not (project / ".code-review-graph").exists()
+        capsys.readouterr()
+        self._run("status", "--repo", str(home), "--json")
+        status = json.loads(capsys.readouterr().out)
+        assert status["files"] == 1
+        assert status["vcs"] == "git"
+
+    def test_install_from_plain_subdirectory_leaves_home_hooks_alone(
+        self, git_backed_home, monkeypatch,
+    ):
+        home = git_backed_home
+        project = home / "project"
+        project.mkdir()
+        monkeypatch.chdir(project)
+
+        self._run("install", "--platform", "qoder", "--no-skills", "--no-instructions")
+
+        assert (project / ".qoder" / "mcp.json").is_file()
+        assert not (home / ".qoder").exists()
+        assert not (home / ".git" / "hooks" / "pre-commit").exists()
 
 
 class TestServeCommand:
