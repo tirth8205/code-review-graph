@@ -64,9 +64,13 @@ your `PATH`.
 3. Run it as a module with the interpreter you installed into:
 
    ```bash
-   python -m code_review_graph install
-   python -m code_review_graph build
+   python -P -m code_review_graph install
+   python -P -m code_review_graph build
    ```
+
+   `-P` stops Python from loading modules from your project folder in place
+   of the installed ones. Python 3.10 has no `-P`, so there use another
+   option here.
 
 4. Add the script directory to `PATH`. `pip show code-review-graph | grep Location`
    prints the `site-packages` directory; the scripts are in the sibling `bin/`
@@ -163,7 +167,9 @@ after you moved the package into a venv, deleted a venv, or switched between
 **Cause.** `install` writes the copy that ran it into the MCP entry and the
 hooks. The MCP entry uses `poetry run` or `uv run` inside a Poetry or uv
 project, `uvx` when `install` itself ran from `uvx` or a `uv tool` install, and
-otherwise the full path of the Python that ran it, with `-m code_review_graph`.
+otherwise the full path of the Python that ran it, with `-P -m code_review_graph`
+(on Python 3.10, which has no `-P`, a one-line `-c` start-up instead), so the
+folder it starts in is not searched for modules.
 The hooks name that Python, or `uvx`. An entry written
 from another environment points at that environment. When the Python a hook
 names is gone, the hook runs `code-review-graph` from `PATH` instead, and does
@@ -189,7 +195,7 @@ The entry then looks like this:
   "mcpServers": {
     "code-review-graph": {
       "command": "/path/to/.venv/bin/python",
-      "args": ["-m", "code_review_graph", "serve"],
+      "args": ["-P", "-m", "code_review_graph", "serve"],
       "cwd": "/path/to/your/project"
     }
   }
@@ -770,12 +776,12 @@ off for the whole repository.
 - Run `code-review-graph doctor`. It reads each MCP entry in the repository and
   says which copy and version it runs.
 - Run the command from your MCP config by hand, for example
-  `/path/to/.venv/bin/python -m code_review_graph serve` or
+  `/path/to/.venv/bin/python -P -m code_review_graph serve` or
   `uvx code-review-graph serve`, and read the error.
 - `install` writes the copy that ran it: `poetry run code-review-graph serve`
   or `uv run code-review-graph serve` inside a Poetry or uv project,
   `uvx code-review-graph serve` only when `install` itself ran from `uvx` or a
-  `uv tool` install, and otherwise `<python> -m code_review_graph serve` with
+  `uv tool` install, and otherwise `<python> -P -m code_review_graph serve` with
   the full path of the Python that ran it. If that Python is gone (a deleted
   venv, say), or the launcher is missing, re-run `code-review-graph install`
   from the environment you want to use, or install the launcher
