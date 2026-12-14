@@ -45,6 +45,7 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .helm import VALUES_LINE_KEY, template_values_line
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -773,6 +774,18 @@ def _parser_load_timeout_seconds() -> float:
     return timeout
 
 
+def _language_pack_parent() -> str | None:
+    """Return the folder the parent imports ``tree_sitter_language_pack`` from."""
+    try:
+        spec = importlib.util.find_spec("tree_sitter_language_pack")
+    except (ImportError, OSError, ValueError):
+        return None
+    module_file = spec.origin if spec is not None else None
+    if not module_file:
+        return None
+    return str(Path(module_file).resolve().parent.parent)
+
+
 def _parser_probe_env() -> dict[str, str]:
     """Build the environment for a disposable grammar-load probe.
 
@@ -780,18 +793,15 @@ def _parser_probe_env() -> dict[str, str]:
     grammar cannot take down the parent. The child must still be able to
     import the same ``tree_sitter_language_pack`` the parent can see
     (venv site-packages, ``pip install --user``, or a non-standard
-    ``sys.path`` entry). Isolated mode (``python -I``) is intentionally
-    avoided for this reason (#760, #807).
+    ``sys.path`` entry). Isolated mode (``python -I``) would also ignore
+    ``PYTHONPATH`` and the user site, so it is not used (#760, #807). The
+    child leaves the working folder off ``sys.path`` instead and starts in
+    :func:`_parser_probe_cwd`; see :func:`_parser_probe_command`.
     """
     env = os.environ.copy()
-    try:
-        spec = importlib.util.find_spec("tree_sitter_language_pack")
-    except (ImportError, OSError, ValueError):
+    pack_parent = _language_pack_parent()
+    if pack_parent is None:
         return env
-    module_file = spec.origin if spec is not None else None
-    if not module_file:
-        return env
-    pack_parent = str(Path(module_file).resolve().parent.parent)
     existing = env.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]
     if pack_parent not in parts:
@@ -827,22 +837,57 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
     return None
 
 
+# ``python -c`` puts the folder it starts in first on ``sys.path``, and a build
+# usually starts in the repository it parses, so a ``tree_sitter_language_pack``
+# or ``tree_sitter`` module there would be imported instead of the installed
+# one. The probe passes ``-P`` where it exists (3.11+), drops that entry as its
+# first statement for 3.10 (``sys`` is built in, so no file can stand in for
+# it), and starts in :func:`_parser_probe_cwd`, never in the repository.
+_PARSER_PROBE_CODE = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '':\n"
+    "    del sys.path[0]\n"
+    "from tree_sitter_language_pack import get_parser\n"
+    "get_parser(sys.argv[1])\n"
+)
+
+
+def _parser_probe_command(grammar: str) -> list[str]:
+    """Return the probe's command line; see ``_PARSER_PROBE_CODE``."""
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe_path, "-c", _PARSER_PROBE_CODE, grammar]
+
+
+def _parser_probe_cwd() -> str | None:
+    """Return a folder for the probe to start in that the parsed repository is not.
+
+    The folder holding the installed language pack, else the interpreter's
+    own prefix. None (start where the parent is) only when none exists; the
+    probe still leaves that folder off ``sys.path``.
+    """
+    for candidate in (
+        _language_pack_parent(),
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
     """Probe one native grammar in a disposable interpreter process."""
-    code = (
-        "from tree_sitter_language_pack import get_parser\n"
-        "import sys\n"
-        "get_parser(sys.argv[1])\n"
-    )
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", code, grammar],
+            _parser_probe_command(grammar),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=timeout_seconds,
             check=False,
             env=_parser_probe_env(),
+            cwd=_parser_probe_cwd(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _PARSER_PROBE_FAILURE_DETAILS[grammar] = str(exc)
@@ -2998,6 +3043,12 @@ class _OuterBinding(str):
         binding.levels = levels
         return binding
 
+    def __reduce__(self) -> tuple[type["_OuterBinding"], tuple[str, int]]:
+        # Pickle rebuilds a str subclass through ``__new__(cls, str(self))``,
+        # which drops *levels*. Workers of the process-pool parser return this
+        # value, so it has to survive the round trip.
+        return (_OuterBinding, (str(self), self.levels))
+
 
 def _csharp_name(node) -> str:
     """Read a C# name without folding trivia into its identity."""
@@ -3285,17 +3336,41 @@ def _is_ansible_path(path: Path) -> bool:
     return bool(parts & _ANSIBLE_PATH_COMPONENTS) or path.name.lower() in _ANSIBLE_PLAYBOOK_NAMES
 
 
+# The Ansible check reads at most this much of a file. The keys it looks for
+# sit near the top of a real playbook or tasks file.
+_ANSIBLE_SNIFF_BYTES = 64 * 1024
+
+# Keys that mark a file as Ansible on their own.
+_ANSIBLE_PLAY_MARKERS: frozenset[str] = frozenset({
+    "hosts", "tasks", "handlers", "import_playbook",
+})
+
+_ANSIBLE_FQCN_KEY = re.compile(r"ansible\.\w+\.\w+")
+
+
+def _yaml_line_key(body: str) -> str | None:
+    """Return the key before the first ``:`` of *body*, or None.
+
+    *body* is a line with its indent removed. ``"shell : ls"`` gives
+    ``"shell"``; a body with no ``:`` gives None.
+    """
+    colon = body.find(":")
+    if colon <= 0:
+        return None
+    return body[:colon].rstrip()
+
+
 def _is_ansible_content(source: bytes) -> bool:
     """Lightweight byte-scan: does this YAML look like an Ansible file?
 
     Checks that the file is a top-level list and contains at least one
     Ansible-specific structural marker (hosts, tasks, handlers, import_playbook,
     or a known module key / FQCN pattern).
+
+    Only the first ``_ANSIBLE_SNIFF_BYTES`` are read, and each line is looked
+    at once, so the time taken grows in step with the size of that head.
     """
-    try:
-        text = source.decode("utf-8", errors="replace")
-    except Exception:
-        return False
+    text = source[:_ANSIBLE_SNIFF_BYTES].decode("utf-8", errors="replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped == "---":
@@ -3305,16 +3380,33 @@ def _is_ansible_content(source: bytes) -> bool:
         break
     else:
         return False
-    has_hosts = bool(re.search(r"^\s+hosts\s*:", text, re.MULTILINE))
-    has_tasks = bool(re.search(r"^\s+tasks\s*:", text, re.MULTILINE))
-    has_handlers = bool(re.search(r"^\s+handlers\s*:", text, re.MULTILINE))
-    has_import_pb = bool(re.search(r"^\s+import_playbook\s*:", text, re.MULTILINE))
-    has_name = bool(re.search(r"^\s+-?\s*name\s*:", text, re.MULTILINE))
-    has_module = any(
-        re.search(rf"^\s+{re.escape(k)}\s*:", text, re.MULTILINE)
-        for k in _ANSIBLE_MODULE_KEYS
-    ) or bool(re.search(r"^\s+ansible\.\w+\.\w+\s*:", text, re.MULTILINE))
-    return has_hosts or has_import_pb or has_tasks or has_handlers or (has_name and has_module)
+    # A key counts when its line is indented, or when it sits at column 0
+    # straight after a blank line. That is what the earlier patterns
+    # (``^\s+key\s*:`` over the whole text) matched, so the answers stay the
+    # same. Only ``name`` may follow a ``-`` list marker.
+    has_name = has_module = False
+    prev_blank = False
+    for line in text.split("\n"):
+        body = line.lstrip()
+        if not body:
+            prev_blank = True
+            continue
+        counts = prev_blank or len(body) < len(line)
+        prev_blank = False
+        if not counts:
+            continue
+        key = _yaml_line_key(body)
+        if key in _ANSIBLE_PLAY_MARKERS:
+            return True
+        if key == "name" or (body[0] == "-" and _yaml_line_key(body[1:].lstrip()) == "name"):
+            has_name = True
+        elif key is not None and (
+            key in _ANSIBLE_MODULE_KEYS or _ANSIBLE_FQCN_KEY.fullmatch(key)
+        ):
+            has_module = True
+        if has_name and has_module:
+            return True
+    return False
 
 
 def _ansible_file_type(path: Path) -> str:
@@ -4117,6 +4209,22 @@ class CodeParser:
         actually parsed (issue #746).
         """
         nodes, edges = self._extract_bytes(path, source)
+        if (
+            path.suffix.lower() in (".yaml", ".yml")
+            and "templates" in path.parent.parts
+            and len(source) <= self._MAX_GENERIC_YAML_BYTES
+            and b".Values" in source
+            and (values_line := template_values_line(source)) is not None
+        ):
+            # Unrendered Go actions often make the YAML invalid. Keep the
+            # source file so the chart resolver can attach its dependency.
+            if not nodes:
+                file_path = normalize_file_path(path)
+                nodes.append(NodeInfo(
+                    kind="File", name=file_path, file_path=file_path, line_start=1,
+                    line_end=source.count(b"\n") + 1, language="yaml",
+                ))
+            nodes[0].extra[VALUES_LINE_KEY] = values_line
         # Every node from a test file is test code, whatever its kind: the
         # test classes, the fixtures and the private helpers as much as the
         # test functions.  Marking them here rather than at each of the ~40
@@ -23926,14 +24034,14 @@ class CodeParser:
                 for fields in body.named_children:
                     if fields.type != "field_declaration_list":
                         continue
-                    for field in fields.named_children:
+                    for field_node in fields.named_children:
                         if (
-                            field.type == "field_declaration"
-                            and field.child_by_field_name("name") is None
+                            field_node.type == "field_declaration"
+                            and field_node.child_by_field_name("name") is None
                         ):
                             # The optional '*' and tag are siblings of the
                             # type; named fields are composition, not embedding.
-                            embedded_types.append(field.child_by_field_name("type"))
+                            embedded_types.append(field_node.child_by_field_name("type"))
             elif body is not None and body.type == "interface_type":
                 for element in body.named_children:
                     if element.type != "type_elem":
