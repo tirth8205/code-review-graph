@@ -13,7 +13,7 @@ from unittest import mock
 
 from code_review_graph import incremental
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser, _OuterBinding
 
 _SOURCE = """\
@@ -89,3 +89,97 @@ def test_full_build_with_process_pool_survives_nested_outer_field_call(
     make_executor.assert_called_once()
     assert result["files_parsed"] == 9
     assert result["errors"] == []
+
+
+_SHADOWED_SOURCE = """\
+namespace Demo;
+
+public class Service { public void Run() { } }
+
+public class Outer
+{
+    private static Service _service = new Service();
+
+    public class Inner
+    {
+        public class Service { public void Run() { } }
+
+        public void Call() { _service.Run(); }
+    }
+}
+"""
+
+
+def _write_nested_sources(root: Path, source: str = _SOURCE) -> list[str]:
+    root.mkdir(parents=True, exist_ok=True)
+    names = []
+    for index in range(9):
+        name = f"O{index}.cs"
+        (root / name).write_text(
+            source.replace("Outer", f"Outer{index}").replace("Service", f"Service{index}"),
+            encoding="utf-8",
+        )
+        names.append(name)
+    return names
+
+
+def _call_edges(store: GraphStore, root: Path) -> list[tuple[str, str, str]]:
+    prefix = str(root)
+    rows = store._conn.execute(
+        "SELECT source_qualified, target_qualified, extra FROM edges WHERE kind = 'CALLS'",
+    ).fetchall()
+    return sorted(
+        (source.replace(prefix, ""), target.replace(prefix, ""), extra.replace(prefix, ""))
+        for source, target, extra in rows
+    )
+
+
+def test_incremental_update_with_process_pool_survives_nested_outer_field_call(
+    tmp_path: Path, monkeypatch,
+):
+    names = _write_nested_sources(tmp_path)
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+        full_build(tmp_path, store)
+
+        monkeypatch.delenv("CRG_SERIAL_PARSE")
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
+        for name in names:
+            with (tmp_path / name).open("a", encoding="utf-8") as handle:
+                handle.write("// edited\n")
+        # Eight or more changed files take the parallel path of the update.
+        with mock.patch.object(
+            incremental, "_make_executor", wraps=incremental._make_executor,
+        ) as make_executor:
+            result = incremental_update(tmp_path, store, changed_files=names)
+
+    make_executor.assert_called_once()
+    assert result["files_updated"] == 9
+    assert result["errors"] == []
+
+
+def test_process_pool_and_serial_parse_store_the_same_outer_field_calls(
+    tmp_path: Path, monkeypatch,
+):
+    serial_root = tmp_path / "serial"
+    process_root = tmp_path / "process"
+    _write_nested_sources(serial_root, _SHADOWED_SOURCE)
+    _write_nested_sources(process_root, _SHADOWED_SOURCE)
+
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    with GraphStore(serial_root / ".code-review-graph" / "graph.db") as store:
+        full_build(serial_root, store)
+        serial_calls = _call_edges(store, serial_root)
+
+    monkeypatch.delenv("CRG_SERIAL_PARSE")
+    monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
+    with GraphStore(process_root / ".code-review-graph" / "graph.db") as store:
+        result = full_build(process_root, store)
+        process_calls = _call_edges(store, process_root)
+
+    assert result["errors"] == []
+    assert process_calls == serial_calls
+    # The field belongs to Outer, so its type is the outer Service, not the
+    # Service nested in Inner.
+    targets = {source: target for source, target, _ in process_calls}
+    assert targets["/O0.cs::Demo.Outer0.Inner.Call"] == "/O0.cs::Demo.Service0.Run"
