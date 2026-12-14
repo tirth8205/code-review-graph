@@ -325,7 +325,9 @@ logger = logging.getLogger(__name__)
 VERIFIED_FILE_COUNT_KEY = "verified_file_count"
 CPP_IDENTITY_VERSION = "1"
 _CPP_IDENTITY_METADATA_KEY = "cpp_identity_version"
-CSHARP_IDENTITY_VERSION = "5"  # Namespace/call context, static and generic-arity evidence.
+# Namespace/call context, static and generic-arity evidence (5); attribute-marked
+# tests such as xUnit [Fact] and MSTest [TestMethod] (6, #1226).
+CSHARP_IDENTITY_VERSION = "6"
 _CSHARP_IDENTITY_METADATA_KEY = "csharp_identity_version"
 _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
 # Nested class members take the full scope chain (#934). A graph built before

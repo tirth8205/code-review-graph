@@ -71,7 +71,8 @@
   or `[DataTestMethod]`, or NUnit's `[TestCase]` or `[TestCaseSource]` are now
   recognised as tests. Only NUnit's and TUnit's `[Test]` was, so in an xUnit or
   MSTest project `tests_for` found nothing and a change review listed covered
-  code as untested. Rebuild the graph to pick this up.
+  code as untested. The next `update` reads every C# file again to pick this
+  up (#1223).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
