@@ -3,9 +3,10 @@
 Run as: code-review-graph serve
 Communicates via stdio (standard MCP transport), or use
 ``code-review-graph serve --http`` for Streamable HTTP on localhost (port 5555
-by default). The HTTP transport validates ``Host`` and ``Origin`` so the loopback
+by default). The HTTP transport validates ``Host`` and ``Origin`` so the
 endpoint cannot be driven cross-origin (e.g. via DNS rebinding); see
-``code_review_graph.http_origin_guard``.
+``code_review_graph.http_origin_guard``. Binding an address that is not
+localhost needs ``--allow-remote``.
 """
 
 from __future__ import annotations
@@ -1621,6 +1622,18 @@ def _apply_tool_filter(tools: str | None = None) -> None:
 
 
 
+def _remote_bind_warning(host: str, port: int) -> str:
+    """The warning ``serve --http --allow-remote`` prints for a bind beyond localhost."""
+    shown = f"[{host}]" if ":" in host else host
+    return (
+        f"Warning: the MCP server is listening on {shown}:{port}, which is not "
+        "localhost. Anyone who can reach it can run every tool, including the ones "
+        "that write files and load models, and there is no login. Use this only on "
+        "a network you trust. Clients must connect by IP address, by localhost or "
+        "by the --host name; other host names are refused."
+    )
+
+
 def main(
     repo_root: str | None = None,
     tools: str | None = None,
@@ -1630,6 +1643,7 @@ def main(
     host: str | None = None,
     port: int | None = None,
     multi_repo: bool = False,
+    allow_remote: bool = False,
 ) -> None:
     """Run the MCP server (stdio or HTTP).
 
@@ -1653,8 +1667,21 @@ def main(
         port: Port when using HTTP (required for HTTP; set by CLI).
         multi_repo: Serve every registered repository over HTTP. Each call
             must then name one in ``repo_root``; there is no default (#607).
+        allow_remote: Allow an HTTP ``host`` that is not localhost. Anyone who
+            can reach it can run every tool, so it is refused without this.
     """
     global _default_repo_root, _multi_repo
+    from .http_origin_guard import is_loopback_bind
+
+    remote_bind = (
+        transport == "streamable-http" and host is not None and not is_loopback_bind(host)
+    )
+    if remote_bind and not allow_remote:
+        raise ValueError(
+            f"host {host!r} is not localhost, so other machines could run every "
+            "tool; pass allow_remote=True (serve --http --allow-remote) to do this "
+            "on purpose"
+        )
     root: Path | None = None
     if multi_repo:
         if transport != "streamable-http":
@@ -1726,13 +1753,15 @@ def main(
         elif transport == "streamable-http":
             if host is None or port is None:
                 raise ValueError("streamable-http transport requires host and port")
-            # Validate Host/Origin on the loopback HTTP endpoint. Without it a web
-            # page the user visits can point a hostname it controls at 127.0.0.1
-            # (DNS rebinding) and drive the tools, which read the user's code.
-            # Non-browser MCP clients send no Origin and are unaffected; see
-            # code_review_graph.http_origin_guard.
+            # Validate Host/Origin on the HTTP endpoint, whatever the bind. Without
+            # it a web page the user visits can point a hostname it controls at
+            # this server (DNS rebinding) and drive the tools, which read the
+            # user's code. Non-browser MCP clients send no Origin and are
+            # unaffected; see code_review_graph.http_origin_guard.
             from .http_origin_guard import build_http_middleware
 
+            if remote_bind:
+                print(_remote_bind_warning(host, port), file=sys.stderr, flush=True)
             mcp.run(
                 transport="streamable-http",
                 host=host,

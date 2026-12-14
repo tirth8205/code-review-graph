@@ -20,10 +20,14 @@ The guard is a **pure ASGI** middleware rather than a
 long-lived streaming/SSE responses open, and ``BaseHTTPMiddleware`` buffers
 through an anyio task pair that interferes with them.
 
-It is applied only when the server is bound to a loopback address — the default.
-Binding elsewhere (``--host 0.0.0.0``) is an explicit decision to expose the
-endpoint, where the operator's own hostnames are legitimate, so the guard steps
-aside rather than second-guessing that choice.
+Binding an address that is not loopback (``--host 0.0.0.0``) needs
+``--allow-remote`` (see :func:`is_loopback_bind`), and the guard stays on there
+too. Such a server cannot know every name it is reached by, and a container or
+proxy can map its port, so the rules are looser but still stop rebinding: a
+rebound request always carries a DNS name the page controls, never an IP
+address. ``Host`` must name localhost, an IP address or the name passed to
+``--host``, with any port, and an ``Origin`` must name the same host and port as
+``Host``.
 """
 
 from __future__ import annotations
@@ -53,6 +57,26 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(value).is_loopback
     except ValueError:
         return False
+
+
+def is_loopback_bind(host: str) -> bool:
+    """Return ``True`` when binding ``host`` keeps the server on this machine.
+
+    Stricter than :func:`is_loopback_host`: a value with spaces around it is
+    not loopback here, since the address actually bound is the raw value.
+    """
+    return host == host.strip() and is_loopback_host(host)
+
+
+def _is_ip_address(host: str) -> bool:
+    """Return ``True`` when ``host`` (as :func:`split_host_port` gives it) is an IP."""
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def _normalize_port(value: str) -> str | None:
@@ -126,7 +150,11 @@ def split_host_port(value: str) -> tuple[str, str | None]:
 
 
 class LoopbackOriginGuard:
-    """Reject cross-origin and rebound-``Host`` requests to a loopback server.
+    """Reject cross-origin and rebound-``Host`` requests.
+
+    On a loopback bind, ``Host`` and ``Origin`` must name loopback on the bound
+    port. On any other bind, ``Host`` must name localhost, an IP address or the
+    bound host name, with any port, and ``Origin`` must match ``Host``.
 
     Args:
         app: The wrapped ASGI application.
@@ -136,8 +164,11 @@ class LoopbackOriginGuard:
 
     def __init__(self, app: ASGIApp, *, host: str, port: int) -> None:
         self.app = app
-        self.enabled = is_loopback_host(host)
+        self.loopback = is_loopback_bind(host)
         self.port = str(port)
+        name = host.strip().lower()
+        # A bind by name (``--host devbox.lan``) accepts that name in Host too.
+        self.bound_name = name if name and not _is_ip_address(name) else None
 
     def _authority_allowed(
         self,
@@ -153,8 +184,31 @@ class LoopbackOriginGuard:
             return False
         return is_loopback_host(host)
 
+    def _host_allowed(self, value: str | None) -> bool:
+        if self.loopback:
+            return self._authority_allowed(value)
+        if not value:
+            return False
+        # Any port: a container or proxy may map the bound port to another.
+        host, _port = split_host_port(value)
+        if not host:
+            return False
+        return is_loopback_host(host) or _is_ip_address(host) or host == self.bound_name
+
+    def _origin_allowed(self, origin: str, host_header: str) -> bool:
+        scheme, separator, authority = origin.partition("://")
+        scheme = scheme.lower()
+        if not separator or scheme not in _ALLOWED_ORIGIN_SCHEMES:
+            return False
+        if self.loopback:
+            return self._authority_allowed(
+                authority,
+                implicit_port="443" if scheme == "https" else "80",
+            )
+        return split_host_port(authority) == split_host_port(host_header)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if not self.enabled or scope["type"] != "http":
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
@@ -163,27 +217,19 @@ class LoopbackOriginGuard:
             for key, value in scope["headers"]
         }
 
-        # DNS rebinding: the browser resolves an attacker-controlled name to
-        # 127.0.0.1 but still sends that name in Host.
-        if not self._authority_allowed(headers.get("host")):
+        # DNS rebinding: the browser resolves a name the page controls to this
+        # server but still sends that name in Host.
+        host_header = headers.get("host")
+        if not self._host_allowed(host_header):
             await self._forbid(send, "Forbidden: unrecognized Host header")
             return
 
         # Cross-site browser requests carry Origin; non-browser MCP clients omit
         # it, so an absent Origin is not treated as suspicious.
         origin = headers.get("origin")
-        if origin is not None:
-            scheme, separator, authority = origin.partition("://")
-            if (
-                not separator
-                or scheme.lower() not in _ALLOWED_ORIGIN_SCHEMES
-                or not self._authority_allowed(
-                    authority,
-                    implicit_port="443" if scheme.lower() == "https" else "80",
-                )
-            ):
-                await self._forbid(send, "Forbidden: cross-origin request")
-                return
+        if origin is not None and not self._origin_allowed(origin, host_header or ""):
+            await self._forbid(send, "Forbidden: cross-origin request")
+            return
 
         await self.app(scope, receive, send)
 

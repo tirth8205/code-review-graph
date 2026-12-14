@@ -10,6 +10,7 @@ Usage:
     code-review-graph watch
     code-review-graph status
     code-review-graph serve [--auto-watch] [--http] [--host ADDR] [--port PORT] [--multi-repo]
+                            [--allow-remote]
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
@@ -2572,7 +2573,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--host",
         default=None,
         metavar="ADDR",
-        help="Bind address for --http (default: 127.0.0.1)",
+        help=(
+            "Bind address for --http (default: 127.0.0.1); an address that is not "
+            "localhost needs --allow-remote"
+        ),
     )
     serve_cmd.add_argument(
         "--port",
@@ -2587,6 +2591,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "With --http, serve every registered repository from one server; "
             "each tool call must name one in repo_root"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=(
+            "With --http, allow a --host that is not localhost. Anyone who can "
+            "reach the server can then run every tool; there is no login"
         ),
     )
 
@@ -2829,6 +2841,17 @@ def _dispatch() -> None:
                 _SUBCOMMANDS["serve"].error("--port requires --http")
             if args.host is not None and not args.http:
                 _SUBCOMMANDS["serve"].error("--host requires --http")
+            if args.allow_remote and not args.http:
+                _SUBCOMMANDS["serve"].error("--allow-remote requires --http")
+            if args.http and args.host is not None and not args.allow_remote:
+                from .http_origin_guard import is_loopback_bind
+
+                if not is_loopback_bind(args.host):
+                    _SUBCOMMANDS["serve"].error(
+                        f"--host {args.host!r} is not localhost, so anyone who can "
+                        "reach it could run every tool; add --allow-remote to do "
+                        "this on purpose"
+                    )
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
@@ -2888,6 +2911,7 @@ def _dispatch() -> None:
                     port=port,
                     tools=args.tools,
                     multi_repo=multi_repo,
+                    allow_remote=args.allow_remote,
                 )
             else:
                 serve_main(repo_root=args.repo, auto_watch=auto_watch, tools=args.tools)

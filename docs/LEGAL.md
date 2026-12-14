@@ -21,7 +21,8 @@ the same licence.
   They print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set or the `openai`
   or `voyage` base URL is localhost.
 - The Streamable HTTP MCP transport (`serve --http`) binds to 127.0.0.1 by default and then
-  checks the `Host` and `Origin` headers. If you pass `--host` with an address that is not
-  localhost, the server is open to that network and those checks are off.
+  checks the `Host` and `Origin` headers. It binds an address that is not localhost only
+  with `--allow-remote`. The server is then open to that network with no login, so anyone
+  who can reach it can run every tool. The header checks stay on.
 
 **Warranty:** provided as is, without warranty of any kind, as stated in the MIT licence.

@@ -32,6 +32,12 @@
   `detail_level="minimal"` drops source, so a search with
   `include_source=True` and `get_review_context_tool` stay at standard. Run
   `install` again for the new text.
+- `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`, now
+  stops with an error unless you add the new `--allow-remote` flag, and prints
+  a warning when you do. The `Host` and `Origin` checks now stay on for that
+  bind too: clients must connect by IP address, by `localhost` or by the
+  `--host` name. If you bind `0.0.0.0` today, for example in a container, add
+  `--allow-remote`.
 
 ### Fixed
 

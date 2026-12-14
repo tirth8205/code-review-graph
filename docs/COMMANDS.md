@@ -174,6 +174,7 @@ code-review-graph enrich                       # Graph context for a search or r
 code-review-graph serve                        # Start MCP server (stdio)
 code-review-graph serve --auto-watch           # Also watch for file changes while the server runs
 code-review-graph serve --http                 # Streamable HTTP on 127.0.0.1:5555 (--host, --port)
+code-review-graph serve --http --host 0.0.0.0 --allow-remote  # Listen beyond localhost (no login)
 code-review-graph serve --http --multi-repo    # One HTTP server for every registered repository
 code-review-graph serve --tools query_graph_tool,detect_changes_tool  # Tool allowlist (or CRG_TOOLS)
 code-review-graph serve --multi-worktree --repo /path/to/repo  # One stdio session, one child per linked worktree
@@ -192,6 +193,13 @@ or the server's working directory. The usual project-root check still applies.
 `--auto-watch`, `--multi-worktree` or `CRG_DATA_DIR`. To keep several graphs
 current, run the daemon (`code-review-graph daemon`). Without `--multi-repo`,
 `serve --http` keeps the old fallback.
+
+`serve --http` listens on localhost. A `--host` that is not localhost, such as
+`0.0.0.0` in a container, is refused unless you add `--allow-remote`. Then
+anyone who can reach the port can run every tool, with no login, and the server
+prints a warning saying so. The `Host` and `Origin` checks stay on: clients must
+connect by IP address, by `localhost` or by the `--host` name, and a browser
+`Origin` must match the address it connects to.
 
 `--multi-worktree` is an opt-in stdio mode for parallel reviews. The server
 starts one regular `serve --repo <root>` child lazily for the primary checkout
