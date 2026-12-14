@@ -1,4 +1,4 @@
-"""C# outer bindings must survive the process pool (issue #1214).
+"""C# outer bindings must survive the process pool (PR #1215, issue #1214).
 
 A call from a nested class to a field of its outer class carries a
 ``parser._OuterBinding`` in ``extra["receiver_type"]``. The process-pool
