@@ -48,6 +48,15 @@ class ChangeDiscoveryError(CodeReviewGraphError, RuntimeError):
     """
 
 
+class WikiPathError(CodeReviewGraphError):
+    """The wiki folder, or the graph data folder that holds it, is a link.
+
+    The wiki is written into a folder that came with the checkout, so a
+    link there would send the pages wherever it points. The wiki refuses it
+    instead of following it.
+    """
+
+
 # SQLite's answer to a writer that waited out ``busy_timeout`` is
 # ``OperationalError: database is locked``. Nothing between there and the
 # process boundary used to catch it, so a user whose watcher happened to be
@@ -76,5 +85,6 @@ __all__ = [
     "CodeReviewGraphError",
     "GraphRootMismatchError",
     "GraphStoreError",
+    "WikiPathError",
     "is_lock_error",
 ]
