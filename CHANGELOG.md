@@ -39,11 +39,15 @@
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
   `tree_sitter_language_pack.py` or `multiprocessing/__init__.py` in the
-  repository was loaded in place of the installed one. They now start
-  elsewhere and leave that folder off the import path. For the same reason the
+  repository was loaded in place of the installed one. They now leave that
+  folder off the import path. For the same reason the
   MCP entry, the hooks and the daemon run `python -P -m code_review_graph`
   (on Python 3.10, a one-line `-c` start-up), and an MCP server over HTTP
-  parses with threads. Run `install` again to update the entry and the hooks.
+  parses with threads. Run `install` again to update the entry and the hooks;
+  `doctor` now fails on an entry or hook that still runs a plain
+  `python -m code_review_graph`. The multi-worktree server's children, the
+  helper Python a local embedding model's progress bars start, and the GitHub
+  Action's `pip install` step no longer look in the working folder either.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could

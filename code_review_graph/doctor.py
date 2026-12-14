@@ -71,10 +71,19 @@ _QUOTED_PYTHON_RE = re.compile(
     r"""'((?:/|[A-Za-z]:[\\/])[^']*pythonw?[0-9.]*(?:\.exe)?)'""" + _RUNS_PACKAGE_RE,
 )
 # What an MCP entry puts after its Python to run this package, by release.
+_PLAIN_MODULE_ARGS = ["-m", "code_review_graph"]
 _PYTHON_RUNS_PACKAGE_ARGS = (
-    ["-m", "code_review_graph"],
+    _PLAIN_MODULE_ARGS,
     list(SAFE_PATH_CLI_ARGS),
     list(PY310_CLI_ARGS),
+)
+# A Python started with a plain ``-m`` (no ``-P``) looks in the folder it starts
+# in, the project, before the installed modules. MCP entries and hooks written
+# before ``-P`` start this way; ``install`` rewrites them.
+_PLAIN_MODULE_RUN_RE = re.compile(r"""pythonw?[0-9.]*(?:\.exe)?["']?\s+-m\s+code_review_graph\b""")
+_PLAIN_MODULE_RUN = (
+    "with -m and no -P, so Python loads modules from the project folder before "
+    "the installed ones"
 )
 # A hook ``install`` wrote from a ``uvx`` or ``uv tool`` copy runs ``uvx``.
 _UVX_HOOK_RE = re.compile(r"(?:^|[\s;&|({])uvx\s+code-review-graph\b", re.MULTILINE)
@@ -503,6 +512,11 @@ def check_mcp_entries(
                 f"{label} runs {found.version}, not {__version__} ({found.source}).",
                 _mismatch_fix(found.version, "the copy the MCP entry runs", found.upgrade),
             ))
+        if _PYTHON_RE.match(_launcher(tokens[0])) and tokens[1:3] == _PLAIN_MODULE_ARGS:
+            findings.append(Finding(
+                FAIL, f"{label} starts code-review-graph {_PLAIN_MODULE_RUN}.",
+                "Run code-review-graph install again to rewrite the entry.",
+            ))
     return entries, findings
 
 
@@ -741,6 +755,7 @@ def check_hooks(
 ) -> tuple[list[dict[str, Any]], list[Finding]]:
     hooks: list[dict[str, Any]] = []
     runners: set[str] = set()
+    plain_module_run = False
 
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is not None:
@@ -754,6 +769,7 @@ def check_hooks(
             if _ours(text):
                 names.append(name)
                 runners.update(_runners(text))
+                plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -765,6 +781,7 @@ def check_hooks(
             hooks.append({"where": label, "file": str(path), "events": events})
             text = path.read_text(encoding="utf-8", errors="replace")
             runners.update(_runners(text))
+            plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
 
     findings: list[Finding] = []
     if not hooks:
@@ -777,6 +794,11 @@ def check_hooks(
 
     listed = "; ".join(f"{h['where']} {', '.join(h['events'])}" for h in hooks)
     findings.append(Finding(OK, f"Hooks: {listed}."))
+    if plain_module_run:
+        findings.append(Finding(
+            FAIL, f"The hooks start code-review-graph {_PLAIN_MODULE_RUN}.",
+            "Run code-review-graph install again to rewrite the hooks.",
+        ))
     if "PATH" in runners and not path_copies:
         findings.append(Finding(
             WARN,

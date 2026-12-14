@@ -315,7 +315,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the
   graph's schema, whether it was built at HEAD and whether the last build
-  finished, and the git and editor hooks and the copy each one runs. Each
+  finished, and the git and editor hooks and the copy each one runs. An MCP
+  entry or hook that starts the package with `-m` but no `-P`, as older
+  releases wrote, fails: `install` rewrites it. Each
   failed check has a `Fix:` line. It ends with `All good.` (exit 0) or a count
   such as `1 problem found.` (exit 1), so it also fails when there is no graph
   yet.

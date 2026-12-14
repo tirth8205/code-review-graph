@@ -160,49 +160,108 @@ def _select_executor_kind() -> str:
 _POOL_START_LOCK = threading.Lock()
 
 
+def _new_interpreters_read_safe_path() -> bool:
+    """Whether the Pythons multiprocessing starts leave their working folder off ``sys.path``.
+
+    From Python 3.11 they do when ``PYTHONSAFEPATH`` is set, unless this
+    process ignores the environment (``-E``); with ``-P`` or ``-I`` they are
+    started with that flag. Python 3.10 has no such setting.
+    """
+    if sys.version_info < (3, 11):
+        return False
+    return bool(sys.flags.safe_path) or not sys.flags.ignore_environment
+
+
+def _interpreter_folder() -> str | None:
+    """Return the running Python's own folder, which the parsed repository is not."""
+    for candidate in (
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 @contextlib.contextmanager
-def _pool_workers_start_outside_repo(start_method: str) -> Iterator[None]:
+def _working_folder_outside_repo() -> Iterator[bool]:
+    """Work from a folder the repository is not, then go back; yield whether that worked.
+
+    A new empty folder only this user can write to (a shared temporary folder
+    would not do: anyone could add modules there). When none can be made, as
+    on a read-only or full disk, the running Python's own folder.
+    """
+    try:
+        private_dir: str | None = tempfile.mkdtemp(prefix="crg-parse-")
+    except OSError as exc:
+        logger.debug("No private folder to start workers in (%s)", exc)
+        private_dir = None
+    try:
+        previous_cwd: str | None = os.getcwd()
+    except OSError:
+        previous_cwd = None
+    moved = False
+    try:
+        for folder in (private_dir, _interpreter_folder()):
+            if folder is None:
+                continue
+            try:
+                os.chdir(folder)
+            except OSError as exc:
+                logger.debug("Could not work from %s: %s", folder, exc)
+                continue
+            moved = True
+            break
+        yield moved
+    finally:
+        if moved and previous_cwd is not None:
+            try:
+                os.chdir(previous_cwd)
+            except OSError as exc:
+                logger.warning(
+                    "Could not return to %s after parsing: %s", previous_cwd, exc,
+                )
+        if private_dir is not None:
+            shutil.rmtree(private_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _pool_workers_start_outside_repo(start_method: str) -> Iterator[bool]:
     """Keep the interpreters a process pool starts from importing the repository's modules.
 
     Spawn and forkserver workers, and the helper processes multiprocessing
     starts with them, run ``python -c ...`` in this process's working folder,
     which is usually the repository being parsed. ``-c`` puts that folder first
     on ``sys.path``, so a ``multiprocessing/`` package in the repository would
-    be imported in place of the standard library's. While the pool runs, this
-    process works from a new empty folder only this user can write to (a shared
-    temporary folder would not do: anyone could add modules there) and sets
-    ``PYTHONSAFEPATH`` (read from Python 3.11), then puts both back. Workers
-    take the folder from this process, so they parse from there too; every
-    path they are given is absolute. Fork workers start no interpreter, so
-    nothing changes for them.
+    be imported in place of the standard library's. While the pool starts and
+    runs, this sets ``PYTHONSAFEPATH``, which keeps that folder off
+    ``sys.path`` from Python 3.11. Where it does not (3.10, or ``-E``), this
+    process also works from another folder (see
+    :func:`_working_folder_outside_repo`); workers take the folder from this
+    process, and every path they are given is absolute. Both are put back
+    afterwards. Fork workers start no interpreter, so nothing changes for them.
+
+    Yields False when no other folder could be used, so the caller can parse
+    with threads instead.
     """
     if start_method == "fork":
-        yield
+        yield True
         return
     with _POOL_START_LOCK:
-        private_dir = tempfile.mkdtemp(prefix="crg-parse-")
-        try:
-            previous_cwd: str | None = os.getcwd()
-        except OSError:
-            previous_cwd = None
         previous_safe_path = os.environ.get("PYTHONSAFEPATH")
         os.environ["PYTHONSAFEPATH"] = "1"
         try:
-            os.chdir(private_dir)
-            yield
+            if _new_interpreters_read_safe_path():
+                yield True
+            else:
+                with _working_folder_outside_repo() as moved:
+                    yield moved
         finally:
             if previous_safe_path is None:
                 os.environ.pop("PYTHONSAFEPATH", None)
             else:
                 os.environ["PYTHONSAFEPATH"] = previous_safe_path
-            if previous_cwd is not None:
-                try:
-                    os.chdir(previous_cwd)
-                except OSError as exc:
-                    logger.warning(
-                        "Could not return to %s after parsing: %s", previous_cwd, exc,
-                    )
-            shutil.rmtree(private_dir, ignore_errors=True)
 
 
 @contextlib.contextmanager
@@ -213,11 +272,48 @@ def _parse_executor(max_workers: int) -> Iterator[concurrent.futures.Executor]:
             yield threads
         return
     context = multiprocessing.get_context()
-    with _pool_workers_start_outside_repo(context.get_start_method()):
+    with _pool_workers_start_outside_repo(context.get_start_method()) as ready:
+        if not ready:
+            logger.warning(
+                "Parsing with threads: there is no folder outside the repository "
+                "to start worker processes in.",
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+                yield threads
+            return
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max_workers, mp_context=context,
         ) as processes:
             yield processes
+
+
+def start_resource_tracker_outside_repo() -> None:
+    """Start multiprocessing's resource tracker so that it cannot import the repository's modules.
+
+    On POSIX, under the spawn and forkserver start methods, the first lock or
+    semaphore this process makes starts that helper as ``python -c ...`` in the
+    working folder. tqdm makes one for each progress bar, as when a
+    sentence-transformers model loads. Later locks reuse a running tracker, so
+    starting it here first, through :func:`_pool_workers_start_outside_repo`,
+    covers them. Does nothing on Windows and under fork, which start no tracker.
+    """
+    if os.name != "posix":
+        return
+    start_method = (
+        multiprocessing.get_start_method(allow_none=True)
+        or multiprocessing.get_all_start_methods()[0]
+    )
+    if start_method == "fork":
+        return
+    from multiprocessing import resource_tracker
+
+    with _pool_workers_start_outside_repo(start_method) as ready:
+        if not ready:
+            return
+        try:
+            resource_tracker.ensure_running()
+        except OSError as exc:
+            logger.warning("Could not start the multiprocessing resource tracker: %s", exc)
 
 logger = logging.getLogger(__name__)
 

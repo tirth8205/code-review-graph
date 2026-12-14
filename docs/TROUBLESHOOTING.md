@@ -64,9 +64,13 @@ your `PATH`.
 3. Run it as a module with the interpreter you installed into:
 
    ```bash
-   python -m code_review_graph install
-   python -m code_review_graph build
+   python -P -m code_review_graph install
+   python -P -m code_review_graph build
    ```
+
+   `-P` stops Python from loading modules from your project folder in place
+   of the installed ones. Python 3.10 has no `-P`, so there use another
+   option here.
 
 4. Add the script directory to `PATH`. `pip show code-review-graph | grep Location`
    prints the `site-packages` directory; the scripts are in the sibling `bin/`
@@ -191,7 +195,7 @@ The entry then looks like this:
   "mcpServers": {
     "code-review-graph": {
       "command": "/path/to/.venv/bin/python",
-      "args": ["-m", "code_review_graph", "serve"],
+      "args": ["-P", "-m", "code_review_graph", "serve"],
       "cwd": "/path/to/your/project"
     }
   }

@@ -236,6 +236,34 @@ def test_python_module_entry_asks_that_python(repo, env, tmp_path, monkeypatch, 
                                     f"runs {__version__}")
 
 
+@pytest.mark.parametrize(
+    ("args", "out_of_date"),
+    [
+        pytest.param(["-m", "code_review_graph"], True, id="module"),
+        pytest.param(list(SAFE_PATH_CLI_ARGS), False, id="safe-path"),
+        pytest.param(list(PY310_CLI_ARGS), False, id="py310-bootstrap"),
+    ],
+)
+def test_a_plain_module_entry_is_reported_out_of_date(
+    repo, env, tmp_path, monkeypatch, args, out_of_date
+):
+    """A plain ``-m`` loads modules from the project folder before the installed ones."""
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    _mcp(repo, sys.executable, [*args, "serve"])
+
+    report = doctor.diagnose(repo)
+
+    failed = _with(report, doctor.FAIL, "MCP entry in .mcp.json")
+    if out_of_date:
+        [finding] = failed
+        assert "-m" in finding.message and "-P" in finding.message
+        assert "install again" in finding.fix
+        assert not report.healthy
+    else:
+        assert failed == []
+        assert report.healthy, _statuses(report)
+
+
 def test_absolute_program_entry_asks_that_program(repo, env, tmp_path, monkeypatch):
     _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
     old = _copy(tmp_path / "venv" / "bin", OLD)
@@ -473,6 +501,42 @@ def test_a_pinned_hook_with_a_space_in_its_path_is_checked(
     report = doctor.diagnose(repo)
 
     assert _with(report, doctor.FAIL, f"The hooks run {old_python}, which is {OLD}")
+
+
+@pytest.mark.parametrize(
+    ("args", "out_of_date"),
+    [
+        pytest.param(("-m", "code_review_graph"), True, id="module"),
+        pytest.param(SAFE_PATH_CLI_ARGS, False, id="safe-path"),
+        pytest.param(PY310_CLI_ARGS, False, id="py310-bootstrap"),
+    ],
+)
+def test_a_hook_with_a_plain_module_run_is_reported_out_of_date(
+    repo, env, tmp_path, monkeypatch, args, out_of_date
+):
+    from code_review_graph import skills
+
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    python = _program(
+        tmp_path / "env" / "bin", "python3", f'echo "code-review-graph {__version__}"\n',
+    )
+    hooks = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit").write_text(
+        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(python, args)),
+        encoding="utf-8",
+    )
+
+    report = doctor.diagnose(repo)
+
+    failed = _with(report, doctor.FAIL, "The hooks")
+    if out_of_date:
+        [finding] = failed
+        assert "-m" in finding.message and "-P" in finding.message
+        assert "install again" in finding.fix
+    else:
+        assert failed == []
+        assert report.healthy, _statuses(report)
 
 
 def _uvx_hook(repo: Path) -> None:

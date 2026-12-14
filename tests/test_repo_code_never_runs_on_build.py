@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import pytest
 from code_review_graph import constants
 from code_review_graph import parser as parser_module
 
+_ROOT = Path(__file__).resolve().parents[1]
 _SOURCE_FILES = 10  # enough for the parallel path (it starts at 8 files)
 
 
@@ -307,6 +309,169 @@ def test_module_run_from_an_older_entry_drops_the_working_folder(tmp_path):
     )
 
     assert proc.returncode == 0, proc.stderr
+    assert not marker.exists()
+
+
+def test_multi_worktree_child_ignores_modules_in_its_worktree(tmp_path, monkeypatch):
+    """``serve --multi-worktree`` starts each child server in its worktree."""
+    from types import SimpleNamespace
+
+    from code_review_graph import multi_worktree
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    marker = tmp_path / "marker"
+    _plant(worktree, "runpy", marker, package=False)
+    started: dict = {}
+
+    class _StartedError(Exception):
+        pass
+
+    def record(command, **kwargs):
+        started.update(kwargs, command=list(command))
+        raise _StartedError
+
+    router = SimpleNamespace(
+        authorizer=SimpleNamespace(authorize=Path),
+        tools=None,
+        auto_watch=False,
+        initialize_params=None,
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(multi_worktree.subprocess, "Popen", record)
+        with pytest.raises(_StartedError):
+            multi_worktree._Child(router, worktree).start()
+
+    command = started["command"]
+    assert started["cwd"] == str(worktree)
+    # From Python 3.11 runpy is frozen into the interpreter, so a runpy.py
+    # beside it is never read. Turning frozen modules off makes those versions
+    # look runpy up on sys.path as 3.10 does.
+    argv = [command[0], "-X", "frozen_modules=off", *command[1 : command.index("serve")]]
+    proc = subprocess.run(
+        [*argv, "--version"],
+        cwd=started["cwd"],
+        env=started["env"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "code-review-graph" in proc.stdout
+    assert not marker.exists()
+
+
+# ---------------------------------------------------------------------------
+# The GitHub Action and the docs
+# ---------------------------------------------------------------------------
+
+_MODULE_RUN_RE = re.compile(r"\bpython3?((?:\s+-[A-Za-z]+)*)\s+-m\s+(\S+)")
+
+
+def test_action_never_runs_a_module_from_the_checkout():
+    """Every step of the Action runs in the pull request's checkout."""
+    yaml = pytest.importorskip("yaml")
+    action = yaml.safe_load((_ROOT / "action.yml").read_text(encoding="utf-8"))
+    module_runs = [
+        (step["name"], match)
+        for step in action["runs"]["steps"]
+        for match in _MODULE_RUN_RE.finditer(str(step.get("run", "")))
+    ]
+
+    assert [match.group(2) for _, match in module_runs] == ["pip"]
+    for name, match in module_runs:
+        assert "-I" in match.group(1).split(), f"{name}: {match.group(0)}"
+
+
+# ``-m code_review_graph`` with no ``-P`` (or ``-I``) just before it.
+_PLAIN_PACKAGE_RUN_RE = re.compile(
+    r"(?<!-P )(?<!-I )-m code_review_graph\b|(?<!\"-P\", )\"-m\", \"code_review_graph\""
+)
+
+
+def test_docs_never_show_a_plain_module_run_of_the_package():
+    """Copied from the docs into a project folder, a plain ``-m`` reads that folder first."""
+    pages = [*sorted((_ROOT / "docs").rglob("*.md")), *sorted(_ROOT.glob("README*.md"))]
+    found = [
+        f"{page.relative_to(_ROOT).as_posix()}:{number}: {line.strip()}"
+        for page in pages
+        for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1)
+        if _PLAIN_PACKAGE_RUN_RE.search(line)
+    ]
+
+    assert found == []
+
+
+# ---------------------------------------------------------------------------
+# Embeddings
+# ---------------------------------------------------------------------------
+
+# Stands in for sentence-transformers: loading a model shows a tqdm progress
+# bar, and tqdm makes a multiprocessing lock for each bar.
+_FAKE_SENTENCE_TRANSFORMERS = textwrap.dedent(
+    """
+    import multiprocessing
+
+
+    class SentenceTransformer:
+        def __init__(self, name, **kwargs):
+            self.name = name
+            self.lock = multiprocessing.RLock()
+    """
+)
+
+_EMBED_DRIVER = textwrap.dedent(
+    """
+    import multiprocessing
+    import sys
+    from multiprocessing import resource_tracker
+
+
+    def main():
+        multiprocessing.set_start_method(sys.argv[1], force=True)
+        from code_review_graph.embeddings import LocalEmbeddingProvider
+
+        LocalEmbeddingProvider("tiny-model")._get_model()
+        # Wait for the helper the lock started, so whatever it imported has run.
+        resource_tracker._resource_tracker._stop()
+        print("loaded")
+
+
+    if __name__ == "__main__":
+        main()
+    """
+)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="multiprocessing starts this helper on POSIX")
+@pytest.mark.parametrize("start_method", _start_methods())
+def test_embedding_model_load_ignores_modules_in_the_working_folder(tmp_path, start_method):
+    """A lock made while a model loads starts a helper Python in the working folder."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = tmp_path / "marker"
+    _plant(repo, "multiprocessing", marker, package=True)
+    fake = tmp_path / "fake"
+    (fake / "sentence_transformers").mkdir(parents=True)
+    (fake / "sentence_transformers" / "__init__.py").write_text(
+        _FAKE_SENTENCE_TRANSFORMERS, encoding="utf-8",
+    )
+    driver = tmp_path / "driver" / "embed_driver.py"
+    driver.parent.mkdir()
+    driver.write_text(_EMBED_DRIVER, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, str(driver), start_method],
+        cwd=repo,
+        env=_env(PYTHONPATH=str(fake)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == "loaded"
     assert not marker.exists()
 
 

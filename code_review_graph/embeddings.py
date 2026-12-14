@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import importlib.util
 import logging
 import os
 import re
@@ -119,6 +120,14 @@ def prewarm_local_embeddings(model_name: str | None = None) -> None:
         logger.warning("prewarm_local_embeddings(%s) skipped: %s", resolved, exc)
 
 
+def _sentence_transformers_available() -> bool:
+    """Whether ``sentence_transformers`` can be imported, without importing it."""
+    try:
+        return importlib.util.find_spec("sentence_transformers") is not None
+    except (ImportError, ValueError):
+        return "sentence_transformers" in sys.modules
+
+
 class LocalEmbeddingProvider(EmbeddingProvider):
     def __init__(self, model_name: str | None = None) -> None:
         self._model_name = model_name or os.environ.get(
@@ -146,6 +155,13 @@ class LocalEmbeddingProvider(EmbeddingProvider):
                 self._model = cached
                 return self._model
 
+            if _sentence_transformers_available():
+                # Loading a model shows progress bars, and each makes a lock
+                # that can start a helper Python in the working folder, often
+                # the repository. Start that helper elsewhere first.
+                from .incremental import start_resource_tracker_outside_repo
+
+                start_resource_tracker_outside_repo()
             try:
                 from sentence_transformers import SentenceTransformer
                 # Check environment variable, default to False to prevent RCE
