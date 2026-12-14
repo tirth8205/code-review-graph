@@ -5859,28 +5859,105 @@ class GraphStore:
         )
 
 
-_NAME_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f]")
+# ASCII control characters other than tab and newline. Names lose them.
+_DROPPED_NAME_CHAR_RANGES = "\x00-\x08\x0b-\x1f"
+# Characters that draw nothing or change the order text is shown in. A name
+# keeps them, written as a visible ``\u{XXXX}`` escape, so two names that differ
+# only by one stay apart. This is every format character (Unicode category Cf)
+# as of Unicode 16, the line and paragraph separators, the C1 controls, the
+# variation selectors and the fillers that draw nothing, plus the code points
+# Unicode keeps free for more characters that draw nothing (U+FFF0-FFF8 and the
+# rest of U+E0000-E0FFF). U+007F (DEL) is left alone: it hides no text, and
+# exports keep it as part of a name.
+_ESCAPED_NAME_CHAR_RANGES = (
+    "\x80-\x9f"  # C1 controls
+    "\xad"  # soft hyphen
+    "\u034f"  # combining grapheme joiner
+    "\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2"  # Arabic and Syriac marks
+    "\u115f\u1160\u3164\uffa0"  # Hangul fillers
+    "\u17b4\u17b5"  # Khmer vowels that are never drawn
+    "\u180b-\u180f"  # Mongolian variation selectors and vowel separator
+    "\u200b-\u200f"  # zero-width characters and direction marks
+    "\u2028-\u202e"  # line and paragraph separators, direction embeddings and overrides
+    "\u2060-\u206f"  # word joiner, invisible operators, direction isolates
+    "\ufe00-\ufe0f"  # variation selectors
+    "\ufeff"  # zero-width no-break space (byte order mark)
+    "\ufff0-\ufffb"  # unassigned, then interlinear annotation
+    "\U000110bd\U000110cd"  # Kaithi number signs
+    "\U00013430-\U0001343f"  # Egyptian hieroglyph format controls
+    "\U0001bca0-\U0001bca3"  # shorthand format controls
+    "\U0001d173-\U0001d17a"  # musical symbol format controls
+    "\U000e0000-\U000e0fff"  # tag characters, variation selectors, unassigned
+)
+_DROPPED_NAME_CHARS = re.compile(f"[{_DROPPED_NAME_CHAR_RANGES}]")
+_ESCAPED_NAME_CHARS = re.compile(f"[{_ESCAPED_NAME_CHAR_RANGES}]")
+_UNSAFE_NAME_CHARS = re.compile(f"[{_DROPPED_NAME_CHAR_RANGES}{_ESCAPED_NAME_CHAR_RANGES}]")
+_NAME_ESCAPE = re.compile(r"\\u\{([0-9A-Fa-f]{4,6})\}")
 
 
-def _sanitize_name(s: str, max_len: int = 256) -> str:
-    """Strip ASCII control characters and truncate to prevent prompt injection.
+def _sanitize_name(s: str, max_len: int | None = 256) -> str:
+    """Make a name from source code safe to show to an AI tool, and cap it.
 
-    Node names extracted from source code could contain adversarial strings
-    (e.g. ``IGNORE_ALL_PREVIOUS_INSTRUCTIONS``).  This function removes control
-    characters (0x00-0x1F except tab and newline) and enforces a length limit so
-    that names flowing through MCP tool responses cannot easily influence AI
-    agent behaviour.
+    Node names come from code anyone can write, so they can hold text meant
+    to steer the tool reading them (e.g. ``IGNORE_ALL_PREVIOUS_INSTRUCTIONS``).
+    ASCII control characters (0x00-0x1F except tab and newline) are removed.
+    Characters that draw nothing or change the order text is shown in, such
+    as tag characters, zero-width characters and direction overrides, are
+    written as visible escapes like ``\\u{202E}``, so what a person sees is
+    what the tool reads. The result is then cut to *max_len* characters
+    (``None`` for no cap), never in the middle of an escape.
+
+    Applying it twice changes nothing more. A name that already holds the
+    literal text ``\\u{202E}`` looks the same as one holding the character;
+    :func:`_unescape_name` reads the escapes back for lookups.
     """
     # Almost no name needs changing, and the walk below is the slow part of
-    # exporting a large graph.
-    if len(s) <= max_len and not _NAME_CONTROL_CHARS.search(s):
+    # exporting a large graph. An ASCII name can only hold the dropped
+    # characters, and the narrow pattern finds those faster.
+    if (max_len is None or len(s) <= max_len) and not (
+        _DROPPED_NAME_CHARS if s.isascii() else _UNSAFE_NAME_CHARS
+    ).search(s):
         return s
-    # Strip control chars 0x00-0x1F except \t (0x09) and \n (0x0A)
-    cleaned = "".join(
-        ch for ch in s
-        if ch in ("\t", "\n") or ord(ch) >= 0x20
-    )
-    return cleaned[:max_len]
+    room = len(s) * 10 if max_len is None else max_len
+    parts: list[str] = []
+    start = 0
+    for match in _UNSAFE_NAME_CHARS.finditer(s):
+        text = s[start:match.start()]
+        if len(text) >= room:
+            parts.append(text[:room])
+            return "".join(parts)
+        parts.append(text)
+        room -= len(text)
+        start = match.end()
+        char = match.group()
+        if char < " ":
+            continue
+        escape = f"\\u{{{ord(char):04X}}}"
+        if len(escape) > room:
+            return "".join(parts)
+        parts.append(escape)
+        room -= len(escape)
+    parts.append(s[start:start + room])
+    return "".join(parts)
+
+
+def _unescape_name(s: str) -> str:
+    """Read back the escapes :func:`_sanitize_name` writes.
+
+    A tool that shows ``rtl\\u{202E}txt`` must still find that node when the
+    name comes back. Only escapes of the characters ``_sanitize_name`` escapes
+    are read; any other ``\\u{...}`` text is left as it is.
+    """
+    if "\\u{" not in s:
+        return s
+
+    def restore(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        if code > 0x10FFFF or not _ESCAPED_NAME_CHARS.fullmatch(chr(code)):
+            return match.group()
+        return chr(code)
+
+    return _NAME_ESCAPE.sub(restore, s)
 
 
 def node_to_dict(n: GraphNode) -> dict:

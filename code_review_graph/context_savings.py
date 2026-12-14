@@ -35,12 +35,20 @@ def estimate_tokens(value: Any) -> int:
 
 
 def estimate_file_tokens(repo_root: Path, files: Iterable[str]) -> int:
-    """Estimate tokens for changed files using file sizes, not file contents."""
+    """Estimate tokens for changed files using file sizes, not file contents.
+
+    Only files inside the repository count. A path that leaves it, by ``..``,
+    as an absolute path or through a link, is not looked at at all.
+    """
     total = 0
     root = repo_root.resolve()
     for file_name in files:
         path = Path(file_name)
         full_path = path if path.is_absolute() else root / path
+        try:
+            full_path.resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
         try:
             if full_path.is_file():
                 total += max(
