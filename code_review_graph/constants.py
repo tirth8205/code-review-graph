@@ -344,11 +344,12 @@ INHERITED_THROUGH_KEY = "inherited_through"
 #: ``edges.extra`` key on a C++ ``INHERITS`` edge whose base was written under a
 #: scope: ``lib::util`` for ``lib::util::Base<A, int>``, ``::`` for ``::Root``.
 #: The target keeps the leaf name, so this says which class of that name it can
-#: mean. See ``cpp_base_scope_admits`` in tools/query.py and #943.
+#: mean. See ``cpp_base_scope_admits`` in graph.py and #943.
 CPP_BASE_SCOPE_KEY = "cpp_base_scope"
 
-#: ``nodes.extra`` key on a C++ class declared inside a namespace, dotted:
-#: ``lib.util``. No key means the global namespace, or a graph built before it.
+#: ``nodes.extra`` key on a C++ class: the namespace it is declared in, dotted
+#: (``lib.util``), or ``""`` for the global namespace. No key means a node
+#: parsed before it was recorded, whose namespace is not known.
 CPP_NAMESPACE_KEY = "cpp_namespace"
 
 #: The target directory's own files are the imported unit; subdirectories are

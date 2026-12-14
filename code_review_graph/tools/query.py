@@ -10,8 +10,6 @@ from typing import Any
 
 from ..config_keys import normalize_spring_config_key
 from ..constants import (
-    CPP_BASE_SCOPE_KEY,
-    CPP_NAMESPACE_KEY,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_TYPE_ONLY,
     IMPORT_SCOPE_KEY,
@@ -33,6 +31,7 @@ from ..graph import (
     GraphStore,
     _compatible_edge_languages,
     _sanitize_name,
+    cpp_base_scope_admits,
     edge_to_dict,
     import_scope_ancestors,
     node_to_dict,
@@ -413,33 +412,6 @@ _CANDIDATE_KEYS = (
 )
 
 
-def cpp_base_scope_admits(edge_extra: dict, node: GraphNode) -> bool:
-    """Can a C++ base written under a scope mean *node*?
-
-    The edge target is only the leaf (``Plain``), so the written scope must end
-    the class's own namespaces and enclosing classes: ``util::Plain`` and
-    ``lib::util::Plain`` can mean ``lib::util::Plain``, but ``ext::Plain`` is
-    never ``mine::Plain``. A leading ``::`` must match all of them. A namespace
-    alias or an inline namespace in between is not followed, so such a base
-    finds nothing rather than the wrong class (#943). An edge with no scope is
-    admitted unchanged.
-    """
-    scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
-    if not isinstance(scope, str) or not scope:
-        return True
-    written = [part for part in scope.split("::") if part]
-    namespace = (node.extra or {}).get(CPP_NAMESPACE_KEY)
-    chain = [
-        part for part in (namespace if isinstance(namespace, str) else "").split(".")
-        # An anonymous namespace is reached through the one around it.
-        if part and part != "(anonymous)"
-    ]
-    chain += [part for part in (node.parent_name or "").split(".") if part]
-    if scope.startswith("::"):
-        return chain == written
-    return 0 < len(written) <= len(chain) and chain[-len(written):] == written
-
-
 class _RouteGraph:
     """The graph as hops, read only as far as the search walks.
 
@@ -500,7 +472,7 @@ class _RouteGraph:
             and not self._is_test(candidate)
             and (languages is None or candidate.language in languages)
             and GraphStore.receiver_evidence_admits(edge.extra, candidate)
-            and cpp_base_scope_admits(edge.extra, candidate)
+            and cpp_base_scope_admits(edge.extra, candidate, source)
         ]
         return matches if len(matches) <= _MAX_NAME_MATCH_CANDIDATES else []
 
@@ -1633,10 +1605,8 @@ def query_graph(
                     for e in store.iter_edges_by_target_name(
                         node.name, kind=kind, language=node.language or None,
                     ):
-                        if not cpp_base_scope_admits(e.extra, node):
-                            continue
                         child = store.get_node(e.source_qualified)
-                        if child:
+                        if child and cpp_base_scope_admits(e.extra, node, child):
                             child_result = node_to_dict(child)
                             if ambiguous_base:
                                 child_result["inferred_by"] = "bare_name"

@@ -40,10 +40,12 @@
 ### Fixed
 
 - C++ inheritance parsing now emits `INHERITS` edges for qualified and
-  templated base classes. A qualified base links only to a class whose
-  namespace its written scope can name, so `class T : public testing::Test`
-  is not an inheritor of the repository's own `mine::Test`. Graphs built
-  before this find such a base once the base class's file is parsed again.
+  templated base classes. A qualified base links only to a class its written
+  scope can name from where the derived class is declared, so a global
+  `class T : public testing::Test` is not an inheritor of the repository's
+  `mine::Test` or `proj::testing::Test`. Queries, the graph view and the
+  exports all follow this rule. Graphs built before this find such a base once
+  the base class's file is parsed again.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could

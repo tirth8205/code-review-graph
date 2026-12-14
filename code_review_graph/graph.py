@@ -31,6 +31,8 @@ from .constants import (
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
+    CPP_BASE_SCOPE_KEY,
+    CPP_NAMESPACE_KEY,
     IMPACT_DEFAULT_EDGE_DIRECTION,
     IMPACT_DEFAULT_EDGE_WEIGHT,
     IMPACT_DEPTH_DECAY,
@@ -213,6 +215,47 @@ def _compatible_edge_languages(language: str) -> tuple[str, ...]:
     if normalized in _JAVASCRIPT_LANGUAGE_FAMILY_SET:
         return _JAVASCRIPT_LANGUAGE_FAMILY
     return (language,)
+
+
+def _cpp_scope_chain(node: GraphNode) -> list[str] | None:
+    """The namespaces and enclosing classes around a C++ class, outermost first.
+
+    None when it is not known: a node from another language, or a C++ class
+    parsed before its namespace was recorded. An anonymous namespace is left
+    out, as it is reached through the one around it.
+    """
+    namespace = (node.extra or {}).get(CPP_NAMESPACE_KEY)
+    if node.language != "cpp" or not isinstance(namespace, str):
+        return None
+    chain = [part for part in namespace.split(".") if part and part != "(anonymous)"]
+    return chain + [part for part in (node.parent_name or "").split(".") if part]
+
+
+def cpp_base_scope_admits(edge_extra: dict, node: GraphNode, derived: GraphNode) -> bool:
+    """Can a C++ base written under a scope, in class *derived*, mean *node*?
+
+    The edge target is only the leaf (``Plain``). C++ looks up the written
+    scope from the scope that holds *derived*, then each scope around it, so
+    ``util::Plain`` written inside ``namespace lib`` can mean
+    ``lib::util::Plain`` or ``util::Plain``, but never ``ext::util::Plain``. A
+    leading ``::`` must name the whole chain. A namespace alias, an inline
+    namespace or a ``using`` directive is not followed, so such a base finds
+    nothing rather than the wrong class (#943). An edge with no scope is
+    admitted unchanged.
+    """
+    scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
+    if not isinstance(scope, str) or not scope:
+        return True
+    chain = _cpp_scope_chain(node)
+    if chain is None:
+        return False
+    written = [part for part in scope.split("::") if part]
+    if scope.startswith("::"):
+        return chain == written
+    around = _cpp_scope_chain(derived)
+    if around is None:
+        return False
+    return any(chain == around[:depth] + written for depth in range(len(around) + 1))
 
 
 def _symbol_of(qualified_name: str) -> str:
@@ -5585,6 +5628,17 @@ class GraphStore:
         )
         for row in rows:
             yield row["name"], row["edges"]
+
+    def iter_edges_with_extra_key(self, kind: str, key: str) -> Iterator[GraphEdge]:
+        """Yield the edges of *kind* whose ``extra`` holds *key*, oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM edges WHERE kind = ? AND extra LIKE ? ORDER BY id",
+            (kind, f'%"{key}"%'),
+        )
+        for row in rows:
+            edge = self._row_to_edge(row)
+            if key in edge.extra:
+                yield edge
 
     def iter_edge_targets_from(self, sources: Iterable[str]) -> Iterator[str]:
         """Yield the target of every edge leaving one of *sources*."""

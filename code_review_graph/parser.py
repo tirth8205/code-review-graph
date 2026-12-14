@@ -16688,9 +16688,9 @@ class CodeParser:
                 extra["csharp_partial"] = True
         if language == "cpp":
             # What a qualified base (``lib::util::Base``) is checked against.
-            cpp_namespace = self._cpp_lexical_namespace(child)
-            if cpp_namespace:
-                extra[CPP_NAMESPACE_KEY] = cpp_namespace
+            # Empty for the global namespace, so a missing key can only mean a
+            # node parsed before it was recorded.
+            extra[CPP_NAMESPACE_KEY] = self._cpp_lexical_namespace(child) or ""
         # TypeScript interfaces and type aliases share kind Class but have no
         # runtime body, so changes.py must not report them as test gaps (#1109).
         if language in ("typescript", "tsx") and child.type in (

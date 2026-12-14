@@ -91,7 +91,7 @@ def test_cpp_class_records_the_namespace_it_is_declared_in(
     assert namespaces["Plain"] == "mine"
     assert namespaces["Base"] == "lib.util"
     assert namespaces["Inner"] == "outer"
-    assert namespaces["GlobalBase"] is None
+    assert namespaces["GlobalBase"] == ""
 
 
 def test_base_from_another_namespace_is_not_an_inheritor(repo: Path) -> None:
