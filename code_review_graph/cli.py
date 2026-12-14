@@ -13,7 +13,7 @@ Usage:
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
-    code-review-graph detect-changes [--base BASE] [--brief]
+    code-review-graph detect-changes [--base BASE] [--brief] [--data-dir PATH]
     code-review-graph register <path> [--alias name]
     code-review-graph unregister <path_or_alias>
     code-review-graph repos
@@ -2337,6 +2337,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     detect_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
     detect_cmd.add_argument(
+        "--data-dir",
+        help="Directory containing an existing graph.db for this invocation",
+    )
+    detect_cmd.add_argument(
         "--churn",
         action="store_true",
         help="Add an opt-in change-frequency term to risk scores. Counts "
@@ -2585,7 +2589,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--multi-repo",
         action="store_true",
         help=(
-            "With --http, serve every registered repository from one server; "
+            "Serve every registered repository from one server; "
             "each tool call must name one in repo_root"
         ),
     )
@@ -2834,8 +2838,6 @@ def _dispatch() -> None:
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
-            if not args.http:
-                serve_parser.error("--multi-repo requires --http")
             if multi_worktree:
                 serve_parser.error("--multi-repo cannot be combined with --multi-worktree")
             if args.repo:
@@ -2891,6 +2893,8 @@ def _dispatch() -> None:
                     tools=args.tools,
                     multi_repo=multi_repo,
                 )
+            elif multi_repo:
+                serve_main(tools=args.tools, multi_repo=True)
             else:
                 serve_main(repo_root=args.repo, auto_watch=auto_watch, tools=args.tools)
         else:
