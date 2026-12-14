@@ -1,5 +1,9 @@
 """Host/Origin validation for the opt-in ``serve --http`` MCP endpoint.
 
+The module-level checks (``split_host_port``, ``is_loopback_host`` and
+``loopback_origin_allowed``) also back the ``visualize --serve`` page server in
+``visualize_server.py``.
+
 ``code-review-graph serve --http`` starts a FastMCP streamable-http server bound
 to loopback (127.0.0.1:5555 by default). A loopback bind is not by itself an
 access control for a browser: a page the user visits can point a hostname it
@@ -125,6 +129,47 @@ def split_host_port(value: str) -> tuple[str, str | None]:
     return host, port
 
 
+def loopback_authority_allowed(
+    value: str | None,
+    *,
+    port: str,
+    implicit_port: str | None = None,
+) -> bool:
+    """Return ``True`` when ``value`` names a loopback host on ``port``.
+
+    ``implicit_port`` stands in for a value that gives no port; ``None``
+    accepts a value with no port at all.
+    """
+    if not value:
+        return False
+    host, given_port = split_host_port(value)
+    effective_port = given_port if given_port is not None else implicit_port
+    if effective_port is not None and effective_port != port:
+        return False
+    return is_loopback_host(host)
+
+
+def loopback_origin_allowed(
+    origin: str,
+    *,
+    port: str,
+    schemes: frozenset[str] = _ALLOWED_ORIGIN_SCHEMES,
+) -> bool:
+    """Return ``True`` when ``origin`` is a loopback origin on ``port``.
+
+    ``null`` and any scheme outside ``schemes`` are refused.
+    """
+    scheme, separator, authority = origin.partition("://")
+    scheme = scheme.lower()
+    if not separator or scheme not in schemes:
+        return False
+    return loopback_authority_allowed(
+        authority,
+        port=port,
+        implicit_port="443" if scheme == "https" else "80",
+    )
+
+
 class LoopbackOriginGuard:
     """Reject cross-origin and rebound-``Host`` requests to a loopback server.
 
@@ -145,13 +190,9 @@ class LoopbackOriginGuard:
         *,
         implicit_port: str | None = None,
     ) -> bool:
-        if not value:
-            return False
-        host, port = split_host_port(value)
-        effective_port = port if port is not None else implicit_port
-        if effective_port is not None and effective_port != self.port:
-            return False
-        return is_loopback_host(host)
+        return loopback_authority_allowed(
+            value, port=self.port, implicit_port=implicit_port
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self.enabled or scope["type"] != "http":
@@ -172,18 +213,9 @@ class LoopbackOriginGuard:
         # Cross-site browser requests carry Origin; non-browser MCP clients omit
         # it, so an absent Origin is not treated as suspicious.
         origin = headers.get("origin")
-        if origin is not None:
-            scheme, separator, authority = origin.partition("://")
-            if (
-                not separator
-                or scheme.lower() not in _ALLOWED_ORIGIN_SCHEMES
-                or not self._authority_allowed(
-                    authority,
-                    implicit_port="443" if scheme.lower() == "https" else "80",
-                )
-            ):
-                await self._forbid(send, "Forbidden: cross-origin request")
-                return
+        if origin is not None and not loopback_origin_allowed(origin, port=self.port):
+            await self._forbid(send, "Forbidden: cross-origin request")
+            return
 
         await self.app(scope, receive, send)
 

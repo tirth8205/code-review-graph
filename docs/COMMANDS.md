@@ -80,6 +80,12 @@ code-review-graph visualize --format graphml   # Formats: html, json, graphml, c
                                                 #   pip install "code-review-graph[eval]" (without it: exit 1)
 code-review-graph visualize --mode community   # Modes: auto (default), full, community, file
 code-review-graph visualize --serve            # Serve graph.html on localhost:8765
+                                                #   Only the page, its D3 copy and its
+                                                #   --sidecar file; nothing else in the folder.
+                                                #   Host must be localhost, 127.0.0.1 or [::1]
+                                                #   (any port, so forwarded ports work); a tunnel
+                                                #   or proxy must pass that on, or open
+                                                #   graph.html as a file instead
 
 # Neighbourhood view: draw a symbol's surroundings instead of the repository.
 # The whole-repo page collapses to one bubble per community past 3000 nodes or

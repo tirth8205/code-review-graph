@@ -188,6 +188,15 @@
   where a nested class calls a member through a field of its outer class. The
   parallel parser could not pass that call back to the main process. Setting
   `CRG_PARSE_EXECUTOR=thread` is no longer needed as a workaround.
+- `visualize --serve` now serves only `graph.html`, its D3 copy and, with
+  `--sidecar`, its data file, on 127.0.0.1. It no longer lists the data folder
+  or serves `graph.db` and the other files there. It refuses requests whose
+  `Host` is not `localhost`, `127.0.0.1` or `[::1]` (any port, so forwarded
+  ports still work), whose `Origin` is another page, and requests made by
+  other web pages, except opening the page in a tab or a frame. A tunnel or
+  proxy that passes on its own host name is now refused: make it send
+  `Host: localhost`, or open `graph.html` as a file. The sidecar page drops
+  `window.__CRG_GRAPH_DATA__` once it has read it.
 - The check that tells Ansible YAML from other YAML reads only the first 64 KiB
   of a file and looks at each line once. A small YAML file full of blank lines
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
