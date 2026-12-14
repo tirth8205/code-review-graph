@@ -1724,6 +1724,18 @@ class TestSanitizeName:
         ]
         assert not missed, missed
 
+    @pytest.mark.parametrize(
+        "char",
+        ["\ufff0", "\ufff8", "\U000e0080", "\U000e00ff", "\U000e01f0", "\U000e0fff"],
+    )
+    def test_unassigned_characters_kept_for_nothing_drawn_are_escaped(self, char):
+        """Code points Unicode keeps free for characters that draw nothing.
+
+        They are not assigned yet, so the category check above cannot see them,
+        but renderers already draw nothing for them.
+        """
+        assert _sanitize_name(f"a{char}b") == f"a{self._escape(char)}b"
+
     def test_escaped_names_are_read_back(self):
         from code_review_graph.graph import _unescape_name
 

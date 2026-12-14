@@ -166,13 +166,17 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
-- Names that tools return now show characters that draw nothing or change the
-  order text is shown in (tag characters, zero-width characters, direction
-  overrides and isolates, C1 controls, variation selectors) as visible
-  `\u{...}` escapes, so a name reads the same to a person and to an AI tool. A
-  name sent back in that form still finds its node. Search signatures, the
-  names in review guidance and `traverse_graph_tool` qualified names are
-  escaped too.
+- Node, community and flow names that tools and the opt-in search hook return
+  now show characters that draw nothing or change the order text is shown in
+  (tag characters, zero-width characters, direction overrides and isolates, C1
+  controls, variation selectors) as visible `\u{...}` escapes, so a name reads
+  the same to a person and to an AI tool. Search signatures, unresolved call
+  and import targets, and the qualified names from `traverse_graph_tool` and
+  `path_to` are escaped too. A name sent back in that form still finds its
+  node in `query_graph_tool` and in `refactor_tool` renames. Source snippets,
+  file paths and the qualified names the analysis tools return (hubs, bridges,
+  gaps, surprising connections, question targets) still hold the text as
+  stored.
 
 ## [2.4.0] - 2026-11-10
 

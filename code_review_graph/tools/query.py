@@ -255,6 +255,21 @@ def _namespaced_member_candidates(store: GraphStore, target: str) -> list[GraphN
     ]
 
 
+def _lookup_form(store: GraphStore, target: str) -> str:
+    """Return *target* as the names in the graph are stored.
+
+    Tools show hidden characters in a name as ``\\u{...}`` escapes, so a name
+    sent back in that form is read back to the stored text. A node whose name
+    or symbol holds the escape text itself keeps the name as given.
+    """
+    stored = _unescape_name(target)
+    if stored == target or store.get_nodes_by_name(target) or (
+        "." in target and store.search_nodes_by_qualified_tail(target, limit=1)
+    ):
+        return target
+    return stored
+
+
 def _exact_name_candidates(
     store: GraphStore, root: Path, target: str,
 ) -> tuple[list[GraphNode], int]:
@@ -266,9 +281,6 @@ def _exact_name_candidates(
     symbols have the name, they are the answer.
     """
     exact = store.get_nodes_by_name(target)
-    if not exact and (stored := _unescape_name(target)) != target:
-        # A name a tool showed with its hidden characters escaped.
-        exact = store.get_nodes_by_name(stored)
     real = [
         candidate
         for candidate in exact
@@ -599,9 +611,8 @@ def _route_endpoint_candidates(
     )):
         if (node := graph.node(key)) is not None:
             return [node], 1
-    exact = store.get_nodes_by_name(name) or (
-        store.get_nodes_by_name(stored) if stored != name else []
-    )
+    lookup = _lookup_form(store, name)
+    exact = store.get_nodes_by_name(lookup)
     real = [
         candidate
         for candidate in exact
@@ -610,15 +621,15 @@ def _route_endpoint_candidates(
     candidates = sorted(real or exact, key=lambda node: node.qualified_name)
     if candidates:
         return candidates, len(candidates)
-    if java_candidates := _java_fqn_candidates(store, name):
+    if java_candidates := _java_fqn_candidates(store, lookup):
         return java_candidates, len(java_candidates)
-    if "." in name:
+    if "." in lookup:
         tail = store.search_nodes_by_qualified_tail(
-            name, limit=_MAX_DOTTED_TARGET_CANDIDATES,
+            lookup, limit=_MAX_DOTTED_TARGET_CANDIDATES,
         )
         if tail:
-            return tail, store.count_nodes_by_qualified_tail(name)
-    return store.search_nodes(name, limit=20), store.count_search_nodes(name)
+            return tail, store.count_nodes_by_qualified_tail(lookup)
+    return store.search_nodes(lookup, limit=20), store.count_search_nodes(lookup)
 
 
 def _unresolved_route_endpoint(
@@ -692,8 +703,8 @@ def _query_route(
     response: dict[str, Any] = {
         "status": "ok",
         "pattern": "path_to",
-        "target": start.qualified_name,
-        "to": finish.qualified_name,
+        "target": _selectable_qualified_name(start, root),
+        "to": _selectable_qualified_name(finish, root),
         "description": _QUERY_PATTERNS["path_to"],
         "result_count": 0,
         "results_omitted": 0,
@@ -1180,18 +1191,21 @@ def query_graph(
         if pattern != "file_summary" and not raw_config_target:
             node = _node_for_target(store, root, target)
             if not node:
+                # A name a tool showed with its hidden characters escaped is
+                # looked up as stored; *target* stays as given for messages.
+                lookup = _lookup_form(store, target)
                 exact_candidates: list[GraphNode] = []
                 qualified_tail_candidates = []
-                if "." in target:
+                if "." in lookup:
                     # Nested type paths are exact indexed tails but also look
                     # Java-shaped; recognize the exact node before the Java
                     # FQN guard, without changing bare-name disambiguation.
                     qualified_tail_candidates = (
                         store.search_nodes_by_qualified_tail(
-                            target, limit=_MAX_DOTTED_TARGET_CANDIDATES,
+                            lookup, limit=_MAX_DOTTED_TARGET_CANDIDATES,
                         )
                     )
-                java_candidates = _java_fqn_candidates(store, target)
+                java_candidates = _java_fqn_candidates(store, lookup)
                 if java_candidates:
                     # Established behavior: a Java-shaped target that has real
                     # Java matches resolves against Java, and the unfiltered
@@ -1209,19 +1223,19 @@ def query_graph(
                     # Java-shaped with no safe match: do not fall back to a
                     # fuzzy search. A namespaced Ruby or C# method is an exact
                     # match on the type and method, so it is still safe.
-                    candidates = _namespaced_member_candidates(store, target)
+                    candidates = _namespaced_member_candidates(store, lookup)
                 else:
                     exact_candidates, same_name_tests = _exact_name_candidates(
-                        store, root, target,
+                        store, root, lookup,
                     )
                     candidates = exact_candidates or store.search_nodes(
-                        target, limit=_MAX_BARE_TARGET_CANDIDATES,
+                        lookup, limit=_MAX_BARE_TARGET_CANDIDATES,
                     )
-                if pattern == "inheritors_of" and "::" not in target:
+                if pattern == "inheritors_of" and "::" not in lookup:
                     exact_type_candidates = [
                         candidate
                         for candidate in candidates
-                        if candidate.name == target
+                        if candidate.name == lookup
                         and candidate.kind
                         in {"Class", "Interface", "Type", "Struct", "Enum", "Trait"}
                     ]
@@ -1237,15 +1251,15 @@ def query_graph(
                     if java_candidates:
                         candidate_count = len(candidates)
                     elif qualified_tail_candidates:
-                        candidate_count = store.count_nodes_by_qualified_tail(target)
+                        candidate_count = store.count_nodes_by_qualified_tail(lookup)
                     elif java_candidates is not None:
                         candidate_count = len(candidates)
                     elif exact_candidates:
                         candidate_count = len(candidates)
                         candidates = candidates[:_MAX_BARE_TARGET_CANDIDATES]
                     else:
-                        candidate_count = store.count_search_nodes(target)
-                    ranked = _rank_disambiguation_candidates(candidates, target, root)
+                        candidate_count = store.count_search_nodes(lookup)
+                    ranked = _rank_disambiguation_candidates(candidates, lookup, root)
                     if minimal:
                         # Names only, once: the agent needs one of these to
                         # re-run the query, not a full row for each.
@@ -1425,8 +1439,10 @@ def query_graph(
                     )
                     result: dict[str, Any] = {
                         "kind": "Function",
-                        "name": e.target_qualified,
-                        "qualified_name": e.target_qualified,
+                        "name": _sanitize_name(e.target_qualified),
+                        "qualified_name": _sanitize_name(
+                            e.target_qualified, max_len=None,
+                        ),
                     }
                     first_sighting = e.target_qualified not in described_targets
                     described_targets.add(e.target_qualified)
@@ -1461,7 +1477,12 @@ def query_graph(
         elif pattern == "imports_of":
             for e in store.iter_edges_by_source(qn):
                 if e.kind == "IMPORTS_FROM":
-                    row: dict[str, Any] = {"import_target": e.target_qualified}
+                    row: dict[str, Any] = {
+                        # A module path, escaped for display but not cut.
+                        "import_target": _sanitize_name(
+                            e.target_qualified, max_len=None,
+                        ),
+                    }
                     scope = e.extra.get(IMPORT_SCOPE_KEY)
                     if scope:
                         # The target is a directory, not a file: say so

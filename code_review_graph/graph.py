@@ -5865,8 +5865,10 @@ _DROPPED_NAME_CHAR_RANGES = "\x00-\x08\x0b-\x1f"
 # keeps them, written as a visible ``\u{XXXX}`` escape, so two names that differ
 # only by one stay apart. This is every format character (Unicode category Cf)
 # as of Unicode 16, the line and paragraph separators, the C1 controls, the
-# variation selectors and the fillers that draw nothing. U+007F (DEL) is left
-# alone: it hides no text, and exports keep it as part of a name.
+# variation selectors and the fillers that draw nothing, plus the code points
+# Unicode keeps free for more characters that draw nothing (U+FFF0-FFF8 and the
+# rest of U+E0000-E0FFF). U+007F (DEL) is left alone: it hides no text, and
+# exports keep it as part of a name.
 _ESCAPED_NAME_CHAR_RANGES = (
     "\x80-\x9f"  # C1 controls
     "\xad"  # soft hyphen
@@ -5880,13 +5882,12 @@ _ESCAPED_NAME_CHAR_RANGES = (
     "\u2060-\u206f"  # word joiner, invisible operators, direction isolates
     "\ufe00-\ufe0f"  # variation selectors
     "\ufeff"  # zero-width no-break space (byte order mark)
-    "\ufff9-\ufffb"  # interlinear annotation
+    "\ufff0-\ufffb"  # unassigned, then interlinear annotation
     "\U000110bd\U000110cd"  # Kaithi number signs
     "\U00013430-\U0001343f"  # Egyptian hieroglyph format controls
     "\U0001bca0-\U0001bca3"  # shorthand format controls
     "\U0001d173-\U0001d17a"  # musical symbol format controls
-    "\U000e0000-\U000e007f"  # tag characters
-    "\U000e0100-\U000e01ef"  # variation selectors supplement
+    "\U000e0000-\U000e0fff"  # tag characters, variation selectors, unassigned
 )
 _DROPPED_NAME_CHARS = re.compile(f"[{_DROPPED_NAME_CHAR_RANGES}]")
 _ESCAPED_NAME_CHARS = re.compile(f"[{_ESCAPED_NAME_CHAR_RANGES}]")
