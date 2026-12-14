@@ -78,13 +78,16 @@
   `.code-review-graph/install-manifest.json`, until Git tracks them. Your first
   review now shows your change, not `.mcp.json` and hook scripts. A file you
   commit counts like any other.
-- Git, as code-review-graph runs it, no longer starts a program that the
-  repository's own config names. Every git command the tools, hooks and
-  `build` run turns off `core.fsmonitor`, `diff.external`, textconv drivers,
-  `gpg.program` for `log.showSignature` and the hooks in `core.hooksPath`
-  (`rev-parse` keeps the real hooks folder, so `install` still finds it). A
-  `repo_root` that Git would read as a bare repository, such as a bare
-  repository's files committed inside a checkout, is refused, and so is a
+- Every git command the tools, hooks and `build` run now turns off these
+  keys in the repository's config: `core.fsmonitor`, `diff.external`,
+  textconv drivers, `gpg.program` for `log.showSignature` and the hooks in
+  `core.hooksPath` (`rev-parse` keeps the real hooks folder, so `install`
+  still finds it). Your own `core.fsmonitor=true` in the global or system
+  config still turns on Git's built-in monitor. In a partial clone, Git no
+  longer fetches a missing object while a tool runs, so a diff that needs one
+  fails until you fetch it (for example with `git backfill`). A `repo_root`
+  that Git could read as a bare repository, such as a bare repository's files
+  committed inside a checkout, is refused on every Git version, and so is a
   review base that starts with `-`.
 - `get_minimal_context_tool` no longer says `stale_graph` right after a commit the
   pre-commit hook updated. When every file changed since the graph's commit has

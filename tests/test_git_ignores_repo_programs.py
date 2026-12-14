@@ -1,13 +1,14 @@
-"""Git, as code-review-graph runs it, never starts a program a repository names.
+"""Git, as code-review-graph runs it, turns off the program keys in a repository's config.
 
 code-review-graph runs git in folders that an MCP client or an edit hook
-names. Some git config keys name a program for git to start:
-``core.fsmonitor``, ``diff.external``, ``diff.<driver>.textconv``,
-``gpg.program`` (with ``log.showSignature``) and the hooks under
-``core.hooksPath``. Every git command now goes through
-:mod:`code_review_graph.git_runner`, which turns all of these off, and a folder
-that git reads as a bare repository (one committed inside a checkout, say) is
-refused as ``repo_root``.
+names. Some git config keys name a program for git to start. Every git
+command goes through :mod:`code_review_graph.git_runner`, which turns these
+off: ``core.fsmonitor``, ``diff.external``, ``diff.<driver>.textconv``,
+``gpg.program`` (with ``log.showSignature``), the hooks under
+``core.hooksPath``, and the fetch a partial clone makes for a missing object.
+Filter drivers are not among them. A folder that git reads as a bare
+repository (one committed inside a checkout, say) is refused as
+``repo_root``, on every git version.
 
 Each fixture first runs plain git to show the program does start there, so a
 git that would never start it skips the test instead of passing it.
@@ -125,6 +126,15 @@ def _refused(call) -> bool:
     except ValueError:
         return True
     return result.get("status") == "error"
+
+
+def _refused_as_bare(call) -> bool:
+    """True when a tool refused its ``repo_root`` as a bare repository."""
+    try:
+        result = call()
+    except ValueError as exc:
+        return "bare" in str(exc)
+    return result.get("status") == "error" and "bare" in json.dumps(result)
 
 
 def _runner():
@@ -254,6 +264,71 @@ def test_hooks_never_run_when_git_rewrites_the_index(repo, tmp_path):
     assert not marker.exists(), "git diff ran a hook from core.hooksPath"
 
 
+@pytest.fixture
+def partial_clone(repo, tmp_path) -> tuple[Path, Path]:
+    """A blob-less clone of ``repo`` whose remote names a program to fetch with.
+
+    ``HEAD~1``'s ``app.py`` is missing, so a diff against it makes plain git
+    fetch it, and the fetch starts ``remote.origin.uploadpack``. The clone's
+    config also sets ``protocol.file.allow=always``, which beats a plain
+    ``protocol.allow=never``. Returns the clone and the program's marker.
+    """
+    _git(repo, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "partial"
+    try:
+        _git(tmp_path, "clone", "-q", "--no-local", "--filter=blob:none", repo.as_uri(), str(clone))
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(f"this git cannot make a partial clone: {exc.stderr!r}")
+    command, marker = _program(tmp_path, "uploadpack")
+    _git(clone, "config", "remote.origin.uploadpack", command)
+    _git(clone, "config", "protocol.file.allow", "always")
+    missing = _git(clone, "rev-list", "--objects", "--missing=print", "HEAD~1").stdout
+    if not any(line.startswith(b"?") for line in missing.splitlines()):
+        pytest.skip("the partial clone holds every blob")
+    if not _plain_git_starts(clone, marker, "diff", "--unified=0", "HEAD~1", "--"):
+        pytest.skip("this git does not fetch a missing blob through uploadpack")
+    return clone, marker
+
+
+@pytest.mark.parametrize("left_on", ["both", "settings only", "environment only"])
+def test_partial_clone_never_fetches_a_missing_object(partial_clone, monkeypatch, left_on):
+    """No git command fetches, so the remote's programs never start.
+
+    ``GIT_NO_LAZY_FETCH`` stops it on git 2.44 and later; the
+    ``protocol.*.allow`` settings stop it on older git. Each holds alone.
+    """
+    clone, marker = partial_clone
+    git_runner = _runner()
+    if left_on == "settings only":
+        monkeypatch.setattr(git_runner, "_NO_FETCH_ENV", {})
+    elif left_on == "environment only":
+        version = _git(clone, "version").stdout.decode().split()[2]
+        if tuple(int(part) for part in version.split(".")[:2]) < (2, 44):
+            pytest.skip("GIT_NO_LAZY_FETCH needs git 2.44")
+        monkeypatch.setattr(git_runner, "_NO_FETCH", ())
+
+    assert changes.parse_git_diff_ranges(str(clone), "HEAD~1") == {}
+    assert changes._old_side_nodes(None, str(clone), "HEAD~1", "app.py", "app.py") is None
+    changes.clear_churn_cache()
+    try:
+        changes.compute_file_churn_with_status(str(clone))
+    finally:
+        changes.clear_churn_cache()
+    assert not marker.exists(), "a missing object was fetched through the remote's program"
+
+
+def test_fetch_commands_keep_their_transports():
+    """``clone`` and ``fetch`` (the benchmarks use them) may still reach a remote."""
+    git_runner = _runner()
+    for command in ("clone", "fetch"):
+        argv = git_runner.git_argv([command, "https://example.invalid/x.git"])
+        assert not any(part.startswith("protocol.") for part in argv), argv
+        assert "GIT_NO_LAZY_FETCH" not in git_runner.git_env(fetch=True)
+    argv = git_runner.git_argv(["diff", "HEAD"])
+    assert "protocol.allow=never" in argv and "protocol.file.allow=never" in argv
+    assert git_runner.git_env()["GIT_NO_LAZY_FETCH"] == "1"
+
+
 # ---------------------------------------------------------------------------
 # A bare repository committed inside a checkout
 # ---------------------------------------------------------------------------
@@ -315,6 +390,112 @@ def test_embedded_bare_repository_is_refused(embedded):
     assert not marker.exists(), "run_git used the committed bare repository"
 
 
+#: Folders git takes as a repository though they are not the plain
+#: ``HEAD`` file, ``objects/`` and ``refs/`` folders: git's own test checks
+#: ``HEAD`` with lstat and readlink, ``objects`` and ``refs`` with
+#: ``access(X_OK)``, and follows a ``commondir`` file.
+BARE_LAYOUTS = ["plain", "head symlink to nothing", "objects and refs files", "commondir"]
+
+
+def _bare_layout(base: Path, layout: str, command: str) -> Path:
+    """Make ``base/inner``, which git reads as a bare repository, and return it.
+
+    Its config (in ``base/store`` for the commondir layout) has the work tree
+    at ``inner`` and ``core.fsmonitor`` set to ``command``.
+    """
+    inner = base / "inner"
+    (inner / "sub" / ".code-review-graph").mkdir(parents=True)
+    (inner / ".code-review-graph").mkdir()
+    (inner / "x.py").write_text("def x():\n    return 1\n", encoding="utf-8")
+    fsmonitor = f"\tfsmonitor = {_config_quote(command)}\n"
+    if layout == "commondir":
+        store = base / "store"
+        (store / "objects").mkdir(parents=True)
+        (store / "refs").mkdir()
+        (inner / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (inner / "commondir").write_text("../store\n", encoding="utf-8")
+        # Git takes core.worktree from a linked work tree's own config only.
+        (store / "config").write_text(
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n"
+            f"{fsmonitor}[extensions]\n\tworktreeConfig = true\n",
+            encoding="utf-8",
+        )
+        (inner / "config.worktree").write_text("[core]\n\tworktree = .\n", encoding="utf-8")
+        return inner
+    if layout == "head symlink to nothing":
+        try:
+            os.symlink("refs/heads/main", inner / "HEAD")
+        except (OSError, NotImplementedError):
+            pytest.skip("this system cannot make a symlink")
+    else:
+        (inner / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    if layout == "objects and refs files":
+        for name in ("objects", "refs"):
+            (inner / name).write_text("", encoding="utf-8")
+            (inner / name).chmod(0o755)
+    else:
+        (inner / "objects").mkdir()
+        (inner / "refs").mkdir()
+    (inner / "config").write_text(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n" + fsmonitor,
+        encoding="utf-8",
+    )
+    return inner
+
+
+def _git_takes_as_repository(folder: Path, inner: Path) -> bool:
+    """True when git, bare repositories allowed, takes ``inner`` as the repository."""
+    result = subprocess.run(
+        ["git", "-c", "safe.bareRepository=all", "rev-parse", "--absolute-git-dir"],
+        cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == inner.resolve()
+
+
+@pytest.mark.parametrize("layout", BARE_LAYOUTS)
+def test_walk_up_finds_every_bare_layout_git_reads(repo, tmp_path, layout):
+    command, _marker = _program(tmp_path, "layout")
+    inner = _bare_layout(repo / "vendor", layout, command)
+    if not _git_takes_as_repository(inner / "sub", inner):
+        pytest.skip(f"this git does not read the {layout} layout as a repository")
+
+    runner = _runner()
+    assert runner.enclosing_bare_git_dir(inner / "sub") == inner.resolve()
+    assert runner.enclosing_bare_git_dir(inner) == inner.resolve()
+    assert runner.enclosing_bare_git_dir(repo) is None
+    for root in (inner, inner / "sub"):
+        with pytest.raises(ValueError, match="bare"):
+            _validate_repo_root(root)
+
+
+@pytest.mark.parametrize("layout", BARE_LAYOUTS)
+def test_bare_layouts_are_refused_where_git_ignores_safe_bare_repository(
+    repo, tmp_path, monkeypatch, layout
+):
+    """Git before 2.38 ignores ``safe.bareRepository``; the walk-up check alone must hold."""
+    command, marker = _program(tmp_path, "old-git")
+    inner = _bare_layout(repo / "vendor", layout, command)
+    if not _git_takes_as_repository(inner / "sub", inner):
+        pytest.skip(f"this git does not read the {layout} layout as a repository")
+    git_runner = _runner()
+    monkeypatch.setattr(
+        git_runner,
+        "_SETTINGS",
+        tuple(s for s in git_runner._SETTINGS if not s.startswith("safe.bareRepository")),
+    )
+
+    for root in (inner, inner / "sub"):
+        assert _refused_as_bare(
+            lambda: build_or_update_graph(full_rebuild=True, repo_root=str(root))
+        )
+        assert _refused_as_bare(lambda: query_graph("callers_of", "x", repo_root=str(root)))
+        assert _refused_as_bare(lambda: detect_changes_func(repo_root=str(root)))
+    assert hook_update._toplevel(inner) is None
+    assert hook_update._toplevel(inner / "sub") is None
+    assert hook_update._update_target(_hook_payload(inner, inner / "x.py")) is None
+    assert not marker.exists(), "a tool used a bare repository found by walking up"
+
+
 def test_linked_and_bare_clone_worktrees_still_work(repo, tmp_path):
     _git(repo, "add", "app.py")
     _git(repo, "commit", "-q", "-m", "third")
@@ -332,14 +513,82 @@ def test_linked_and_bare_clone_worktrees_still_work(repo, tmp_path):
         _build(root)
 
 
+def _fsmonitor_settings(argv: list[str]) -> list[str]:
+    return [part for part in argv if part.startswith("core.fsmonitor")]
+
+
+def _stop_fsmonitor_daemon(repo: Path) -> None:
+    """Stop git's built-in monitor if a test started one (macOS and Windows)."""
+    subprocess.run(
+        ["git", "fsmonitor--daemon", "stop"],
+        cwd=repo, capture_output=True, stdin=subprocess.DEVNULL,
+    )
+
+
 def test_global_fsmonitor_setting_still_lists_files(repo, tmp_path):
+    """A user's ``core.fsmonitor=true`` keeps git's built-in monitor on, and
+    the repository's own program still never starts."""
     _git(repo, "config", "--global", "core.fsmonitor", "true")
+    command, marker = _program(tmp_path, "local-fsmonitor")
+    _git(repo, "config", "core.fsmonitor", command)
+    _runner()._fsmonitor_settings.clear()
     (repo / "new.py").write_text("def new():\n    return 1\n", encoding="utf-8")
 
-    assert get_all_tracked_files(repo) == ["app.py"]
-    _build(repo)
-    answer = query_graph("file_summary", "new.py", repo_root=str(repo))
-    assert answer["status"] == "ok", answer
+    try:
+        assert get_all_tracked_files(repo) == ["app.py"]
+        _build(repo)
+        answer = query_graph("file_summary", "new.py", repo_root=str(repo))
+        assert answer["status"] == "ok", answer
+        assert "1 source file(s) untracked by git" not in json.dumps(answer)
+    finally:
+        _stop_fsmonitor_daemon(repo)
+    assert not marker.exists(), "the repository's own core.fsmonitor started"
+
+
+@pytest.mark.parametrize(
+    ("scope", "value", "expected"),
+    [
+        ("--global", "true", "core.fsmonitor=true"),
+        ("--global", "yes", "core.fsmonitor=true"),
+        ("--global", "false", "core.fsmonitor="),
+        ("--global", "/usr/local/bin/watcher", "core.fsmonitor="),
+        ("--local", "true", "core.fsmonitor="),
+    ],
+)
+def test_only_the_users_own_builtin_fsmonitor_is_kept(repo, scope, value, expected):
+    """``true`` means git's built-in monitor, which starts git itself.
+
+    Only the user's global or system config counts: a program path is never
+    kept, and neither is anything the repository's own config says.
+    """
+    _git(repo, "config", scope, "core.fsmonitor", value)
+    git_runner = _runner()
+    git_runner._fsmonitor_settings.clear()
+    try:
+        assert _fsmonitor_settings(git_runner.git_argv(["status"])) == [expected]
+        result = git_runner.run_git(["status", "--porcelain"], cwd=repo, capture_output=True)
+        assert result.returncode == 0, result.stderr
+    finally:
+        _stop_fsmonitor_daemon(repo)
+
+
+def test_the_users_fsmonitor_is_read_once_per_set_of_config_files(repo, monkeypatch):
+    git_runner = _runner()
+    git_runner._fsmonitor_settings.clear()
+    calls = []
+    real = git_runner._run_lookup
+
+    def counting(argv, **kwargs):
+        calls.append(argv)
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(git_runner, "_run_lookup", counting)
+    for _ in range(3):
+        git_runner.run_git(["status"], cwd=repo, capture_output=True)
+    asked = len(calls)
+    assert 1 <= asked <= 2, calls
+    git_runner.run_git(["status"], cwd=repo, capture_output=True, env={**os.environ, "HOME": "x"})
+    assert len(calls) > asked, "a different global config was not read"
 
 
 # ---------------------------------------------------------------------------
@@ -356,9 +605,17 @@ def test_every_command_turns_off_repo_programs():
         "core.fsmonitor=",
         "safe.bareRepository=explicit",
         "log.showSignature=false",
-        f"core.hooksPath={os.devnull}",
+        "protocol.allow=never",
     } <= settings
     assert argv[-2:] == ["ls-files", "-z"]
+
+
+def test_hooks_folder_is_an_absolute_path_that_cannot_exist():
+    """On Windows ``os.devnull`` is the relative ``nul``, read against the work tree."""
+    argv = _runner().git_argv(["status"])
+    (hooks,) = [part.split("=", 1)[1] for part in argv if part.startswith("core.hooksPath=")]
+    assert os.path.isabs(hooks), hooks
+    assert Path(hooks).parent.is_file(), "the hooks folder could exist"
 
 
 def test_rev_parse_keeps_the_real_hooks_path():
@@ -400,30 +657,144 @@ def test_run_git_closes_stdin_and_skips_prompts(monkeypatch):
     assert seen["env"]["KEEP"] == "1" and "PATH" not in seen["env"]
 
 
+#: Calls that start a program named at run time, by file and function. Each
+#: was read to check it never starts git. A new one fails the guard below
+#: until it is read and added here.
+REVIEWED_RUNTIME_PROGRAMS = {
+    ("changes.py", "parse_svn_diff_ranges"),  # svn
+    ("daemon.py", "_start_watcher"),  # code-review-graph watch
+    ("daemon.py", "_initial_build"),  # code-review-graph build
+    ("doctor.py", "_run_quietly"),  # code-review-graph --version, uv tool list
+    ("multi_worktree.py", "start"),  # code-review-graph serve
+    ("skills.py", "_detect_opencode_major_version"),  # opencode --version
+    ("assets/code-review-graph/scripts/crg_readonly.py", "main"),  # code-review-graph
+}
+
+#: Functions that start a program, by module. ``os.exec*`` and
+#: ``os.spawn*`` count too.
+_LAUNCHES = {
+    "subprocess": {
+        "run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+    },
+    "os": {"system", "popen"},
+    "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+}
+
+
+def _is_git(value: object) -> bool:
+    """True for ``git``, a path to it, or a command line that starts with it."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    program = value.split()[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return program in {"git", "git.exe"}
+
+
+def _is_launch(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        module = func.value.id
+        if module == "os" and func.attr.startswith(("exec", "spawn")):
+            return True
+        return func.attr in _LAUNCHES.get(module, ())
+    return isinstance(func, ast.Name) and func.id in {"Popen", "check_output", "check_call"}
+
+
+def _program_is_literal(argv: ast.expr) -> bool:
+    """True when the program a launch starts is written in the source."""
+    if isinstance(argv, ast.Constant):
+        return True
+    if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
+        first = argv.elts[0]
+        return isinstance(first, ast.Constant) or ast.unparse(first) == "sys.executable"
+    return False
+
+
+def _git_launches(source: str) -> tuple[list[int], set[str]]:
+    """Lines in ``source`` that start git, and functions that start a program named at run time."""
+    tree = ast.parse(source)
+    owner: dict[ast.AST, str] = {}
+
+    def visit(node: ast.AST, name: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            is_function = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            inner = child.name if is_function else name
+            owner[child] = inner
+            visit(child, inner)
+
+    visit(tree, "<module>")
+    git_lines: list[int] = []
+    runtime: set[str] = set()
+    for node in ast.walk(tree):
+        # ["git", ...] anywhere: an argv built here and run elsewhere.
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+            first = node.elts[0]
+            if isinstance(first, ast.Constant) and _is_git(first.value):
+                git_lines.append(node.lineno)
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        first_arg = node.args[0] if node.args else None
+        literal = first_arg.value if isinstance(first_arg, ast.Constant) else None
+        # shutil.which("git"), "git status".split(), shlex.split("git status")
+        if name in {"which", "split"} and _is_git(literal):
+            git_lines.append(node.lineno)
+        if name == "split" and isinstance(func, ast.Attribute):
+            receiver = func.value
+            if isinstance(receiver, ast.Constant) and _is_git(receiver.value):
+                git_lines.append(node.lineno)
+        if _is_launch(node):
+            if first_arg is None or not _program_is_literal(first_arg):
+                runtime.add(owner[node])
+            elif _is_git(literal):
+                git_lines.append(node.lineno)
+    return git_lines, runtime
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import subprocess\nsubprocess.run(['git', 'status'])\n",
+        "import subprocess\nsubprocess.run(('/usr/bin/git', 'status'))\n",
+        "import subprocess, shutil\nsubprocess.run([shutil.which('git'), 'status'])\n",
+        "import subprocess\nsubprocess.run('git status --porcelain'.split())\n",
+        "import shlex, subprocess\nsubprocess.run(shlex.split('git status'))\n",
+        "import os\nos.system('git status')\n",
+        "import subprocess\ndef f(cmd):\n    subprocess.Popen(cmd)\n",
+        "import subprocess\nGIT = 'C:/Git/bin/git.exe'\n"
+        "def f():\n    subprocess.run([GIT, 'status'])\n",
+    ],
+)
+def test_the_guard_sees_git_however_it_is_named(source):
+    git_lines, runtime = _git_launches(source)
+    assert git_lines or runtime, source
+
+
 def test_no_git_command_bypasses_the_runner():
     """Every git argv in the package is built by ``git_runner``.
 
     The Codex skill script is copied out on its own, so it cannot import the
-    runner; it must carry the same settings inline.
+    runner; its one ``rev-parse`` carries the runner's main settings inline.
     """
     standalone = PACKAGE / "assets" / "code-review-graph" / "scripts" / "crg_readonly.py"
     offenders = []
     for path in sorted(PACKAGE.rglob("*.py")):
         if path.name == "git_runner.py":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
-                continue
-            first = node.elts[0]
-            if not (isinstance(first, ast.Constant) and first.value == "git"):
-                continue
-            values = [e.value for e in node.elts if isinstance(e, ast.Constant)]
-            if path == standalone and {
-                "core.fsmonitor=", "safe.bareRepository=explicit"
-            } <= set(values):
-                continue
-            offenders.append(f"{path.relative_to(PACKAGE)}:{node.lineno}")
+        source = path.read_text(encoding="utf-8")
+        relative = path.relative_to(PACKAGE).as_posix()
+        git_lines, runtime = _git_launches(source)
+        if path == standalone and len(git_lines) == 1 and {
+            "core.fsmonitor=", "safe.bareRepository=explicit"
+        } <= {node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant)}:
+            git_lines = []
+        offenders += [f"{relative}:{line}" for line in git_lines]
+        offenders += [
+            f"{relative}:{name} (program named at run time; read it, then add it to "
+            "REVIEWED_RUNTIME_PROGRAMS)"
+            for name in sorted(runtime)
+            if (relative, name) not in REVIEWED_RUNTIME_PROGRAMS
+        ]
     assert not offenders, f"git run outside git_runner.run_git: {offenders}"
 
 
