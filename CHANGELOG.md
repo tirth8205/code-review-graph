@@ -33,8 +33,9 @@
   `include_source=True` and `get_review_context_tool` stay at standard. Run
   `install` again for the new text.
 - Dependency minimums are raised to `mcp>=1.30.0`, `fastmcp>=3.4.10` and
-  `anyio>=4.14.2`, the oldest releases with bug fixes the server needs, and
-  `uv.lock` moves to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3,
+  `anyio>=4.14.2`, the oldest releases with bug fixes the server needs. mcp
+  2.0 to 2.1.1 and fastmcp 4.0 to 4.1.1 lack the same fixes and are now left
+  out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3,
   dnspython and joserfc. On Python 3.10 the lock keeps the last Pillow,
   filelock and dnspython that install there.
 

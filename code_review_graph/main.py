@@ -265,8 +265,8 @@ async def _offload(
     1. The work stays off the stdio event loop, so the server can still answer
        other requests while it runs. FastMCP's own ``run_in_thread`` default
        does this for sync tool functions today, but that is a library default
-       inside a ``>=3.4.10,<5`` range, and it is not a promise this server's
-       responsiveness should rest on. See #46, #136.
+       inside a ``>=3.4.10,<5,!=4.0.*,!=4.1.0,!=4.1.1`` range, and it is not a
+       promise this server's responsiveness should rest on. See #46, #136.
     2. ``CRG_TOOL_TIMEOUT``, when set above 0, bounds the call. A bounded call
        answers -- with ``status: error`` and a message naming the tool and the
        budget -- where an unbounded one just stops responding until the client
