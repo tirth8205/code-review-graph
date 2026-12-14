@@ -67,6 +67,13 @@
 
 ### Fixed
 
+- `apply_refactor_tool` applies a rename to every file or to none. When one
+  file could not be written (read-only, locked or a full disk), the files
+  written before it kept the new name while the rest kept the old one, the
+  result still said `ok`, and the `refactor_id` was dropped. Now the files
+  already written are put back, the result is an error that names the file,
+  `files_not_restored` lists any file that could not be put back, and the same
+  `refactor_id` can be applied again once the file is writable (#1222).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
