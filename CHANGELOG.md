@@ -216,6 +216,17 @@
   `CRG_REPO_ROOT` and the CLI still can. `get_review_context_tool` now shows
   source only for files the graph holds or Git tracks, never for files Git
   ignores.
+- Node, community and flow names that tools and the opt-in search hook return
+  now show characters that draw nothing or change the order text is shown in
+  (tag characters, zero-width characters, direction overrides and isolates, C1
+  controls, variation selectors) as visible `\u{...}` escapes, so a name reads
+  the same to a person and to an AI tool. Search signatures, unresolved call
+  and import targets, and the qualified names from `traverse_graph_tool` and
+  `path_to` are escaped too. A name sent back in that form still finds its
+  node in `query_graph_tool` and in `refactor_tool` renames. Source snippets,
+  file paths and the qualified names the analysis tools return (hubs, bridges,
+  gaps, surprising connections, question targets) still hold the text as
+  stored.
 - `build` and `update` no longer crash with `BrokenProcessPool` on a C# repository
   where a nested class calls a member through a field of its outer class. The
   parallel parser could not pass that call back to the main process. Setting

@@ -22,7 +22,7 @@ from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..errors import ChangeDiscoveryError
 from ..flows import get_affected_flows as _get_affected_flows
-from ..graph import GraphNode, GraphStore, edge_to_dict, node_to_dict
+from ..graph import GraphNode, GraphStore, _sanitize_name, edge_to_dict, node_to_dict
 from ..hints import generate_hints, get_session
 from ..incremental import (
     discover_review_changes,
@@ -634,7 +634,7 @@ def get_review_context(
         if detail_level == "minimal":
 
             key_entities = [
-                n.name for n in impact["changed_nodes"][:5]
+                _sanitize_name(n.name) for n in impact["changed_nodes"][:5]
             ]
 
             # Count test gaps among changed functions. The file path is
@@ -936,17 +936,17 @@ def _generate_review_guidance(
         # importlib, a fixture or a subprocess leaves no edge behind.
         guidance_parts.append(
             f"- {len(untested)} changed function(s) have no direct test: "
-            + ", ".join(n.name for n in untested[:5])
+            + ", ".join(_sanitize_name(n.name) for n in untested[:5])
         )
         if indirect:
             guidance_parts.append(
                 f"  - of those, {len(indirect)} are reached only through a "
                 "caller (a call path, not a record of execution): "
-                + ", ".join(n.name for n in indirect[:5])
+                + ", ".join(_sanitize_name(n.name) for n in indirect[:5])
             )
             guidance_parts.append(
                 f"  - {len(unreached)} have no tested caller found: "
-                + ", ".join(n.name for n in unreached[:5])
+                + ", ".join(_sanitize_name(n.name) for n in unreached[:5])
             )
 
     # Check for wide blast radius

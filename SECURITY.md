@@ -34,7 +34,7 @@ code-review-graph is a local development tool. It:
 | Review source | `get_review_context_tool` returns source only for files Git tracks, or files the graph holds that Git does not ignore, judged by the file each path really leads to |
 | Multi-worktree routing | `serve --multi-worktree` permits only the primary checkout and active linked worktrees from the same Git common directory; each root is handled by a separate child server, which trusts its root as named by the user only when the router itself had `--repo` or `CRG_REPO_ROOT` |
 | Multi-repo routing | `serve --http --multi-repo` refuses a tool call whose `repo_root` is missing, relative or not in the registry, so it never answers from a repository the client did not name |
-| Prompt injection | `_sanitize_name()` strips control characters and caps names at 256 characters |
+| Prompt injection | `_sanitize_name()` removes ASCII control characters, shows characters that draw nothing or change the order text is shown in (tag characters, zero-width characters, direction overrides, C1 controls, variation selectors) as visible `\u{...}` escapes, and caps names at 256 characters |
 | XSS (visualization) | `escH()` escapes HTML entities; `</script>` is escaped inside embedded JSON |
 | Subprocess injection | No `shell=True`; git and svn are invoked with argument lists |
 | DNS rebinding (`serve --http`) | `http_origin_guard.py` validates the Host and Origin headers when the server is bound to a loopback address, the default. Binding another address with `--host` turns this check off |

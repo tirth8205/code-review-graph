@@ -110,6 +110,11 @@ _FTS_DELTA_MIN_ROWS = 500
 _FTS_SQL_BATCH = 450
 
 
+def _shown_text(text: str | None) -> str | None:
+    """Escape hidden characters in text taken from the source, with no cap."""
+    return _sanitize_name(text, max_len=None) if text else text
+
+
 def _ensure_fts_state_table(conn: sqlite3.Connection) -> None:
     """Create the index-state mirror, or widen one that predates a column."""
     ensure_nodes_fts_state(conn)
@@ -1195,9 +1200,13 @@ def hybrid_search(
             "line_start": row["line_start"],
             "line_end": row["line_end"],
             "language": row["language"] or "",
-            "params": row["params"],
-            "return_type": row["return_type"],
-            "signature": row["signature"] if "signature" in row.keys() else None,
+            # These hold the name and text from the source, so they are
+            # escaped the same way, without the cap on names.
+            "params": _shown_text(row["params"]),
+            "return_type": _shown_text(row["return_type"]),
+            "signature": _shown_text(
+                row["signature"] if "signature" in row.keys() else None
+            ),
             "score": round(final_score, 6),
         })
         if _out_ids is not None:
