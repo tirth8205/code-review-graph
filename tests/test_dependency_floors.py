@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 import yaml
+from packaging.version import Version
 
 try:
     import tomllib
@@ -17,6 +18,32 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
 REPO = Path(__file__).parents[1]
+
+# The oldest release of each direct dependency the server may run on. Older
+# releases have bugs that were fixed upstream, so the declared floors, and the
+# minimum-version job that installs them, must not drop below these.
+OLDEST_ALLOWED = {
+    "anyio": "4.14.2",
+    "fastmcp": "3.4.10",
+    "mcp": "1.30.0",
+}
+
+# The oldest release uv.lock may hold for packages that come in through other
+# dependencies, for the same reason.
+LOCKED_OLDEST_ALLOWED = {
+    "authlib": "1.9.1",
+    "dnspython": "2.9.2",
+    "filelock": "4.3.0",
+    "joserfc": "1.7.5",
+    "pillow": "13.0.0",
+    "pyasn1": "0.6.5",
+    "pyjwt": "2.14.0",
+    "urllib3": "2.8.0",
+}
+
+# These releases need Python 3.11 or newer, so the Python 3.10 part of the lock
+# keeps the last release that still installs there.
+NEEDS_PYTHON_311 = {"dnspython", "filelock", "pillow"}
 
 
 def _project() -> dict:
@@ -72,3 +99,39 @@ def test_minimum_job_covers_every_supported_python() -> None:
 
     job = workflow["jobs"]["minimum-dependencies"]
     assert job["strategy"]["matrix"]["python-version"] == supported
+
+
+def test_declared_floors_are_not_older_than_allowed() -> None:
+    floors = _declared_floors()
+    too_old = {
+        name: floors[name]
+        for name, oldest in OLDEST_ALLOWED.items()
+        if Version(floors[name]) < Version(oldest)
+    }
+    assert not too_old, f"raise these floors to {OLDEST_ALLOWED}: {too_old}"
+
+
+def _locked_packages() -> list[dict]:
+    with (REPO / "uv.lock").open("rb") as source:
+        return tomllib.load(source)["package"]
+
+
+def _only_for_python_310(package: dict) -> bool:
+    markers = package.get("resolution-markers", [])
+    return bool(markers) and all(
+        marker.startswith("python_full_version < '3.11'") for marker in markers
+    )
+
+
+def test_lock_holds_no_release_older_than_allowed() -> None:
+    packages = _locked_packages()
+    assert set(LOCKED_OLDEST_ALLOWED) <= {package["name"] for package in packages}
+
+    too_old = [
+        f"{package['name']}=={package['version']}"
+        for package in packages
+        if package["name"] in LOCKED_OLDEST_ALLOWED
+        and Version(package["version"]) < Version(LOCKED_OLDEST_ALLOWED[package["name"]])
+        and not (package["name"] in NEEDS_PYTHON_311 and _only_for_python_310(package))
+    ]
+    assert not too_old, f"run `uv lock --upgrade-package NAME` for: {too_old}"
