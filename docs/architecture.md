@@ -212,6 +212,8 @@ immediate type. A field or property of an enclosing type names its type from the
 type that declares it, not from the nested type where it is used.
 Unqualified calls hidden by recorded local, parameter, field or property bindings
 stay unresolved.
+`new T(...)` is a call to the type `T`, found by the same type lookup; the edge goes
+to the type, not to one of its constructors. The target-typed `new()` is not followed.
 This follows the lookup order in the C# specification's
 [namespace and type names](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/basic-concepts#78-namespace-and-type-names)
 and [using directives](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/namespaces#146-using-directives).
