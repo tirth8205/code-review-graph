@@ -101,6 +101,13 @@ _AMBIGUITY_KEYS = (
     "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
 )
 
+# .NET mediator libraries and the interface calls through which they hand a
+# request to a handler the graph cannot see (#936).
+_MEDIATOR_NAMESPACES = ("MediatR", "Mediator")
+_MEDIATOR_DISPATCH_CALLS = (
+    "IMediator::Send", "IMediator::Publish", "ISender::Send", "IPublisher::Publish",
+)
+
 
 def _load_collision_extra(raw: Optional[str]) -> dict:
     try:
@@ -491,6 +498,9 @@ class FlowAdjacency:
     has_tested_by: set[str]
     nodes_by_qn: dict[str, "GraphNode"]
     nodes_by_id: dict[int, "GraphNode"]
+    #: The repository root the node paths live under, if known. Scoring reads
+    #: path conventions relative to it, never the directories above it.
+    repo_root: Optional[str] = None
 
 
 @dataclass
@@ -2204,6 +2214,42 @@ class GraphStore:
 
     def get_edges_by_target(self, qualified_name: str) -> list[GraphEdge]:
         return list(self.iter_edges_by_target(qualified_name))
+
+    def has_unresolved_csharp_mediator_calls(self) -> bool:
+        """Find a typed Send/Publish call in a file importing a .NET mediator.
+
+        A ``global using`` in any C# file counts for every file, and a call
+        through a full name such as ``MediatR.IMediator`` needs no using.
+        This runs on every flows and architecture call, so the call side is
+        pinned to ``idx_edges_target_kind``; left alone, SQLite walks every
+        CALLS edge through ``idx_edges_composite``.
+        """
+        short = list(_MEDIATOR_DISPATCH_CALLS)
+        full = [f"{ns}.{call}" for ns in _MEDIATOR_NAMESPACES for call in short]
+        namespaces = list(_MEDIATOR_NAMESPACES)
+
+        def marks(values: list[str]) -> str:
+            return ", ".join("?" for _ in values)
+
+        sql = (
+            "SELECT 1 FROM edges AS call INDEXED BY idx_edges_target_kind "
+            "JOIN nodes AS file ON file.qualified_name = call.file_path "
+            f"WHERE call.target_qualified IN ({marks(short + full)}) "
+            "AND call.kind = 'CALLS' AND file.language = 'csharp' "
+            f"AND (call.target_qualified IN ({marks(full)}) "
+            "OR EXISTS (SELECT 1 FROM edges AS imported "
+            "WHERE imported.kind = 'IMPORTS_FROM' "
+            "AND imported.source_qualified = call.file_path "
+            f"AND imported.target_qualified IN ({marks(namespaces)})) "
+            "OR EXISTS (SELECT 1 FROM edges AS imported "
+            "INDEXED BY idx_edges_target_kind "
+            f"WHERE imported.target_qualified IN ({marks(namespaces)}) "
+            "AND imported.kind = 'IMPORTS_FROM' "
+            "AND json_extract(imported.extra, '$.csharp_global'))) "
+            "LIMIT 1"
+        )
+        params = short + full + full + namespaces + namespaces
+        return self._conn.execute(sql, params).fetchone() is not None
 
     def get_direct_dependent_files(self, file_path: str) -> set[str]:
         """Files that import *file_path* or point an edge at a node in it.
@@ -5733,6 +5779,7 @@ class GraphStore:
             has_tested_by=has_tested_by,
             nodes_by_qn=nodes_by_qn,
             nodes_by_id=nodes_by_id,
+            repo_root=self.get_repo_root(),
         )
 
     # --- Internal helpers ---

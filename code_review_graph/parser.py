@@ -1512,7 +1512,10 @@ _CLASS_TYPES: dict[str, list[str]] = {
     # impl_item is a scope for methods, not a second type definition. It is
     # dispatched separately so repeated impl blocks cannot overwrite structs.
     "rust": ["struct_item", "enum_item", "trait_item"],
-    "java": ["class_declaration", "interface_declaration", "enum_declaration"],
+    "java": [
+        "class_declaration", "interface_declaration", "enum_declaration",
+        "record_declaration",
+    ],
     "c": ["struct_specifier", "type_definition"],
     "cpp": ["class_specifier", "struct_specifier"],
     "csharp": [
@@ -1593,29 +1596,36 @@ _TS_TYPE_DECLARATIONS = frozenset({
 
 _FUNCTION_TYPES: dict[str, list[str]] = {
     "python": ["function_definition"],
+    # JS/TS/TSX: omit ``arrow_function`` here — arrow functions are anonymous
+    # expressions whose direct ``identifier`` child is a single unparenthesised
+    # parameter (``r => ...``) or an expression body (``() => value``), not a
+    # function name. Named arrow bindings (``const f = () => {}``, class
+    # fields, member assignments) are handled by ``_extract_js_var_functions``,
+    # ``_extract_js_field_function`` and ``_extract_js_member_functions``;
+    # inline callbacks remain part of their enclosing function (#1236).
     "javascript": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
-        "arrow_function",
     ],
     "typescript": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
         "abstract_method_signature",
-        "arrow_function",
     ],
     "tsx": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
         "abstract_method_signature",
-        "arrow_function",
     ],
     "go": ["function_declaration", "method_declaration"],
     "rust": ["function_item", "function_signature_item"],
-    "java": ["method_declaration", "constructor_declaration"],
+    "java": [
+        "method_declaration", "constructor_declaration",
+        "compact_constructor_declaration",
+    ],
     "c": ["function_definition"],
     "cpp": ["function_definition", "declaration", "field_declaration"],
     "csharp": ["method_declaration", "constructor_declaration"],
@@ -1978,6 +1988,30 @@ _TEST_ANNOTATIONS = frozenset({
     "test", "tokio::test", "async_std::test",
     "rstest", "rstest::rstest", "proptest",
 })
+
+# C# test-framework attributes that mark a method as a test: xUnit
+# (`[Fact]`, `[Theory]`), MSTest (`[TestMethod]`, `[DataTestMethod]`) and
+# NUnit's parameterised forms. NUnit's and TUnit's plain `[Test]` is already
+# in `_TEST_ANNOTATIONS`. Looked up for C# only, after the namespace and the
+# optional `Attribute` suffix are dropped, so `[Xunit.Fact]` and
+# `[FactAttribute]` match too.
+_CSHARP_TEST_ATTRIBUTES = frozenset({
+    "Fact", "Theory",
+    "TestMethod", "DataTestMethod",
+    "Test", "TestCase", "TestCaseSource",
+})
+
+
+def _csharp_attribute_marks_test(names: "list[str] | tuple[str, ...]") -> bool:
+    """Whether any C# attribute name in *names* is a test-framework marker."""
+    for name in names:
+        short = name.rsplit(".", 1)[-1]
+        if short.endswith("Attribute") and short != "Attribute":
+            short = short[: -len("Attribute")]
+        if short in _CSHARP_TEST_ATTRIBUTES:
+            return True
+    return False
+
 
 # Spring stereotype annotations that mark classes as managed beans
 _SPRING_STEREOTYPE_ANNOTATIONS = frozenset({
@@ -5706,12 +5740,27 @@ class CodeParser:
         except (json.JSONDecodeError, UnicodeDecodeError):
             return [], []
 
+        if not isinstance(nb, dict):
+            return [], []
+
         # Determine kernel language
-        kernel_lang = (
-            nb.get("metadata", {}).get("kernelspec", {}).get("language")
-            or nb.get("metadata", {}).get("language_info", {}).get("name")
-            or "python"
-        ).lower()
+        metadata = nb.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        kernelspec = metadata.get("kernelspec")
+        kernelspec = kernelspec if isinstance(kernelspec, dict) else {}
+        language_info = metadata.get("language_info")
+        language_info = language_info if isinstance(language_info, dict) else {}
+        # Take the first value that is non-empty text, so a kernelspec language
+        # of the wrong type still falls back to language_info.
+        raw_lang = next(
+            (
+                value
+                for value in (kernelspec.get("language"), language_info.get("name"))
+                if isinstance(value, str) and value
+            ),
+            "python",
+        )
+        kernel_lang = raw_lang.lower()
 
         # Only parse supported languages
         supported = {"python", "r"}
@@ -5727,12 +5776,17 @@ class CodeParser:
         }
         skip_magics = {"%scala", "%md", "%sh"}
 
-        for cell_idx, cell in enumerate(nb.get("cells", [])):
-            if cell.get("cell_type") != "code":
+        raw_cells = nb.get("cells")
+        for cell_idx, cell in enumerate(raw_cells if isinstance(raw_cells, list) else []):
+            if not isinstance(cell, dict) or cell.get("cell_type") != "code":
                 continue
-            lines = cell.get("source", [])
-            if isinstance(lines, str):
-                lines = lines.splitlines(keepends=True)
+            raw_source = cell.get("source")
+            if isinstance(raw_source, str):
+                lines = raw_source.splitlines(keepends=True)
+            elif isinstance(raw_source, list):
+                lines = [ln for ln in raw_source if isinstance(ln, str)]
+            else:
+                lines = []
             if not lines:
                 continue
 
@@ -8669,6 +8723,8 @@ class CodeParser:
         function_types = set(self._function_types.get(language, []))
         if language == "csharp":
             function_types.add("local_function_statement")
+        elif language in ("javascript", "typescript", "tsx"):
+            function_types.add("arrow_function")
         call_types = set(self._call_types.get(language, []))
         block_types = {
             "java": {"block"},
@@ -8893,12 +8949,14 @@ class CodeParser:
             "csharp": {"parameter"},
         }.get(language, set())
 
+        stop_types = set(self._function_types.get(language, []))
+        if language in ("javascript", "typescript", "tsx"):
+            stop_types.add("arrow_function")
+
         def visit(node, depth: int = 0) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
-            if node is not function_node and node.type in self._function_types.get(
-                language, []
-            ):
+            if node is not function_node and node.type in stop_types:
                 return
             if node.type in parameter_types:
                 bindings.update(self._typed_bindings_from_node(node, language))
@@ -12645,7 +12703,7 @@ class CodeParser:
             # --- JS/TS class field arrow functions (handler = () => {}) ---
             if (
                 language in ("javascript", "typescript", "tsx")
-                and node_type == "public_field_definition"
+                and node_type in ("public_field_definition", "field_definition")
                 and self._extract_js_field_function(
                     child, source, language, file_path, nodes, edges,
                     enclosing_class, enclosing_func,
@@ -15244,11 +15302,14 @@ class CodeParser:
         """Handle class field arrow functions: handler = (e) => { ... }"""
         prop_name = None
         func_node = None
+        rest: list = []
         for sub in child.children:
             if sub.type == "property_identifier" and prop_name is None:
                 prop_name = sub.text.decode("utf-8", errors="replace")
-            elif sub.type in self._JS_FUNC_VALUE_TYPES:
+            elif sub.type in self._JS_FUNC_VALUE_TYPES and func_node is None:
                 func_node = sub
+            elif sub.is_named:
+                rest.append(sub)
 
         if not prop_name or not func_node:
             return False
@@ -15289,6 +15350,18 @@ class CodeParser:
             defined_names=defined_names,
             _depth=_depth + 1,
         )
+        # Walk non-function siblings (decorators, TS type annotations) in the
+        # outer scope so decorator calls and type references are not dropped
+        # or misattributed to the field function itself.
+        if rest:
+            self._extract_from_tree(
+                _NodeGroup(rest), source, language, file_path, nodes, edges,
+                enclosing_class=enclosing_class,
+                enclosing_func=enclosing_func,
+                import_map=import_map,
+                defined_names=defined_names,
+                _depth=_depth + 1,
+            )
         return True
 
     def _extract_js_member_functions(
@@ -17064,6 +17137,10 @@ class CodeParser:
             decorators = tuple(deco_list)
 
         is_test = _is_test_function(name, file_path, decorators, repo_root=self._repo_root)
+        # xUnit and MSTest mark tests with attributes that no naming
+        # convention reveals (`[Fact] public void Returns_zero()`).
+        if language == "csharp" and not is_test and _csharp_attribute_marks_test(decorators):
+            is_test = True
         # PowerShell's Test-* verb and DSC Test() methods are production
         # declarations unless the containing file is test code.
         if language == "powershell":
@@ -17223,7 +17300,9 @@ class CodeParser:
         modifiers_str: Optional[str] = ",".join(deco_list) if deco_list else None
         if deco_list:
             method_extra["decorators"] = list(deco_list)
-        if language == "java" and child.type == "constructor_declaration":
+        if language == "java" and child.type in (
+            "constructor_declaration", "compact_constructor_declaration",
+        ):
             # Lets consumers tell a constructor from a method; Spring AOP,
             # for one, cannot intercept constructors.
             method_extra["java_constructor"] = True
@@ -19383,6 +19462,22 @@ class CodeParser:
         # --- JS/TS/Python: array / list elements ---
         if node_type in self._ARRAY_TYPES:
             self._ref_from_array(child, source, language, file_path, caller, edges, imap, dnames)
+            return
+
+        # --- JSX attribute values  <button onClick={handler} /> ---
+        if (
+            node_type == "jsx_expression"
+            and language in ("javascript", "typescript", "tsx")
+            and child.parent is not None
+            and child.parent.type == "jsx_attribute"
+        ):
+            inner = [c for c in child.children if c.type not in ("{", "}", "comment")]
+            if len(inner) == 1 and inner[0].type == "identifier":
+                self._emit_reference_if_known(
+                    inner[0].text.decode("utf-8", errors="replace"),
+                    language, file_path, caller, edges, imap, dnames,
+                    line=inner[0].start_point[0] + 1,
+                )
             return
 
         # --- Callback arguments (identifier args inside call_expression) ---
@@ -23516,6 +23611,16 @@ class CodeParser:
                         if sub.type == "constant":
                             return sub.text.decode("utf-8", errors="replace")
 
+        # JS/TS arrow functions are anonymous expressions; their direct
+        # ``identifier`` children are a single unparenthesised parameter
+        # (``r => ...``) or an expression body (``() => value``), never a
+        # function name.
+        if (
+            language in ("javascript", "typescript", "tsx")
+            and node.type == "arrow_function"
+        ):
+            return None
+
         # Most built-in languages use a 'name' child.
         # field_identifier covers C++ class member function names inside
         # function_declarator (e.g. virtual std::string get_name() = 0).
@@ -24843,6 +24948,11 @@ class CodeParser:
                 return method
             if node.type == "object_creation_expression":
                 return self._java_type_name(node)
+
+        # C# ``new T(...)``: the first child is the ``new`` keyword, so the
+        # generic callee reading below finds nothing. The type is the callee.
+        if language == "csharp" and node.type == "object_creation_expression":
+            return _csharp_name(node.child_by_field_name("type")) or None
 
         # Julia macrocall: ``@test expr`` — name is inside
         # ``macro_identifier > identifier``. Prefix with ``@`` to distinguish

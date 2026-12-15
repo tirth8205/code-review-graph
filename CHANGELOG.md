@@ -70,6 +70,41 @@
 
 ### Fixed
 
+- Risk scores and flow criticality match security keywords such as `auth`,
+  `http` and `sign` only inside the repository, not in the folders above it.
+  A repository cloned into `design-system/`, or checked out by the Action at
+  `/home/runner/work/httpx/httpx`, had every symbol marked as
+  security-sensitive, which added 0.20 to every change's risk and could trip
+  `fail-on-risk`. An `auth/` folder inside the repository still counts. Run
+  `build` once to rescore flows already stored (#1221).
+- `apply_refactor_tool` applies a rename to every file or to none. When one
+  file could not be written (read-only, locked or a full disk), the files
+  written before it kept the new name while the rest kept the old one, the
+  result still said `ok`, and the `refactor_id` was dropped. Now the files
+  already written are put back, the result is an error that names the file,
+  `files_not_restored` lists any file that could not be put back, and the same
+  `refactor_id` can be applied again once the file is writable (#1222).
+- C# tests marked with xUnit's `[Fact]` or `[Theory]`, MSTest's `[TestMethod]`
+  or `[DataTestMethod]`, or NUnit's `[TestCase]` or `[TestCaseSource]` are now
+  recognised as tests. Only NUnit's and TUnit's `[Test]` was, so in an xUnit or
+  MSTest project `tests_for` found nothing and a change review listed covered
+  code as untested. The next `update` reads every C# file again to pick this
+  up (#1223).
+- Inline JavaScript, TypeScript and TSX arrow callbacks (such as
+  `items.map(r => ...)` or `onClick={e => ...}`) are no longer indexed as
+  standalone `Function` nodes named after their parameter or body identifier or
+  reported as dead code; calls inside them stay attributed to their enclosing
+  function (#1236). Code that a test calls from `it("...", done => ...)` now
+  counts as tested. JavaScript class fields such as `handleClick = (e) => ...` become
+  `Function` nodes, as they already did in TypeScript. Run `build` to clear
+  the old nodes from a graph you already have; `update` only re-reads files
+  that changed.
+- On Windows, two processes writing the context-history log at once no longer
+  lose the older log.
+- C# caller queries, flows and architecture reports flag missing handler
+  links when the graph sees MediatR or Mediator dispatch, also through a
+  `global using` in another file or a full type name such as
+  `MediatR.IMediator` (#936).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
@@ -232,6 +267,19 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- C# `new Order(...)` now shows up as a call from the method that makes it to
+  the `Order` class, including `new App.Models.Order()`, `new Box<int>()` and
+  object initialisers. Before, a C# class that was only ever constructed looked
+  unused: `callers_of` returned nothing, and a test that built the class got no
+  `tests_for` link to it. Types that are not in the repository (such as
+  `List<int>`) stay unresolved, and the target-typed `new()` is still not
+  followed. Existing graphs reparse their C# files once, on the next update
+  (#1227).
+- Java records are now indexed as classes. Their methods, compact constructors
+  and nested types belong to the record instead of to the file, and the
+  interfaces a record implements appear as inheritance. A graph built by an
+  earlier version parses its Java files that mention `record`, and the files
+  that call them, again once on the next update.
 - JavaScript and TypeScript `new Mailer()` is now a call to the `Mailer` class,
   as is `new lib.Mailer()` when `lib` is a whole file of the repository
   (`import * as lib` or `const lib = require(...)`). Before, a class that was
@@ -279,10 +327,36 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `build` and `update` use far less memory on a large repository. Every
+  file was sent to the parse workers at once, so parsed files piled up while
+  the graph was written one file at a time; an `update` of a Firefox checkout
+  was killed at about 4.5 GiB. Files now go to the workers in chunks of up to
+  20, with at most two chunks per worker waiting, so the parsed files waiting
+  to be written no longer grow with the size of the repository (#1232,
+  PR #1233 by @Bakul2006; thanks to @geeknik for the report and the first
+  patch).
+- A function passed by name as a JSX prop value, such as
+  `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
+  component that passes it, so `dead-code` no longer reports it and
+  `references_to` finds the component. This covers functions declared at the
+  top of the file, exported functions and imported names; a handler defined
+  inside the component, or a top-level arrow function that is not exported, is
+  not covered yet. Run `build` to pick it up (#1235, PR #1237).
+- A Jupyter notebook with `null` where the format expects an object, such as
+  `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
+  text, is parsed instead of failing. `build` used to leave the notebook out
+  of the graph, and `update` kept its old functions (#1265).
 - `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
   way to the folder name, and `logs --repo` takes only an alias, not a path.
+- A tsconfig or jsconfig `extends` whose last name holds a dot, such as
+  `"../../tsconfig.base"` or `"../configs/tsconfig.paths"`, now finds the
+  `.json` file. `.json` was only added to a name with no dot, so that base
+  config was skipped without a word and every `baseUrl` and `paths` alias in
+  it was lost: those imports stayed bare names, and `importers_of` and the
+  impact radius of a shared library missed the apps that use it. As in tsc,
+  the path as written is tried first, then with `.json` added (#1199).
 
 ## [2.4.0] - 2026-11-10
 
