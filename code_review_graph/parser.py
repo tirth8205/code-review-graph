@@ -7,6 +7,7 @@ Extracts structural nodes (classes, functions, imports, types) and edges
 from __future__ import annotations
 
 import ast
+import contextvars
 import hashlib
 import html
 import importlib
@@ -111,6 +112,14 @@ _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
     tuple[str, int, int], dict[str, tuple[str, str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
+
+# ``{body node: names of the functions its own statements define}`` for one
+# :meth:`CodeParser.parse_bytes` call, so each body is read once however many
+# values inside it are checked (#1235). A node key holds its tree, so bodies
+# of two trees never share an entry; a context variable keeps threads apart.
+_LOCAL_FUNCTION_NAMES: contextvars.ContextVar[Optional[dict[Any, frozenset[str]]]] = (
+    contextvars.ContextVar("_LOCAL_FUNCTION_NAMES", default=None)
+)
 
 # Marker separating expression-receiver evidence from name-receiver evidence
 # in the receiver-evidence map. ``\x00`` cannot occur in a Python identifier,
@@ -4267,7 +4276,11 @@ class CodeParser:
         *source* so the stored file hash always describes the bytes that were
         actually parsed (issue #746).
         """
-        nodes, edges = self._extract_bytes(path, source)
+        token = _LOCAL_FUNCTION_NAMES.set({})
+        try:
+            nodes, edges = self._extract_bytes(path, source)
+        finally:
+            _LOCAL_FUNCTION_NAMES.reset(token)
         if (
             path.suffix.lower() in (".yaml", ".yml")
             and "templates" in path.parent.parts
@@ -19437,7 +19450,10 @@ class CodeParser:
 
         # --- JS/TS/Python: object literal pair values  { key: fnRef } ---
         if node_type in self._PAIR_TYPES:
-            self._ref_from_pair(child, source, language, file_path, caller, edges, imap, dnames)
+            self._ref_from_pair(
+                child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
+            )
             return
 
         # --- JS/TS: shorthand property identifiers  { fnRef } ---
@@ -19448,7 +19464,8 @@ class CodeParser:
             name = child.text.decode("utf-8", errors="replace")
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges, imap, dnames,
-                line=child.start_point[0] + 1,
+                line=child.start_point[0] + 1, value_node=child,
+                enclosing_class=enclosing_class,
             )
             return
 
@@ -19456,12 +19473,16 @@ class CodeParser:
         if node_type in ("assignment_expression", "augmented_assignment", "assignment"):
             self._ref_from_assignment(
                 child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
             )
             return
 
         # --- JS/TS/Python: array / list elements ---
         if node_type in self._ARRAY_TYPES:
-            self._ref_from_array(child, source, language, file_path, caller, edges, imap, dnames)
+            self._ref_from_array(
+                child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
+            )
             return
 
         # --- JSX attribute values  <button onClick={handler} /> ---
@@ -19476,7 +19497,8 @@ class CodeParser:
                 self._emit_reference_if_known(
                     inner[0].text.decode("utf-8", errors="replace"),
                     language, file_path, caller, edges, imap, dnames,
-                    line=inner[0].start_point[0] + 1,
+                    line=inner[0].start_point[0] + 1, value_node=inner[0],
+                    enclosing_class=enclosing_class,
                 )
             return
 
@@ -19484,6 +19506,7 @@ class CodeParser:
         if node_type in self._ARGUMENTS_TYPES:
             self._ref_from_arguments(
                 child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
             )
 
     def _emit_reference_if_known(
@@ -19496,20 +19519,41 @@ class CodeParser:
         import_map: dict[str, str],
         defined_names: set[str],
         line: int = 0,
+        value_node=None,
+        enclosing_class: Optional[str] = None,
     ) -> None:
-        """Emit a ``REFERENCES`` edge if *name* is a known function/import."""
+        """Emit a ``REFERENCES`` edge if *name* is a known function/import.
+
+        *value_node* is the identifier itself. Given it, a function defined in
+        a body around the identifier counts as known too (#1235): file-scope
+        names do not include ``_post_batch`` in
+        ``def send(): def _post_batch(): ...; return retry(_post_batch)``.
+        *enclosing_class* is the class scope of the identifier.
+        """
         if not name or name in self._VALUE_REF_SKIP_NAMES:
             return
         # Skip all-uppercase names (likely constants) and single-char names.
         if name.isupper() or len(name) <= 1:
             return
         # Must be a known local definition or import to be worth tracking.
-        if name not in defined_names and name not in import_map:
-            return
-
-        target = self._resolve_call_target(
-            name, file_path, language, import_map, defined_names,
-        )
+        if name in defined_names or name in import_map:
+            target = self._resolve_call_target(
+                name, file_path, language, import_map, defined_names,
+            )
+        else:
+            beyond_class = (
+                self._find_local_function(value_node, name, language)
+                if value_node is not None
+                else None
+            )
+            if beyond_class is None:
+                return
+            # In the identifier's own class scope the function's qualified name
+            # is known. Past a class it is not, so leave the name bare, as a
+            # direct call does, for _resolve_call_targets to bind.
+            target = name if beyond_class else self._qualify(
+                name, file_path, enclosing_class,
+            )
         edges.append(EdgeInfo(
             kind="REFERENCES",
             source=caller,
@@ -19517,6 +19561,140 @@ class CodeParser:
             file_path=file_path,
             line=line,
         ))
+
+    # Bodies whose own statements can define a function the rest of the body
+    # sees by bare name, the functions whose parameters can hide one, and the
+    # nodes that start a new class scope. The JS/TS ``program`` is here for a
+    # top-level ``const f = () => {}`` that is not exported, which file-scope
+    # names leave out; Python's are all there already.
+    _JS_LOCAL_FUNCTION_SCOPES = (
+        frozenset({"statement_block", "program"}),
+        frozenset({
+            "function_declaration", "generator_function_declaration",
+            "function_expression", "function", "generator_function",
+            "arrow_function", "method_definition",
+        }),
+        frozenset({"class_body", "internal_module", "module"}),
+    )
+    _LOCAL_FUNCTION_SCOPES: dict[str, tuple[frozenset[str], ...]] = {
+        "python": (
+            frozenset({"block"}),
+            frozenset({"function_definition", "lambda"}),
+            frozenset({"class_definition"}),
+        ),
+        "javascript": _JS_LOCAL_FUNCTION_SCOPES,
+        "typescript": _JS_LOCAL_FUNCTION_SCOPES,
+        "tsx": _JS_LOCAL_FUNCTION_SCOPES,
+    }
+
+    def _find_local_function(self, node, name: str, language: str) -> Optional[bool]:
+        """Find the function *name* means at *node* in a body around *node*.
+
+        Walks out from *node* and checks the statements of each enclosing body,
+        so a nested ``h`` in one function says nothing about an ``h`` in
+        another. A parameter called *name* hides it, and from inside a method a
+        Python class body is out of reach, as it is at run time.
+
+        Returns None when no such function is found. Otherwise returns whether
+        the walk left a class on the way, as the function then sits in a
+        different class scope from *node*.
+        """
+        scope_types = self._LOCAL_FUNCTION_SCOPES.get(language)
+        if scope_types is None:
+            return None
+        bodies, functions, classes = scope_types
+        cache = _LOCAL_FUNCTION_NAMES.get()
+        crossed = []  # functions between *node* and the body being checked
+        beyond_class = False
+        current = node.parent
+        while current is not None:
+            node_type = current.type
+            if node_type in functions:
+                crossed.append(current)
+            elif node_type in classes:
+                beyond_class = True
+            elif node_type in bodies and not (
+                crossed
+                and current.parent is not None
+                and current.parent.type == "class_definition"
+            ):
+                names = cache.get(current) if cache is not None else None
+                if names is None:
+                    names = self._body_function_names(current, language)
+                    if cache is not None:
+                        cache[current] = names
+                if name in names:
+                    wanted = name.encode("utf-8")
+                    if any(self._parameters_bind_name(scope, wanted) for scope in crossed):
+                        return None
+                    return beyond_class
+            current = current.parent
+        return None
+
+    def _body_function_names(self, body, language: str) -> frozenset[str]:
+        """Names of the function nodes that *body*'s own statements define.
+
+        Python decorators wrap the ``def``. In JS/TS a ``const name = () => {}``
+        is a function node too, as ``_extract_js_var_functions`` makes it one.
+        """
+        function_types = self._function_types.get(language, [])
+        names: set[str] = set()
+        for statement in body.named_children:
+            target = statement
+            if statement.type == "decorated_definition":
+                target = statement.child_by_field_name("definition") or statement
+            if target.type in function_types:
+                name = self._get_name(target, language, "function")
+                if name:
+                    names.add(name)
+                continue
+            if statement.type not in ("lexical_declaration", "variable_declaration"):
+                continue
+            for declarator in statement.named_children:
+                if declarator.type != "variable_declarator":
+                    continue
+                name_node = declarator.child_by_field_name("name")
+                value = declarator.child_by_field_name("value")
+                if (
+                    name_node is not None
+                    and name_node.type == "identifier"
+                    and value is not None
+                    and value.type in self._JS_FUNC_VALUE_TYPES
+                ):
+                    names.add(name_node.text.decode("utf-8", errors="replace"))
+        return frozenset(names)
+
+    @staticmethod
+    def _parameters_bind_name(function, wanted: bytes) -> bool:
+        """Whether a function's own parameters bind *wanted*.
+
+        Covers plain, typed, default and rest parameters in Python and JS/TS.
+        A destructured parameter is not looked into.
+        """
+        params = (
+            function.child_by_field_name("parameters")
+            or function.child_by_field_name("parameter")
+        )
+        if params is None:
+            return False
+        candidates = [params] if params.type == "identifier" else params.named_children
+        for param in candidates:
+            binding = param
+            while binding is not None and binding.type != "identifier":
+                inner = None
+                for field_name in ("name", "pattern", "left"):
+                    inner = binding.child_by_field_name(field_name)
+                    if inner is not None:
+                        break
+                if inner is None and binding.type in (
+                    "typed_parameter", "list_splat_pattern",
+                    "dictionary_splat_pattern", "rest_pattern",
+                ):
+                    inner = binding.named_children[0] if binding.named_children else None
+                binding = inner
+            if binding is not None and binding.text == wanted:
+                return True
+        return False
 
     def _ref_from_pair(
         self,
@@ -19528,6 +19706,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract a REFERENCES edge from an object/dict literal pair value."""
         # pair children: key, ":", value
@@ -19545,7 +19724,8 @@ class CodeParser:
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
-                line=value_node.start_point[0] + 1,
+                line=value_node.start_point[0] + 1, value_node=value_node,
+                enclosing_class=enclosing_class,
             )
 
     def _ref_from_assignment(
@@ -19558,6 +19738,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from ``obj.key = fnRef`` or ``obj['key'] = fnRef``."""
         children = assign_node.children
@@ -19582,7 +19763,8 @@ class CodeParser:
         self._emit_reference_if_known(
             name, language, file_path, caller, edges,
             import_map, defined_names,
-            line=rhs.start_point[0] + 1,
+            line=rhs.start_point[0] + 1, value_node=rhs,
+            enclosing_class=enclosing_class,
         )
 
     def _ref_from_array(
@@ -19595,6 +19777,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from array/list elements that are identifiers."""
         for ch in array_node.children:
@@ -19603,7 +19786,8 @@ class CodeParser:
                 self._emit_reference_if_known(
                     name, language, file_path, caller, edges,
                     import_map, defined_names,
-                    line=ch.start_point[0] + 1,
+                    line=ch.start_point[0] + 1, value_node=ch,
+                    enclosing_class=enclosing_class,
                 )
 
     def _ref_from_arguments(
@@ -19616,6 +19800,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from identifier arguments (callbacks)."""
         for ch in args_node.children:
@@ -19628,7 +19813,8 @@ class CodeParser:
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
-                line=reference_node.start_point[0] + 1,
+                line=reference_node.start_point[0] + 1, value_node=reference_node,
+                enclosing_class=enclosing_class,
             )
 
     def _extract_solidity_constructs(
