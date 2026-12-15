@@ -122,7 +122,9 @@ builds use far less memory. The graph schema stays at 15. Read the
   nothing. Go functions now also store their single result type. Run `build`
   once to update a graph (#1262).
 - Full builds now skip, with a warning, tracked symlinks whose targets cannot
-  be read, instead of stopping with a permission error.
+  be read, instead of stopping with a permission error. `update` and the
+  review tools skip them too, a walk of a folder with no Git goes on past
+  them, and Python 3.14 gives the same warning as older Pythons.
 - Risk scores and flow criticality match sensitive keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
@@ -251,6 +253,11 @@ builds use far less memory. The graph schema stays at 15. Read the
   1.00 (high)`.
 - A graph written by a newer copy now names the copy that refused it, its
   version and its folder, and points at `doctor` to find the others.
+- `doctor` never runs a program the repository names. MCP configs and hook
+  files live in the repository, so to learn a version it runs only a program
+  on PATH or at a full path outside the repository, never a project `.venv`,
+  and asks from outside the repository with `python -I`. For a `uv run` entry
+  it prints the command to run yourself.
 - `build` ends with a next step, and warns on stderr when it found no source
   files ("Is this the project root?").
 - A first build logs one line, `Created graph database (schema v15).`,
@@ -402,7 +409,9 @@ builds use far less memory. The graph schema stays at 15. Read the
 - A Jupyter notebook with `null` where the format expects an object, such as
   `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
   text, is parsed instead of failing. `build` used to leave the notebook out
-  of the graph, and `update` kept its old functions (#1265).
+  of the graph, and `update` kept its old functions. When the kernel's
+  language is not text, such as `5` or `["x"]`, the language now comes from
+  `language_info`, so an R notebook is no longer parsed as Python (#1265).
 - `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives

@@ -11,6 +11,12 @@ causes at once:
   hook updated counts as current), and whether the last build finished;
 - the git and editor hooks, and the copy each one runs.
 
+It never runs a program the repository names. MCP configs and hook files live
+in the repository, so to learn a version `doctor` runs only a program on `PATH`
+or at a full path outside the repository, never one inside it such as a project
+`.venv`. For a `uv run` entry it prints the command to run yourself:
+`uv run code-review-graph --version`.
+
 ```text
 code-review-graph doctor: /path/to/project
 
@@ -289,6 +295,52 @@ file and run `install` again. The same holds for `.qoder/settings.json`,
 `~/.cursor/hooks.json`. `install --dry-run` shows each change as a diff and
 writes nothing.
 
+### 8. `pip` or `pipx` cannot download `hatchling` (or `Errno 9` / `Bad file descriptor` to PyPI)
+
+**Symptom.** Installing from a source tree, for example `pipx install .`, fails
+with `Could not find a version that satisfies the requirement hatchling` after
+connection warnings.
+
+**Cause.** A source install needs build tools from PyPI, and the Python in that
+terminal cannot open an HTTPS connection to `pypi.org`. This is seen most often
+in an editor's built-in terminal, and sometimes with a VPN, firewall or proxy.
+
+**Fix.** Pick one:
+
+1. Run the same command from a terminal outside the editor, such as
+   Terminal.app.
+2. Install from a checkout with [uv](https://docs.astral.sh/uv/), which
+   downloads in a different way:
+
+   ```bash
+   cd /path/to/code-review-graph
+   uv tool install . --force
+   ```
+
+3. For development in a clone, use `uv sync` and `uv run code-review-graph ...`.
+
+To check the network, run `python3 scripts/diagnose_pypi_connectivity.py` in a
+clone. If it prints `FAILED`, the problem is the network, not the package.
+
+### 9. Windows: `Invalid JSON: EOF while parsing` or `MCP error -32000: Connection closed`
+
+**Symptom.** On Windows, Claude Code shows one of these errors for the
+code-review-graph server.
+
+**Cause.** The config starts the server through a `cmd /c` wrapper, which
+breaks the connection.
+
+**Fix.** Do not use `cmd /c`. Point `~/.claude.json` at the `.exe` itself and
+set UTF-8 in the config:
+
+```json
+"code-review-graph": {
+  "command": "C:\\path\\to\\your\\venv\\Scripts\\code-review-graph.exe",
+  "args": ["serve", "--repo", "C:\\path\\to\\your\\project"],
+  "env": { "PYTHONUTF8": "1" }
+}
+```
+
 ---
 
 ## How the hooks work
@@ -504,6 +556,14 @@ exit `75` (`EX_TEMPFAIL`).
 
 - The first `build` parses every file. Later `update` runs parse only changed
   files and their dependents.
+- Files go to the parse workers in chunks of up to 20, with at most two chunks
+  waiting per worker, so memory stays flat however big the repository is.
+  Releases before 2.4.0.1 sent every file at once and could run out of memory
+  on a very large repository (#1232); upgrade if a build is killed.
+- `CRG_PARSE_WORKERS` sets how many workers parse at once (default: the number
+  of CPUs, at most 8).
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file, so a large or odd YAML file no longer stalls a build.
 - Only files git tracks, plus new files it does not ignore, are indexed, so
   anything in `.gitignore` is already skipped.
 - Exclude generated code and vendored dependencies in `.code-review-graphignore`:
@@ -539,6 +599,11 @@ exit `75` (`EX_TEMPFAIL`).
   only changed files, so files of the new types (HTML, XSLT, Liquid, JSON,
   plain YAML, `.cjs` and `.kts`) that have not changed since reach the graph
   only on a full build.
+- After upgrading to 2.4.0.1, run `code-review-graph build` once too, for the
+  fixes to Go, Python, PHP, JavaScript and TypeScript calls, Helm templates and
+  notebooks. C# files, and Java files that mention `record`, are parsed again
+  by themselves on the next `update`. See the CHANGELOG's
+  [upgrade notes](../CHANGELOG.md#upgrade-notes).
 - Run `code-review-graph build`, or the MCP tool `build_or_update_graph_tool`
   with `full_rebuild=True`, to re-parse everything.
 
@@ -638,6 +703,13 @@ above. `build` and
 content hash, so they still succeed without git. Outside a Git repository,
 `update` with no `--repo` updates the current folder when it holds a
 `.code-review-graph` graph, and stops with an error otherwise.
+
+Every git command code-review-graph runs turns off the repository settings
+that would start other programs, such as `core.fsmonitor`, `diff.external` and
+the hooks, and stops Git from fetching while a tool runs. So in a partial
+clone, a diff that needs a missing object fails until you fetch it, for
+example with `git backfill`. A review base that starts with `-` is refused,
+and so is a `repo_root` that Git could read as a bare repository.
 
 If only the line-level diff is unreadable while the changed-file list is not,
 the analysis degrades to whole-file scoring and says so rather than failing:
@@ -759,6 +831,14 @@ off for the whole repository.
 - Install the local provider: `pip install "code-review-graph[embeddings]"`.
 - Run `code-review-graph embed`, or the `embed_graph_tool` MCP tool.
 - The first local run downloads the `all-MiniLM-L6-v2` model.
+- MCP tool calls use only the local model `CRG_EMBEDDING_MODEL` sets.
+  `semantic_search_nodes_tool` ignores another `model` with a warning, and
+  `embed_graph_tool`, `build_or_update_graph_tool` and `run_postprocess_tool`
+  return an error. Set `CRG_EMBEDDING_MODEL` in the MCP server's `env`, or use
+  the CLI, whose `--model` takes any model.
+- A bare model name is refused when a folder in the working directory has that
+  name, as written or as `sentence-transformers/<name>`. To load that folder,
+  write it as a path, such as `./name`.
 - `--embedding-provider` on `build`, `update`, `postprocess` and `watch` only
   refreshes vectors that already exist. On a graph with none yet it warns
   `Embedding refresh skipped: this graph has no embeddings yet.` and embeds
@@ -774,7 +854,9 @@ off for the whole repository.
 ## MCP server won't start
 
 - Run `code-review-graph doctor`. It reads each MCP entry in the repository and
-  says which copy and version it runs.
+  says which copy and version it runs. It fails on an entry or hook that starts
+  the package with `-m` but no `-P`, as releases before 2.4.0.1 wrote; run
+  `code-review-graph install` again to rewrite it.
 - Run the command from your MCP config by hand, for example
   `/path/to/.venv/bin/python -P -m code_review_graph serve` or
   `uvx code-review-graph serve`, and read the error.
@@ -794,6 +876,56 @@ off for the whole repository.
   hand-edited entry exactly as you wrote it and says so; it only replaces
   entries whose command line it recognises as one it wrote itself. The same
   holds for hooks: a hook command you wrote is never rewritten or removed.
+
+## `serve --http` refuses a `--host` that is not localhost
+
+**Symptom.** `serve --http --host 0.0.0.0` (for example in a container) stops
+with:
+
+```
+--host '0.0.0.0' is not localhost, so anyone who can reach it could run every tool; add --allow-remote to do this on purpose
+```
+
+**Cause.** From 2.4.0.1 the HTTP server listens beyond localhost only when you
+ask for it, because it has no login.
+
+**Fix.** Add `--allow-remote`. Clients must then connect by IP address, by
+`localhost` or by the `--host` name. To connect by another name, such as a
+Compose service name, add `--allow-host NAME` once for each name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
+
+## A tool call refuses `repo_root`
+
+**Symptom.** A tool answers `status: "error"` with `repo_root is your home
+folder`, `holds your home folder`, `is the top of the file system` or `is
+code-review-graph's own state folder`.
+
+**Cause.** A tool call may not use your home folder, a folder above it, the top
+of the file system or code-review-graph's state folder (`~/.code-review-graph`,
+or `$CRG_HOME`) as `repo_root`, even when it holds `.git`, as a dotfiles
+repository does. Another spelling of the same folder, such as other letter case
+or a macOS firmlink, is refused too. So is a folder Git would read as a bare
+repository.
+
+**Fix.** Pass the project's own folder as `repo_root`. To serve one of these
+folders on purpose, name it yourself: start the server with `serve --repo PATH`,
+or set `CRG_REPO_ROOT`.
+
+## `visualize --serve` refuses the page through a tunnel or proxy
+
+**Symptom.** `visualize --serve` works on `localhost`, but a tunnel, a proxy or
+a forwarded name gets `403`.
+
+**Cause.** The server answers only requests whose `Host` is `localhost`,
+`127.0.0.1` or `[::1]` (any port, so a forwarded port still works), and it
+refuses requests made by other web pages. A tunnel or proxy that passes on its
+own host name is refused.
+
+**Fix.** Make the tunnel or proxy send `Host: localhost`, or open
+`.code-review-graph/graph.html` as a file instead.
 
 ## Windows / WSL
 
