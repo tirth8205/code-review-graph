@@ -1,4 +1,4 @@
-"""C# mediator dispatch is flagged however the mediator is brought in (PR #1244).
+"""C# mediator dispatch is flagged through a global using or a full type name (PR #1244).
 
 PR #1244 flags ``Send`` and ``Publish`` calls on a .NET mediator, because the
 graph cannot follow them to the handler. It looked for a ``using MediatR;``

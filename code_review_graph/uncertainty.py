@@ -55,6 +55,13 @@ MEDIATOR_DISPATCH_WARNING = (
     "C# mediator dispatch through Send or Publish is not traced, so "
     "handler calls can be missing from the graph."
 )
+# An empty C# call query in a repo that uses a mediator can be missing a
+# handler call or an interface call wired by the DI container, so the note
+# names both causes rather than replacing the DI note.
+MEDIATOR_AND_DI_NOTE = (
+    "c# mediator dispatch (Send/Publish) and di-container wiring are not "
+    "statically traced, so callers can be missing here"
+)
 
 _UPDATE_HINT = "run `code-review-graph update`"
 
@@ -498,7 +505,7 @@ def empty_query_confidence(
             and pattern in {"callers_of", "callees_of", "tests_for"}
             and store.has_unresolved_csharp_mediator_calls()
         ):
-            return _bounded(MEDIATOR_DISPATCH_WARNING)
+            return _bounded(MEDIATOR_AND_DI_NOTE)
         gap = gap_note(language, pattern)
         if gap:
             return _bounded(gap)
