@@ -16,6 +16,7 @@ Supports multiple rendering modes for large graphs:
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -249,6 +250,7 @@ class _EdgeResolver:
         self._seen_qn = seen_qn
         self._name_index = name_index
         self._nodes: dict[str, GraphNode | None] = {}
+        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
 
     def name(self, name: str, source: str) -> str | None:
         return _resolve_target(name, source, self._seen_qn, self._name_index)
@@ -293,7 +295,12 @@ class _EdgeResolver:
             for qualified_name in self._name_index.get(target, ())
             if (node := self._node(qualified_name)) is not None
         }
-        kept = {id(node) for node in cpp_base_matches(edge.extra, named.values(), derived)}
+        kept = {
+            id(node)
+            for node in cpp_base_matches(
+                edge.extra, named.values(), derived, self._cpp_declaring,
+            )
+        }
         admitted = [name for name, node in named.items() if id(node) in kept]
         if len(admitted) <= 1:
             return admitted[0] if admitted else None

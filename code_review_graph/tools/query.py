@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections import defaultdict, deque
@@ -466,6 +467,7 @@ class _RouteGraph:
         self._direct: dict[str, list[_Hop]] = {}
         self._all: dict[str, list[_Hop]] = {}
         self._edges: dict[str, list[GraphEdge]] = {}
+        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
 
     def node(self, qualified_name: str) -> GraphNode | None:
         if qualified_name not in self._nodes:
@@ -507,7 +509,9 @@ class _RouteGraph:
             candidate
             # A C++ base's scope is checked against every class of the name, as
             # a nearer one hides the rest even when it is not a candidate here.
-            for candidate in cpp_base_matches(edge.extra, self._named(name), source)
+            for candidate in cpp_base_matches(
+                edge.extra, self._named(name), source, self._cpp_declaring,
+            )
             if candidate.kind != "File"
             and not self._is_test(candidate)
             and (languages is None or candidate.language in languages)
@@ -1650,8 +1654,10 @@ def query_graph(
                     for language in languages
                 ) > 1
                 # Every class of the name, for a C++ base written under a scope:
-                # a nearer one hides this node from it.
+                # a nearer one hides this node from it, as does a class that
+                # shows a nearer scope declares the base's first written part.
                 same_name: list[GraphNode] | None = None
+                cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
                 for kind in ("INHERITS", "IMPLEMENTS"):
                     for e in store.iter_edges_by_target_name(
                         node.name, kind=kind, language=node.language or None,
@@ -1664,7 +1670,9 @@ def query_graph(
                                 same_name = store.get_nodes_by_name(node.name)
                             if all(
                                 match.qualified_name != node.qualified_name
-                                for match in cpp_base_matches(e.extra, same_name, child)
+                                for match in cpp_base_matches(
+                                    e.extra, same_name, child, cpp_declaring,
+                                )
                             ):
                                 continue
                         child_result = node_to_dict(child)

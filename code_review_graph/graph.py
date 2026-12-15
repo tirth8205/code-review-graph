@@ -15,11 +15,11 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -35,6 +35,7 @@ from .constants import (
     CPP_BASE_MIN_DEPTH_KEY,
     CPP_BASE_SCOPE_KEY,
     CPP_ENCLOSING_CLASSES_KEY,
+    CPP_INLINE_NAMESPACES_KEY,
     CPP_LOCAL_SCOPE,
     CPP_NAMESPACE_KEY,
     IMPACT_DEFAULT_EDGE_DIRECTION,
@@ -228,45 +229,73 @@ def _compatible_edge_languages(language: str) -> tuple[str, ...]:
     return (language,)
 
 
-def _cpp_scope_chain(node: GraphNode) -> list[str] | None:
-    """The namespaces and enclosing classes around a C++ class, outermost first.
+class _CppScope(NamedTuple):
+    """Where a C++ class sits, as ``cpp_base_matches`` compares it."""
 
-    None when it is not known: a node from another language, a C++ class parsed
+    #: Its namespaces, then the classes around it, outermost first. An
+    #: anonymous namespace is left out, as its names reach the one around it.
+    parts: tuple[str, ...]
+    #: The positions in *parts* of inline namespaces, which a name may skip.
+    inline: frozenset[int]
+    #: True when an anonymous namespace holds it. Each file has its own, so
+    #: another file can see it only by including this one.
+    anonymous: bool
+
+
+def _cpp_scope(node: GraphNode) -> _CppScope | None:
+    """Where a C++ class sits, or None when it is not known.
+
+    It is not known for a node from another language, a C++ class parsed
     before its namespace and classes were recorded, or one inside a class with
     no plain name. ``parent_name`` holds only the innermost class, so it cannot
-    stand in. An anonymous namespace is left out, as it is reached through the
-    one around it.
+    stand in.
     """
     extra = node.extra or {}
     namespace = extra.get(CPP_NAMESPACE_KEY)
     classes = extra.get(CPP_ENCLOSING_CLASSES_KEY)
     if node.language != "cpp" or not isinstance(namespace, str) or not isinstance(classes, str):
         return None
-    chain = [part for part in namespace.split(".") if part and part != "(anonymous)"]
-    return chain + [part for part in classes.split(".") if part]
+    inline_at = extra.get(CPP_INLINE_NAMESPACES_KEY)
+    if not isinstance(inline_at, list):
+        inline_at = []
+    parts: list[str] = []
+    inline: set[int] = set()
+    anonymous = False
+    for index, part in enumerate(namespace.split(".") if namespace else ()):
+        if part == "(anonymous)":
+            anonymous = True
+            continue
+        if index in inline_at:
+            inline.add(len(parts))
+        parts.append(part)
+    parts.extend(part for part in classes.split(".") if part)
+    return _CppScope(tuple(parts), frozenset(inline), anonymous)
 
 
-def _cpp_base_depth(scope: str, node: GraphNode, derived: GraphNode) -> int | None:
-    """How many of *derived*'s scopes a base written under *scope* keeps to mean *node*.
+def _cpp_spells(scope: _CppScope, names: list[str], whole: bool = True) -> bool:
+    """Whether *scope*, with some of its inline namespaces skipped, spells *names*.
 
-    None when it cannot mean *node*. A leading ``::`` names the whole chain, so
-    only 0 fits it.
+    With *whole* false, *names* need only start it.
     """
-    chain = _cpp_scope_chain(node)
-    if chain is None or CPP_LOCAL_SCOPE in chain:
-        return None
-    written = [part for part in scope.split("::") if part]
-    if scope.startswith("::"):
-        return 0 if chain == written else None
-    around = _cpp_scope_chain(derived)
-    depth = len(chain) - len(written)
-    if around is None or not 0 <= depth <= len(around):
-        return None
-    return depth if chain == around[:depth] + written else None
+    parts = scope.parts
+
+    def walk(at: int, matched: int) -> bool:
+        if matched == len(names):
+            return not whole or all(index in scope.inline for index in range(at, len(parts)))
+        if at == len(parts):
+            return False
+        if parts[at] == names[matched] and walk(at + 1, matched + 1):
+            return True
+        return at in scope.inline and walk(at + 1, matched)
+
+    return walk(0, 0)
 
 
 def cpp_base_matches(
-    edge_extra: dict, candidates: Iterable[GraphNode], derived: GraphNode,
+    edge_extra: dict,
+    candidates: Iterable[GraphNode],
+    derived: GraphNode,
+    declaring: Callable[[str], Iterable[GraphNode]] | None = None,
 ) -> list[GraphNode]:
     """The *candidates* a C++ base of class *derived* can mean, in their order.
 
@@ -276,15 +305,24 @@ def cpp_base_matches(
     *derived*, then each scope around it, and stops at the first that
     declares it. So ``util::Plain`` written inside ``namespace lib`` means
     ``lib::util::Plain`` when the graph holds it, else ``util::Plain``, and
-    never ``ext::util::Plain``. A leading ``::`` names the whole chain.
+    never ``ext::util::Plain``. A leading ``::`` names the whole chain. A name
+    may skip an inline namespace, as C++ lets it.
+
+    *declaring* gives the other C++ classes that can show a scope declares
+    the first written part: those ``GraphStore.get_cpp_classes_declaring``
+    returns. When one shows that a scope nearer than every match declares
+    it, as ``lib::util::Helper`` shows ``lib`` declares ``util``, lookup stops
+    there and nothing matches.
 
     The graph holds classes only, so the parser marks a nearer name it cannot
-    follow: a template parameter, alias, typedef, ``using`` declaration or
-    namespace alias in the derived class's file, a class in the function
-    around it, or a member that a class around it may inherit. Such a base
-    finds nothing, or nothing further out than that name, rather than the
-    wrong class (#943). An inline namespace and a ``using`` directive are not
-    followed. No qualified name reaches a class declared in a function.
+    follow: a template parameter, alias, typedef, ``using`` declaration,
+    ``using`` directive or namespace alias in the derived class's file, a
+    class in the function around it, or a member that a class around it may
+    inherit. Such a base finds nothing, or nothing further out than that name,
+    rather than the wrong class (#943). No qualified name reaches a class
+    declared in a function. A class in an anonymous namespace of another file
+    is never the match, as only files that include that one can see it, but it
+    still hides the scopes further out.
     """
     candidates = list(candidates)
     scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
@@ -292,12 +330,58 @@ def cpp_base_matches(
         return candidates
     if edge_extra.get(CPP_BASE_HIDDEN_KEY):
         return []
-    depths = [_cpp_base_depth(scope, node, derived) for node in candidates]
+    written = [part for part in scope.split("::") if part]
+    absolute = scope.startswith("::")
+    derived_scope = _cpp_scope(derived)
+    if not absolute and (not written or derived_scope is None):
+        return []
+    around = [] if derived_scope is None else list(derived_scope.parts)
+
+    def placed(node: GraphNode) -> _CppScope | None:
+        node_scope = _cpp_scope(node)
+        if node_scope is None or CPP_LOCAL_SCOPE in node_scope.parts:
+            return None
+        return node_scope
+
+    def found_at(node_scope: _CppScope | None) -> int | None:
+        """The deepest of *derived*'s scopes from which the base reaches it."""
+        if node_scope is None:
+            return None
+        if absolute:
+            return 0 if _cpp_spells(node_scope, written) else None
+        return next(
+            (
+                depth for depth in range(len(around), -1, -1)
+                if _cpp_spells(node_scope, around[:depth] + written)
+            ),
+            None,
+        )
+
+    scopes = [placed(node) for node in candidates]
+    depths = [found_at(node_scope) for node_scope in scopes]
     nearest = max((depth for depth in depths if depth is not None), default=None)
     min_depth = edge_extra.get(CPP_BASE_MIN_DEPTH_KEY, 0)
     if nearest is None or (isinstance(min_depth, int) and nearest < min_depth):
         return []
-    return [node for node, depth in zip(candidates, depths) if depth == nearest]
+    if not absolute and nearest < len(around):
+        first = written[0]
+        others: Iterable[GraphNode] = declaring(first) if declaring is not None else ()
+        for node in [*candidates, *others]:
+            node_scope = placed(node)
+            if node_scope is None:
+                continue
+            for depth in range(len(around), nearest, -1):
+                if (node.name == first and _cpp_spells(node_scope, around[:depth])) or (
+                    _cpp_spells(node_scope, around[:depth] + [first], whole=False)
+                ):
+                    return []
+    return [
+        node
+        for node, node_scope, depth in zip(candidates, scopes, depths)
+        if depth == nearest
+        and node_scope is not None
+        and not (node_scope.anonymous and node.file_path != derived.file_path)
+    ]
 
 
 def _symbol_of(qualified_name: str) -> str:
@@ -4565,6 +4649,21 @@ class GraphStore:
             (name,),
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
+
+    def get_cpp_classes_declaring(self, name: str) -> list[GraphNode]:
+        """The C++ classes that can show a scope declares *name*.
+
+        Those named *name*, and those in a namespace with *name* as one of its
+        parts. ``cpp_base_matches`` checks where each sits.
+        """
+        # CASE keeps json_extract off a malformed extra, which would raise.
+        rows = self._conn.execute(
+            "SELECT * FROM nodes WHERE kind = ? AND language = ? AND (name = ? OR "
+            "instr('.' || CASE WHEN json_valid(extra) THEN json_extract(extra, ?) END "
+            "|| '.', ?) > 0) ORDER BY qualified_name",
+            ("Class", "cpp", name, f"$.{CPP_NAMESPACE_KEY}", f".{name}."),
+        )
+        return [self._row_to_node(row) for row in rows]
 
     # --- Impact / Graph traversal ---
 

@@ -399,13 +399,20 @@ CPP_BASE_HIDDEN_KEY = "cpp_base_hidden"
 #: ``edges.extra`` key on a scoped C++ base: how many of the derived class's
 #: scopes, outermost first, the class it means must sit in. A scope that deep
 #: declares the first written name, or is a class with bases that may, so it
-#: hides every scope further out. No key means 0.
+#: hides every scope further out. A ``using namespace`` directive counts one
+#: deeper than its own scope. No key means 0.
 CPP_BASE_MIN_DEPTH_KEY = "cpp_base_min_depth"
 
 #: ``nodes.extra`` key on a C++ class: the namespace it is declared in, dotted
 #: (``lib.util``), or ``""`` for the global namespace. No key means a node
 #: parsed before it was recorded, whose namespace is not known.
 CPP_NAMESPACE_KEY = "cpp_namespace"
+
+#: ``nodes.extra`` key on a C++ class: the positions in ``cpp_namespace``'s
+#: dotted parts of the inline namespaces (``[1]`` for ``lib.v1.util`` when
+#: ``v1`` is inline). Their names reach the namespace around them, so a base
+#: written ``util::Plain`` in ``lib`` means that class. No key means none.
+CPP_INLINE_NAMESPACES_KEY = "cpp_inline_namespaces"
 
 #: ``nodes.extra`` key on a C++ class: the classes around it inside its
 #: namespace, outermost first and dotted (``Server.Conn``), ``""`` for none, and
