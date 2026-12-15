@@ -70,6 +70,46 @@
 
 ### Fixed
 
+- Go: a method call whose receiver's type the parser does not know, such as
+  `c.Close()` on a `*Client` from another file or `ts.Close()` on an
+  `*httptest.Server`, no longer links as INFERRED to a same-named function or
+  method in the caller's own file, also when the call sits in a
+  package-level `var`; when that file holds every match, the call stays
+  unresolved. A call with a match in an imported package, and a call on the
+  method's own receiver, including a method promoted from an embedded
+  struct, link as before. Trade-off: a call on a value of a type from the
+  same file, such as `x := &T{}; x.M()`, a parameter `x *T` or a range
+  variable, now also stays unresolved until the parser can type Go values.
+  Run `build` once to fix a graph already stored (#1260).
+- PHP: a class taken from the Laravel container (`app(X::class)`,
+  `resolve(X::class)`, `app()->make(X::class)`, `$this->app->make(X::class)`,
+  `App::make(X::class)`) now counts as a call to `X`, as `new X()` does. A
+  call made on it, inline or through a local variable, is pinned to `X`'s
+  method, so the test is no longer a guess. A framework class such as
+  `Illuminate\Contracts\Config\Repository`, from `app()` or `new`, is no
+  longer taken for a class with the same short name in another namespace,
+  which made a test look like it covered code it never runs. A variable set
+  again inside an `if`, a loop or a `foreach` header is no longer taken to
+  keep its first class. Some cases, shared with `new`, are still missed:
+  `X::class` written in full or through an alias does not count as a call to
+  `X`; a method `X` inherits can be pinned to a same-named method in another
+  class; and `$this->service = app(X::class)` in `setUp` does not count as
+  testing `X`. Run `build` to pick this up (#850).
+- A Go method call on a value whose type the source writes out now goes to
+  that type's method. `func Handler(c *web.Context) { c.String() }` was
+  AMBIGUOUS between every `String` in the `web` package; it now calls
+  `Context.String`, wherever in the package that method is declared, or the
+  method the type gets from a type it embeds. This covers parameters, `var`,
+  `&T{}`, `T{}`, `new(T)`, `x.(T)`, and a value from a package-level function
+  that returns one named type (`e := web.New()`). A call on an interface, on
+  a type alias, or on a type that embeds an interface or a type from outside
+  the repository keeps every method of that name as a candidate, but no
+  longer a package-level function. A call on a struct that has no such
+  method, in itself or in a type it embeds, such as `opts.Remotes()` on a
+  func-typed field, is left unresolved rather than given another type's
+  method. A result that is the function's own type parameter changes
+  nothing. Go functions now also store their single result type. Run `build`
+  once to update a graph (#1262).
 - Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
   aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
@@ -364,6 +404,32 @@
   it was lost: those imports stayed bare names, and `importers_of` and the
   impact radius of a shared library missed the apps that use it. As in tsc,
   the path as written is tried first, then with `.json` added (#1199).
+- `inheritors_of` no longer calls a zero "a real absence" when a type is only
+  inherited with type arguments or a qualifier, such as C# `: GenericBase<string>`,
+  `: App.Plain` or `: global::Plain`, Java `extends GenericBase<String>`, PHP
+  `extends \App\Base` or Python `class C(pkg.Base)`; those edges are not bound
+  to the type yet (#943). The `confidence` note now counts them and names the
+  spelling, the edges are listed, and an answer that found other inheritors gets
+  the same note (#935). A type's own base, as in `class TestCase(unittest.TestCase)`,
+  never counts. Imports are not read yet, so a library base that only shares the
+  name, such as `unittest.TestCase` beside a local `TestCase`, does count.
+- Python: a method's return annotation now types the name its call is bound
+  to, so `conn = self.connection_from_host(host)` on a method written
+  `-> Pool` links `conn.urlopen(url)` to `Pool.urlopen`, from the same file or
+  another one. Before, only a top-level `def` or a `@property` was read and
+  the call stayed a bare `urlopen`. A comment before `self`, as in
+  `def urlopen(  # type: ignore[override]`, no longer hides the receiver. A
+  method with no annotation, two that disagree, an `async def`, one wrapped by
+  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self`, or
+  a type variable or type alias, made in the file or imported, still types
+  nothing. Nor does a return written `A | B`, on a method or a top-level
+  `def`, which before linked to `A` alone; `A | None` is still `A`. A
+  dotted return on a method or `@property`, such as `-> models.Pool`, is read
+  in the module `models` names, so `-> asyncio.Task` is no longer the `Task`
+  class the file defines. A `self.x` field now also reads `self.m()` and
+  `self.prop` this way, so a field one method sets with `Http()` and another
+  with a method or property that returns another class, such as its base, is
+  now left untyped, as other clashes are (#1261).
 
 ## [2.4.0] - 2026-11-10
 

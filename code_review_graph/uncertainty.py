@@ -10,8 +10,9 @@ graph and grep the whole repository.
 One short sentence on the empty case is therefore a *token saving*, not a
 cost: it replaces a multi-thousand-token fallback search with roughly thirty
 tokens of honesty. To keep that trade favourable the marker is hard-capped at
-``MAX_CONFIDENCE_CHARS`` and is attached only when a result list is empty, or
-when call-site rows in it are name matches rather than confirmed links, so a
+``MAX_CONFIDENCE_CHARS`` and is attached only when a result list is empty,
+when call-site rows in it are name matches rather than confirmed links, or when
+inheritance edges name a base that no node is bound to (#935), so a
 response whose results are all certain stays byte-identical to before.
 
 The language table below is data, not scattered conditionals. Every entry
@@ -26,7 +27,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from .constants import GIT_TIMEOUT
 from .git_runner import run_git
-from .graph import _sanitize_name
+from .graph import _sanitize_name, base_qualifier
 from .incremental import _load_ignore_patterns, _should_ignore
 from .parser import normalize_file_path
 
@@ -302,6 +305,106 @@ def _confirmed_note(target: str, current: bool) -> str:
     )
 
 
+def unbound_inheritors_note(name: str, targets: Sequence[str]) -> str:
+    """Say that inheritance edges to *targets* name *name* but nobody binds them.
+
+    ``class A : GenericBase<string>`` is stored against the text
+    ``GenericBase<string>``, and ``class B : App.Plain`` against ``App.Plain``;
+    ``inheritors_of`` cannot see either until #943 binds them. The spelling
+    is named, ``GenericBase<...>`` or ``*.Plain``, so the reader can search for
+    it; a qualified one takes the qualifier the first such edge uses, so PHP
+    ``\\App\\Plain`` reads ``*\\Plain``. Bounded here because ``query_graph``
+    also attaches it to non-empty answers.
+    """
+    # (text before, text after) the name for each spelling present. With no
+    # targets the qualified form stands alone, so the budget below never
+    # divides by zero.
+    forms: list[tuple[str, str]] = []
+    if any(target.endswith(">") for target in targets):
+        forms.append(("", "<...>"))
+    qualified = [target for target in targets if not target.endswith(">")]
+    if not forms or qualified:
+        qualifier = next(
+            (q for q in (base_qualifier(t, name) for t in qualified) if q is not None), ".",
+        )
+        forms.append((f"*{qualifier}", ""))
+    prefix = f"{len(targets)} inheritance edge(s) name '"
+    joiner = "' or '"
+    suffix = "' and are not bound to this type (#943), so inheritors can be missing here"
+    fixed = (
+        len(prefix) + len(suffix) + len(joiner) * (len(forms) - 1)
+        + sum(len(before) + len(after) for before, after in forms)
+    )
+    shown = _target_fragment(name, (MAX_CONFIDENCE_CHARS - fixed) // len(forms))
+    spellings = joiner.join(f"{before}{shown}{after}" for before, after in forms)
+    return _bounded(f"{prefix}{spellings}{suffix}")
+
+
+# ``csharp_identity_version`` from which every C# type carries ``csharp_arity``
+# when it is generic. An older graph lacks it on generic types too, so the
+# absence of arity proves nothing there.
+_CSHARP_ARITY_IDENTITY = 5
+
+
+def _known_csharp_arity(store: GraphStore, node: Any) -> int | None:
+    """The generic arity of a C# type node, or ``None`` when it cannot be trusted."""
+    if getattr(node, "language", None) != "csharp":
+        return None
+    try:
+        identity = int(store.get_metadata("csharp_identity_version") or 0)
+    except ValueError:
+        return None
+    if identity < _CSHARP_ARITY_IDENTITY:
+        return None
+    extra = getattr(node, "extra", None)
+    arity = extra.get("csharp_arity", 0) if isinstance(extra, dict) else 0
+    if isinstance(arity, bool) or not isinstance(arity, int) or arity < 0:
+        return None
+    return arity
+
+
+# The node kinds a type is stored as. Nothing inherits from a function or a
+# file, so the lookup below is skipped for them.
+_TYPE_KINDS = frozenset({"Class", "Type"})
+
+
+def unbound_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
+    """Inheritance edges naming *node*'s type constructed or qualified, bound to no node.
+
+    Each one may be an inheritor ``inheritors_of`` cannot report yet (#935).
+    C# types are matched by arity where the graph records it, so ``I<int>``
+    does not caveat a plain ``I``. The type's own base edges are left out:
+    ``class TestCase(unittest.TestCase)`` names its base, not an inheritor.
+    Imports are not read, so a library base that only shares the name still
+    counts until #943. Returns ``[]`` for a node that is not a type, and
+    ``None`` when the database lookup fails (``sqlite3.Error``), which proves
+    nothing either way; that error is caught here because this only withdraws
+    a claim and must not break the query.
+    """
+    if getattr(node, "kind", None) not in _TYPE_KINDS:
+        return []
+    name = getattr(node, "name", None)
+    if not isinstance(name, str) or not name:
+        return []
+    try:
+        return list(store.iter_unbound_inheritance_edges(
+            name,
+            language=getattr(node, "language", None) or None,
+            arity=_known_csharp_arity(store, node),
+            exclude_source=getattr(node, "qualified_name", None) or None,
+        ))
+    except sqlite3.Error:
+        logger.warning("Could not look up unbound bases of %s", name, exc_info=True)
+        return None
+
+
+class NotLookedUp:
+    """Marks an unbound-base lookup the caller left to this module."""
+
+
+NOT_LOOKED_UP = NotLookedUp()
+
+
 def _live_git_head(root: Path) -> str | None:
     """Read the checked-out commit.
 
@@ -474,13 +577,19 @@ def empty_query_confidence(
     pattern: str,
     target: str,
     node: Any | None = None,
+    *,
+    unbound_inheritance: list[Any] | None | NotLookedUp = NOT_LOOKED_UP,
 ) -> str | None:
     """Return the marker for an empty ``query_graph`` result, or ``None``.
 
     The priority order is deliberate: an unresolved target makes the zero
-    meaningless, a stale graph makes it untrustworthy, and a known language
-    gap makes it incomplete. Only when none of those hold is the zero worth
-    believing, and saying so is what stops an agent grepping anyway.
+    meaningless, a stale graph makes it untrustworthy, and unbound bases or a
+    known language gap make it incomplete. Only when none of those hold is the
+    zero worth believing, and saying so is what stops an agent grepping anyway.
+
+    *unbound_inheritance* is what ``unbound_inheritance_edges`` returned when
+    the caller already ran it, so an empty ``inheritors_of`` scans the
+    inheritance edges once; left out, it is looked up here.
     """
     try:
         if node is None:
@@ -506,9 +615,22 @@ def empty_query_confidence(
             and store.has_unresolved_csharp_mediator_calls()
         ):
             return _bounded(MEDIATOR_AND_DI_NOTE)
+        lookup_failed = False
+        if pattern == "inheritors_of":
+            unbound = unbound_inheritance
+            if isinstance(unbound, NotLookedUp):
+                unbound = unbound_inheritance_edges(store, node)
+            if unbound:
+                return unbound_inheritors_note(
+                    node.name, [edge.target_qualified for edge in unbound],
+                )
+            lookup_failed = unbound is None
         gap = gap_note(language, pattern)
         if gap:
             return _bounded(gap)
+        if lookup_failed:
+            # The lookup failed, so the zero may not be called real.
+            return None
 
         return _bounded(_confirmed_note(target, current))
     except Exception:
