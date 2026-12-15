@@ -5,9 +5,10 @@ on a ``*Client`` from another file was bound to ``use.go::lzwReader.Close``,
 tier INFERRED, only because ``use.go`` defines a ``Close``. The same held for
 standard library values such as ``bytes.Buffer`` and ``*httptest.Server``.
 
-The caller's own file is the only evidence the fix sets aside. A method in an
-imported package, a method promoted from an embedded struct, and a name both a
-function and a method share still resolve as before.
+The caller's own file is the only evidence the fix sets aside, also for a call
+in a package-level ``var``, whose caller is the file. A method in an imported
+package, a method promoted from an embedded struct, and a name both a function
+and a method share still resolve as before.
 See: #1260
 """
 
@@ -179,6 +180,22 @@ HANDLE_GO = (
     "}\n"
 )
 
+# A package-level closure: the call's caller is the file, not a function.
+VARS_GO = (
+    "package demo\n"
+    "\n"
+    "type gzipReader struct{}\n"
+    "\n"
+    "func (r *gzipReader) Close() error {\n"
+    "\treturn nil\n"
+    "}\n"
+    "\n"
+    "var closeClient = func() {\n"
+    "\tc := NewClient()\n"
+    "\tc.Close()\n"
+    "}\n"
+)
+
 FILES = {
     "go.mod": GO_MOD,
     "client.go": CLIENT_GO,
@@ -190,6 +207,7 @@ FILES = {
     "embed.go": EMBED_GO,
     "web/web.go": WEB_GO,
     "handle.go": HANDLE_GO,
+    "vars.go": VARS_GO,
 }
 
 
@@ -244,6 +262,14 @@ def test_calls_on_values_of_other_types_stay_unbound(tmp_path):
         row = _receiver_call(calls, "Run", receiver)
         assert row["target"] == name, row
         assert row["tier"] == "UNRESOLVED", row
+
+
+def test_package_level_call_on_a_value_stays_unbound(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), (root / "vars.go").as_posix(), "c")
+
+    assert row["target"] == "Close", row
+    assert row["tier"] == "UNRESOLVED", row
 
 
 def test_call_on_own_receiver_still_binds(tmp_path):

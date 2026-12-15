@@ -4213,8 +4213,11 @@ class GraphStore:
                     # still makes the name ambiguous, so it stays there:
                     # dropping it would crown the other one on no evidence.
                     supported = []
+                # A call in a package-level ``var`` has the file as its
+                # caller, which has no language in the lookup.
                 if supported and self._go_receiver_is_unknown(
-                    edge_extra, caller_language,
+                    edge_extra,
+                    caller_language or ("go" if context_file.endswith(".go") else ""),
                 ):
                     same_file = {
                         qualified
