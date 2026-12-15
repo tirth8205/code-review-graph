@@ -8,8 +8,9 @@ module-level ``def`` annotations and ``@property`` getters were read.
 The method's own annotation is the only thing read: no method body is
 inspected for a return type. Everything else keeps the honest default: a
 method with no annotation, two answers for one method, a builtin return, a
-decorator that may wrap the method, and an ``async def`` all leave the call
-unresolved.
+return that names no one class (``Any``, ``object``, ``Self``, a type
+variable), a decorator that may wrap the method, and an ``async def`` all
+leave the call unresolved.
 
 Assertions go through ``query_graph``, the entry point the MCP tool calls,
 and name exact targets, as ``tests/test_python_receiver_shapes.py`` does.
@@ -378,6 +379,77 @@ def test_an_async_method_called_without_await_types_nothing(pool_urlopen_callers
     assert "through_async_without_await" not in pool_urlopen_callers
 
 
+# A name that is no one class: ``Any``, ``object``, ``Self`` or a type variable.
+# It must add no evidence, so the constructor in ``__init__`` still types the
+# field.
+_OPAQUE_HOLDER = '''\
+from typing import Any, Self, TypeVar
+
+T = TypeVar("T")
+
+
+class Pool:
+    def urlopen(self, url):
+        return url
+
+
+class Holder{class_params}:
+    def __init__(self):
+        self.conn = Pool()
+
+    def reset(self):
+        self.conn = self._raw()
+
+    def _raw{method_params}(self) -> {annotation}:
+        return None
+
+    def use_field(self):
+        return self.conn.urlopen("/")
+
+    def use_local(self):
+        raw = self._raw()
+        return raw.urlopen("/")
+'''
+
+
+def _build(repo_root: Path) -> Path:
+    store = GraphStore(repo_root / ".code-review-graph" / "graph.db")
+    try:
+        full_build(repo_root, store)
+        run_post_processing(store)
+    finally:
+        store.close()
+    return repo_root
+
+
+@pytest.mark.parametrize(
+    ("class_params", "method_params", "annotation"),
+    [
+        ("", "", "Any"),
+        ("", "", "object"),
+        ("", "", "Self"),
+        ("", "", "T"),
+        ("", "[U]", "U"),
+        ("[K]", "", "K"),
+    ],
+)
+def test_a_return_that_names_no_class_adds_no_evidence(
+    tmp_path, class_params, method_params, annotation,
+):
+    (tmp_path / "models.py").write_text(
+        _OPAQUE_HOLDER.format(
+            class_params=class_params, method_params=method_params,
+            annotation=annotation,
+        ),
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert "use_field" in _callers(
+        tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"),
+    )
+    assert set(_bindings(tmp_path, "models.py", "raw").values()) == {"unknown"}
+
+
 # ---------------------------------------------------------------------------
 # (g) a tuple return annotation
 # ---------------------------------------------------------------------------
@@ -392,7 +464,46 @@ def test_a_tuple_return_types_each_position(repo, pool_urlopen_callers):
 
 
 # ---------------------------------------------------------------------------
-# (h) reading a method without calling it is not a property read
+# (h) a property that replaces a method of the same name
+# ---------------------------------------------------------------------------
+
+# The later ``@property`` wins, so ``self.make()`` calls what the getter gives
+# back. The method's ``-> Pool`` no longer says what the call returns.
+_SHADOWED = (
+    "class Pool:\n"
+    "    def urlopen(self, url):\n        return url\n\n"
+    "class ProxyManager:\n"
+    "    def urlopen(self, url):\n        return None\n\n"
+    "class Maker:\n"
+    "    def make(self) -> Pool:\n        return Pool()\n\n"
+    "    @property\n"
+    "    def make(self) -> ProxyManager:  # noqa: F811\n"
+    "        return ProxyManager()\n\n"
+    "    def use(self, url):\n"
+    "        conn = self.make()\n"
+    "        return conn.urlopen(url)\n"
+)
+
+
+def test_a_method_a_property_replaces_types_nothing(tmp_path):
+    (tmp_path / "models.py").write_text(_SHADOWED, encoding="utf-8")
+    assert set(_bindings(tmp_path, "models.py", "conn").values()) == {"unknown"}
+
+
+def test_a_method_a_property_replaces_in_another_module_types_nothing(tmp_path):
+    (tmp_path / "models.py").write_text(_SHADOWED, encoding="utf-8")
+    (tmp_path / "use.py").write_text(
+        "from models import Maker\n\n"
+        "def use(maker: Maker, url):\n"
+        "    conn = maker.make()\n"
+        "    return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+
+
+# ---------------------------------------------------------------------------
+# (i) reading a method without calling it is not a property read
 # ---------------------------------------------------------------------------
 
 

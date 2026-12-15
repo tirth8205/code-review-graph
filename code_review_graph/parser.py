@@ -127,6 +127,10 @@ _PY_TUPLE_ANNOTATION_NAMES = frozenset({"Tuple", "tuple"})
 _PY_RETURN_KEEPING_DECORATORS = frozenset({
     "abstractmethod", "classmethod", "overload", "override", "staticmethod",
 })
+# Return annotations that name no one class, so they say nothing about a value.
+_PY_OPAQUE_RETURN_NAMES = frozenset({"Any", "Self", "object"})
+# Calls that make the name they are bound to a type variable.
+_PY_TYPE_VAR_FACTORIES = frozenset({"ParamSpec", "TypeVar", "TypeVarTuple"})
 _PY_TARGET_PATTERN_TYPES = frozenset({
     # ``a, b = ...`` parses as a pattern; ``with f() as (a, b)`` spells the
     # same target as an ordinary tuple.
@@ -172,6 +176,9 @@ class _PyReceiverContext(NamedTuple):
     property_returns: dict[tuple[str, str], str]
     # ``(class, method)`` -> return annotation of an ordinary method.
     method_returns: dict[tuple[str, str], str]
+    # Names this file makes a type variable: ``T = TypeVar("T")`` or the
+    # ``[T]`` of a ``def`` or ``class``. None of them is a class.
+    type_var_names: frozenset[str]
 
 
 class _NodeGroup(NamedTuple):
@@ -2956,6 +2963,45 @@ def _python_method_return_annotation(node) -> str:
         if name not in _PY_RETURN_KEEPING_DECORATORS:
             return ""
     return return_node.text.decode("utf-8", errors="replace")
+
+
+def _python_type_var_names(node) -> list[str]:
+    """Names *node* makes a type variable, or ``[]``.
+
+    ``T = TypeVar("T")`` (also ``ParamSpec`` and ``TypeVarTuple``) binds one,
+    and so does each ``[T]`` a ``def`` or ``class`` declares.
+    """
+    if node.type in ("class_definition", "function_definition"):
+        declared = node.child_by_field_name("type_parameters")
+        if declared is None:
+            return []
+        names = []
+        for parameter in declared.named_children:
+            # ``T``, ``T: int``, ``*Ts`` and ``**P``: the name comes first.
+            stack = [parameter]
+            while stack:
+                current = stack.pop()
+                if current.type == "identifier":
+                    names.append(current.text.decode("utf-8", errors="replace"))
+                    break
+                stack.extend(reversed(current.named_children))
+        return names
+    if node.type != "assignment":
+        return []
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if (
+        left is None or left.type != "identifier"
+        or right is None or right.type != "call"
+    ):
+        return []
+    factory = right.child_by_field_name("function")
+    if factory is None or factory.type not in ("identifier", "attribute"):
+        return []
+    name = factory.text.decode("utf-8", errors="replace").rsplit(".", 1)[-1]
+    if name not in _PY_TYPE_VAR_FACTORIES:
+        return []
+    return [left.text.decode("utf-8", errors="replace")]
 
 
 def _csharp_attribute_names(node) -> list[str]:
@@ -9427,6 +9473,7 @@ class CodeParser:
         method_returns: dict[tuple[str, str], str] = {}
         ambiguous_returns: set[str] = set()
         ambiguous_methods: set[tuple[str, str]] = set()
+        type_var_names: set[str] = set()
 
         def scan_declarations(
             node, owner_class: Optional[str], in_function: bool = False,
@@ -9434,6 +9481,7 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            type_var_names.update(_python_type_var_names(node))
             if node.type == "class_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
@@ -9552,6 +9600,7 @@ class CodeParser:
             local_returns=local_returns,
             property_returns=property_returns,
             method_returns=method_returns,
+            type_var_names=frozenset(type_var_names),
         )
 
         module_env: dict[str, tuple[str, str]] = {}
@@ -9840,11 +9889,23 @@ class CodeParser:
 
     @staticmethod
     def _python_first_parameter_name(function_node) -> Optional[str]:
-        """Name the first parameter of a ``def``, or None."""
+        """Name the first parameter of a ``def``, or None.
+
+        A comment such as ``def urlopen(  # type: ignore[override]`` comes
+        before the parameters in the tree, so it is skipped.
+        """
         parameters = function_node.child_by_field_name("parameters")
-        if parameters is None or not parameters.named_children:
+        if parameters is None:
             return None
-        first = parameters.named_children[0]
+        first = next(
+            (
+                child for child in parameters.named_children
+                if child.type != "comment"
+            ),
+            None,
+        )
+        if first is None:
+            return None
         if first.type == "identifier":
             return first.text.decode("utf-8", errors="replace")
         if first.type in (
@@ -10330,14 +10391,23 @@ class CodeParser:
 
         The class name is read in the module that wrote it. A name that module
         imports becomes the importing module's class identity; a name this
-        file both defines and imports has two answers, so it has none.
+        file both defines and imports has two answers, so it has none. A type
+        variable is no class; in another module it is not among the classes
+        :meth:`_python_module_class_identities` finds, so it has none there
+        either.
         """
         if not annotation:
             return ("unknown", "")
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
+        if type_name in _PY_OPAQUE_RETURN_NAMES:
+            # ``Any``, ``object`` and ``Self`` name no one class: no evidence,
+            # so a constructor elsewhere still types the name.
+            return "unknown", ""
         if defining_file == context.file_path:
+            if type_name in context.type_var_names:
+                return "unknown", ""
             origin = context.symbol_origins.get(type_name)
             if origin:
                 if type_name in context.class_names:

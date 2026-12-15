@@ -361,9 +361,11 @@
   to, so `conn = self.connection_from_host(host)` on a method written
   `-> Pool` links `conn.urlopen(url)` to `Pool.urlopen`, from the same file or
   another one. Before, only a top-level `def` or a `@property` was read and
-  the call stayed a bare `urlopen`. A method with no annotation, two that
-  disagree, an `async def`, or one wrapped by an unknown decorator still
-  types nothing (#1261).
+  the call stayed a bare `urlopen`. A comment before `self`, as in
+  `def urlopen(  # type: ignore[override]`, no longer hides the receiver. A
+  method with no annotation, two that disagree, an `async def`, one wrapped by
+  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self` or
+  `-> T` (a type variable) still types nothing (#1261).
 
 ## [2.4.0] - 2026-11-10
 
