@@ -81,12 +81,12 @@ def test_full_build_with_process_pool_survives_nested_outer_field_call(
     # The executor is built only on the parallel path; CRG_PARSE_EXECUTOR=process
     # makes it a process pool, so a serial fallback would fail this test.
     with mock.patch.object(
-        incremental, "_make_executor", wraps=incremental._make_executor,
-    ) as make_executor:
+        incremental, "_parse_executor", wraps=incremental._parse_executor,
+    ) as parse_executor:
         with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
             result = full_build(tmp_path, store)
 
-    make_executor.assert_called_once()
+    parse_executor.assert_called_once()
     assert result["files_parsed"] == 9
     assert result["errors"] == []
 
@@ -149,11 +149,11 @@ def test_incremental_update_with_process_pool_survives_nested_outer_field_call(
                 handle.write("// edited\n")
         # Eight or more changed files take the parallel path of the update.
         with mock.patch.object(
-            incremental, "_make_executor", wraps=incremental._make_executor,
-        ) as make_executor:
+            incremental, "_parse_executor", wraps=incremental._parse_executor,
+        ) as parse_executor:
             result = incremental_update(tmp_path, store, changed_files=names)
 
-    make_executor.assert_called_once()
+    parse_executor.assert_called_once()
     assert result["files_updated"] == 9
     assert result["errors"] == []
 

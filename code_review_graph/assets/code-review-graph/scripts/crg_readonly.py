@@ -62,8 +62,20 @@ def _resolve_repo(raw: str | None) -> Path:
                 return parent
         raise ValueError(f"No repository marker found at or above: {root}")
     try:
+        # This script is copied out on its own, so it cannot import
+        # code_review_graph.git_runner. It carries the runner's settings that
+        # matter here: no fsmonitor program, and no bare repository found by
+        # walking up. rev-parse runs no hooks and fetches nothing.
         result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "safe.bareRepository=explicit",
+                "rev-parse",
+                "--show-toplevel",
+            ],
             cwd=Path.cwd(),
             stdin=subprocess.DEVNULL,
             capture_output=True,

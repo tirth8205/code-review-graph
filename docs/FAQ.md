@@ -119,7 +119,7 @@ cheap and good.
 
 No. There is no telemetry. The graph is a SQLite file in your repository, and
 build, review, search and the MCP server run locally. `serve --http` binds to
-`127.0.0.1` by default.
+`127.0.0.1` by default, and binds another address only with `--allow-remote`.
 
 The only network activity is opt-in:
 
