@@ -403,6 +403,14 @@ CPP_BASE_HIDDEN_KEY = "cpp_base_hidden"
 #: deeper than its own scope. No key means 0.
 CPP_BASE_MIN_DEPTH_KEY = "cpp_base_min_depth"
 
+#: Compact C++ declarations persisted on a File node for conservative
+#: cross-file base lookup. Each row is ``[name, scopes, visible_in, alias]``.
+CPP_FILE_DECLS_KEY = "cpp_file_decls"
+
+#: C++ ``using namespace`` directives persisted on a File node. Each row is
+#: ``[scopes, visible_in]``.
+CPP_FILE_USING_DIRECTIVES_KEY = "cpp_file_using_directives"
+
 #: ``nodes.extra`` key on a C++ class: the namespace it is declared in, dotted
 #: (``lib.util``), or ``""`` for the global namespace. No key means a node
 #: parsed before it was recorded, whose namespace is not known.

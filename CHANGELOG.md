@@ -77,10 +77,11 @@
   `mine::Test` or `proj::testing::Test`. As in C++, the nearest scope that
   declares the first written name wins, so `Conn::Listener` gives no link when
   a `using` declaration, alias, typedef, template parameter, local class or
-  inherited member that the graph cannot follow hides the outer `Conn`. A
-  `using namespace` directive, a class defined out of line, a nearer namespace
-  or class from another file, and an inline namespace count as nearer too, and
-  a class in another file's anonymous namespace is never the match.
+  inherited member that the graph cannot follow hides the outer `Conn`, whether
+  in the same file or in a visible header. A `using namespace` directive, a
+  class defined out of line, a nearer namespace or class from another file, and
+  an inline namespace count as nearer too, and a class in another file's
+  anonymous namespace is never matched for qualified, bare or templated bases.
   Queries, the graph view and the exports all follow this rule. Graphs built
   before this find such a base once its files are parsed again.
 - Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of

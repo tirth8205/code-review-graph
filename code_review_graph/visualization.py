@@ -251,6 +251,7 @@ class _EdgeResolver:
         self._name_index = name_index
         self._nodes: dict[str, GraphNode | None] = {}
         self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
+        self._cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
 
     def name(self, name: str, source: str) -> str | None:
         return _resolve_target(name, source, self._seen_qn, self._name_index)
@@ -261,7 +262,12 @@ class _EdgeResolver:
         src = self.name(e["source"], e["source"])
         if src is None:
             return None
-        if _has_cpp_base_scope(edge) and e["target"] not in self._seen_qn:
+        source_node = self._node(src)
+        if (
+            edge.kind == "INHERITS"
+            and source_node is not None
+            and source_node.language == "cpp"
+        ) or (_has_cpp_base_scope(edge) and e["target"] not in self._seen_qn):
             tgt = self._cpp_base(edge, e["target"], e["source"], src)
         else:
             tgt = self.name(e["target"], e["source"])
@@ -272,9 +278,9 @@ class _EdgeResolver:
         return e
 
     def cpp_bases_dropped(self) -> int:
-        """Count the C++ base edges a name match keeps but their scope rules out."""
+        """Count C++ base edges a name match keeps but scope rules filter out."""
         dropped = 0
-        for edge in self._store.iter_edges_with_extra_key("INHERITS", CPP_BASE_SCOPE_KEY):
+        for edge in self._store.iter_cpp_inherits_edges():
             source = _sanitize_name(edge.source_qualified)
             target = _sanitize_name(edge.target_qualified)
             if self.name(source, source) and self.name(target, target) and not self.edge(edge):
@@ -290,15 +296,19 @@ class _EdgeResolver:
         derived = self._node(src)
         if derived is None:
             return None
+        candidate_names = (
+            [target] if target in self._seen_qn else self._name_index.get(target, ())
+        )
         named = {
             qualified_name: node
-            for qualified_name in self._name_index.get(target, ())
+            for qualified_name in candidate_names
             if (node := self._node(qualified_name)) is not None
         }
         kept = {
             id(node)
             for node in cpp_base_matches(
                 edge.extra, named.values(), derived, self._cpp_declaring,
+                self._cpp_file_facts(derived.file_path),
             )
         }
         admitted = [name for name, node in named.items() if id(node) in kept]
