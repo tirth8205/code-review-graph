@@ -413,6 +413,23 @@
   the same note (#935). A type's own base, as in `class TestCase(unittest.TestCase)`,
   never counts. Imports are not read yet, so a library base that only shares the
   name, such as `unittest.TestCase` beside a local `TestCase`, does count.
+- Python: a method's return annotation now types the name its call is bound
+  to, so `conn = self.connection_from_host(host)` on a method written
+  `-> Pool` links `conn.urlopen(url)` to `Pool.urlopen`, from the same file or
+  another one. Before, only a top-level `def` or a `@property` was read and
+  the call stayed a bare `urlopen`. A comment before `self`, as in
+  `def urlopen(  # type: ignore[override]`, no longer hides the receiver. A
+  method with no annotation, two that disagree, an `async def`, one wrapped by
+  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self`, or
+  a type variable or type alias, made in the file or imported, still types
+  nothing. Nor does a return written `A | B`, on a method or a top-level
+  `def`, which before linked to `A` alone; `A | None` is still `A`. A
+  dotted return on a method or `@property`, such as `-> models.Pool`, is read
+  in the module `models` names, so `-> asyncio.Task` is no longer the `Task`
+  class the file defines. A `self.x` field now also reads `self.m()` and
+  `self.prop` this way, so a field one method sets with `Http()` and another
+  with a method or property that returns another class, such as its base, is
+  now left untyped, as other clashes are (#1261).
 
 ## [2.4.0] - 2026-11-10
 

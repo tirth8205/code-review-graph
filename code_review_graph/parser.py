@@ -105,8 +105,11 @@ _PYTHON_MODULE_ALIAS_CACHE_LOCK = threading.Lock()
 # from a function body.
 _PYTHON_RETURN_ANNOTATION_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 _PYTHON_RETURN_ANNOTATION_CACHE_LOCK = threading.RLock()
-_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE: dict[
-    tuple[str, int, int], dict[tuple[str, str], str],
+# ``{module file: (property returns, method returns)}``, each keyed by
+# ``(class, member)``. Held under the return-annotation lock above.
+_PYTHON_CLASS_RETURN_ANNOTATION_CACHE: dict[
+    tuple[str, int, int],
+    tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
     tuple[str, int, int], dict[str, tuple[str, str]],
@@ -128,6 +131,19 @@ _PY_EXPR_RECEIVER_KEY = "\x00expr:"
 _PY_CLASS_IDENTITY_PREFIX = "\x00python-class\x00"
 
 _PY_TUPLE_ANNOTATION_NAMES = frozenset({"Tuple", "tuple"})
+# Decorators that leave what a call to the method gives back as its own
+# annotation says. Any other decorator may wrap the method in anything.
+_PY_RETURN_KEEPING_DECORATORS = frozenset({
+    "abstractmethod", "classmethod", "overload", "override", "staticmethod",
+})
+# Return annotations that name no one class, so they say nothing about a value.
+_PY_OPAQUE_RETURN_NAMES = frozenset({"Any", "Self", "object"})
+# Calls that make the name they are bound to a type variable.
+_PY_TYPE_VAR_FACTORIES = frozenset({"ParamSpec", "TypeVar", "TypeVarTuple"})
+# The only nodes that can make a type variable, so others skip the check.
+_PY_TYPE_VAR_NODE_TYPES = frozenset({
+    "assignment", "class_definition", "function_definition",
+})
 _PY_TARGET_PATTERN_TYPES = frozenset({
     # ``a, b = ...`` parses as a pattern; ``with f() as (a, b)`` spells the
     # same target as an ordinary tuple.
@@ -171,6 +187,11 @@ class _PyReceiverContext(NamedTuple):
     symbol_names: dict[str, str]
     local_returns: dict[str, str]
     property_returns: dict[tuple[str, str], str]
+    # ``(class, method)`` -> return annotation of an ordinary method.
+    method_returns: dict[tuple[str, str], str]
+    # Names this file makes a type variable: ``T = TypeVar("T")`` or the
+    # ``[T]`` of a ``def`` or ``class``. None of them is a class.
+    type_var_names: frozenset[str]
 
 
 class _NodeGroup(NamedTuple):
@@ -2940,6 +2961,62 @@ def _python_decorator_names(node) -> list[str]:
     return names
 
 
+def _python_method_return_annotation(node) -> str:
+    """Return annotation a call to this method gives back, or ``""``.
+
+    Only the method's own annotation is read. An ``async def`` gives back a
+    coroutine, and a decorator outside ``_PY_RETURN_KEEPING_DECORATORS`` may
+    wrap the method in anything, so neither says what the call returns.
+    """
+    return_node = node.child_by_field_name("return_type")
+    if return_node is None or any(child.type == "async" for child in node.children):
+        return ""
+    for decorator in _python_decorator_names(node):
+        name = decorator.split("(", 1)[0].strip().rsplit(".", 1)[-1]
+        if name not in _PY_RETURN_KEEPING_DECORATORS:
+            return ""
+    return return_node.text.decode("utf-8", errors="replace")
+
+
+def _python_type_var_names(node) -> list[str]:
+    """Names *node* makes a type variable, or ``[]``.
+
+    ``T = TypeVar("T")`` (also ``ParamSpec`` and ``TypeVarTuple``) binds one,
+    and so does each ``[T]`` a ``def`` or ``class`` declares.
+    """
+    if node.type in ("class_definition", "function_definition"):
+        declared = node.child_by_field_name("type_parameters")
+        if declared is None:
+            return []
+        names = []
+        for parameter in declared.named_children:
+            # ``T``, ``T: int``, ``*Ts`` and ``**P``: the name comes first.
+            stack = [parameter]
+            while stack:
+                current = stack.pop()
+                if current.type == "identifier":
+                    names.append(current.text.decode("utf-8", errors="replace"))
+                    break
+                stack.extend(reversed(current.named_children))
+        return names
+    if node.type != "assignment":
+        return []
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if (
+        left is None or left.type != "identifier"
+        or right is None or right.type != "call"
+    ):
+        return []
+    factory = right.child_by_field_name("function")
+    if factory is None or factory.type not in ("identifier", "attribute"):
+        return []
+    name = factory.text.decode("utf-8", errors="replace").rsplit(".", 1)[-1]
+    if name not in _PY_TYPE_VAR_FACTORIES:
+        return []
+    return [left.text.decode("utf-8", errors="replace")]
+
+
 def _csharp_attribute_names(node) -> list[str]:
     """Return C# attribute names from ``attribute_list`` children of *node*.
 
@@ -4237,6 +4314,7 @@ class CodeParser:
             _PYTHON_STAR_EXPORT_CACHE.clear()
         with _PYTHON_RETURN_ANNOTATION_CACHE_LOCK:
             _PYTHON_RETURN_ANNOTATION_CACHE.clear()
+            _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.clear()
         for _cached_fn in (
             _read_cargo_manifest,
             _python_unreachable_call_positions,
@@ -9404,12 +9482,22 @@ class CodeParser:
     @classmethod
     def _base_type_name(cls, annotation: str) -> Optional[str]:
         """Return the receiver class from a generic/nullable annotation."""
+        path = cls._base_type_path(annotation)
+        return path.rsplit(".", 1)[-1] if path is not None else None
+
+    @classmethod
+    def _base_type_path(cls, annotation: str) -> Optional[str]:
+        """Like :meth:`_base_type_name`, with any dotted prefix kept.
+
+        ``Optional[asyncio.Task]`` gives ``asyncio.Task``.
+        """
         current = annotation.strip()
         for _ in range(4):
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
             if match is None:
                 return None
-            outer = match.group(1).rsplit(".", 1)[-1]
+            path = match.group(1)
+            outer = path.rsplit(".", 1)[-1]
             remainder = current[match.end():].lstrip()
             if remainder.startswith("[]"):
                 return None
@@ -9429,7 +9517,7 @@ class CodeParser:
                 "string", "unknown", "void",
             ):
                 return None
-            return outer
+            return path
         return None
 
     def _resolve_typed_method_target(
@@ -9605,7 +9693,10 @@ class CodeParser:
         symbol_binding_candidates: dict[str, set[tuple[str, str]]] = {}
         local_returns: dict[str, str] = {}
         property_returns: dict[tuple[str, str], str] = {}
+        method_returns: dict[tuple[str, str], str] = {}
         ambiguous_returns: set[str] = set()
+        ambiguous_methods: set[tuple[str, str]] = set()
+        type_var_names: set[str] = set()
 
         def scan_declarations(
             node, owner_class: Optional[str], in_function: bool = False,
@@ -9613,6 +9704,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if node.type in _PY_TYPE_VAR_NODE_TYPES:
+                type_var_names.update(_python_type_var_names(node))
             if node.type == "class_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
@@ -9642,6 +9735,17 @@ class CodeParser:
                         if return_node is not None
                         else ""
                     )
+                elif name_node is not None:
+                    # An ordinary method types the name its call is bound to.
+                    # A method written twice must say the same both times.
+                    key = (
+                        owner_class,
+                        name_node.text.decode("utf-8", errors="replace"),
+                    )
+                    annotation = _python_method_return_annotation(node)
+                    if method_returns.get(key, annotation) != annotation:
+                        ambiguous_methods.add(key)
+                    method_returns[key] = annotation
             elif (
                 node.type == "function_definition"
                 and owner_class is None and not in_function
@@ -9701,6 +9805,14 @@ class CodeParser:
                 for key, annotation in property_returns.items()
                 if key[0] not in ambiguous_property_classes
             }
+        method_returns = {
+            key: annotation
+            for key, annotation in method_returns.items()
+            if annotation
+            and key not in ambiguous_methods
+            and key not in property_returns
+            and key[0] not in ambiguous_property_classes
+        }
 
         context = _PyReceiverContext(
             file_path=file_path,
@@ -9711,6 +9823,8 @@ class CodeParser:
             symbol_names=symbol_names,
             local_returns=local_returns,
             property_returns=property_returns,
+            method_returns=method_returns,
+            type_var_names=frozenset(type_var_names),
         )
 
         module_env: dict[str, tuple[str, str]] = {}
@@ -9745,45 +9859,6 @@ class CodeParser:
                 )
                 if bound is not None:
                     env[name] = bound
-
-        def first_parameter_name(function_node) -> Optional[str]:
-            parameters = function_node.child_by_field_name("parameters")
-            if parameters is None or not parameters.named_children:
-                return None
-            first = parameters.named_children[0]
-            if first.type == "identifier":
-                return first.text.decode("utf-8", errors="replace")
-            if first.type in (
-                "typed_parameter", "typed_default_parameter", "default_parameter",
-            ):
-                name = next(
-                    (child for child in first.children if child.type == "identifier"),
-                    None,
-                )
-                return (
-                    name.text.decode("utf-8", errors="replace")
-                    if name is not None
-                    else None
-                )
-            return None
-
-        def instance_receiver_parameter(function_node) -> Optional[str]:
-            """Name the implicit instance parameter of an ordinary method."""
-            if any(
-                decorator.rsplit(".", 1)[-1] in {"classmethod", "staticmethod"}
-                for decorator in _python_decorator_names(function_node)
-            ):
-                return None
-            return first_parameter_name(function_node)
-
-        def class_receiver_parameter(function_node) -> Optional[str]:
-            """Name the implicit class-object parameter of a class method."""
-            if any(
-                decorator.rsplit(".", 1)[-1] == "classmethod"
-                for decorator in _python_decorator_names(function_node)
-            ):
-                return first_parameter_name(function_node)
-            return None
 
         def is_named_receiver(expression, receiver_name: Optional[str]) -> bool:
             return (
@@ -9877,7 +9952,7 @@ class CodeParser:
                 )
                 # A closure still sees the method's receiver unless it hides it.
                 receiver_name = (
-                    instance_receiver_parameter(node)
+                    self._python_instance_receiver_parameter(node)
                     if current_class and current_function is None
                     else (
                         instance_receiver_name
@@ -9887,7 +9962,7 @@ class CodeParser:
                     )
                 )
                 class_receiver = (
-                    class_receiver_parameter(node)
+                    self._python_class_receiver_parameter(node)
                     if current_class and current_function is None
                     else (
                         class_receiver_name
@@ -10036,6 +10111,61 @@ class CodeParser:
             evidence[key] = self._merge_python_evidence(found)
         return evidence, property_read_edges
 
+    @staticmethod
+    def _python_first_parameter_name(function_node) -> Optional[str]:
+        """Name the first parameter of a ``def``, or None.
+
+        A comment such as ``def urlopen(  # type: ignore[override]`` comes
+        before the parameters in the tree, so it is skipped.
+        """
+        parameters = function_node.child_by_field_name("parameters")
+        if parameters is None:
+            return None
+        first = next(
+            (
+                child for child in parameters.named_children
+                if child.type != "comment"
+            ),
+            None,
+        )
+        if first is None:
+            return None
+        if first.type == "identifier":
+            return first.text.decode("utf-8", errors="replace")
+        if first.type in (
+            "typed_parameter", "typed_default_parameter", "default_parameter",
+        ):
+            name = next(
+                (child for child in first.children if child.type == "identifier"),
+                None,
+            )
+            return (
+                name.text.decode("utf-8", errors="replace")
+                if name is not None
+                else None
+            )
+        return None
+
+    @classmethod
+    def _python_instance_receiver_parameter(cls, function_node) -> Optional[str]:
+        """Name the implicit instance parameter of an ordinary method."""
+        if any(
+            decorator.rsplit(".", 1)[-1] in {"classmethod", "staticmethod"}
+            for decorator in _python_decorator_names(function_node)
+        ):
+            return None
+        return cls._python_first_parameter_name(function_node)
+
+    @classmethod
+    def _python_class_receiver_parameter(cls, function_node) -> Optional[str]:
+        """Name the implicit class-object parameter of a class method."""
+        if any(
+            decorator.rsplit(".", 1)[-1] == "classmethod"
+            for decorator in _python_decorator_names(function_node)
+        ):
+            return cls._python_first_parameter_name(function_node)
+        return None
+
     def _collect_python_class_fields(
         self,
         class_node,
@@ -10048,24 +10178,52 @@ class CodeParser:
         usually lives, and where the shared typed-field collector stops.
         """
         gathered: dict[str, list[tuple[str, str]]] = {}
+        class_name_node = class_node.child_by_field_name("name")
+        class_name = (
+            class_name_node.text.decode("utf-8", errors="replace")
+            if class_name_node is not None
+            else None
+        )
 
-        def record(left, value, type_node, nested: bool) -> None:
+        def record(
+            left, value, type_node, nested: bool,
+            receivers: tuple[Optional[str], Optional[str]],
+        ) -> None:
             for name, path in self._python_binding_targets(left):
                 # Inside a method only ``self.x``/``cls.x`` is a field; a bare
                 # name there is a local and says nothing about the class.
                 if nested and not self._python_target_is_attribute(left, name):
                     continue
+                # ``self.conn = self.connect()`` reads ``connect``'s return
+                # annotation through the method's own receiver.
                 bound = self._python_binding_evidence(
                     value, type_node, path, context,
+                    current_class=class_name,
+                    instance_receiver_name=receivers[0],
+                    class_receiver_name=receivers[1],
                 )
                 if bound is not None:
                     gathered.setdefault(name, []).append(bound)
 
-        def visit(node, in_function: bool, depth: int = 0) -> None:
+        def visit(
+            node, in_function: bool,
+            receivers: tuple[Optional[str], Optional[str]], depth: int = 0,
+        ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
             if node is not class_node and node.type == "class_definition":
                 return
+            if node is not class_node and node.type == "function_definition":
+                # Only a method of this class names its receiver; a function
+                # nested in one may hide it, so it is given none.
+                receivers = (
+                    (
+                        self._python_instance_receiver_parameter(node),
+                        self._python_class_receiver_parameter(node),
+                    )
+                    if not in_function
+                    else (None, None)
+                )
             nested = in_function or (
                 node is not class_node and node.type == "function_definition"
             )
@@ -10080,6 +10238,7 @@ class CodeParser:
                         value,
                         None,
                         nested,
+                        receivers,
                     )
             if node.type == "assignment":
                 left = node.child_by_field_name("left")
@@ -10089,11 +10248,12 @@ class CodeParser:
                         node.child_by_field_name("right"),
                         node.child_by_field_name("type"),
                         nested,
+                        receivers,
                     )
             for child in node.children:
-                visit(child, nested, depth + 1)
+                visit(child, nested, receivers, depth + 1)
 
-        visit(class_node, False)
+        visit(class_node, False, (None, None))
         return {
             name: self._merge_python_evidence(found)
             for name, found in gathered.items()
@@ -10134,38 +10294,73 @@ class CodeParser:
             return None
         return origin, actual_class, annotations[key]
 
+    def _python_method_return_definition(
+        self,
+        owner_type: str,
+        method: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """Return the defining file and return annotation of a method.
+
+        Found the way a property is: a class identity names its module, a
+        class this file defines is read here, and an imported class is read
+        from the module its ``from`` import names. Kept apart from property
+        returns, so reading ``obj.method`` without calling it is never a
+        getter call.
+        """
+        identity = _python_split_class_identity(owner_type)
+        if identity is None:
+            local = context.method_returns.get((owner_type, method))
+            if local is not None:
+                return context.file_path, local
+            origin = context.symbol_origins.get(owner_type)
+            if not origin:
+                return None
+            identity = origin, context.symbol_names.get(owner_type, owner_type)
+        origin, actual_class = identity
+        annotation = self._python_module_class_return_annotations(origin)[1].get(
+            (actual_class, method),
+        )
+        return (origin, annotation) if annotation else None
+
     def _python_module_property_return_annotations(
         self, module_file: str,
     ) -> dict[tuple[str, str], str]:
         """Read explicitly decorated property getters from one Python module."""
+        return self._python_module_class_return_annotations(module_file)[0]
+
+    def _python_module_class_return_annotations(
+        self, module_file: str,
+    ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+        """Read property and method return annotations from one Python module."""
         if not module_file.endswith(".py"):
-            return {}
+            return {}, {}
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
         except (OSError, ValueError):
-            return {}
+            return {}, {}
         resolved = normalize_file_path(module_path)
         if self._excluded_files and resolved in self._excluded_files:
-            return {}
+            return {}, {}
         cache_key = (resolved, file_stat.st_mtime_ns, file_stat.st_size)
         with _PYTHON_RETURN_ANNOTATION_CACHE_LOCK:
-            cached = _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.get(cache_key)
+            cached = _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-            properties = self._read_python_property_return_annotations(module_path)
+            annotations = self._read_python_class_return_annotations(module_path)
             for stale in [
-                key for key in _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE
+                key for key in _PYTHON_CLASS_RETURN_ANNOTATION_CACHE
                 if key[0] == resolved and key != cache_key
             ]:
-                _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.pop(stale, None)
-            if len(_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE) >= _PYTHON_STAR_CACHE_MAX:
-                for oldest in list(_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE)[
+                _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.pop(stale, None)
+            if len(_PYTHON_CLASS_RETURN_ANNOTATION_CACHE) >= _PYTHON_STAR_CACHE_MAX:
+                for oldest in list(_PYTHON_CLASS_RETURN_ANNOTATION_CACHE)[
                     : _PYTHON_STAR_CACHE_MAX // 2
                 ]:
-                    _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.pop(oldest, None)
-            _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE[cache_key] = properties
-            return properties
+                    _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.pop(oldest, None)
+            _PYTHON_CLASS_RETURN_ANNOTATION_CACHE[cache_key] = annotations
+            return annotations
 
     def _python_module_class_identities(
         self, module_file: str,
@@ -10174,7 +10369,6 @@ class CodeParser:
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
-            source = module_path.read_bytes()
         except (OSError, RuntimeError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -10185,6 +10379,10 @@ class CodeParser:
             cached = _PYTHON_MODULE_CLASS_IDENTITY_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+        try:
+            source = module_path.read_bytes()
+        except OSError:
+            return {}
 
         parser = self._get_parser("python")
         if not parser:
@@ -10251,24 +10449,30 @@ class CodeParser:
             _PYTHON_MODULE_CLASS_IDENTITY_CACHE[cache_key] = identities
         return identities
 
-    def _read_python_property_return_annotations(
+    def _read_python_class_return_annotations(
         self, module_path: Path,
-    ) -> dict[tuple[str, str], str]:
-        """Parse class property declarations without evaluating their bodies."""
+    ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+        """Parse property and method declarations without evaluating their bodies.
+
+        Gives ``(property returns, method returns)``, the same split
+        :meth:`_collect_python_receiver_evidence` makes for its own file.
+        """
         try:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
-            return {}
+            return {}, {}
         parser = self._get_parser("python")
         if not parser:
-            return {}
+            return {}, {}
         try:
             tree = parser.parse(source)  # type: ignore[union-attr]
         except (RecursionError, ValueError) as exc:  # pragma: no cover
             logger.debug("Property-annotation parse failed for %s: %s", module_path, exc)
-            return {}
+            return {}, {}
 
         properties: dict[tuple[str, str], str] = {}
+        methods: dict[tuple[str, str], str] = {}
+        ambiguous_methods: set[tuple[str, str]] = set()
         class_names: set[str] = set()
         ambiguous_classes: set[str] = set()
 
@@ -10308,6 +10512,15 @@ class CodeParser:
                             if return_node is not None
                             else ""
                         )
+                    elif name_node is not None:
+                        key = (
+                            owner_class,
+                            name_node.text.decode("utf-8", errors="replace"),
+                        )
+                        annotation = _python_method_return_annotation(node)
+                        if methods.get(key, annotation) != annotation:
+                            ambiguous_methods.add(key)
+                        methods[key] = annotation
                 for child in node.children:
                     visit(child, owner_class, True, depth + 1)
                 return
@@ -10321,7 +10534,15 @@ class CodeParser:
                 for key, annotation in properties.items()
                 if key[0] not in ambiguous_classes
             }
-        return properties
+        methods = {
+            key: annotation
+            for key, annotation in methods.items()
+            if annotation
+            and key not in ambiguous_methods
+            and key not in properties
+            and key[0] not in ambiguous_classes
+        }
+        return properties, methods
 
     def _python_expression_class_evidence(
         self,
@@ -10383,34 +10604,135 @@ class CodeParser:
         )
         if definition is None:
             return None
-        annotation = definition[2]
+        return self._python_annotation_evidence(
+            definition[2], definition[0], context,
+        )
+
+    def _python_annotation_evidence(
+        self,
+        annotation: str,
+        defining_file: str,
+        context: _PyReceiverContext,
+    ) -> tuple[str, str]:
+        """What a return annotation written in *defining_file* says a value is.
+
+        The class name is read in the module that wrote it. A name that module
+        imports becomes the class identity of the module that defines it; a
+        name this file both defines and imports has two answers, so it has
+        none. A type variable or type alias is no class, whether this file
+        makes it or imports it, so it has none either.
+        """
         if not annotation:
             return ("unknown", "")
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
-        defining_file = definition[0]
+        if (
+            type_name in _PY_OPAQUE_RETURN_NAMES
+            or self._python_annotation_is_union(annotation)
+        ):
+            # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
+            # so a constructor elsewhere still types the name.
+            return "unknown", ""
+        type_path = self._base_type_path(annotation) or type_name
+        if "." in type_path:
+            dotted = self._python_dotted_annotation_evidence(
+                type_path, defining_file, context,
+            )
+            if dotted is not None:
+                return dotted
         if defining_file == context.file_path:
+            if type_name in context.type_var_names:
+                return "unknown", ""
             origin = context.symbol_origins.get(type_name)
             if origin:
+                actual_name = context.symbol_names.get(type_name, type_name)
                 if (
                     type_name in context.class_names
-                    or type_name in context.imported_names
+                    or not self._python_module_defines_class(origin, actual_name)
                 ):
                     return "unknown", ""
                 return (
                     "class",
-                    _python_qualified_class_identity(
-                        origin, context.symbol_names.get(type_name, type_name),
-                    ),
+                    _python_qualified_class_identity(origin, actual_name),
                 )
             return "class", type_name
         identity = self._python_module_class_identities(defining_file).get(
             type_name,
         )
-        if identity is None:
+        if identity is None or not self._python_module_defines_class(*identity):
             return "unknown", ""
         return "class", _python_qualified_class_identity(*identity)
+
+    def _python_dotted_annotation_evidence(
+        self,
+        type_path: str,
+        defining_file: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """What ``-> models.Pool`` says a value is.
+
+        The class lives in the module the prefix names, never in this file
+        or under a name it imports, so ``-> asyncio.Task`` is not a ``Task``
+        class of the repository. Only a prefix this file binds to a module of
+        the repository counts; another file's module prefixes are not read.
+        A prefix that is a class, as in ``Outer.Inner``, gives None: the last
+        name answers, as for any other annotation.
+        """
+        root, _, rest = type_path.partition(".")
+        type_name = type_path.rsplit(".", 1)[-1]
+        if defining_file != context.file_path:
+            if root in self._python_module_class_identities(defining_file):
+                return None
+            return "unknown", ""
+        if root in context.symbol_origins:
+            # ``from .shapes import Outer`` then ``-> Outer.Inner``.
+            return None
+        modules = context.module_bindings.get(root)
+        if not modules:
+            # A class this file defines answers by name; an import from
+            # outside the repository is no class of it.
+            return ("unknown", "") if root in context.imported_names else None
+        if "." in rest:
+            # ``pkg.models.Pool`` is left to the name, as before, unless this
+            # file has a ``Pool`` of its own, which it cannot mean.
+            if type_name in context.class_names or type_name in context.imported_names:
+                return "unknown", ""
+            return "class", type_name
+        if len(modules) != 1:
+            return "unknown", ""
+        module_file = next(iter(modules))
+        if not self._python_module_defines_class(module_file, type_name):
+            return "unknown", ""
+        return "class", _python_qualified_class_identity(module_file, type_name)
+
+    def _python_module_defines_class(self, module_file: str, class_name: str) -> bool:
+        """Whether *module_file* defines one class named *class_name*.
+
+        An import may bring in a type variable (``from ._types import T``) or
+        a type alias, which is no class, so it must not become a class
+        identity. A name the module only imports is followed to the module
+        that defines it, a few steps at most.
+        """
+        seen: set[tuple[str, str]] = set()
+        current = (module_file, class_name)
+        for _ in range(8):
+            if current in seen:
+                return False
+            seen.add(current)
+            identity = self._python_module_class_identities(current[0]).get(
+                current[1],
+            )
+            if identity is None:
+                return False
+            try:
+                own_file = normalize_file_path(Path(current[0]).resolve())
+            except (OSError, RuntimeError, ValueError):
+                return False
+            if identity == (own_file, current[1]):
+                return True
+            current = identity
+        return False
 
     @staticmethod
     def _merge_python_evidence(
@@ -10536,7 +10858,11 @@ class CodeParser:
         if value.type in _PY_LITERAL_VALUE_TYPES:
             return "builtin", ""
         if value.type == "call":
-            return self._python_call_evidence(value, path, context)
+            return self._python_call_evidence(
+                value, path, context,
+                env, class_fields, current_class, instance_receiver_name,
+                class_receiver_name,
+            )
         if value.type == "attribute":
             return self._python_expression_class_evidence(
                 value, env or {}, class_fields or {}, current_class, context,
@@ -10549,12 +10875,19 @@ class CodeParser:
         call,
         path: tuple[int, ...],
         context: _PyReceiverContext,
+        env: Optional[dict[str, tuple[str, str]]] = None,
+        class_fields: Optional[dict[str, tuple[str, str]]] = None,
+        current_class: Optional[str] = None,
+        instance_receiver_name: Optional[str] = None,
+        class_receiver_name: Optional[str] = None,
     ) -> tuple[str, str]:
         """What a call expression says the value it returns is.
 
         An annotated return type wins over the constructor rule, because it
         is what the source actually claims; the constructor rule is the
         fallback for a class that, being a class, has no return annotation.
+        A function's annotation is looked for first, then that of a method
+        on a receiver whose class the scope knows (``self.connect()``).
         """
         callee = call.child_by_field_name("function")
         if callee is None:
@@ -10564,8 +10897,37 @@ class CodeParser:
             element = self._python_annotation_at_path(annotation, path)
             if element is not None:
                 type_name = self._base_type_name(element)
+                if type_name and self._python_annotation_is_union(element):
+                    return "unknown", ""
                 return ("class", type_name) if type_name else ("builtin", "")
             return "unknown", ""
+        method = (
+            callee.child_by_field_name("attribute")
+            if callee.type == "attribute"
+            else None
+        )
+        if method is not None:
+            owner = self._python_expression_class_evidence(
+                callee.child_by_field_name("object"), env or {},
+                class_fields or {}, current_class, context,
+                instance_receiver_name, class_receiver_name,
+            )
+            definition = (
+                self._python_method_return_definition(
+                    owner[1], method.text.decode("utf-8", errors="replace"),
+                    context,
+                )
+                if owner is not None and owner[0] == "class"
+                else None
+            )
+            if definition is not None:
+                defining_file, annotation = definition
+                element = self._python_annotation_at_path(annotation, path)
+                if element is None:
+                    return "unknown", ""
+                return self._python_annotation_evidence(
+                    element, defining_file, context,
+                )
         if path:
             # Nothing says how many values this call returns, so a position
             # in it cannot be typed.
@@ -10780,6 +11142,34 @@ class CodeParser:
                 start = position + 1
         elements.append(inner[start:].strip())
         return [element for element in elements if element]
+
+    @staticmethod
+    def _python_annotation_is_union(annotation: str) -> bool:
+        """Whether *annotation* is ``A | B``: two or more types besides None.
+
+        Such a value may be either one, so it names no one class.
+        ``A | None`` is just ``A``.
+        """
+        current = annotation.strip()
+        if len(current) >= 2 and current[0] in "\"'" and current[-1] == current[0]:
+            current = current[1:-1]
+        members: list[str] = []
+        depth = 0
+        start = 0
+        for position, character in enumerate(current):
+            if character in "[({":
+                depth += 1
+            elif character in "])}":
+                depth -= 1
+            elif character == "|" and depth == 0:
+                members.append(current[start:position])
+                start = position + 1
+        members.append(current[start:])
+        others = [
+            member for member in (part.strip().strip("\"'").strip() for part in members)
+            if member and member != "None"
+        ]
+        return len(others) > 1
 
     def _python_module_return_annotations(
         self, module_file: str,
