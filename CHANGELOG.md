@@ -358,11 +358,11 @@
   impact radius of a shared library missed the apps that use it. As in tsc,
   the path as written is tried first, then with `.json` added (#1199).
 - `inheritors_of` no longer calls a zero "a real absence" when a type is only
-  inherited with type arguments, such as C# `: GenericBase<string>` or Java
-  `extends GenericBase<String>`; those edges are not bound to the type yet
-  (#943). The `confidence` note now counts them and names the spelling, the
-  edges are listed, and an answer that found other inheritors gets the same
-  note (#935).
+  inherited with type arguments or a qualifier, such as C# `: GenericBase<string>`
+  or `: App.Plain`, Java `extends GenericBase<String>` or Python
+  `class C(pkg.Base)`; those edges are not bound to the type yet (#943). The
+  `confidence` note now counts them and names the spelling, the edges are
+  listed, and an answer that found other inheritors gets the same note (#935).
 
 ## [2.4.0] - 2026-11-10
 

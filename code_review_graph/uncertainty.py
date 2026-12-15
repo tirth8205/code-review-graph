@@ -12,7 +12,7 @@ cost: it replaces a multi-thousand-token fallback search with roughly thirty
 tokens of honesty. To keep that trade favourable the marker is hard-capped at
 ``MAX_CONFIDENCE_CHARS`` and is attached only when a result list is empty,
 when call-site rows in it are name matches rather than confirmed links, or when
-inheritance edges name a generic base that no node is bound to (#935), so a
+inheritance edges name a base that no node is bound to (#935), so a
 response whose results are all certain stays byte-identical to before.
 
 The language table below is data, not scattered conditionals. Every entry
@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -304,19 +305,34 @@ def _confirmed_note(target: str, current: bool) -> str:
     )
 
 
-def unbound_generic_inheritors_note(name: str, count: int) -> str:
-    """Say that *count* inheritance edges name a constructed *name* nobody binds.
+def unbound_inheritors_note(name: str, targets: Sequence[str]) -> str:
+    """Say that inheritance edges to *targets* name *name* but nobody binds them.
 
     ``class A : GenericBase<string>`` is stored against the text
-    ``GenericBase<string>``, which ``inheritors_of GenericBase`` cannot see
-    until #943 binds it. The spelling is named so the reader can search for it.
-    Bounded here because ``query_graph`` also attaches it to non-empty answers.
+    ``GenericBase<string>``, and ``class B : App.Plain`` against ``App.Plain``;
+    ``inheritors_of`` cannot see either until #943 binds them. The spelling
+    is named, ``GenericBase<...>`` or ``*.Plain``, so the reader can search for
+    it. Bounded here because ``query_graph`` also attaches it to non-empty
+    answers.
     """
-    return _bounded(_interpolated_target(
-        f"{count} inheritance edge(s) name '",
-        name,
-        "<...>' and are not bound to this type (#943), so inheritors can be missing here",
-    ))
+    # (text before, text after) the name for each spelling present. With no
+    # targets the qualified form stands alone, so the budget below never
+    # divides by zero.
+    forms: list[tuple[str, str]] = []
+    if any(target.endswith(">") for target in targets):
+        forms.append(("", "<...>"))
+    if not forms or any(not target.endswith(">") for target in targets):
+        forms.append(("*.", ""))
+    prefix = f"{len(targets)} inheritance edge(s) name '"
+    joiner = "' or '"
+    suffix = "' and are not bound to this type (#943), so inheritors can be missing here"
+    fixed = (
+        len(prefix) + len(suffix) + len(joiner) * (len(forms) - 1)
+        + sum(len(before) + len(after) for before, after in forms)
+    )
+    shown = _target_fragment(name, (MAX_CONFIDENCE_CHARS - fixed) // len(forms))
+    spellings = joiner.join(f"{before}{shown}{after}" for before, after in forms)
+    return _bounded(f"{prefix}{spellings}{suffix}")
 
 
 # ``csharp_identity_version`` from which every C# type carries ``csharp_arity``
@@ -342,27 +358,34 @@ def _known_csharp_arity(store: GraphStore, node: Any) -> int | None:
     return arity
 
 
-def unbound_generic_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
-    """Inheritance edges naming *node*'s type with arguments, bound to no node (#935).
+def unbound_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
+    """Inheritance edges naming *node*'s type constructed or qualified, bound to no node.
 
-    Each one may be an inheritor ``inheritors_of`` cannot report yet. C# types
-    are matched by arity where the graph records it, so ``I<int>`` does not
-    caveat a plain ``I``. Returns ``None`` when the lookup fails, which proves
-    nothing either way, and never raises: this only withdraws a claim, so it
-    must not break the query.
+    Each one may be an inheritor ``inheritors_of`` cannot report yet (#935).
+    C# types are matched by arity where the graph records it, so ``I<int>``
+    does not caveat a plain ``I``. Returns ``None`` when the lookup fails,
+    which proves nothing either way, and never raises: this only withdraws a
+    claim, so it must not break the query.
     """
     name = getattr(node, "name", None)
     if not isinstance(name, str) or not name:
         return []
     try:
-        return list(store.iter_unbound_constructed_inheritance_edges(
+        return list(store.iter_unbound_inheritance_edges(
             name,
             language=getattr(node, "language", None) or None,
             arity=_known_csharp_arity(store, node),
         ))
     except sqlite3.Error:
-        logger.warning("Could not look up unbound generic bases of %s", name, exc_info=True)
+        logger.warning("Could not look up unbound bases of %s", name, exc_info=True)
         return None
+
+
+class NotLookedUp:
+    """Marks an unbound-base lookup the caller left to this module."""
+
+
+NOT_LOOKED_UP = NotLookedUp()
 
 
 def _live_git_head(root: Path) -> str | None:
@@ -537,14 +560,19 @@ def empty_query_confidence(
     pattern: str,
     target: str,
     node: Any | None = None,
+    *,
+    unbound_inheritance: list[Any] | None | NotLookedUp = NOT_LOOKED_UP,
 ) -> str | None:
     """Return the marker for an empty ``query_graph`` result, or ``None``.
 
     The priority order is deliberate: an unresolved target makes the zero
-    meaningless, a stale graph makes it untrustworthy, and unbound generic
-    bases or a known language gap make it incomplete. Only when none of those
-    hold is the zero worth believing, and saying so is what stops an agent
-    grepping anyway.
+    meaningless, a stale graph makes it untrustworthy, and unbound bases or a
+    known language gap make it incomplete. Only when none of those hold is the
+    zero worth believing, and saying so is what stops an agent grepping anyway.
+
+    *unbound_inheritance* is what ``unbound_inheritance_edges`` returned when
+    the caller already ran it, so an empty ``inheritors_of`` scans the
+    inheritance edges once; left out, it is looked up here.
     """
     try:
         if node is None:
@@ -570,16 +598,22 @@ def empty_query_confidence(
             and store.has_unresolved_csharp_mediator_calls()
         ):
             return _bounded(MEDIATOR_AND_DI_NOTE)
+        lookup_failed = False
         if pattern == "inheritors_of":
-            unbound = unbound_generic_inheritance_edges(store, node)
-            if unbound is None:
-                # The lookup failed, so the zero may not be called real.
-                return None
+            unbound = unbound_inheritance
+            if isinstance(unbound, NotLookedUp):
+                unbound = unbound_inheritance_edges(store, node)
             if unbound:
-                return unbound_generic_inheritors_note(node.name, len(unbound))
+                return unbound_inheritors_note(
+                    node.name, [edge.target_qualified for edge in unbound],
+                )
+            lookup_failed = unbound is None
         gap = gap_note(language, pattern)
         if gap:
             return _bounded(gap)
+        if lookup_failed:
+            # The lookup failed, so the zero may not be called real.
+            return None
 
         return _bounded(_confirmed_note(target, current))
     except Exception:

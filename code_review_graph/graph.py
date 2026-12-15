@@ -226,17 +226,18 @@ _OPENING_BRACKETS = "<([{"
 _CLOSING_BRACKETS = ">)]}"
 
 
-def _constructed_type_arity(target: str, name: str) -> int | None:
-    """Count the type arguments of *target* when it constructs *name*.
+def _spelled_arity(target: str, name: str) -> int | None:
+    """Count the type arguments *target* gives *name*, when it names *name*.
 
     ``GenericBase<string>`` and ``Lib.GenericBase<string>`` construct
     ``GenericBase`` with one argument; ``Map<string, List<int>>`` has two,
-    since commas inside nested brackets belong to an inner type. ``None``
-    when the trailing argument list is not *name*'s, as in
-    ``GenericBase<int>.Inner``.
+    since commas inside nested brackets belong to an inner type. A qualified
+    name with no list, such as ``App.Plain`` or ``Outer<int>.Inner``, gives
+    its last part none. ``None`` when *target* does not end in *name*, as
+    ``GenericBase<int>.Inner`` does not end in ``GenericBase``.
     """
     if not target.endswith(">"):
-        return None
+        return 0 if target.endswith(f".{name}") else None
     depth = 0
     opening = -1
     for index in range(len(target) - 1, -1, -1):
@@ -2402,34 +2403,39 @@ class GraphStore:
         for row in rows:
             yield self._row_to_edge(row)
 
-    def iter_unbound_constructed_inheritance_edges(
+    def iter_unbound_inheritance_edges(
         self, name: str, language: str | None = None, arity: int | None = None,
     ) -> Iterator[GraphEdge]:
-        """Yield inheritance edges that name *name* with type arguments, bound to no node.
+        """Yield inheritance edges that spell *name* constructed or qualified, bound to no node.
 
-        The parser stores a constructed base as written, so ``class A :
-        GenericBase<string>`` targets ``GenericBase<string>`` and
-        ``inheritors_of GenericBase`` cannot see it. Binding it is #943; these
-        edges are what stops a zero there being called a real absence (#935).
+        The parser stores a base as written, so ``class A : GenericBase<string>``
+        targets ``GenericBase<string>``, ``class B : Outer<int>.Inner`` targets
+        ``Outer<int>.Inner`` and ``class C : App.Plain`` targets ``App.Plain``.
+        ``inheritors_of`` finds the bare name only, so it cannot see these.
+        Binding them is #943; these edges are what stops a zero there being
+        called a real absence (#935).
 
         Matching uses ``substr`` and ``instr`` with bound parameters rather than
-        LIKE or GLOB, so ``_`` and ``[`` in a name stay literal. Only an
-        argument list that closes the target counts: ``Base<int>.Inner`` is a
-        base named ``Inner``. With *arity*, only lists with that many top-level
-        arguments count, so ``I<int>`` is not read as a base of a plain ``I``.
-        With *language*, only edges from compatible source languages count.
+        LIKE or GLOB, so ``_`` and ``[`` in a name stay literal. Only a target
+        that ends in *name* or in its argument list counts: ``Base<int>.Inner``
+        is a base named ``Inner``, not ``Base``. With *arity*, only spellings
+        with that many top-level arguments count, so ``I<int>`` is not read as
+        a base of a plain ``I`` and ``Lib.Box`` not as one of ``Box<T>``. With
+        *language*, only edges from compatible source languages count.
         """
         if not name:
             return
         head = f"{name}<"
+        tail = f".{name}"
         conditions = [
             "edges.kind IN ('INHERITS', 'IMPLEMENTS')",
             "(substr(edges.target_qualified, 1, ?) = ? "
-            "OR instr(edges.target_qualified, ?) > 0)",
+            "OR instr(edges.target_qualified, ?) > 0 "
+            "OR substr(edges.target_qualified, ?) = ?)",
             "NOT EXISTS (SELECT 1 FROM nodes AS bound "
             "WHERE bound.qualified_name = edges.target_qualified)",
         ]
-        params: list[Any] = [len(head), head, f".{head}"]
+        params: list[Any] = [len(head), head, f".{head}", -len(tail), tail]
         join = ""
         if language:
             languages = _compatible_edge_languages(language)
@@ -2444,7 +2450,7 @@ class GraphStore:
         )
         for row in self._conn.execute(sql, params):
             edge = self._row_to_edge(row)
-            arguments = _constructed_type_arity(edge.target_qualified, name)
+            arguments = _spelled_arity(edge.target_qualified, name)
             if arguments is None or (arity is not None and arguments != arity):
                 continue
             yield edge

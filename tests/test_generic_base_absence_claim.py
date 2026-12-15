@@ -7,6 +7,10 @@ work tracked in #943. Until then ``inheritors_of GenericBase`` finds nothing,
 and the confidence note used to say the graph was current, "so this 0 is a
 real absence" -- the strongest claim the tool makes, and a wrong one.
 
+A qualified base has the same gap: ``Outer<int>.Inner`` and ``App.CsPlain``
+are stored as written too, so ``inheritors_of Inner`` and ``inheritors_of
+CsPlain`` found nothing and said so just as firmly.
+
 This module pins only the claim: when such edges exist the note names the
 spelling they use and withdraws "real absence". The stored edge target is
 left alone, so #935 stays open as #943's test case.
@@ -22,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from code_review_graph.graph import GraphStore
 from code_review_graph.tools.build import build_or_update_graph
 from code_review_graph.tools.query import query_graph
 from code_review_graph.uncertainty import MAX_CONFIDENCE_CHARS, gap_note
@@ -37,7 +42,7 @@ public abstract class PairBase<K, V> { }
 
 public class FromPlain : PlainBase { }
 public class FromGeneric : GenericBase<string> { }
-public class FromPair : PairBase<string, System.Collections.Generic.List<int>> { }
+public class FromPair : PairBase<(int, string), Dictionary<int, string>> { }
 """
 
 JAVA_BASES = """\
@@ -173,7 +178,8 @@ def test_constructed_spelling_does_not_caveat_a_non_generic_csharp_type(tmp_path
 
 
 def test_csharp_arity_counts_top_level_arguments_only(csharp_repo):
-    # ``PairBase<string, List<int>>`` has two arguments, not three.
+    # ``PairBase<(int, string), Dictionary<int, string>>`` has two arguments.
+    # Counting every comma gives four, which would not match PairBase<K, V>.
     result = _inheritors(csharp_repo, "PairBase")
 
     assert result["result_count"] == 0
@@ -240,15 +246,127 @@ def test_name_is_matched_literally_not_as_a_pattern(tmp_path):
     assert "real absence" in result["confidence"]
 
 
+GO_SHAPE = "package shape\n\ntype Shape interface {\n\tArea() float64\n}\n"
+
+
 def test_go_gap_note_is_unchanged(tmp_path):
-    repo = _built_repo(tmp_path / "go", {
-        "shape.go": (
-            "package shape\n\n"
-            "type Shape interface {\n\tArea() float64\n}\n"
-        ),
-    })
+    repo = _built_repo(tmp_path / "go", {"shape.go": GO_SHAPE})
 
     result = _inheritors(repo, "Shape")
 
     assert result["result_count"] == 0
     assert result["confidence"] == gap_note("go", "inheritors_of")
+
+
+def test_failed_lookup_keeps_the_go_gap_note(tmp_path, monkeypatch):
+    # A lookup that could not run withdraws only "real absence"; the Go gap
+    # note does not depend on it and must still be given.
+    import sqlite3
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    repo = _built_repo(tmp_path / "go", {"shape.go": GO_SHAPE})
+    monkeypatch.setattr(GraphStore, "iter_unbound_inheritance_edges", locked)
+
+    result = _inheritors(repo, "Shape")
+
+    assert result["result_count"] == 0
+    assert result["confidence"] == gap_note("go", "inheritors_of")
+
+
+QUALIFIED_BASES = """\
+namespace App;
+
+public class Outer<T> { public class Inner { } }
+public class Z : Outer<int>.Inner { }
+public class CsPlain { }
+public class Y : App.CsPlain { }
+public class Box<T> { }
+public class Q : Lib.Box { }
+"""
+
+
+@pytest.mark.parametrize("detail_level", ["standard", "minimal"])
+@pytest.mark.parametrize(
+    ("target", "spelling"),
+    [("Inner", "Outer<int>.Inner"), ("CsPlain", "App.CsPlain")],
+)
+def test_qualified_base_zero_is_not_called_real(tmp_path, target, spelling, detail_level):
+    repo = _built_repo(tmp_path / "qualified", {"Types.cs": QUALIFIED_BASES})
+
+    result = _inheritors(repo, target, detail_level)
+
+    assert result["result_count"] == 0
+    confidence = result["confidence"]
+    assert "real absence" not in confidence
+    assert confidence.startswith(f"1 inheritance edge(s) name '*.{target}'")
+    assert len(confidence) <= MAX_CONFIDENCE_CHARS
+    if detail_level == "standard":
+        assert [edge["target"] for edge in result["edges"]] == [spelling]
+
+
+def test_qualified_spelling_without_arguments_does_not_caveat_a_generic_csharp_type(tmp_path):
+    # ``Lib.Box`` takes no type arguments, so it is not the repo's ``Box<T>``.
+    repo = _built_repo(tmp_path / "qualified", {"Types.cs": QUALIFIED_BASES})
+
+    result = _inheritors(repo, "Box")
+
+    assert result["result_count"] == 0
+    assert "real absence" in result["confidence"]
+
+
+def test_qualified_python_base_zero_is_not_called_real(tmp_path):
+    repo = _built_repo(tmp_path / "py", {
+        "app/models.py": (
+            "import pkg\n\n"
+            "class PyBase:\n    pass\n\n"
+            "class C(pkg.PyBase):\n    pass\n"
+        ),
+    })
+
+    result = _inheritors(repo, "PyBase")
+
+    assert result["result_count"] == 0
+    assert result["confidence"].startswith("1 inheritance edge(s) name '*.PyBase'")
+
+
+def test_empty_answer_looks_up_unbound_bases_once(csharp_repo, monkeypatch):
+    # The lookup scans the inheritance edges, so the handler and the empty
+    # note must share one run.
+    calls: list[str] = []
+    original = GraphStore.iter_unbound_inheritance_edges
+
+    def counted(self, name, *args, **kwargs):
+        calls.append(name)
+        return original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(GraphStore, "iter_unbound_inheritance_edges", counted)
+
+    result = _inheritors(csharp_repo, "GenericBase")
+
+    assert result["result_count"] == 0
+    assert "'GenericBase<...>'" in result["confidence"]
+    assert calls == ["GenericBase"]
+
+
+def test_edges_stay_within_the_result_limit(tmp_path):
+    repo = _built_repo(tmp_path / "many", {
+        "app/Bases.java": (
+            "package app;\n"
+            "abstract class GenericBase<T> { }\n"
+            "class RawA extends GenericBase { }\n"
+            "class RawB extends GenericBase { }\n"
+            "class FromA extends GenericBase<String> { }\n"
+            "class FromB extends GenericBase<Integer> { }\n"
+        ),
+    })
+
+    result = query_graph(
+        "inheritors_of", "GenericBase", repo_root=str(repo), max_results=2,
+    )
+
+    assert result["status"] == "ok"
+    assert result["result_count"] == 2
+    assert len(result["edges"]) <= 2
+    assert result["confidence"].startswith("2 inheritance edge(s) name 'GenericBase<...>'")
