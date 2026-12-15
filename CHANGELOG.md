@@ -105,6 +105,16 @@
   links when the graph sees MediatR or Mediator dispatch, also through a
   `global using` in another file or a full type name such as
   `MediatR.IMediator` (#936).
+- C++ inheritance parsing now emits `INHERITS` edges for qualified and
+  templated base classes. A qualified base links only to a class its written
+  scope can name from where the derived class is declared, so a global
+  `class T : public testing::Test` is not an inheritor of the repository's
+  `mine::Test` or `proj::testing::Test`. As in C++, the nearest scope that
+  declares the first written name wins, so `Conn::Listener` gives no link when
+  a `using` declaration, alias, typedef, template parameter, local class or
+  inherited member that the graph cannot follow hides the outer `Conn`.
+  Queries, the graph view and the exports all follow this rule. Graphs built
+  before this find such a base once its files are parsed again.
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as

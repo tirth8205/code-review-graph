@@ -34,6 +34,12 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
+    CPP_BASE_HIDDEN_KEY,
+    CPP_BASE_MIN_DEPTH_KEY,
+    CPP_BASE_SCOPE_KEY,
+    CPP_ENCLOSING_CLASSES_KEY,
+    CPP_LOCAL_SCOPE,
+    CPP_NAMESPACE_KEY,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
@@ -1027,6 +1033,34 @@ class _GoModule(NamedTuple):
     root: Path
     path: str
     replacements: tuple[tuple[str, str], ...]
+
+
+class _CppDeclaration(NamedTuple):
+    """Where a C++ file declares a name that can hide part of a qualified base."""
+
+    #: The scopes around it, as ``cpp_namespace`` and ``cpp_enclosing_classes``
+    #: count them, or None when a class around it has no plain name.
+    scopes: Optional[tuple[str, ...]]
+    #: The same, without inline namespaces, whose names reach the one around.
+    visible_in: Optional[tuple[str, ...]]
+    #: The function or lambda that holds it, by node id, or None.
+    function: Optional[int]
+    #: True for a name the graph holds no class for: a ``using`` declaration,
+    #: an alias, a typedef or a namespace alias. False for a namespace or class.
+    alias: bool
+
+
+# Declarators that wrap the name they declare (``*f``, ``&f``, ``f()``, ``(f)``).
+_CPP_DECLARATOR_WRAPPERS = frozenset({
+    "array_declarator",
+    "attributed_declarator",
+    "function_declarator",
+    "parenthesized_declarator",
+    "pointer_declarator",
+    "reference_declarator",
+})
+
+_CPP_CLASS_SPECIFIERS = ("class_specifier", "struct_specifier", "union_specifier")
 
 
 # ``module github.com/cli/cli/v2`` -- the anchor that tells this repository's
@@ -4055,6 +4089,11 @@ class CodeParser:
         self._rust_project_cache: dict[
             str, tuple[Path, Path, Path, dict[str, Path], Path]
         ] = {}
+        # The last C++ file's names that can hide part of a qualified base,
+        # with the tree root they belong to; see :meth:`_cpp_file_names`.
+        self._cpp_file_names_slot: Optional[
+            tuple[Any, dict[str, list[_CppDeclaration]]]
+        ] = None
         # Config-driven custom languages (.code-review-graph/languages.toml).
         # The built-in tables stay shared module-level constants; only when a
         # repo defines custom languages does this parser switch to merged
@@ -4112,6 +4151,7 @@ class CodeParser:
         self._export_symbol_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
+        self._cpp_file_names_slot = None
         self._tsconfig_resolver = TsconfigResolver()
         if include_parsers:
             self._parsers.clear()
@@ -16843,6 +16883,15 @@ class CodeParser:
                 )
             if any(c.type == "modifier" and c.text == b"partial" for c in child.children):
                 extra["csharp_partial"] = True
+        if language == "cpp":
+            # What a qualified base (``lib::util::Base``) is checked against.
+            # Empty for the global namespace, so a missing key can only mean a
+            # node parsed before it was recorded. ``parent_name`` holds only the
+            # innermost class, so the whole chain of classes is kept too.
+            extra[CPP_NAMESPACE_KEY] = self._cpp_lexical_namespace(child) or ""
+            enclosing_classes = self._cpp_enclosing_classes(child)
+            if enclosing_classes is not None:
+                extra[CPP_ENCLOSING_CLASSES_KEY] = enclosing_classes
         # TypeScript interfaces and type aliases share kind Class but have no
         # runtime body, so changes.py must not report them as test gaps (#1109).
         if language in ("typescript", "tsx") and child.type in (
@@ -16963,10 +17012,18 @@ class CodeParser:
             line=child.start_point[0] + 1,
         ))
 
-        # Inheritance edges
-        bases = self._get_bases(child, language, source)
-        for base in bases:
+        # Inheritance edges. A C++ base keeps its leaf name as the target, like
+        # an unqualified one, and the scope it was written under goes on the
+        # edge, so ``ext::Plain`` is not read as the repository's ``mine::Plain``.
+        bases_with_scope: list[tuple[str, Optional[str]]] = (
+            self._cpp_bases(child) if language == "cpp"
+            else [(base, None) for base in self._get_bases(child, language, source)]
+        )
+        for base, cpp_scope in bases_with_scope:
             inheritance_extra = {}
+            if cpp_scope:
+                inheritance_extra[CPP_BASE_SCOPE_KEY] = cpp_scope
+                inheritance_extra.update(self._cpp_base_lookup(child, cpp_scope))
             if language == "java" and import_map is not None:
                 inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
             edges.append(EdgeInfo(
@@ -23888,6 +23945,229 @@ class CodeParser:
         classes.reverse()
         return classes
 
+    @staticmethod
+    def _cpp_enclosing_classes(node) -> Optional[str]:
+        """The classes around a C++ class inside its namespace, dotted.
+
+        ``Server.Conn`` for ``Listener`` in ``struct Server { struct Conn {
+        struct Listener {}; }; }``, ``""`` for none, and ``(local)`` where a
+        function holds it. None when a class around it has no plain name
+        (``struct Server::Conn``, a specialisation, an anonymous struct), as
+        the chain is then not known.
+        """
+        parts: list[str] = []
+        ancestor = node.parent
+        while ancestor is not None:
+            if ancestor.type in ("class_specifier", "struct_specifier", "union_specifier"):
+                name = ancestor.child_by_field_name("name")
+                if name is None or name.type != "type_identifier":
+                    return None
+                parts.append(name.text.decode("utf-8", errors="replace"))
+            elif ancestor.type in ("function_definition", "lambda_expression"):
+                parts.append(CPP_LOCAL_SCOPE)
+            ancestor = ancestor.parent
+        return ".".join(reversed(parts))
+
+    def _cpp_scope_parts(self, node) -> Optional[list[str]]:
+        """The scopes around a C++ class, outermost first, as graph.py counts them."""
+        classes = self._cpp_enclosing_classes(node)
+        if classes is None:
+            return None
+        namespace = self._cpp_lexical_namespace(node) or ""
+        return [
+            part for part in namespace.split(".") if part and part != "(anonymous)"
+        ] + [part for part in classes.split(".") if part]
+
+    def _cpp_base_lookup(self, node, scope: str) -> dict:
+        """Edge extra that stops a scoped C++ base of *node* at the nearest declaration.
+
+        C++ looks up the first written part (``Conn`` in ``Conn::Listener``)
+        from the class being defined outwards and stops at the first scope
+        that declares it. When this file declares it in a scope around the
+        class, the class meant must sit at least that deep, and one deeper
+        when it is an alias, typedef, ``using`` declaration or namespace
+        alias, as the graph holds no class for those. A class around it that
+        has bases may inherit the name, so its depth counts too. The base is
+        hidden, and links to no class, when nothing that deep can match, when
+        the name is a template parameter or an inline namespace declares it,
+        and inside a member function defined outside its class, as that class
+        is looked in too. A leading ``::`` looks in the global namespace only.
+        """
+        first = next((part.strip() for part in scope.split("::") if part.strip()), None)
+        if first is None:
+            return {}
+        hidden = {CPP_BASE_HIDDEN_KEY: True}
+        declarations = self._cpp_file_names(node).get(first, ())
+        if scope.startswith("::"):
+            for declaration in declarations:
+                if declaration.function is None and declaration.visible_in == () and (
+                    declaration.alias or declaration.scopes != ()
+                ):
+                    return hidden
+            return {}
+        around = self._cpp_scope_parts(node)
+        if around is None:
+            return {}
+        min_depth = 0
+        depth = len(around)
+        functions: set[int] = set()
+        ancestor = node.parent
+        while ancestor is not None:
+            if ancestor.type == "template_declaration":
+                if first in self._cpp_template_parameter_names(ancestor):
+                    return hidden
+            elif ancestor.type in ("function_definition", "lambda_expression"):
+                if ancestor.type == "function_definition":
+                    name = self._cpp_declarator_leaf(ancestor.child_by_field_name("declarator"))
+                    if name is not None and name.type == "qualified_identifier":
+                        return hidden
+                functions.add(ancestor.id)
+                depth -= 1
+            elif ancestor.type in _CPP_CLASS_SPECIFIERS:
+                if any(child.type == "base_class_clause" for child in ancestor.children):
+                    min_depth = max(min_depth, depth)
+                depth -= 1
+            ancestor = ancestor.parent
+
+        def reaches(scopes: Optional[tuple[str, ...]]) -> bool:
+            return scopes is not None and list(scopes) == around[:len(scopes)]
+
+        for declaration in declarations:
+            if declaration.function is not None and declaration.function not in functions:
+                continue
+            if declaration.scopes is not None and reaches(declaration.scopes):
+                # An alias is no class, so the class meant must sit deeper.
+                deeper = 1 if declaration.alias else 0
+                min_depth = max(min_depth, len(declaration.scopes) + deeper)
+            elif reaches(declaration.visible_in):
+                return hidden
+        if min_depth > len(around):
+            return hidden
+        return {CPP_BASE_MIN_DEPTH_KEY: min_depth} if min_depth else {}
+
+    def _cpp_file_names(self, node) -> dict[str, list[_CppDeclaration]]:
+        """Each name *node*'s C++ file declares that can hide part of a base.
+
+        One walk per file: the last file's names are kept with its tree root.
+        """
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        slot = self._cpp_file_names_slot
+        if slot is not None and slot[0] == root:
+            return slot[1]
+        names: dict[str, list[_CppDeclaration]] = {}
+
+        def text(name_node) -> str:
+            return name_node.text.decode("utf-8", errors="replace").strip()
+
+        def extend(
+            scopes: Optional[tuple[str, ...]], parts: tuple[str, ...],
+        ) -> Optional[tuple[str, ...]]:
+            return None if scopes is None else scopes + parts
+
+        pending: list[
+            tuple[Any, Optional[tuple[str, ...]], Optional[tuple[str, ...]], Optional[int]]
+        ] = [(root, (), (), None)]
+        while pending:
+            current, scopes, visible_in, function = pending.pop()
+            kind = current.type
+            # (name, is an alias, the parts of the name before it).
+            declared: list[tuple[str, bool, tuple[str, ...]]] = []
+            # The scope the children sit in, as _cpp_scope_parts counts it.
+            inner: tuple[str, ...] = ()
+            visible_inner: tuple[str, ...] = ()
+            if kind == "namespace_definition":
+                name_node = current.child_by_field_name("name")
+                if name_node is not None:
+                    inner = tuple(re.sub(r"\s*::\s*", ".", text(name_node)).split("."))
+                    declared = [
+                        (part, False, inner[:index]) for index, part in enumerate(inner)
+                    ]
+                    if not any(child.type == "inline" for child in current.children):
+                        visible_inner = inner
+            elif kind in _CPP_CLASS_SPECIFIERS:
+                name_node = current.child_by_field_name("name")
+                if name_node is not None and name_node.type == "type_identifier":
+                    declared = [(text(name_node), False, ())]
+                    inner = visible_inner = (text(name_node),)
+            elif kind in ("function_definition", "lambda_expression"):
+                inner = visible_inner = (CPP_LOCAL_SCOPE,)
+            elif kind == "using_declaration":
+                # ``using ext::Conn;``; ``using namespace ext;`` names nothing.
+                named = current.named_children
+                if named and not any(child.type == "namespace" for child in current.children):
+                    name = text(named[-1]).rsplit("::", 1)[-1].split("<")[0].strip()
+                    declared = [(name, True, ())]
+            elif kind in ("alias_declaration", "namespace_alias_definition"):
+                name_node = current.child_by_field_name("name") or next(
+                    (c for c in current.named_children
+                     if c.type in ("type_identifier", "namespace_identifier")),
+                    None,
+                )
+                if name_node is not None:
+                    declared = [(text(name_node), True, ())]
+            elif kind == "type_definition":
+                for declarator in current.children_by_field_name("declarator"):
+                    name_node = self._cpp_declarator_leaf(declarator)
+                    if name_node is not None:
+                        declared.append((text(name_node), True, ()))
+            for name, alias, before in declared:
+                names.setdefault(name, []).append(_CppDeclaration(
+                    extend(scopes, before), extend(visible_in, before), function, alias,
+                ))
+            if kind in _CPP_CLASS_SPECIFIERS and not inner:
+                # A class with no plain name: the scope inside it is not known.
+                scopes = visible_in = None
+            elif kind in ("function_definition", "lambda_expression"):
+                function = current.id
+            pending.extend(
+                (child, extend(scopes, inner), extend(visible_in, visible_inner), function)
+                for child in current.named_children
+            )
+        self._cpp_file_names_slot = (root, names)
+        return names
+
+    @staticmethod
+    def _cpp_declarator_leaf(declarator):
+        """The name a C++ declarator declares: ``Fn`` in ``(*Fn)(int)``, ``A::f`` in ``&A::f()``."""
+        while declarator is not None and declarator.type in _CPP_DECLARATOR_WRAPPERS:
+            declarator = declarator.child_by_field_name("declarator") or next(
+                (c for c in declarator.named_children
+                 if c.type in _CPP_DECLARATOR_WRAPPERS
+                 or c.type in ("identifier", "type_identifier", "field_identifier",
+                               "qualified_identifier")),
+                None,
+            )
+        return declarator
+
+    def _cpp_template_parameter_names(self, template) -> set[str]:
+        """The names a C++ ``template <...>`` gives its parameters."""
+        parameters = template.child_by_field_name("parameters") or next(
+            (c for c in template.named_children if c.type == "template_parameter_list"), None,
+        )
+        names: set[str] = set()
+        for parameter in parameters.named_children if parameters is not None else ():
+            if parameter.type == "template_template_parameter_declaration":
+                # ``template <class> class TT``: the name is on the last part.
+                parameter = next(
+                    (c for c in reversed(parameter.named_children)
+                     if c.type.endswith("parameter_declaration")),
+                    None,
+                )
+                if parameter is None:
+                    continue
+            name = parameter.child_by_field_name("name")
+            if name is None and parameter.type.endswith("type_parameter_declaration"):
+                name = next(
+                    (c for c in parameter.named_children if c.type == "type_identifier"), None,
+                )
+            elif name is None:
+                name = self._cpp_declarator_leaf(parameter.child_by_field_name("declarator"))
+            if name is not None:
+                names.add(name.text.decode("utf-8", errors="replace").strip())
+        return names
+
     def _cpp_function_identity(
         self,
         node,
@@ -24143,6 +24423,75 @@ class CodeParser:
                     return node.children[i + 1].text.decode("utf-8", errors="replace")
         return None
 
+    @staticmethod
+    def _cpp_base_type_name(node) -> Optional[str]:
+        """Return the leaf class name from a C++ base type AST node."""
+        if node.type == "type_identifier":
+            return node.text.decode("utf-8", errors="replace")
+
+        type_nodes = ("type_identifier", "qualified_identifier", "template_type")
+        if node.type == "template_type":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                return CodeParser._cpp_base_type_name(name)
+        elif node.type == "qualified_identifier":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                return CodeParser._cpp_base_type_name(name)
+            for child in reversed(node.named_children):
+                if child.type in type_nodes:
+                    return CodeParser._cpp_base_type_name(child)
+        elif node.type == "parameter_pack_expansion":
+            if node.named_children:
+                return CodeParser._cpp_base_type_name(node.named_children[0])
+        elif node.type == "dependent_type":
+            for child in reversed(node.named_children):
+                if child.type in type_nodes:
+                    return CodeParser._cpp_base_type_name(child)
+        return None
+
+    @staticmethod
+    def _cpp_base_scope(node) -> Optional[str]:
+        """The scope a C++ base is written under, template arguments dropped.
+
+        ``lib::util`` for ``lib::util::Base<A, int>``, ``outer::Mid`` for
+        ``outer::Mid<int>::Inner``, ``::`` for ``::Root``, ``::lib`` for
+        ``::lib::Plain``. None for an unqualified base.
+        """
+        type_nodes = ("type_identifier", "qualified_identifier", "template_type")
+        while node is not None and node.type in ("parameter_pack_expansion", "dependent_type"):
+            if node.type == "parameter_pack_expansion":
+                node = node.named_children[0] if node.named_children else None
+            else:
+                node = next(
+                    (c for c in reversed(node.named_children) if c.type in type_nodes), None,
+                )
+        parts: list[str] = []
+        absolute = False
+        while node is not None and node.type == "qualified_identifier":
+            scope = node.child_by_field_name("scope")
+            if scope is None:
+                absolute = True
+            else:
+                if scope.type == "template_type":
+                    scope = scope.child_by_field_name("name") or scope
+                parts.append(scope.text.decode("utf-8", errors="replace"))
+            node = node.child_by_field_name("name")
+        if not parts and not absolute:
+            return None
+        return ("::" if absolute else "") + "::".join(parts)
+
+    def _cpp_bases(self, node) -> list[tuple[str, Optional[str]]]:
+        """(leaf name, written scope) for each base of a C++ class."""
+        bases: list[tuple[str, Optional[str]]] = []
+        for child in node.children:
+            if child.type == "base_class_clause":
+                for sub in child.children:
+                    base_name = self._cpp_base_type_name(sub)
+                    if base_name:
+                        bases.append((base_name, self._cpp_base_scope(sub)))
+        return bases
+
     def _get_bases(self, node, language: str, source: bytes) -> list[str]:
         """Extract base classes / implemented interfaces."""
         bases = []
@@ -24221,12 +24570,8 @@ class CodeParser:
                                     )
                                     break
         elif language == "cpp":
-            # C++: base_class_clause contains type_identifiers
-            for child in node.children:
-                if child.type == "base_class_clause":
-                    for sub in child.children:
-                        if sub.type == "type_identifier":
-                            bases.append(sub.text.decode("utf-8", errors="replace"))
+            # C++ base types may be qualified, templated or both.
+            bases.extend(base_name for base_name, _ in self._cpp_bases(node))
         elif language in ("typescript", "javascript", "tsx"):
             # Classes nest their heritage one level down, under class_heritage
             # (`class C extends B implements I`); interfaces carry

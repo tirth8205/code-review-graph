@@ -10,6 +10,7 @@ from typing import Any
 
 from ..config_keys import normalize_spring_config_key
 from ..constants import (
+    CPP_BASE_SCOPE_KEY,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_TYPE_ONLY,
     IMPORT_SCOPE_KEY,
@@ -32,6 +33,7 @@ from ..graph import (
     _compatible_edge_languages,
     _sanitize_name,
     _unescape_name,
+    cpp_base_matches,
     edge_to_dict,
     import_scope_ancestors,
     node_to_dict,
@@ -503,7 +505,9 @@ class _RouteGraph:
         languages = _compatible_edge_languages(source.language) if source.language else None
         matches = [
             candidate
-            for candidate in self._named(name)
+            # A C++ base's scope is checked against every class of the name, as
+            # a nearer one hides the rest even when it is not a candidate here.
+            for candidate in cpp_base_matches(edge.extra, self._named(name), source)
             if candidate.kind != "File"
             and not self._is_test(candidate)
             and (languages is None or candidate.language in languages)
@@ -1645,16 +1649,28 @@ def query_graph(
                     store.count_nodes_by_name(node.name, language=language, kinds=("Class", "Type"))
                     for language in languages
                 ) > 1
+                # Every class of the name, for a C++ base written under a scope:
+                # a nearer one hides this node from it.
+                same_name: list[GraphNode] | None = None
                 for kind in ("INHERITS", "IMPLEMENTS"):
                     for e in store.iter_edges_by_target_name(
                         node.name, kind=kind, language=node.language or None,
                     ):
                         child = store.get_node(e.source_qualified)
-                        if child:
-                            child_result = node_to_dict(child)
-                            if ambiguous_base:
-                                child_result["inferred_by"] = "bare_name"
-                            add_result(child_result, e)
+                        if child is None:
+                            continue
+                        if CPP_BASE_SCOPE_KEY in e.extra:
+                            if same_name is None:
+                                same_name = store.get_nodes_by_name(node.name)
+                            if all(
+                                match.qualified_name != node.qualified_name
+                                for match in cpp_base_matches(e.extra, same_name, child)
+                            ):
+                                continue
+                        child_result = node_to_dict(child)
+                        if ambiguous_base:
+                            child_result["inferred_by"] = "bare_name"
+                        add_result(child_result, e)
 
         elif pattern == "triggers_of":
             for edge in store.get_edges_by_source(qn):

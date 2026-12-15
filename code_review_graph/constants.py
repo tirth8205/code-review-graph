@@ -383,6 +383,40 @@ INHERITED_ENDPOINT_KEY = "inherited_endpoint"
 #: resolver bound it to a method that class inherits.
 INHERITED_THROUGH_KEY = "inherited_through"
 
+#: ``edges.extra`` key on a C++ ``INHERITS`` edge whose base was written under a
+#: scope: ``lib::util`` for ``lib::util::Base<A, int>``, ``::`` for ``::Root``.
+#: The target keeps the leaf name, so this says which class of that name it can
+#: mean. See ``cpp_base_matches`` in graph.py and #943.
+CPP_BASE_SCOPE_KEY = "cpp_base_scope"
+
+#: ``edges.extra`` key on a scoped C++ base: True when the derived class's file
+#: shows that the first written name means something the graph holds no class
+#: for, such as a template parameter, alias, typedef, ``using`` declaration or
+#: namespace alias, or is looked up in a scope the graph does not record. Such a
+#: base links to no class.
+CPP_BASE_HIDDEN_KEY = "cpp_base_hidden"
+
+#: ``edges.extra`` key on a scoped C++ base: how many of the derived class's
+#: scopes, outermost first, the class it means must sit in. A scope that deep
+#: declares the first written name, or is a class with bases that may, so it
+#: hides every scope further out. No key means 0.
+CPP_BASE_MIN_DEPTH_KEY = "cpp_base_min_depth"
+
+#: ``nodes.extra`` key on a C++ class: the namespace it is declared in, dotted
+#: (``lib.util``), or ``""`` for the global namespace. No key means a node
+#: parsed before it was recorded, whose namespace is not known.
+CPP_NAMESPACE_KEY = "cpp_namespace"
+
+#: ``nodes.extra`` key on a C++ class: the classes around it inside its
+#: namespace, outermost first and dotted (``Server.Conn``), ``""`` for none, and
+#: ``(local)`` where a function holds it. No key means the chain is not known:
+#: a class around it has no plain name, or the node was parsed before this.
+CPP_ENCLOSING_CLASSES_KEY = "cpp_enclosing_classes"
+
+#: The part of ``cpp_enclosing_classes`` that stands for a function. It is not
+#: a C++ name, so no written scope can match it.
+CPP_LOCAL_SCOPE = "(local)"
+
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
 IMPORT_SCOPE_PACKAGE = "package"
