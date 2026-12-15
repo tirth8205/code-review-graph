@@ -590,10 +590,8 @@ _TYPED_RECEIVER_LANGUAGES = frozenset({
     "csharp", "java", "kotlin", "tsx", "typescript",
 })
 #: Languages whose parser records a receiver's name but never its type, so
-#: ``v.map()`` says nothing about which ``map`` it calls. In Go the one typed
-#: receiver is the method's own, and the parser binds that call itself; one
-#: left bare names a value of some other type (#1260).
-_UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust", "go"})
+#: ``v.map()`` says nothing about which ``map`` it calls.
+_UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust"})
 
 #: The edges whose endpoint is meant to name a node: (kind, column holding that
 #: endpoint, key ``_resolve_bare_endpoints`` manages it through).
@@ -3149,10 +3147,8 @@ class GraphStore:
         """Is this a call on another object whose type nothing records?
 
         Only for languages whose parser records the receiver's name and never
-        its type (Rust, Go). Go's parser binds a call on the method's own
-        receiver itself, so one still bare here is on a value of another
-        type. In the typed languages a missing type means the receiver is
-        truly unknown, and ``_own_method_excluded`` covers that.
+        its type (Rust). In the typed languages a missing type means the
+        receiver is truly unknown, and ``_own_method_excluded`` covers that.
         """
         receiver = edge_extra.get("receiver")
         return (
@@ -3161,6 +3157,26 @@ class GraphStore:
             and bool(receiver)
             and receiver not in _SELF_RECEIVERS
             and receiver not in _SUPER_RECEIVERS
+            and "receiver_binding" not in edge_extra
+            and "receiver_type" not in edge_extra
+        )
+
+    @staticmethod
+    def _go_receiver_is_unknown(edge_extra: dict, caller_language: str) -> bool:
+        """Is this a Go ``x.M()`` whose receiver nothing names?
+
+        The Go parser records a receiver's name, never its type, so ``x`` may
+        be a value of any type or an imported package. A call on the method's
+        own receiver is left out: it carries ``go_method_receiver``, and one
+        still bare names a method the receiver's type gets from an embedded
+        struct or declares in another file.
+        """
+        receiver = edge_extra.get("receiver")
+        return (
+            caller_language == "go"
+            and isinstance(receiver, str)
+            and bool(receiver)
+            and not edge_extra.get("go_method_receiver")
             and "receiver_binding" not in edge_extra
             and "receiver_type" not in edge_extra
         )
@@ -4197,6 +4213,22 @@ class GraphStore:
                     # still makes the name ambiguous, so it stays there:
                     # dropping it would crown the other one on no evidence.
                     supported = []
+                if supported and self._go_receiver_is_unknown(
+                    edge_extra, caller_language,
+                ):
+                    same_file = {
+                        qualified
+                        for qualified, candidate_file in candidates
+                        if candidate_file == context_file
+                    }
+                    if same_file.issuperset(supported):
+                        # ``c.Close()`` calls ``Close`` on whatever ``c`` is.
+                        # A method in the caller's file may belong to any
+                        # other type, and a Go call cannot name its own
+                        # package, so the file alone is no evidence. Next to
+                        # a candidate from an import the name stays
+                        # ambiguous, as before. See: #1260
+                        supported = []
                 ambiguous_files = ambiguous_import_targets.get(context_file, set())
                 ambiguity_supported = [
                     qualified

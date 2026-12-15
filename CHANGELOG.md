@@ -70,14 +70,15 @@
 
 ### Fixed
 
-- Go: a method call on a value whose type the parser does not know, such as
+- Go: a method call whose receiver's type the parser does not know, such as
   `c.Close()` on a `*Client` from another file or `ts.Close()` on an
-  `*httptest.Server`, no longer links, as INFERRED, to a same-named method
-  of another type in the caller's file; it stays unresolved. A call on the
-  method's own receiver and a package call such as `sub.NewThing()` still
-  link. Trade-off: `x := &T{}; x.M()` in the same file now also stays
-  unresolved until the parser can type Go local variables. Run `build` once
-  to fix a graph already stored (#1260).
+  `*httptest.Server`, no longer links as INFERRED to a same-named function or
+  method in the caller's own file; when that file holds every match, the
+  call stays unresolved. A call with a match in an imported package, and a
+  call on the method's own receiver, including a method promoted from an
+  embedded struct, link as before. Trade-off: `x := &T{}; x.M()` in the same
+  file now also stays unresolved until the parser can type Go local
+  variables. Run `build` once to fix a graph already stored (#1260).
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at

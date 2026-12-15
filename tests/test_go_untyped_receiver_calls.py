@@ -4,6 +4,10 @@ The Go parser records a receiver's name but never its type, so ``c.Close()``
 on a ``*Client`` from another file was bound to ``use.go::lzwReader.Close``,
 tier INFERRED, only because ``use.go`` defines a ``Close``. The same held for
 standard library values such as ``bytes.Buffer`` and ``*httptest.Server``.
+
+The caller's own file is the only evidence the fix sets aside. A method in an
+imported package, a method promoted from an embedded struct, and a name both a
+function and a method share still resolve as before.
 See: #1260
 """
 
@@ -70,6 +74,9 @@ USE_GO = (
     "\tdefer ts.Close()\n"
     "\n"
     "\tsub.NewThing()\n"
+    "\n"
+    "\tt := &sub.T{}\n"
+    "\tt.Method()\n"
     "}\n"
 )
 
@@ -79,20 +86,127 @@ SUB_GO = (
     "func NewThing() int {\n"
     "\treturn 1\n"
     "}\n"
+    "\n"
+    "type T struct{}\n"
+    "\n"
+    "func (t *T) Method() {}\n"
 )
+
+# ``Info`` is both a package function and a ``Logger`` method.
+LOGX_GO = (
+    "package logx\n"
+    "\n"
+    "type Logger struct{}\n"
+    "\n"
+    "func New() *Logger {\n"
+    "\treturn &Logger{}\n"
+    "}\n"
+    "\n"
+    "func (l *Logger) Info(msg string) {}\n"
+    "\n"
+    "var std = New()\n"
+    "\n"
+    "func Info(msg string) {\n"
+    "\tstd.Info(msg)\n"
+    "}\n"
+)
+
+MAIN_GO = (
+    "package demo\n"
+    "\n"
+    'import "example.com/demo/logx"\n'
+    "\n"
+    "func Main() {\n"
+    "\tl := logx.New()\n"
+    '\tl.Info("a")\n'
+    "}\n"
+)
+
+# ``Open`` is both a function and a method in the caller's own file.
+FILES_GO = (
+    "package demo\n"
+    "\n"
+    'import "os"\n'
+    "\n"
+    "type file struct{}\n"
+    "\n"
+    "func (f *file) Open() {}\n"
+    "\n"
+    "func Open() {}\n"
+    "\n"
+    "func UseOpen() {\n"
+    '\tos.Open("x")\n'
+    "}\n"
+)
+
+# ``Derived`` gets ``Hello`` from the ``Base`` it embeds.
+EMBED_GO = (
+    "package demo\n"
+    "\n"
+    "type Base struct{}\n"
+    "\n"
+    "func (b *Base) Hello() {}\n"
+    "\n"
+    "type Derived struct {\n"
+    "\tBase\n"
+    "}\n"
+    "\n"
+    "func (d *Derived) Greet() {\n"
+    "\td.Hello()\n"
+    "}\n"
+)
+
+# ``Response`` is both a type and a ``Ctx`` method.
+WEB_GO = (
+    "package web\n"
+    "\n"
+    "type Response struct{}\n"
+    "\n"
+    "type Ctx struct{}\n"
+    "\n"
+    "func (c *Ctx) Response() *Response {\n"
+    "\treturn nil\n"
+    "}\n"
+)
+
+HANDLE_GO = (
+    "package demo\n"
+    "\n"
+    'import "example.com/demo/web"\n'
+    "\n"
+    "func Handle(c *web.Ctx) {\n"
+    "\tc.Response()\n"
+    "}\n"
+)
+
+FILES = {
+    "go.mod": GO_MOD,
+    "client.go": CLIENT_GO,
+    "use.go": USE_GO,
+    "sub/sub.go": SUB_GO,
+    "logx/log.go": LOGX_GO,
+    "main.go": MAIN_GO,
+    "files.go": FILES_GO,
+    "embed.go": EMBED_GO,
+    "web/web.go": WEB_GO,
+    "handle.go": HANDLE_GO,
+}
 
 
 def _build(tmp_path: Path) -> Path:
     root = tmp_path.resolve()
     (root / ".git").mkdir()
-    (root / "go.mod").write_text(GO_MOD, encoding="utf-8")
-    (root / "client.go").write_text(CLIENT_GO, encoding="utf-8")
-    (root / "use.go").write_text(USE_GO, encoding="utf-8")
-    (root / "sub").mkdir()
-    (root / "sub" / "sub.go").write_text(SUB_GO, encoding="utf-8")
+    for name, text in FILES.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
     result = build_or_update_graph(full_rebuild=True, repo_root=str(root))
     assert result["status"] == "ok", result
     return root
+
+
+def _node(root: Path, relative: str, name: str) -> str:
+    return f"{(root / relative).as_posix()}::{name}"
 
 
 def _calls(root: Path) -> list[dict]:
@@ -136,7 +250,7 @@ def test_call_on_own_receiver_still_binds(tmp_path):
     root = _build(tmp_path)
     row = _receiver_call(_calls(root), "lzwReader.Reset", "r")
 
-    assert row["target"] == f"{root}/use.go::lzwReader.Close"
+    assert row["target"] == _node(root, "use.go", "lzwReader.Close")
     assert row["tier"] == "EXTRACTED"
 
 
@@ -144,13 +258,55 @@ def test_package_selector_still_binds(tmp_path):
     root = _build(tmp_path)
     row = _receiver_call(_calls(root), "Run", "sub")
 
-    assert row["target"] == f"{root}/sub/sub.go::NewThing"
+    assert row["target"] == _node(root, "sub/sub.go", "NewThing")
+
+
+def test_method_of_imported_package_still_binds(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Run", "t")
+
+    assert row["target"] == _node(root, "sub/sub.go", "T.Method")
+    assert row["tier"] == "INFERRED"
+
+
+def test_method_promoted_from_embedded_struct_still_binds(tmp_path):
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Derived.Greet", "d")
+
+    assert row["target"] == _node(root, "embed.go", "Base.Hello")
+
+
+def test_function_does_not_bind_a_call_on_a_value_to_itself(tmp_path):
+    row = _receiver_call(_calls(_build(tmp_path)), "Info", "std")
+
+    assert row["target"] == "Info", row
+
+
+def test_value_call_does_not_bind_to_same_named_package_function(tmp_path):
+    row = _receiver_call(_calls(_build(tmp_path)), "Main", "l")
+
+    assert row["target"] == "Info", row
+    assert row["tier"] != "INFERRED", row
+
+
+def test_value_call_does_not_bind_to_same_named_type(tmp_path):
+    row = _receiver_call(_calls(_build(tmp_path)), "Handle", "c")
+
+    assert row["target"] == "Response", row
+    assert row["tier"] != "INFERRED", row
+
+
+def test_package_call_does_not_bind_to_same_file_function(tmp_path):
+    row = _receiver_call(_calls(_build(tmp_path)), "UseOpen", "os")
+
+    assert row["target"] == "Open", row
+    assert row["tier"] == "UNRESOLVED", row
 
 
 def test_callers_of_same_file_method_has_no_inferred_edge_from_run(tmp_path):
     root = _build(tmp_path)
 
-    result = query_graph("callers_of", f"{root}/use.go::lzwReader.Close", str(root))
+    result = query_graph("callers_of", _node(root, "use.go", "lzwReader.Close"), str(root))
 
     assert result["status"] == "ok", result
     inferred = [
