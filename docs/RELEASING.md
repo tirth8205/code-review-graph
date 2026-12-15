@@ -37,7 +37,7 @@ fails if one is missed.
 - The Action pins, `tirth8205/code-review-graph@vX.Y.Z`, in `README.md`, its
   four translations and `docs/GITHUB_ACTION.md`.
 - The tag the Docker section clones, `git clone --branch vX.Y.Z`, in
-  `README.md` and its four translations.
+  `docs/USAGE.md`.
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: the version `placeholder`.
 
 A version may have a fourth number, as 2.2.3.1 and 2.4.0.1 do, for a small

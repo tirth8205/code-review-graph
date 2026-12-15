@@ -572,7 +572,7 @@ class TestLongRunningToolsAreAsync:
         """One bad env var must not take the whole server down.
 
         ``int(os.environ.get(...))`` here used to raise before any work ran.
-        The README calls this "Timeout in seconds", so "2.5" is a plausible
+        docs/USAGE.md calls this "Timeout in seconds", so "2.5" is a plausible
         thing to write, and an MCP config with ``"env": {"...": ""}`` produces
         the empty string for free. #912's env_int warns and falls back.
         """

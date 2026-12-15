@@ -11,13 +11,14 @@ README_FILES = (
     "README.ko-KR.md",
     "README.zh-CN.md",
 )
+# The extras the README lists. ``wiki`` is left out: the wiki generator does
+# not use it, so only docs/TROUBLESHOOTING.md names it.
 OPTIONAL_GROUPS = (
     "embeddings",
     "google-embeddings",
     "communities",
     "enrichment",
     "eval",
-    "wiki",
     "all",
 )
 USER_DOC_FILES = README_FILES + (
@@ -133,13 +134,12 @@ def test_schema_version_is_current_everywhere_it_is_written_down():
         )
 
 def test_codex_install_docs_cover_global_skill_and_runtime_scope():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    usage = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    for content in (readme, usage):
-        assert "$CODEX_HOME" in content
-        assert "skills/code-review-graph" in content
-        assert "WSL" in content or "Windows" in content
-        assert "read-only CLI" in content
+    """The user guide covers the Codex skill; the README links to it."""
+    content = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    assert "$CODEX_HOME" in content
+    assert "skills/code-review-graph" in content
+    assert "WSL" in content or "Windows" in content
+    assert "read-only CLI" in content
 
 
 def test_release_version_is_current_everywhere_it_is_written_down():
@@ -166,13 +166,13 @@ def test_release_version_is_current_everywhere_it_is_written_down():
             f"{name} pins the Action at {sorted(pins)}; expected v{__version__}"
         )
 
-    # The Docker section builds the image from the newest release tag.
-    for name in README_FILES:
-        content = (ROOT / name).read_text(encoding="utf-8")
-        tags = set(re.findall(r"git clone --branch v([0-9][^\s]*) ", content))
-        assert tags == {__version__}, (
-            f"{name} clones tag {sorted(tags)} for Docker; expected v{__version__}"
-        )
+    # The Docker section, in the user guide, builds the image from the newest
+    # release tag.
+    usage = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    tags = set(re.findall(r"git clone --branch v([0-9][^\s]*) ", usage))
+    assert tags == {__version__}, (
+        f"docs/USAGE.md clones tag {sorted(tags)} for Docker; expected v{__version__}"
+    )
 
     expected = {
         "docs/USAGE.md": f"Applies to code-review-graph {__version__}.",
@@ -206,3 +206,34 @@ def test_releasing_doc_names_every_file_a_release_moves():
         assert f"`{name}`" in releasing, f"docs/RELEASING.md does not name {name}"
     assert "(docs/RELEASING.md)" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "(RELEASING.md)" in (ROOT / "docs/INDEX.md").read_text(encoding="utf-8")
+
+
+RAW_DIAGRAM_URL = "https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/"
+
+
+def test_readme_stays_short():
+    """The README is a front page. Detail goes in docs/ and is linked, and the
+    figures are shown, not folded away in drop-downs."""
+    for name in README_FILES:
+        content = (ROOT / name).read_text(encoding="utf-8")
+        lines = content.count("\n")
+        assert lines <= 300, f"{name} has {lines} lines; move detail into docs/"
+        assert "<details" not in content, f"{name} hides content in a <details> drop-down"
+
+
+def test_readme_images_use_raw_main_urls():
+    """PyPI shows the README without the repository, so a relative image path
+    is a broken image there. Each figure points at the raw file on main."""
+    image = re.compile(r'<img\b[^>]*?src="([^"]*)"|!\[[^\]]*\]\(\s*([^)\s]+)', re.IGNORECASE)
+    for name in README_FILES:
+        content = (ROOT / name).read_text(encoding="utf-8")
+        sources = [a or b for a, b in image.findall(content)]
+        diagrams = [src for src in sources if "diagrams/" in src]
+        assert diagrams, f"{name} shows no figure from diagrams/"
+        for src in diagrams:
+            assert src.startswith(RAW_DIAGRAM_URL), (
+                f"{name}: {src} does not start with {RAW_DIAGRAM_URL}"
+            )
+            assert (ROOT / "diagrams" / src[len(RAW_DIAGRAM_URL):]).is_file(), (
+                f"{name}: {src} names a file that is not in diagrams/"
+            )
