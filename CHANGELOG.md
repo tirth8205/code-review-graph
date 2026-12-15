@@ -280,6 +280,13 @@
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
   way to the folder name, and `logs --repo` takes only an alias, not a path.
+- A tsconfig or jsconfig `extends` whose last name holds a dot, such as
+  `"../../tsconfig.base"` or `"../configs/tsconfig.paths"`, now finds the
+  `.json` file. `.json` was only added to a name with no dot, so that base
+  config was skipped without a word and every `baseUrl` and `paths` alias in
+  it was lost: those imports stayed bare names, and `importers_of` and the
+  impact radius of a shared library missed the apps that use it. As in tsc,
+  the path as written is tried first, then with `.json` added (#1199).
 
 ## [2.4.0] - 2026-11-10
 
