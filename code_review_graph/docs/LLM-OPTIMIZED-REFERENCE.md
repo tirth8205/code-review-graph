@@ -56,7 +56,7 @@ install --steering (Claude Code only, off by default) adds a hook that puts grap
 </section>
 
 <section name="embeddings">
-Local provider: pip install "code-review-graph[embeddings]"; default model all-MiniLM-L6-v2, override with CRG_EMBEDDING_MODEL.
+Local provider: pip install "code-review-graph[embeddings]"; default model all-MiniLM-L6-v2, override with CRG_EMBEDDING_MODEL. Tool calls cannot name another local model.
 Cloud providers, selected with embed_graph_tool(provider=...): openai needs CRG_OPENAI_BASE_URL, CRG_OPENAI_API_KEY and CRG_OPENAI_MODEL (any OpenAI-compatible endpoint); google needs GOOGLE_API_KEY and pip install "code-review-graph[google-embeddings]"; minimax needs MINIMAX_API_KEY; voyage needs VOYAGE_API_KEY, model from CRG_VOYAGE_MODEL or voyage-code-3.
 With no provider named, openai is used when CRG_OPENAI_API_KEY and CRG_OPENAI_BASE_URL are both set; otherwise local.
 Run embed_graph_tool once; changing model or provider re-embeds every node. semantic_search_nodes_tool uses vectors when they exist for the chosen provider, otherwise FTS5 keyword search.
