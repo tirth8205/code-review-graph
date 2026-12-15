@@ -67,7 +67,10 @@ def _tested_by(store: GraphStore) -> int:
     ).fetchone()[0]
 
 
-def test_update_rereads_a_graph_built_before_attribute_tests(tmp_path):
+def test_update_rereads_a_graph_built_before_attribute_tests(tmp_path, monkeypatch):
+    # The patch below lives in this process, so parse here too, whatever the
+    # number of files.
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
     _write_repo(tmp_path)
     with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
         # Build the way the earlier release did: the attribute marked nothing.
