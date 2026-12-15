@@ -133,20 +133,26 @@ def _build(root: Path, db: Path, **kwargs) -> tuple[dict, set[str]]:
 def test_walk_keeps_sibling_folders_after_unreadable_links(
     tmp_path: Path, locked_target: Path, caplog,
 ) -> None:
+    # On Python 3.10 ``rglob`` stopped at the first such link and left out
+    # every folder listed after it. The disk decides that order, so use
+    # enough folders and links that some folder is listed after a link
+    # whatever the order (the chance it is not is 1 in 12,870).
     root = tmp_path / "plain"
     (root / ".code-review-graph").mkdir(parents=True)
     (root / "root.py").write_text("value = 0\n")
-    for link in ("bb_link.sh", "nn_link.sh"):
+    links = [f"link{i}.sh" for i in range(8)]
+    folders = [f"pkg{i}" for i in range(8)]
+    for link in links:
         (root / link).symlink_to(locked_target)
-    for folder in ("aa", "mm", "zz"):
+    for folder in folders:
         (root / folder).mkdir()
         (root / folder / "mod.py").write_text("value = 1\n")
 
     result, files = _build(root, tmp_path / "graph.db")
 
-    assert result["files_parsed"] == 4
-    assert files == {"root.py", "aa/mod.py", "mm/mod.py", "zz/mod.py"}
-    for link in ("bb_link.sh", "nn_link.sh"):
+    assert result["files_parsed"] == 1 + len(folders)
+    assert files == {"root.py", *(f"{folder}/mod.py" for folder in folders)}
+    for link in links:
         assert f"Skipping inaccessible path {link}" in caplog.text
 
 
