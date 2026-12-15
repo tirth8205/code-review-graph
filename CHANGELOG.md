@@ -81,6 +81,12 @@
   already written are put back, the result is an error that names the file,
   `files_not_restored` lists any file that could not be put back, and the same
   `refactor_id` can be applied again once the file is writable (#1222).
+- C# tests marked with xUnit's `[Fact]` or `[Theory]`, MSTest's `[TestMethod]`
+  or `[DataTestMethod]`, or NUnit's `[TestCase]` or `[TestCaseSource]` are now
+  recognised as tests. Only NUnit's and TUnit's `[Test]` was, so in an xUnit or
+  MSTest project `tests_for` found nothing and a change review listed covered
+  code as untested. The next `update` reads every C# file again to pick this
+  up (#1223).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as

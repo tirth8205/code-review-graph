@@ -66,6 +66,9 @@ any of these hold (`_is_test_function` in `parser.py`):
 - It carries a test annotation: JUnit `@Test`, `@ParameterizedTest`, `@RepeatedTest`,
   `@TestFactory`, or Rust `#[test]`, `#[tokio::test]`, `#[async_std::test]`, `#[rstest]`,
   `#[proptest]`.
+- It is a C# method with a test attribute: NUnit or TUnit `[Test]`, NUnit `[TestCase]` or
+  `[TestCaseSource]`, xUnit `[Fact]` or `[Theory]`, or MSTest `[TestMethod]` or
+  `[DataTestMethod]`.
 - It is a Ruby block in a test file, such as `it "adds" do`, `describe`, `test "..." do`,
   `before` or `let`.
 
