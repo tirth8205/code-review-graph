@@ -15,7 +15,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -592,6 +592,157 @@ _TYPED_RECEIVER_LANGUAGES = frozenset({
 #: Languages whose parser records a receiver's name but never its type, so
 #: ``v.map()`` says nothing about which ``map`` it calls.
 _UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust"})
+
+#: A Go result type written in the declaring package: ``Echo``, ``*Echo`` or
+#: ``*Set[T]``. A qualified result (``*web.Echo``) is not read.
+_GO_LOCAL_RESULT_RE = re.compile(r"\*?\s*([^\W\d]\w*)(?:\[.*\])?")
+
+
+def _directory_of(file_path: str) -> str:
+    """The directory part of a stored, forward-slash file path."""
+    return file_path.rpartition("/")[0]
+
+
+def _go_declared_receiver(edge_extra: dict) -> Optional[tuple[str, str]]:
+    """``(type, package directory)`` a Go call's receiver is declared as."""
+    if edge_extra.get("receiver_resolution") != "go_declared_type":
+        return None
+    type_name = edge_extra.get("receiver_type")
+    package_dir = edge_extra.get("receiver_package_dir")
+    if isinstance(type_name, str) and type_name and isinstance(package_dir, str):
+        return type_name, package_dir
+    return None
+
+
+#: How many embeddings deep to follow a Go type's promoted methods.
+_GO_MAX_EMBED_DEPTH = 8
+
+#: Go type kinds whose method set the graph holds in full: the methods
+#: declared on the type, plus those of the types it embeds. A ``named`` type
+#: (``type Reader io.Reader``) may be an interface underneath.
+_GO_CLOSED_KINDS = frozenset({"struct", "other"})
+
+
+class _GoTypes:
+    """The Go types the graph declares, and the types each one embeds.
+
+    A Class node is a defined type: ``type Context struct{...}`` gets one,
+    ``type Context = web.Context`` does not. Its ``go_kind`` says whether it
+    is a struct or an interface. A struct or interface field with no name is
+    an embedding, stored as an INHERITS edge whose target is the written type
+    (``Base``, ``web.Context``); a qualified one carries the package
+    directory the file imports under that name. See: #1262
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        # (name, package directory) -> [(class node, its file)]
+        self._types: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        # (name, package directory) -> the go_kind of each such node, "" when
+        # the node records none
+        self._kinds: dict[tuple[str, str], set[str]] = {}
+        for row in conn.execute(
+            "SELECT qualified_name, name, file_path, extra FROM nodes "
+            "WHERE kind = 'Class' AND language = 'go'"
+        ):
+            key = (row["name"], _directory_of(row["file_path"]))
+            self._types.setdefault(key, []).append(
+                (row["qualified_name"], row["file_path"]),
+            )
+            kind = _load_collision_extra(row["extra"]).get("go_kind")
+            self._kinds.setdefault(key, set()).add(
+                kind if isinstance(kind, str) else "",
+            )
+        classes = {
+            qualified for found in self._types.values() for qualified, _ in found
+        }
+        # class node -> (target, package directory stamped on it) of each of
+        # its INHERITS edges
+        self._embeds: dict[str, list[tuple[str, Optional[str]]]] = {}
+        for row in conn.execute(
+            "SELECT source_qualified, target_qualified, extra FROM edges "
+            "WHERE kind = 'INHERITS'"
+        ):
+            if row["source_qualified"] in classes:
+                package_dir = _load_collision_extra(row["extra"]).get("go_package_dir")
+                self._embeds.setdefault(row["source_qualified"], []).append((
+                    row["target_qualified"],
+                    package_dir if isinstance(package_dir, str) else None,
+                ))
+        self._levels: dict[
+            tuple[str, str], list[tuple[set[tuple[str, str]], bool]]
+        ] = {}
+
+    def declares(self, type_name: str, package_dir: str) -> bool:
+        """Does the graph hold a defined type *type_name* in *package_dir*?"""
+        return (type_name, package_dir) in self._types
+
+    def is_closed(self, key: tuple[str, str]) -> bool:
+        """Are all of this type's own methods in the graph, if it has any?
+
+        True for a struct, or a slice, map or func type. Not for an
+        interface, whose methods run on whatever value it holds, nor for a
+        type whose kind is not recorded.
+        """
+        kinds = self._kinds.get(key)
+        return bool(kinds) and kinds <= _GO_CLOSED_KINDS
+
+    def _embedded(
+        self, target: str, package_dir: Optional[str], class_file: str,
+    ) -> Optional[tuple[str, str]]:
+        """The graph's type an INHERITS *target* written in *class_file* means.
+
+        ``None`` when the graph cannot say: a type from outside the
+        repository (``sync.Mutex``), an alias, or a qualifier the parser did
+        not resolve.
+        """
+        if "::" in target:
+            file_part, _, name = target.rpartition("::")
+            found = (name, _directory_of(file_part))
+        else:
+            qualifier, _, name = target.rpartition(".")
+            if qualifier:
+                if package_dir is None:
+                    return None
+                found = (name, package_dir)
+            else:
+                found = (name, _directory_of(class_file))
+        return found if found in self._types else None
+
+    def promoted_from(
+        self, type_name: str, package_dir: str,
+    ) -> list[tuple[set[tuple[str, str]], bool]]:
+        """The types whose methods a value of this type also has, by depth.
+
+        Go takes a promoted method from the shallowest embedding that has
+        it, so the first level that answers a call is the answer. Each level
+        also says whether it holds an embedding whose methods the graph does
+        not show: an interface, or a type the graph cannot name.
+        """
+        key = (type_name, package_dir)
+        if key not in self._levels:
+            levels: list[tuple[set[tuple[str, str]], bool]] = []
+            seen = {key}
+            frontier = [key]
+            for _ in range(_GO_MAX_EMBED_DEPTH):
+                level: set[tuple[str, str]] = set()
+                hidden = False
+                for current in frontier:
+                    for qualified, class_file in self._types.get(current, ()):
+                        for target, target_dir in self._embeds.get(qualified, ()):
+                            embedded = self._embedded(target, target_dir, class_file)
+                            if embedded is None:
+                                hidden = True
+                            elif embedded not in seen:
+                                seen.add(embedded)
+                                level.add(embedded)
+                                hidden = hidden or not self.is_closed(embedded)
+                if not level and not hidden:
+                    break
+                levels.append((level, hidden))
+                frontier = sorted(level)
+            self._levels[key] = levels
+        return self._levels[key]
+
 
 #: The edges whose endpoint is meant to name a node: (kind, column holding that
 #: endpoint, key ``_resolve_bare_endpoints`` manages it through).
@@ -3143,6 +3294,96 @@ class GraphStore:
         return [], None
 
     @staticmethod
+    def _go_receiver_type(
+        edge_extra: dict,
+        result_type: Callable[[str, str], Optional[str]],
+    ) -> Optional[tuple[str, str]]:
+        """``(type, package directory)`` a Go call's receiver holds, if known.
+
+        Either the type the source declares (``c *web.Context``), or the
+        result the one package-level function the value came from declares
+        (``e := web.New()`` with ``func New() *Echo``). See: #1262
+        """
+        declared = _go_declared_receiver(edge_extra)
+        if declared is not None:
+            return declared
+        function_name = edge_extra.get("receiver_call")
+        package_dir = edge_extra.get("receiver_call_package_dir")
+        if not (
+            isinstance(function_name, str) and function_name
+            and isinstance(package_dir, str)
+        ):
+            return None
+        type_name = result_type(function_name, package_dir)
+        return (type_name, package_dir) if type_name else None
+
+    @staticmethod
+    def _go_receiver_candidates(
+        receiver: tuple[str, str],
+        candidates: list[tuple[str, str]],
+        parent_lookup: dict[str, str | None],
+        language_lookup: dict[str, str],
+        go_types: Callable[[], _GoTypes],
+    ) -> tuple[list[str], list[tuple[str, str]], bool]:
+        """What a call on a Go value of a known type can mean. See: #1262
+
+        Returns the methods that answer it, the candidates left for the usual
+        file and import evidence when none does, and whether the graph shows
+        that no candidate can answer it at all.
+        """
+        type_name, package_dir = receiver
+
+        def methods_of(types: set[tuple[str, str]]) -> list[str]:
+            return [
+                qualified
+                for qualified, candidate_file in candidates
+                if language_lookup.get(qualified) == "go"
+                and (
+                    parent_lookup.get(qualified), _directory_of(candidate_file),
+                ) in types
+            ]
+
+        # ``c.String()`` on a ``*web.Context``: that type's method, in
+        # whichever file of its package it is declared.
+        own = methods_of({receiver})
+        if own:
+            return own, candidates, False
+        index = go_types()
+        methods = [
+            (qualified, candidate_file)
+            for qualified, candidate_file in candidates
+            if parent_lookup.get(qualified)
+        ]
+        if not index.declares(type_name, package_dir):
+            # ``type Context = web.Context`` declares no type of its own, and
+            # a type outside the graph says nothing about itself. Any method
+            # may answer; a package-level function never does.
+            return [], methods, False
+        # An interface runs the method of whatever value it holds, and that
+        # may be a type with the interface's own name (``gh.Config`` holding
+        # a ``config.Config``).
+        hidden = not index.is_closed(receiver)
+        for level, level_hidden in index.promoted_from(type_name, package_dir):
+            # ``type Context struct { *web.Context }`` has ``web.Context``'s
+            # methods.
+            promoted = methods_of(level)
+            if promoted:
+                if hidden:
+                    # A shallower embedding the graph cannot see into, such
+                    # as an interface, may have the method first.
+                    return [], methods, False
+                return promoted, candidates, False
+            hidden = hidden or level_hidden
+        if hidden:
+            # The method may come from an interface, or from a type outside
+            # the graph that is one (``struct { io.Reader }``).
+            return [], methods, False
+        # A struct the graph holds in full, with every type it embeds, and
+        # none has the method: ``opts.Remotes()`` calls a func-typed field.
+        # No method of another type can answer.
+        return [], [], bool(candidates)
+
+    @staticmethod
     def _receiver_is_untyped(edge_extra: dict, caller_language: str) -> bool:
         """Is this a call on another object whose type nothing records?
 
@@ -3198,6 +3439,13 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if _go_declared_receiver(edge_extra) is not None:
+            # A call on a Go value never reaches a package-level function.
+            # Any method may: the declared type can be an alias of another
+            # type, or embed it, even one with the same name. Where the graph
+            # shows no method can answer, the resolver records an empty
+            # ``unresolved_targets`` and this fallback never sees the edge.
+            return bool(parent_name)
         if "receiver_binding" not in edge_extra:
             owner = _claimed_owner(edge_extra)
             if (
@@ -4074,6 +4322,39 @@ class GraphStore:
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
 
+        go_results: dict[tuple[str, str], Optional[str]] = {}
+        go_type_index: list[_GoTypes] = []
+
+        def go_types() -> _GoTypes:
+            """The Go type index, read once and only when a Go call needs it."""
+            if not go_type_index:
+                go_type_index.append(_GoTypes(conn))
+            return go_type_index[0]
+
+        def go_result_type(function_name: str, package_dir: str) -> Optional[str]:
+            """The type the one package-level Go function so named returns."""
+            key = (function_name, package_dir)
+            if key not in go_results:
+                functions = [
+                    qualified
+                    for qualified, candidate_file in node_lookup.get(function_name, [])
+                    if parent_lookup.get(qualified) is None
+                    and language_lookup.get(qualified) == "go"
+                    and _directory_of(candidate_file) == package_dir
+                ]
+                type_name: Optional[str] = None
+                if len(functions) == 1:
+                    row = conn.execute(
+                        "SELECT return_type FROM nodes "
+                        "WHERE qualified_name = ? AND kind = 'Function'",
+                        (functions[0],),
+                    ).fetchone()
+                    written = (row["return_type"] or "").strip() if row else ""
+                    match = _GO_LOCAL_RESULT_RE.fullmatch(written)
+                    type_name = match.group(1) if match else None
+                go_results[key] = type_name
+            return go_results[key]
+
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
@@ -4129,16 +4410,26 @@ class GraphStore:
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
                 caller_class = ""
-            class_backed = self._class_backed_candidates(
+            go_own: list[str] = []
+            go_settled = False
+            go_receiver = self._go_receiver_type(edge_extra, go_result_type)
+            if go_receiver is not None:
+                go_own, candidates, go_settled = self._go_receiver_candidates(
+                    go_receiver, candidates, parent_lookup, language_lookup, go_types,
+                )
+            class_backed = None if go_own else self._class_backed_candidates(
                 edge_extra, bare_name, caller_class, caller_language, context_file,
                 inheritance,
             )
-            if class_backed is not None:
+            ambiguity_supported: list[str] = []
+            if go_own:
+                supported = go_own
+                inherited_through = None
+            elif class_backed is not None:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
-                ambiguity_supported: list[str] = []
             else:
                 inherited_through = None
                 imported_files = import_targets.get(context_file, set())
@@ -4205,6 +4496,7 @@ class GraphStore:
                 and not managed
                 and len(supported) < 2
                 and not ambiguity_supported
+                and not go_settled
             ):
                 continue
             desired_extra = dict(edge_extra)

@@ -70,6 +70,21 @@
 
 ### Fixed
 
+- A Go method call on a value whose type the source writes out now goes to
+  that type's method. `func Handler(c *web.Context) { c.String() }` was
+  AMBIGUOUS between every `String` in the `web` package; it now calls
+  `Context.String`, wherever in the package that method is declared, or the
+  method the type gets from a type it embeds. This covers parameters, `var`,
+  `&T{}`, `T{}`, `new(T)`, `x.(T)`, and a value from a package-level function
+  that returns one named type (`e := web.New()`). A call on an interface, on
+  a type alias, or on a type that embeds an interface or a type from outside
+  the repository keeps every method of that name as a candidate, but no
+  longer a package-level function. A call on a struct that has no such
+  method, in itself or in a type it embeds, such as `opts.Remotes()` on a
+  func-typed field, is left unresolved rather than given another type's
+  method. A result that is the function's own type parameter changes
+  nothing. Go functions now also store their single result type. Run `build`
+  once to update a graph (#1262).
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
