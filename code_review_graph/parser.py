@@ -5716,8 +5716,17 @@ class CodeParser:
         kernelspec = kernelspec if isinstance(kernelspec, dict) else {}
         language_info = metadata.get("language_info")
         language_info = language_info if isinstance(language_info, dict) else {}
-        raw_lang = kernelspec.get("language") or language_info.get("name") or "python"
-        kernel_lang = raw_lang.lower() if isinstance(raw_lang, str) else "python"
+        # Take the first value that is non-empty text, so a kernelspec language
+        # of the wrong type still falls back to language_info.
+        raw_lang = next(
+            (
+                value
+                for value in (kernelspec.get("language"), language_info.get("name"))
+                if isinstance(value, str) and value
+            ),
+            "python",
+        )
+        kernel_lang = raw_lang.lower()
 
         # Only parse supported languages
         supported = {"python", "r"}

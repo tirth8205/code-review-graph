@@ -74,6 +74,32 @@ class TestMetadata:
         }
         assert _parse(nb) == ([], [])
 
+    @pytest.mark.parametrize(
+        "language",
+        [
+            pytest.param(5, id="number"),
+            pytest.param(["x"], id="list"),
+            pytest.param("", id="empty"),
+        ],
+    )
+    def test_a_kernelspec_language_that_is_not_text_falls_back_to_language_info(
+        self, language,
+    ):
+        nb = {
+            "metadata": {"kernelspec": {"language": language}, "language_info": {"name": "R"}},
+            "cells": [{"cell_type": "code", "source": ["f <- function(x) x\n"]}],
+        }
+        nodes, _ = _parse(nb)
+        assert _file_language(nodes) == "r"
+        assert _functions(nodes) == ["f"]
+
+    def test_a_kernelspec_language_that_is_not_text_still_rejects_scala(self):
+        nb = {
+            "metadata": {"kernelspec": {"language": 5}, "language_info": {"name": "scala"}},
+            "cells": [CODE_CELL],
+        }
+        assert _parse(nb) == ([], [])
+
 
 class TestTopLevel:
     @pytest.mark.parametrize(
