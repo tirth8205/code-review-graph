@@ -289,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -776,7 +776,7 @@ CRG_TOOLS=query_graph_tool,semantic_search_nodes_tool code-review-graph serve
 कोई इमेज प्रकाशित नहीं की गई है। किसी रिलीज़ टैग से इमेज बनाएँ; सीधा क्लोन `staging` ब्रांच देता है, जिसमें ऐसे बदलाव हो सकते हैं जो अभी रिलीज़ नहीं हुए:
 
 ```bash
-git clone --branch v2.4.0 https://github.com/tirth8205/code-review-graph.git
+git clone --branch v2.4.0.1 https://github.com/tirth8205/code-review-graph.git
 cd code-review-graph
 docker build -t code-review-graph:local .
 ```

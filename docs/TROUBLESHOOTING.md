@@ -14,9 +14,9 @@ causes at once:
 ```text
 code-review-graph doctor: /path/to/project
 
-  ok    This copy: 2.4.0 at /path/to/project/.venv/lib/python3.12/site-packages/code_review_graph.
-  ok    On PATH: /path/to/project/.venv/bin/code-review-graph 2.4.0. Your shell runs this one, and so does a hook that names no copy.
-  fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.3.9, not 2.4.0 (the copy uv tool install put in place).
+  ok    This copy: 2.4.0.1 at /path/to/project/.venv/lib/python3.12/site-packages/code_review_graph.
+  ok    On PATH: /path/to/project/.venv/bin/code-review-graph 2.4.0.1. Your shell runs this one, and so does a hook that names no copy.
+  fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.4.0, not 2.4.0.1 (the copy uv tool install put in place).
         Fix: Upgrade the copy the MCP entry runs: uv tool upgrade code-review-graph. Then restart your AI tool.
   ok    Graph: schema v15, 4 files, 8 nodes, built at HEAD (24e03a5).
   ok    Hooks: git pre-commit, post-checkout, post-merge, post-rewrite; Claude Code PostToolUse, SessionStart.

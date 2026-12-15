@@ -287,7 +287,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -774,7 +774,7 @@ CRG_TOOLS=query_graph_tool,semantic_search_nodes_tool code-review-graph serve
 没有发布现成的镜像。请从发布标签构建；直接克隆得到的是 `staging` 分支，其中可能有尚未发布的改动：
 
 ```bash
-git clone --branch v2.4.0 https://github.com/tirth8205/code-review-graph.git
+git clone --branch v2.4.0.1 https://github.com/tirth8205/code-review-graph.git
 cd code-review-graph
 docker build -t code-review-graph:local .
 ```

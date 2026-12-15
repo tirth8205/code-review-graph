@@ -274,8 +274,19 @@ def copies_on_path(path_env: str | None = None) -> list[Path]:
 
 
 def _version_key(version: str) -> tuple[int, ...] | None:
-    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-    return tuple(int(part) for part in match.groups()) if match else None
+    """The release numbers of ``version``, as many as it has, for ordering.
+
+    A release can have four numbers, as 2.4.0.1 does, which comes after 2.4.0
+    and before 2.4.1. Trailing zeros are dropped so 2.4.0 and 2.4.0.0 are equal.
+    Anything after the numbers, such as ``rc1``, is ignored.
+    """
+    match = re.match(r"\d+(?:\.\d+)+", version)
+    if match is None:
+        return None
+    parts = [int(part) for part in match.group(0).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _older_than_this(version: str) -> bool | None:

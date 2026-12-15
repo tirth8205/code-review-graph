@@ -289,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -776,7 +776,7 @@ CRG_TOOLS=query_graph_tool,semantic_search_nodes_tool code-review-graph serve
 공개된 이미지는 없습니다. 릴리스 태그에서 빌드하세요. 그냥 클론하면 `staging` 브랜치가 되는데, 여기에는 아직 릴리스되지 않은 변경이 있을 수 있습니다.
 
 ```bash
-git clone --branch v2.4.0 https://github.com/tirth8205/code-review-graph.git
+git clone --branch v2.4.0.1 https://github.com/tirth8205/code-review-graph.git
 cd code-review-graph
 docker build -t code-review-graph:local .
 ```

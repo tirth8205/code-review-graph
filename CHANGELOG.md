@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [2.4.0.1] - 2026-12-15
+
+A new `doctor` command shows every copy of code-review-graph you have, which
+one each MCP entry and hook runs, and whether the graph is current. The MCP
+entry and the hooks `install` writes now run the copy that ran `install`, and
+start Python so that it never loads modules from the repository. `install`
+writes only for the tools it finds. More calls and tests are linked to the
+right code in Go, Python, PHP, C#, Java, JavaScript and TypeScript, and large
+builds use far less memory. The graph schema stays at 15. Read the
+[Upgrade notes](#upgrade-notes) at the end of this section before you upgrade.
+
 ### Added
 
 - `serve --multi-repo` works over stdio, so an editor opened at a folder of
@@ -9,7 +20,6 @@
   folder by default (#311).
 - Helm YAML templates that access .Values are linked to their chart's default
   values.yaml file for import queries and impact analysis.
-
 - `install` keeps a record of the files it writes inside the repository, in
   `.code-review-graph/install-manifest.json`, even when `--data-dir` or
   `CRG_DATA_DIR` keeps the graph somewhere else. Each install adds to it and
@@ -41,8 +51,9 @@
 - Dependency minimums are raised to `mcp>=1.30.0`, `fastmcp>=3.4.10` and
   `anyio>=4.14.2`, the oldest releases with bug fixes the server needs. mcp
   2.0 to 2.1.1 and fastmcp 4.0 to 4.1.1 lack the same fixes and are now left
-  out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3,
-  dnspython and joserfc. On Python 3.10 the lock keeps the last Pillow,
+  out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves
+  to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3, dnspython and
+  joserfc. On Python 3.10 the lock keeps the last Pillow,
   filelock and dnspython that install there.
 - MCP tool calls can no longer choose the local embedding model. With the
   local provider, `model` on `semantic_search_nodes_tool` and
@@ -53,10 +64,10 @@
   Search loads no model when no stored vector was made by it. A bare model
   name is refused when a folder in the working directory matches it, as
   written or as `sentence-transformers/<name>`; to load that folder, write
-  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or newer, except on Intel
-  Macs, which have none; on older torch a local model must keep all its
-  weights in safetensors format. Spaces around `CRG_EMBEDDING_MODEL` are now
-  ignored.
+  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or
+  newer, except on Intel Macs, which have none; on older torch a local model
+  must keep all its weights in safetensors format. Spaces around
+  `CRG_EMBEDDING_MODEL` are now ignored.
 - `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`, now
   stops with an error unless you add the new `--allow-remote` flag, and prints
   a warning when you do. The `Host` and `Origin` checks now stay on for that
@@ -110,15 +121,15 @@
   method. A result that is the function's own type parameter changes
   nothing. Go functions now also store their single result type. Run `build`
   once to update a graph (#1262).
-- Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
-  aborting with a permission error.
-- Risk scores and flow criticality match security keywords such as `auth`,
+- Full builds now skip, with a warning, tracked symlinks whose targets cannot
+  be read, instead of stopping with a permission error.
+- Risk scores and flow criticality match sensitive keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
-  `/home/runner/work/httpx/httpx`, had every symbol marked as
-  security-sensitive, which added 0.20 to every change's risk and could trip
-  `fail-on-risk`. An `auth/` folder inside the repository still counts. Run
-  `build` once to rescore flows already stored (#1221).
+  `/home/runner/work/httpx/httpx`, had every symbol marked as sensitive,
+  which added 0.20 to every change's risk and could trip `fail-on-risk`. An
+  `auth/` folder inside the repository still counts. Run `build` once to
+  rescore flows already stored (#1221).
 - `apply_refactor_tool` applies a rename to every file or to none. When one
   file could not be written (read-only, locked or a full disk), the files
   written before it kept the new name while the rest kept the old one, the
@@ -164,7 +175,6 @@
   service container and HTTP routes can hide coverage.
 - JavaScript and TypeScript flows stay visible when a test is the only indexed
   caller of their entry point, including React component calls from TSX tests.
-
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
@@ -431,6 +441,56 @@
   with a method or property that returns another class, such as its base, is
   now left untyped, as other clashes are (#1261).
 
+### Upgrade notes
+
+- **From 2.3.9 or earlier**, read the [2.4.0 upgrade notes](#upgrade-notes-1)
+  too: that release moves the graph from schema 13 to 15.
+- **Upgrade every copy, then run `code-review-graph install` again.** Entries
+  and hooks an earlier release wrote still run, but the MCP entry may start
+  `uvx` and the hooks run the first copy on PATH, either of which can be an
+  older copy. A new `install` makes them run the copy that ran it. Then run
+  `code-review-graph doctor`: it lists every copy and the version each entry
+  and hook runs, and fails on an entry or hook that still runs a plain
+  `python -m code_review_graph`. Restart the editor, and run
+  `crg-daemon restart` if you use the daemon.
+- **The schema stays at 15.** Nothing migrates, VS Code extension 0.4.0 still
+  reads the graph, and 2.4.0 still opens a graph that 2.4.0.1 wrote, so going
+  back needs no rebuild.
+- **Run `code-review-graph build` once.** `update` only parses files that
+  changed, and most fixes here reach a file only when it is parsed again,
+  among them Go method calls (#1260, #1262), the Laravel container (#850),
+  JavaScript and TypeScript `new`, inline arrow callbacks (#1236), functions
+  passed by name (#1235) and flow risk scores (#1221). C# files, and Java
+  files that mention `record`, are parsed again by the next `update` on its
+  own. If the graph has embeddings, run `code-review-graph embed` after the
+  build.
+- **Changes that can trip a script, a container or a CI job.**
+  - `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`,
+    stops unless you add `--allow-remote`. Clients must then connect by IP
+    address, by `localhost`, by the `--host` name or by a name given with
+    `--allow-host`.
+  - MCP tool calls can no longer choose the local embedding model: `model`
+    and `embedding_model` must name the model `CRG_EMBEDDING_MODEL` sets. The
+    CLI flags still take any model.
+  - `detect-changes --base` with a revision Git does not know exits 1. It
+    used to review the working tree and exit 0.
+  - A tool call's `repo_root` can no longer be your home folder, a folder
+    above it or code-review-graph's own state folder. `serve --repo`,
+    `CRG_REPO_ROOT` and the CLI still can.
+  - `visualize --serve` refuses a tunnel or proxy that passes on its own host
+    name. Make it send `Host: localhost`, or open `graph.html` as a file.
+  - `install` writes only for the tools it finds. Add another with
+    `install --platform NAME`.
+  - Risk scores no longer count keywords such as `auth` in the folders above
+    the repository, so a score can drop, and with it a `fail-on-risk` result.
+- **Dependencies.** The lowest supported versions are now `mcp` 1.30.0,
+  `fastmcp` 3.4.10 and `anyio` 4.14.2, and mcp 2.0 to 2.1.1 and fastmcp 4.0
+  to 4.1.1 are left out. The `embeddings` extra needs torch 2.6 or newer,
+  except on Intel Macs.
+- **This version has four numbers.** pip, pipx and uv put 2.4.0.1 after 2.4.0
+  and before 2.4.1. A script that reads only the first three numbers sees
+  2.4.0. The VS Code extension keeps its own version, 0.4.0.
+
 ## [2.4.0] - 2026-11-10
 
 Two new platforms, MiMo Code and DeepSeek Harness, so `install` now supports
@@ -441,7 +501,7 @@ like a real link, every call edge says how sure it is, calls to inherited
 methods and imports of workspace packages are followed, and `tests_for` finds
 Java, Ruby and PHP tests. The graph schema moves from 13 to 15. Several new
 settings are off unless you turn them on. Read the
-[Upgrade notes](#upgrade-notes) at the end of this section before you upgrade.
+[Upgrade notes](#upgrade-notes-1) at the end of this section before you upgrade.
 
 ### Added
 

@@ -36,12 +36,22 @@ fails if one is missed.
 - `docs/USAGE.md`: `Applies to code-review-graph X.Y.Z.`
 - The Action pins, `tirth8205/code-review-graph@vX.Y.Z`, in `README.md`, its
   four translations and `docs/GITHUB_ACTION.md`.
+- The tag the Docker section clones, `git clone --branch vX.Y.Z`, in
+  `README.md` and its four translations.
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: the version `placeholder`.
+
+A version may have a fourth number, as 2.2.3.1 and 2.4.0.1 do, for a small
+release between X.Y.Z and the next one. pip, pipx, uv and
+`git tag --sort=v:refname` put 2.4.0.1 after 2.4.0 and before 2.4.1. Write all
+four numbers in every place above, the tag included.
 
 If `SUPPORTED_SCHEMA_VERSION` in the VS Code extension changed since the last
 release, bump the extension's version in `code-review-graph-vscode/package.json`
 too, and add its row to the Versions table in
 `code-review-graph-vscode/README.md`. The extension ships separately (step 6).
+Its version always has three numbers, because `vsce` takes no other kind, so it
+never copies a four-number version. When the schema did not change, leave its
+version alone and add the new CLI version to its row in that table.
 
 Then run the checks:
 
