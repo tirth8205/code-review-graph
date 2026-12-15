@@ -159,6 +159,56 @@ def test_the_same_file_twice_on_path_is_listed_once(repo, env, tmp_path, monkeyp
 
 
 # ---------------------------------------------------------------------------
+# Four-number versions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        ("2.4.0", "2.4.0.1"),
+        ("2.4.0.1", "2.4.0.2"),
+        ("2.4.0.1", "2.4.1"),
+        ("2.3.9", "2.4.0.1"),
+        ("2.4.0.9", "2.4.0.10"),
+        ("2.4.0.1", "2.10.0"),
+    ],
+)
+def test_versions_are_ordered_by_every_number(older, newer):
+    """2.4.0.1 comes after 2.4.0 and before 2.4.1, as pip orders them.
+
+    The key read only the first three numbers, so 2.4.0 and 2.4.0.1 were equal.
+    """
+    assert doctor._version_key(older) < doctor._version_key(newer)
+
+
+def test_a_trailing_zero_does_not_make_a_version_newer():
+    assert doctor._version_key("2.4.0.0") == doctor._version_key("2.4.0")
+
+
+@pytest.mark.parametrize(
+    ("theirs", "upgrade_them"),
+    [("2.4.0", True), ("2.4.0.0", True), ("2.4.0.2", False), ("2.4.1", False)],
+)
+def test_a_four_number_copy_names_the_older_side(
+    theirs, upgrade_them, repo, env, tmp_path, monkeypatch,
+):
+    """With 2.4.0.1 running, a 2.4.0 copy is the one to upgrade, not this one."""
+    monkeypatch.setattr(doctor, "__version__", "2.4.0.1")
+    other = _copy(tmp_path / "other", theirs)
+    _set_path(monkeypatch, env, other.parent)
+
+    report = doctor.diagnose(repo)
+
+    assert [c.version for c in report.path_copies] == [theirs]
+    [failed] = _with(report, doctor.FAIL, f"On PATH: {other} {theirs}")
+    if upgrade_them:
+        assert f"Upgrade the copy at {other}" in failed.fix
+    else:
+        assert "This copy (2.4.0.1) is the older one" in failed.fix
+
+
+# ---------------------------------------------------------------------------
 # MCP entries
 # ---------------------------------------------------------------------------
 

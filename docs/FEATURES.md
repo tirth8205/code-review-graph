@@ -2,7 +2,18 @@
 
 Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGELOG.md).
 
-## v2.4.0 (Current)
+## v2.4.0.1 (Current)
+- **`code-review-graph doctor`**: lists every copy on PATH with its version, the version each MCP entry and hook runs, the graph's schema, whether the graph is current with HEAD and whether the last build finished. It changes nothing, exits 1 when a check fails, and takes `--json`.
+- **Entries and hooks run the copy that ran `install`**: an older copy first on PATH no longer answers in its place. They start Python with `-P`, so a file in the repository is never loaded in place of an installed module. Run `install` again to update them.
+- **`install` writes only for the tools it finds**, and keeps a record of the files it wrote in `.code-review-graph/install-manifest.json`. `build` and reviews leave those files out until Git tracks them, so a first review shows your change, not `.mcp.json`.
+- **More calls reach the right code**: Go calls on a value with a declared type (#1262), Python calls on a value typed by a method's return annotation (#1261) and PHP classes from the Laravel container (#850). `new` in C# (#1227), JavaScript and TypeScript counts as a call to the class. A function passed by name, as in `<button onClick={handleSave}>`, gets a `REFERENCES` edge, so `dead-code` no longer lists it (#1235).
+- **More tests are found**: C# tests marked `[Fact]`, `[Theory]`, `[TestMethod]`, `[DataTestMethod]`, `[TestCase]` or `[TestCaseSource]` (#1223), and code a test calls from an inline arrow callback (#1236). Java records are indexed as classes.
+- **Large builds use far less memory**: files go to the parse workers in chunks of up to 20, so the parsed files waiting to be written no longer grow with the size of the repository (#1232).
+- **Clearer CLI**: `detect-changes --brief` lists the top three things to review with their risk, callers and tests; a mistyped command suggests the right one; the banner lists every command in groups. `serve --multi-repo` works over stdio (#311).
+- **Stricter defaults**: `serve --http` on a host that is not localhost needs `--allow-remote`, MCP tool calls can no longer choose the local embedding model, and a tool call's `repo_root` cannot be your home folder. See the CHANGELOG's *Upgrade notes*.
+- **Same schema, 15**: nothing migrates, and VS Code extension 0.4.0 still reads the graph. Run `build` once to pick up the parse fixes. This is the first release since 2.2.3.1 with four numbers; pip, pipx and uv put it after 2.4.0 and before 2.4.1.
+
+## v2.4.0
 - **Two new platforms, 18 in all**: `install --platform mimo` for MiMo Code (#688) and `install --platform dsh` for DeepSeek Harness (#1101). Install keeps the comments and other entries in their config files, and `uninstall` takes the entry out again.
 - **More file types**: HTML pages (inline scripts, `<script src>` imports, `onclick` calls), XSLT stylesheets, Liquid templates, JSON and plain YAML (key paths and value types, never values), Oracle PL/SQL, Robot Framework, and `.cjs` and `.kts` files, which every build used to skip. Translation files keep only a file node, so they no longer flood the graph.
 - **Calls the graph could not check no longer look real**: an edge never keeps a qualified name that has no node (#984), and `CALLS`, `REFERENCES` and `TESTED_BY` edges carry a `confidence_tier` (`EXTRACTED`, `INFERRED`, `AMBIGUOUS` or `UNRESOLVED`). On ripgrep, 729 invented call targets went to 0. `callers_of`, `callees_of` and `references_to` say when part of an answer is only name matches.

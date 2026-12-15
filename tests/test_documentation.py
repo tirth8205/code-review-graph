@@ -146,9 +146,10 @@ def test_release_version_is_current_everywhere_it_is_written_down():
     """The package version, in every place a release has to move it.
 
     A release bumps ``pyproject.toml`` and ``__version__``; the copy-paste
-    Action pins, the user guide, the feature list, the changelog heading and
-    the bug-report form each have to move with them, and the form had asked
-    for 2.3.5 through four releases.
+    Action pins, the tag the Docker section clones, the user guide, the
+    feature list, the changelog heading and the bug-report form each have to
+    move with them, and the form had asked for 2.3.5 through four releases.
+    The version may have four numbers, as 2.4.0.1 does.
     """
     from code_review_graph import __version__
 
@@ -163,6 +164,14 @@ def test_release_version_is_current_everywhere_it_is_written_down():
         pins = set(re.findall(r"tirth8205/code-review-graph@v([0-9][^\s]*)", content))
         assert pins == {__version__}, (
             f"{name} pins the Action at {sorted(pins)}; expected v{__version__}"
+        )
+
+    # The Docker section builds the image from the newest release tag.
+    for name in README_FILES:
+        content = (ROOT / name).read_text(encoding="utf-8")
+        tags = set(re.findall(r"git clone --branch v([0-9][^\s]*) ", content))
+        assert tags == {__version__}, (
+            f"{name} clones tag {sorted(tags)} for Docker; expected v{__version__}"
         )
 
     expected = {

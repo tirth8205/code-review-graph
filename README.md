@@ -292,7 +292,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -779,7 +779,7 @@ The flag takes precedence over the variable. When neither is set, all tools are 
 No image is published. Build one from a release tag; a plain clone gives the `staging` branch, which can hold changes not yet released:
 
 ```bash
-git clone --branch v2.4.0 https://github.com/tirth8205/code-review-graph.git
+git clone --branch v2.4.0.1 https://github.com/tirth8205/code-review-graph.git
 cd code-review-graph
 docker build -t code-review-graph:local .
 ```
