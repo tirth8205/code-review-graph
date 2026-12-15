@@ -64,6 +64,9 @@
   `--host` name or by a name given with the new `--allow-host` flag, such as a
   Compose service name. If you bind `0.0.0.0` today, for example in a
   container, add `--allow-remote`.
+- CI runs the tests on every CPU with pytest-xdist, now in the `dev` extra, and
+  a new push to a pull request cancels the run for its older commit. Coverage
+  is still measured over the whole suite and must stay at 65% or more.
 
 ### Fixed
 
