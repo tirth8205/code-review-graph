@@ -109,6 +109,33 @@ def test_prop_inside_jsx_that_is_itself_a_prop_value(tmp_path):
     assert (_qn(source, "Page"), _qn(source, "HomePage")) in refs
 
 
+def test_top_level_arrow_handler_that_is_not_exported(tmp_path):
+    """File-scope names leave out a ``const`` that is not exported (#1235)."""
+    source = _write(
+        tmp_path / "Save.tsx",
+        "const handleSave = () => {}\n"
+        "export function Save() {\n"
+        "  return <button onClick={handleSave}>save</button>\n"
+        "}\n",
+    )
+    assert (_qn(source, "Save"), _qn(source, "handleSave")) in _parsed_references(source)
+
+
+def test_class_component_reaches_a_top_level_arrow_handler(tmp_path):
+    source = _write(
+        tmp_path / "Close.tsx",
+        "const handleClose = () => {}\n"
+        "export class Close {\n"
+        "  render() {\n"
+        "    return <button onClick={handleClose} />\n"
+        "  }\n"
+        "}\n",
+    )
+    assert (_qn(source, "Close.render"), _qn(source, "handleClose")) in _parsed_references(
+        source
+    )
+
+
 def test_module_scope_jsx_is_credited_to_the_file(tmp_path):
     source = _write(
         tmp_path / "element.tsx",

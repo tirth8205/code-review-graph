@@ -70,6 +70,19 @@
 
 ### Fixed
 
+- Go: a method call whose receiver's type the parser does not know, such as
+  `c.Close()` on a `*Client` from another file or `ts.Close()` on an
+  `*httptest.Server`, no longer links as INFERRED to a same-named function or
+  method in the caller's own file, also when the call sits in a
+  package-level `var`; when that file holds every match, the call stays
+  unresolved. A call with a match in an imported package, and a call on the
+  method's own receiver, including a method promoted from an embedded
+  struct, link as before. Trade-off: a call on a value of a type from the
+  same file, such as `x := &T{}; x.M()`, a parameter `x *T` or a range
+  variable, now also stays unresolved until the parser can type Go values.
+  Run `build` once to fix a graph already stored (#1260).
+- Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
+  aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
@@ -339,9 +352,14 @@
   `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
   component that passes it, so `dead-code` no longer reports it and
   `references_to` finds the component. This covers functions declared at the
-  top of the file, exported functions and imported names; a handler defined
-  inside the component, or a top-level arrow function that is not exported, is
-  not covered yet. Run `build` to pick it up (#1235, PR #1237).
+  top of the file, exported functions and imported names. Run `build` to pick
+  it up (#1235, PR #1237).
+- A function defined inside another function and passed by name, such as
+  `retry(_post_batch)` or `<List onSelect={onSelectOwner} />` inside the
+  function that defines it, now gets a `REFERENCES` edge too, so `dead-code` no
+  longer reports it. So does a top-level arrow function that is not exported,
+  such as `const handleSave = () => {}`. Only a definition the value can see
+  counts. Run `build` to pick it up (#1235).
 - A Jupyter notebook with `null` where the format expects an object, such as
   `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
   text, is parsed instead of failing. `build` used to leave the notebook out
