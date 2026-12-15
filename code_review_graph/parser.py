@@ -5740,12 +5740,27 @@ class CodeParser:
         except (json.JSONDecodeError, UnicodeDecodeError):
             return [], []
 
+        if not isinstance(nb, dict):
+            return [], []
+
         # Determine kernel language
-        kernel_lang = (
-            nb.get("metadata", {}).get("kernelspec", {}).get("language")
-            or nb.get("metadata", {}).get("language_info", {}).get("name")
-            or "python"
-        ).lower()
+        metadata = nb.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        kernelspec = metadata.get("kernelspec")
+        kernelspec = kernelspec if isinstance(kernelspec, dict) else {}
+        language_info = metadata.get("language_info")
+        language_info = language_info if isinstance(language_info, dict) else {}
+        # Take the first value that is non-empty text, so a kernelspec language
+        # of the wrong type still falls back to language_info.
+        raw_lang = next(
+            (
+                value
+                for value in (kernelspec.get("language"), language_info.get("name"))
+                if isinstance(value, str) and value
+            ),
+            "python",
+        )
+        kernel_lang = raw_lang.lower()
 
         # Only parse supported languages
         supported = {"python", "r"}
@@ -5761,12 +5776,17 @@ class CodeParser:
         }
         skip_magics = {"%scala", "%md", "%sh"}
 
-        for cell_idx, cell in enumerate(nb.get("cells", [])):
-            if cell.get("cell_type") != "code":
+        raw_cells = nb.get("cells")
+        for cell_idx, cell in enumerate(raw_cells if isinstance(raw_cells, list) else []):
+            if not isinstance(cell, dict) or cell.get("cell_type") != "code":
                 continue
-            lines = cell.get("source", [])
-            if isinstance(lines, str):
-                lines = lines.splitlines(keepends=True)
+            raw_source = cell.get("source")
+            if isinstance(raw_source, str):
+                lines = raw_source.splitlines(keepends=True)
+            elif isinstance(raw_source, list):
+                lines = [ln for ln in raw_source if isinstance(ln, str)]
+            else:
+                lines = []
             if not lines:
                 continue
 

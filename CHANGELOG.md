@@ -339,6 +339,10 @@
   top of the file, exported functions and imported names; a handler defined
   inside the component, or a top-level arrow function that is not exported, is
   not covered yet. Run `build` to pick it up (#1235, PR #1237).
+- A Jupyter notebook with `null` where the format expects an object, such as
+  `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
+  text, is parsed instead of failing. `build` used to leave the notebook out
+  of the graph, and `update` kept its old functions (#1265).
 - `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
