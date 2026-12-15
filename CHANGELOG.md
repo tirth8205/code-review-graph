@@ -304,6 +304,14 @@
   or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
   Spring `application.yml`, could take hours and stall `build`, `update`, the
   hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `build` and `update` use far less memory on a large repository. Every
+  file was sent to the parse workers at once, so parsed files piled up while
+  the graph was written one file at a time; an `update` of a Firefox checkout
+  was killed at about 4.5 GiB. Files now go to the workers in chunks of up to
+  20, with at most two chunks per worker waiting, so the parsed files waiting
+  to be written no longer grow with the size of the repository (#1232,
+  PR #1233 by @Bakul2006; thanks to @geeknik for the report and the first
+  patch).
 - `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
