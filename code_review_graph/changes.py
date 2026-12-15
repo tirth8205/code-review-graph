@@ -1830,8 +1830,9 @@ def analyze_changes(
             f"{', '.join(_gap_names(indirect_gaps))}"
         )
     if has_php_test_gap:
-        # A Laravel test reaches code through the container or an HTTP call,
-        # and the graph traces neither, so a PHP gap is a guess (#850, #851).
+        # A Laravel test reaches code through container bindings, injected
+        # services or an HTTP call, which the graph does not trace, so a PHP
+        # gap is a guess (#850, #851). ``app(X::class)`` itself is traced.
         summary_parts.append(
             "  - PHP gaps are a guess: tests that reach code through the "
             "container or an HTTP call are not traced (tests_for names "

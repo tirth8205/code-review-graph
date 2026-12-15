@@ -1574,10 +1574,10 @@ def query_graph(
                     result["indirect"] = bool(match.get("indirect", False))
                     add_result(result)
                     seen.add(test_qn)
-            # A PHP test may reach this through the container, as in
-            # ``app(Service::class)->run()``, with a call the graph could not
-            # pin to one class. Name it, labelled, so the answer says the link
-            # is a guess (#850).
+            # A PHP test may reach this through a service it keeps in a
+            # property, as in ``$this->service->run()``, with a call the graph
+            # could not pin to one class. Name it, labelled, so the answer says
+            # the link is a guess (#850).
             for test_qn in store.get_ambiguous_call_tests(qn):
                 test = store.get_node(test_qn)
                 if test is None or test_qn in seen or not test.is_test:

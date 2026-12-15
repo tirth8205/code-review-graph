@@ -2588,8 +2588,8 @@ class GraphStore:
     def get_ambiguous_call_tests(self, qualified_name: str) -> list[str]:
         """Tests with a call that may mean this PHP symbol, but was never pinned.
 
-        A Laravel test reaches a class through the container, as in
-        ``app(Service::class)->run()``, so nothing in the file says which class
+        A Laravel test can keep a service from the container in a property, as
+        in ``$this->service->run()``, so nothing at the call says which class
         ``run`` belongs to. When more than one class the test file imports (or
         the test file itself) defines ``run``, the call stays unresolved and the
         resolver keeps those classes' methods on the edge as
@@ -2598,7 +2598,8 @@ class GraphStore:
         test-gap report do not read it.
 
         A call made on a class the test builds, as in
-        ``(new UpdateBooks)->handle()``, is taken to mean that class's method,
+        ``(new UpdateBooks)->handle()``, or takes from the container with
+        ``app(UpdateBooks::class)``, is taken to mean that class's method,
         so it is not a guess for the others. A class built on the call's own
         line settles only that call. A class built on a line with no such
         call, as in ``$job = new UpdateBooks()`` and a later
@@ -2616,8 +2617,8 @@ class GraphStore:
             return f"{path}::{tail.rpartition('.')[0]}"
 
         def built(test: str) -> set[tuple[str, int]]:
-            # ``new Cart()`` in a test is a traced call to the class node, so
-            # its line says where the class was built.
+            # ``new Cart()`` or ``app(Cart::class)`` in a test is a traced call
+            # to the class node, so its line says where the class was built.
             if test not in built_by_test:
                 built_by_test[test] = {
                     (r["source_qualified"], r["line"]) for r in conn.execute(

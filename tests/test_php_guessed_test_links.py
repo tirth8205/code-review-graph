@@ -1,9 +1,10 @@
 """PHP tests whose calls the graph cannot pin are named as guesses (part of #850).
 
-Laravel tests reach a class through the service container:
-``$this->service = app(Service::class)`` or ``app(Service::class)->run()``.
-Nothing in the file says which class the call runs on, so the graph cannot
-record the test as a test of ``Service::run``. Two things went wrong:
+Laravel tests often keep a service in a property: ``$this->service =
+app(Service::class)`` in ``setUp``, then ``$this->service->run()``. Nothing at
+the call says which class it runs on, so the graph cannot record the test as a
+test of ``Service::run``. (``app(Service::class)->run()`` and a local variable
+are pinned; see ``test_php_container_receivers.py``.) Two things went wrong:
 
 * A call on an expression, such as ``$this->service->run()``, was bound to a
   method of the same name in the test file: when the test was named after the
@@ -58,6 +59,22 @@ _ARCHIVE = (
     "}\n"
 )
 
+# Two tests that take their class from the container, so their calls are
+# pinned (#850).
+_PINNED_TESTS = (
+    "    public function test_it_completes(): void\n"
+    "    {\n"
+    "        $completion = app(CompleteSupplierCount::class);\n"
+    "        $completion->execute(1);\n"
+    "    }\n"
+    "\n"
+    "    public function test_it_archives(): void\n"
+    "    {\n"
+    "        app(ArchiveSupplier::class)->execute(2);\n"
+    "    }\n"
+    "\n"
+)
+
 # The shape from the issue, plus a test named after the method it tests.
 _TEST = (
     "<?php\n"
@@ -78,17 +95,7 @@ _TEST = (
     "        $this->service = app(CompleteSupplierCount::class);\n"
     "    }\n"
     "\n"
-    "    public function test_it_completes(): void\n"
-    "    {\n"
-    "        $completion = app(CompleteSupplierCount::class);\n"
-    "        $completion->execute(1);\n"
-    "    }\n"
-    "\n"
-    "    public function test_it_archives(): void\n"
-    "    {\n"
-    "        app(ArchiveSupplier::class)->execute(2);\n"
-    "    }\n"
-    "\n"
+    f"{_PINNED_TESTS}"
     "    #[Test]\n"
     "    public function execute(): void\n"
     "    {\n"
@@ -158,15 +165,15 @@ def test_tests_for_names_a_test_its_call_could_mean_as_a_guess(
     result = query_graph("tests_for", target, repo_root=str(tmp_path))
 
     assert result["status"] == "ok"
-    # ``test_it_archives`` imports CompleteSupplierCount too and calls an
-    # ``execute``: the graph cannot tell which, so it is named, as a guess.
+    # ``test_it_completes`` takes the class from the container, so its call is
+    # pinned. ``execute`` calls ``$this->service->execute()``: the graph cannot
+    # tell which imported class that is, so it is named, as a guess.
     assert _rows(result) == {
-        "test_it_completes": "ambiguous_call",
-        "test_it_archives": "ambiguous_call",
+        "test_it_completes": None,
         "execute": "ambiguous_call",
     }
     assert all(row["indirect"] is False for row in result["results"])
-    assert "3 of them guesses" in result["summary"]
+    assert "1 of them guesses" in result["summary"]
 
 
 def test_tests_for_a_class_names_the_guesses_for_its_methods(
@@ -183,9 +190,10 @@ def test_tests_for_a_class_names_the_guesses_for_its_methods(
         "tests_for", "app/Actions/ArchiveSupplier.php", repo_root=str(tmp_path),
     )
 
+    # ``test_it_completes`` takes CompleteSupplierCount from the container, so
+    # it is no test of ArchiveSupplier, not even a guess (#850).
     expected = {
-        "test_it_completes": "ambiguous_call",
-        "test_it_archives": "ambiguous_call",
+        "test_it_archives": None,
         "execute": "ambiguous_call",
     }
     assert _rows(by_class) == expected
@@ -203,7 +211,9 @@ def test_the_guess_label_survives_minimal_detail(tmp_path: Path) -> None:
         "tests_for", target, repo_root=str(tmp_path), detail_level="minimal",
     )
 
-    assert {row["inferred_by"] for row in result["results"]} == {"ambiguous_call"}
+    assert {row.get("inferred_by") for row in result["results"]} == {
+        None, "ambiguous_call",
+    }
 
 
 def test_a_pinned_call_carries_no_guess_label(tmp_path: Path) -> None:
@@ -359,7 +369,7 @@ def test_building_one_class_does_not_hide_a_guess_for_another_call(
             "    public function test_it_runs_both(): void\n"
             "    {\n"
             "        (new UpdateBooks)->handle();\n"
-            "        app(SyncBooks::class)->handle();\n"
+            "        $this->sync->handle();\n"
             "    }\n"
             "}\n"
         ),
@@ -424,7 +434,13 @@ def test_a_class_built_on_its_own_line_still_settles_a_later_call(
 def test_guesses_are_not_coverage_and_the_gap_report_says_so(
     tmp_path: Path,
 ) -> None:
-    store = _laravel(tmp_path)
+    # Only the call through ``$this->service`` is left, and it is a guess.
+    store = _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Actions/CompleteSupplierCount.php": _COMPLETE,
+        "app/Actions/ArchiveSupplier.php": _ARCHIVE,
+        "tests/Feature/CompleteSupplierCountTest.php": _TEST.replace(_PINNED_TESTS, ""),
+    })
     path = str(tmp_path / "app/Actions/CompleteSupplierCount.php")
 
     result = analyze_changes(store, [path], {path: [(6, 9)]})
