@@ -67,6 +67,13 @@
 
 ### Fixed
 
+- Risk scores and flow criticality match security keywords such as `auth`,
+  `http` and `sign` only inside the repository, not in the folders above it.
+  A repository cloned into `design-system/`, or checked out by the Action at
+  `/home/runner/work/httpx/httpx`, had every symbol marked as
+  security-sensitive, which added 0.20 to every change's risk and could trip
+  `fail-on-risk`. An `auth/` folder inside the repository still counts. Run
+  `build` once to rescore flows already stored (#1221).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
