@@ -12,6 +12,7 @@ import pytest
 import code_review_graph.main as main_module
 import code_review_graph.tools._common as common_module
 import code_review_graph.tools.query as query_module
+from code_review_graph.git_runner import git_argv, git_env
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
 from code_review_graph.tools.query import query_graph, semantic_search_nodes
@@ -57,7 +58,7 @@ class TestLiveHeadProvenance:
         assert "is_stale" not in provenance
         assert calls == [
             (
-                ["git", "rev-parse", "--verify", "HEAD"],
+                git_argv(["rev-parse", "--verify", "HEAD"]),
                 {
                     "capture_output": True,
                     "text": True,
@@ -67,6 +68,7 @@ class TestLiveHeadProvenance:
                     "timeout": 1.0,
                     "stdin": subprocess.DEVNULL,
                     "check": False,
+                    "env": git_env(),
                 },
             ),
         ]

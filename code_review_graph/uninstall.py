@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import install_gitignore, install_manifest, install_plan, jsonc, skills
+from .git_runner import run_git
 
 _tomllib: Any = importlib.import_module(
     "tomllib" if sys.version_info >= (3, 11) else "tomli"
@@ -835,12 +836,11 @@ def _install_only_files(repo_root: Path) -> list[str]:
     if not listed:
         return []
     try:
-        result = subprocess.run(
-            ["git", "--literal-pathspecs", "ls-files", "-z", "--", *listed],
+        result = run_git(
+            ["--literal-pathspecs", "ls-files", "-z", "--", *listed],
             capture_output=True,
             cwd=str(repo_root),
             timeout=30,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -1015,14 +1015,13 @@ def _remove_instruction(
 
 def _resolve_git_hook(repo_root: Path, name: str = "pre-commit") -> Path:
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-path", "hooks"],
+        result = run_git(
+            ["rev-parse", "--git-path", "hooks"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=10,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         result = None

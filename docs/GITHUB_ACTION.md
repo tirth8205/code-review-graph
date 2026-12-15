@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -63,7 +63,7 @@ which run on Node 24. Self-hosted runners must be version `2.327.1` or newer.
 To turn the review into a merge gate:
 
 ```yaml
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           fail-on-risk: high
@@ -92,8 +92,11 @@ across changed functions and removed functions that are still used, so
 `fail-on-risk` also stops a pull request that deletes code its callers still
 need. `compute_risk_score` in
 `code_review_graph/changes.py` adds up flow participation, community
-crossing, test coverage, security-sensitive names and caller count. The
-action maps the score to levels:
+crossing, test coverage, names that suggest sensitive code (such as `auth`)
+and caller count. Only the path inside the repository counts for those names,
+so the runner's checkout path, such as `/home/runner/work/httpx/httpx`, no
+longer adds 0.20 to every change (#1221). The action maps the score to
+levels:
 
 | Level | Score |
 |-------|-------|
@@ -114,6 +117,8 @@ action maps the score to levels:
 - **Affected execution flows**: up to 5 entry-point flows the change
   touches, ordered by criticality, with node and file counts.
 - **Test gaps**: up to 5 changed functions with no direct test coverage.
+  In PHP projects they are marked as estimates, because Laravel's service
+  container and HTTP routes can hide the tests that cover code.
 - **Reached only through a caller**: up to 5 more gaps that no test names
   directly but a tested caller reaches along the call graph. They still count
   as gaps and are scored as untested.
@@ -124,13 +129,20 @@ action maps the score to levels:
   [REPRODUCING.md](REPRODUCING.md) for the calibration method).
 - A `Powered by code-review-graph` footer.
 
+For React and other JavaScript or TypeScript projects, the flow list follows
+resolved call edges from entry points. For example, a routed component that
+renders another indexed component can start a flow, even if a test is its only
+indexed caller. A route, mutation or event handler wired up only through
+runtime configuration may have no resolved call path. In that case, an empty
+flow list can coexist with file or symbol dependencies in `details: impact`.
+
 ### Graph context (opt-in)
 
 The `details` input adds more of what the graph knows, under one folded
 `Graph context` heading after the report:
 
 ```yaml
-      - uses: tirth8205/code-review-graph@v2.4.0
+      - uses: tirth8205/code-review-graph@v2.4.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           details: all          # or e.g. "risk,hubs,graph"
@@ -138,7 +150,7 @@ The `details` input adds more of what the graph knows, under one folded
 
 | Section | What it shows |
 |---------|---------------|
-| `risk` | For the riskiest symbols, each term of the score and what it counted: tests, flows, callers from other communities, a security-looking name, callers, churn. The terms add up to the score. |
+| `risk` | For the riskiest symbols, each term of the score and what it counted: tests, flows, callers from other communities, a name that suggests sensitive code, callers, churn. The terms add up to the score. |
 | `communities` | The communities the changed symbols belong to, out of how many in the graph. |
 | `hubs` | Changed production symbols by number of connections, their rank in the whole graph, and how many other communities their direct callers and callees sit in. |
 | `coupling` | Links from or to the changed symbols that cross a community or a language boundary. Links to or from tests are left out. |
@@ -196,7 +208,7 @@ database) with `actions/cache`:
 - **On cache miss**: a full `code-review-graph build` runs. Later runs are
   incremental.
 
-## Security notes
+## Permissions and safe use
 
 - **Token scope**: direct commenting needs `contents: read` for checkout and
   `pull-requests: write` to post the comment. In the split fork-safe setup,

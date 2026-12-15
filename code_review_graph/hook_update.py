@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .git_runner import enclosing_bare_git_dir, run_git
+
 # Keys an edit tool uses for the file it changed: ``file_path`` for Claude
 # Code's Edit, Write and MultiEdit, ``notebook_path`` for its NotebookEdit.
 _FILE_PATH_KEYS = ("file_path", "notebook_path")
@@ -62,14 +64,13 @@ def _payload_file(payload: Any, cwd: Path | None) -> Path | None:
 
 def _git(directory: Path, *args: str) -> str | None:
     try:
-        result = subprocess.run(
-            ["git", *args],
+        result = run_git(
+            args,
             cwd=directory,
             check=True,
             capture_output=True,
             text=True,
             timeout=5,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -77,9 +78,18 @@ def _git(directory: Path, *args: str) -> str | None:
 
 
 def _toplevel(directory: Path) -> Path | None:
-    """Return the work tree that holds ``directory``: the innermost one."""
+    """Return the work tree that holds ``directory``: the innermost one.
+
+    A work tree whose repository is a bare one found by walking up is not
+    used, on any git version: see :func:`enclosing_bare_git_dir`.
+    """
     root = _git(directory, "rev-parse", "--show-toplevel")
-    return Path(root).resolve() if root else None
+    if not root:
+        return None
+    resolved = Path(root).resolve()
+    if enclosing_bare_git_dir(directory) is not None or enclosing_bare_git_dir(resolved):
+        return None
+    return resolved
 
 
 def _superproject(repo_root: Path) -> Path | None:
@@ -218,12 +228,16 @@ def run_update_hook(existing_only: bool = False) -> None:
 
 
 def _update_repo(repo_root: Path) -> None:
+    from .tools._common import trusted_repo_root
     from .tools.build import build_or_update_graph
 
+    # The host's session folder, or a graph that already exists, picked this
+    # repository. No tool call did, so it may be any folder.
     try:
-        result = build_or_update_graph(
-            full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
-        )
+        with trusted_repo_root(repo_root):
+            result = build_or_update_graph(
+                full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
+            )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
