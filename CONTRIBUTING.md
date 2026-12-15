@@ -21,6 +21,7 @@ those changes by accident.
 
 ```bash
 uv run pytest tests/ --tb=short -q                                                    # all tests
+uv run pytest tests/ -n auto -q                                                       # all tests on every CPU, as CI runs them
 uv run pytest --cov=code_review_graph --cov-report=term-missing --cov-fail-under=65   # with the CI coverage gate
 uv run pytest tests/test_parser.py -v                                                 # one file
 ```

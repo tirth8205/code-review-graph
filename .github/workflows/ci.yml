@@ -12,6 +12,16 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run still going for its older
+# commit. Pushes to main, testing and staging, and manual runs, get a group of
+# their own, so they never cancel or wait for each other.
+concurrency:
+  group: >-
+    ci-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.event.pull_request.number)
+    || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -108,9 +118,19 @@ jobs:
       # "not upgrade" excludes tests/test_upgrade_path.py by name rather than
       # relying on its CRG_UPGRADE_TEST opt-in: it installs three releases from
       # PyPI and takes minutes, so it belongs in the manual job below.
+      # -n auto runs one pytest-xdist worker per CPU. --dist loadfile keeps each
+      # test module on one worker, so a module-scoped fixture (a full build of
+      # this repository in tests/test_e2e_real_repo.py) runs once, not once per
+      # worker. pytest-cov combines the workers' data before the 65% check.
+      # On Python 3.12 and 3.13 coverage measures through sys.monitoring, which
+      # costs less than the trace function and counts the same lines.
       - name: Run tests with coverage
+        env:
+          COVERAGE_CORE: >-
+            ${{ contains(fromJSON('["3.12", "3.13"]'), matrix.python-version)
+            && 'sysmon' || '' }}
         run: >-
-          pytest --tb=short -q -m "not browser and not upgrade"
+          pytest -n auto --dist loadfile --tb=short -q -m "not browser and not upgrade"
           --cov=code_review_graph --cov-report=term-missing --cov-fail-under=65
       - name: Check writer locks with real parser processes
         run: >-
@@ -141,9 +161,11 @@ jobs:
           timeout 180 python -m playwright install-deps chromium \
             || echo "::warning::Ubuntu packages for Chromium did not install; using the image's own"
       # No coverage flag: this job runs a handful of end-to-end page tests and
-      # would fail the 65% floor on its own.
+      # would fail the 65% floor on its own. Each test waits seconds for the
+      # page layout to settle, so the tests share out across one worker per CPU
+      # (each worker starts its own Chromium).
       - name: Run browser tests
-        run: pytest -m browser -q
+        run: pytest -m browser -q -n auto
 
   e2e:
     name: E2E MCP client (${{ matrix.os }})
@@ -190,6 +212,8 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install uv
         uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
       - name: Install dependencies
         run: pip install -e ".[dev]"
       - name: Run upgrade-path tests
@@ -210,6 +234,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/requirements-minimum.txt
       - name: Install every direct dependency at its declared floor
         run: |
           python -m pip install --upgrade pip
@@ -219,7 +247,7 @@ jobs:
       - name: Print resolved direct versions
         run: python scripts/print_minimum_dependencies.py
       - name: Run tests at dependency floors
-        run: pytest --tb=short -q -m "not browser and not upgrade"
+        run: pytest -n auto --dist loadfile --tb=short -q -m "not browser and not upgrade"
 
   google-embeddings:
     name: Google embeddings (${{ matrix.extra }})
@@ -256,7 +284,7 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Run native daemon and resource-handle tests
         run: >-
-          python -m pytest --tb=short -q
+          python -m pytest -n auto --dist loadfile --tb=short -q
           tests/test_windows_compat.py
           tests/test_daemon.py
           tests/test_daemon_logs_stay_in_log_dir.py
