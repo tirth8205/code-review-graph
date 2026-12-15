@@ -231,8 +231,9 @@
   the same code gives the same graph whatever order its files are read in.
 - Java records are now indexed as classes. Their methods, compact constructors
   and nested types belong to the record instead of to the file, and the
-  interfaces a record implements appear as inheritance. A graph built before
-  reparses its Java files that mention `record` once, on the next update.
+  interfaces a record implements appear as inheritance. A graph built by an
+  earlier version parses its Java files that mention `record`, and the files
+  that call them, again once on the next update.
 - JavaScript and TypeScript `new Mailer()` is now a call to the `Mailer` class,
   as is `new lib.Mailer()` when `lib` is a whole file of the repository
   (`import * as lib` or `const lib = require(...)`). Before, a class that was
