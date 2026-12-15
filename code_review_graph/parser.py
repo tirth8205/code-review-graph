@@ -131,6 +131,10 @@ _PY_RETURN_KEEPING_DECORATORS = frozenset({
 _PY_OPAQUE_RETURN_NAMES = frozenset({"Any", "Self", "object"})
 # Calls that make the name they are bound to a type variable.
 _PY_TYPE_VAR_FACTORIES = frozenset({"ParamSpec", "TypeVar", "TypeVarTuple"})
+# The only nodes that can make a type variable, so others skip the check.
+_PY_TYPE_VAR_NODE_TYPES = frozenset({
+    "assignment", "class_definition", "function_definition",
+})
 _PY_TARGET_PATTERN_TYPES = frozenset({
     # ``a, b = ...`` parses as a pattern; ``with f() as (a, b)`` spells the
     # same target as an ordinary tuple.
@@ -9481,7 +9485,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
-            type_var_names.update(_python_type_var_names(node))
+            if node.type in _PY_TYPE_VAR_NODE_TYPES:
+                type_var_names.update(_python_type_var_names(node))
             if node.type == "class_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
@@ -10145,7 +10150,6 @@ class CodeParser:
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
-            source = module_path.read_bytes()
         except (OSError, RuntimeError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -10156,6 +10160,10 @@ class CodeParser:
             cached = _PYTHON_MODULE_CLASS_IDENTITY_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+        try:
+            source = module_path.read_bytes()
+        except OSError:
+            return {}
 
         parser = self._get_parser("python")
         if not parser:
@@ -10390,11 +10398,10 @@ class CodeParser:
         """What a return annotation written in *defining_file* says a value is.
 
         The class name is read in the module that wrote it. A name that module
-        imports becomes the importing module's class identity; a name this
-        file both defines and imports has two answers, so it has none. A type
-        variable is no class; in another module it is not among the classes
-        :meth:`_python_module_class_identities` finds, so it has none there
-        either.
+        imports becomes the class identity of the module that defines it; a
+        name this file both defines and imports has two answers, so it has
+        none. A type variable or type alias is no class, whether this file
+        makes it or imports it, so it has none either.
         """
         if not annotation:
             return ("unknown", "")
@@ -10410,21 +10417,51 @@ class CodeParser:
                 return "unknown", ""
             origin = context.symbol_origins.get(type_name)
             if origin:
-                if type_name in context.class_names:
+                actual_name = context.symbol_names.get(type_name, type_name)
+                if (
+                    type_name in context.class_names
+                    or not self._python_module_defines_class(origin, actual_name)
+                ):
                     return "unknown", ""
                 return (
                     "class",
-                    _python_qualified_class_identity(
-                        origin, context.symbol_names.get(type_name, type_name),
-                    ),
+                    _python_qualified_class_identity(origin, actual_name),
                 )
             return "class", type_name
         identity = self._python_module_class_identities(defining_file).get(
             type_name,
         )
-        if identity is None:
+        if identity is None or not self._python_module_defines_class(*identity):
             return "unknown", ""
         return "class", _python_qualified_class_identity(*identity)
+
+    def _python_module_defines_class(self, module_file: str, class_name: str) -> bool:
+        """Whether *module_file* defines one class named *class_name*.
+
+        An import may bring in a type variable (``from ._types import T``) or
+        a type alias, which is no class, so it must not become a class
+        identity. A name the module only imports is followed to the module
+        that defines it, a few steps at most.
+        """
+        seen: set[tuple[str, str]] = set()
+        current = (module_file, class_name)
+        for _ in range(8):
+            if current in seen:
+                return False
+            seen.add(current)
+            identity = self._python_module_class_identities(current[0]).get(
+                current[1],
+            )
+            if identity is None:
+                return False
+            try:
+                own_file = normalize_file_path(Path(current[0]).resolve())
+            except (OSError, RuntimeError, ValueError):
+                return False
+            if identity == (own_file, current[1]):
+                return True
+            current = identity
+        return False
 
     @staticmethod
     def _merge_python_evidence(

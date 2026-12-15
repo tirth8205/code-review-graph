@@ -364,8 +364,12 @@
   the call stayed a bare `urlopen`. A comment before `self`, as in
   `def urlopen(  # type: ignore[override]`, no longer hides the receiver. A
   method with no annotation, two that disagree, an `async def`, one wrapped by
-  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self` or
-  `-> T` (a type variable) still types nothing (#1261).
+  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self`, or
+  a type variable or type alias, made in the file or imported, still types
+  nothing. A `self.x` field now also reads `self.m()` and `self.prop` this
+  way, so a field one method sets with `Http()` and another with a method or
+  property that returns another class, such as its base, is now left
+  untyped, as other clashes are (#1261).
 
 ## [2.4.0] - 2026-11-10
 

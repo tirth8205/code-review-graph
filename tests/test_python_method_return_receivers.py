@@ -537,3 +537,234 @@ def test_the_whole_answer_is_exactly_the_shapes_the_files_state(
         "outside_local_return",
         "outside_typed_parameter",
     }
+
+
+# ---------------------------------------------------------------------------
+# (j) an imported name that is no class: a type variable or a type alias
+# ---------------------------------------------------------------------------
+
+_TYPES = '''\
+from typing import TypeVar
+
+T = TypeVar("T")
+Alias = int
+'''
+
+_IMPORTED_OPAQUE_HOLDER = '''\
+from ._types import {annotation}
+from .pool import Pool
+
+
+class Holder:
+    def __init__(self):
+        self.conn = Pool()
+
+    def reset(self):
+        self.conn = self._raw()
+
+    def _raw(self) -> {annotation}:
+        return None
+
+    def use_field(self):
+        return self.conn.urlopen("/")
+
+    def use_local(self):
+        raw = self._raw()
+        return raw.urlopen("/")
+'''
+
+_PLAIN_POOL = '''\
+class Pool:
+    def urlopen(self, url):
+        return url
+'''
+
+
+@pytest.mark.parametrize("annotation", ["T", "Alias"])
+def test_an_imported_name_that_is_no_class_adds_no_evidence(tmp_path, annotation):
+    """``from ._types import T`` then ``-> T``: there is no class ``T``."""
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "_types.py").write_text(_TYPES, encoding="utf-8")
+    (package / "pool.py").write_text(_PLAIN_POOL, encoding="utf-8")
+    (package / "models.py").write_text(
+        _IMPORTED_OPAQUE_HOLDER.format(annotation=annotation), encoding="utf-8",
+    )
+    (package / "use.py").write_text(
+        "from .models import Holder\n\n"
+        "def outside(holder: Holder):\n"
+        "    raw = holder._raw()\n"
+        "    return raw.urlopen('/')\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert "use_field" in _callers(
+        tmp_path, _qn(tmp_path, "pkg/pool.py", "Pool.urlopen"),
+    )
+    assert set(_bindings(tmp_path, "pkg/models.py", "raw").values()) == {"unknown"}
+    assert set(_bindings(tmp_path, "pkg/use.py", "raw").values()) == {"unknown"}
+
+
+def test_a_return_class_a_package_re_exports_is_typed(tmp_path):
+    """``from .impl import Pool`` where ``impl/__init__.py`` re-exports it."""
+    package = tmp_path / "pkg"
+    (package / "impl").mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "impl" / "__init__.py").write_text(
+        "from .pool import Pool\n", encoding="utf-8",
+    )
+    (package / "impl" / "pool.py").write_text(_PLAIN_POOL, encoding="utf-8")
+    (package / "models.py").write_text(
+        "from .impl import Pool\n\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "    def inside(self, url):\n"
+        "        conn = self.make()\n"
+        "        return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    (package / "use.py").write_text(
+        "from .models import Maker\n\n"
+        "def outside(maker: Maker, url):\n"
+        "    conn = maker.make()\n"
+        "    return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert {"inside", "outside"} <= _callers(
+        tmp_path, _qn(tmp_path, "pkg/impl/pool.py", "Pool.urlopen"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# (k) cross-module guards: one method written twice, one class written twice
+# ---------------------------------------------------------------------------
+
+
+def _write_maker_and_use(tmp_path: Path, models: str) -> None:
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Other:\n"
+        "    def urlopen(self, url):\n        return url\n\n" + models,
+        encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(
+        "from models import Maker\n\n"
+        "def use(maker: Maker, url):\n"
+        "    conn = maker.make()\n"
+        "    return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+
+
+def test_one_method_written_twice_in_another_module_types_nothing(tmp_path):
+    _write_maker_and_use(
+        tmp_path,
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "    def make(self) -> Other:  # noqa: F811\n        return Other()\n",
+    )
+    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+
+
+def test_a_class_written_twice_in_another_module_types_nothing(tmp_path):
+    """The later ``Maker`` wins and has no ``make``; the first one's is moot."""
+    _write_maker_and_use(
+        tmp_path,
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "class Maker:\n"
+        "    def other(self):\n        return None\n",
+    )
+    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+
+
+# ---------------------------------------------------------------------------
+# (l) fields: a nested function's parameter, and two classes for one field
+# ---------------------------------------------------------------------------
+
+
+def test_a_nested_function_parameter_is_not_the_receiver(tmp_path):
+    """In ``def helper(other)`` inside a method, ``other`` is not ``self``."""
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Holder:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "    def setup(self):\n"
+        "        def helper(other):\n"
+        "            self.conn = other.make()\n"
+        "        return helper\n\n"
+        "    def use(self):\n"
+        "        return self.conn.urlopen('/')\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+
+
+_FIELD_CLASH = '''\
+class Base:
+    def send(self):
+        return 1
+
+
+class Http(Base):
+    def send(self):
+        return 2
+
+
+class Pool:
+    def urlopen(self, url):
+        return url
+
+
+class BasePool:
+    def urlopen(self, url):
+        return None
+
+
+class Client:
+    def __init__(self):
+        self.adapter = Http()
+        self.conn = Pool()
+
+    def default_adapter(self) -> Base:
+        return Base()
+
+    @property
+    def fallback(self) -> BasePool:
+        return BasePool()
+
+    def reset(self):
+        self.adapter = self.default_adapter()
+        self.conn = self.fallback
+
+    def use_adapter(self):
+        return self.adapter.send()
+
+    def use_conn(self):
+        return self.conn.urlopen("/")
+'''
+
+
+def test_a_field_two_classes_claim_stays_untyped(tmp_path):
+    """A field set from a constructor and from an annotated method or property.
+
+    Fields now read ``self.m()`` returns and ``self.prop`` getters too. When
+    that names another class than a constructor elsewhere gives, the two
+    contradict and the field is left untyped, as any such clash is, rather
+    than picking one.
+    """
+    (tmp_path / "models.py").write_text(_FIELD_CLASH, encoding="utf-8")
+    _build(tmp_path)
+    for target in ("Base.send", "Http.send"):
+        assert "use_adapter" not in _callers(
+            tmp_path, _qn(tmp_path, "models.py", target),
+        )
+    for target in ("Pool.urlopen", "BasePool.urlopen"):
+        assert "use_conn" not in _callers(
+            tmp_path, _qn(tmp_path, "models.py", target),
+        )
