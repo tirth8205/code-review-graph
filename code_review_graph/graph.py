@@ -248,13 +248,13 @@ class _CppScope(NamedTuple):
 class _CppFileDeclarationFact(NamedTuple):
     name: str
     scopes: tuple[str, ...]
-    visible_in: tuple[str, ...]
+    inline: tuple[int, ...]
     alias: bool
 
 
 class _CppFileUsingDirectiveFact(NamedTuple):
     scopes: tuple[str, ...]
-    visible_in: tuple[str, ...]
+    inline: tuple[int, ...]
 
 
 _CppFileScopeFacts = tuple[
@@ -372,14 +372,30 @@ def cpp_base_matches(
     around = [] if derived_scope is None else list(derived_scope.parts)
 
     declarations, directives = file_facts or ([], [])
-    if absolute and written:
-        if any(
-            declaration.name == written[0]
-            and declaration.alias
-            and (declaration.scopes == () or declaration.visible_in == ())
+
+    def fact_scope(scopes: tuple[str, ...], inline: tuple[int, ...]) -> _CppScope:
+        return _CppScope(scopes, frozenset(inline), False)
+
+    def deepest_match(scopes: tuple[str, ...], inline: tuple[int, ...]) -> int | None:
+        decl_scope = fact_scope(scopes, inline)
+        return next(
+            (
+                depth for depth in range(len(around), -1, -1)
+                if _cpp_spells(decl_scope, around[:depth])
+            ),
+            None,
+        )
+
+    def has_alias_at(name: str, prefix: list[str]) -> bool:
+        return any(
+            declaration.alias
+            and declaration.name == name
+            and _cpp_spells(fact_scope(declaration.scopes, declaration.inline), prefix)
             for declaration in declarations
-        ):
-            return []
+        )
+
+    if absolute and written and has_alias_at(written[0], []):
+        return []
 
     def placed(node: GraphNode) -> _CppScope | None:
         node_scope = _cpp_scope(node)
@@ -412,22 +428,22 @@ def cpp_base_matches(
         for declaration in declarations:
             if declaration.name != written[0]:
                 continue
-            if list(declaration.scopes) == around[:len(declaration.scopes)]:
+            matched_depth = deepest_match(declaration.scopes, declaration.inline)
+            if matched_depth is not None:
                 min_depth = max(
                     min_depth,
-                    len(declaration.scopes) + (1 if declaration.alias else 0),
-                )
-            elif list(declaration.visible_in) == around[:len(declaration.visible_in)]:
-                min_depth = max(
-                    min_depth,
-                    len(declaration.visible_in) + (1 if declaration.alias else 0),
+                    matched_depth + (1 if declaration.alias else 0),
                 )
         for directive in directives:
-            for place in (directive.scopes, directive.visible_in):
-                if list(place) == around[:len(place)]:
-                    min_depth = max(min_depth, len(place) + 1)
+            matched_depth = deepest_match(directive.scopes, directive.inline)
+            if matched_depth is not None:
+                min_depth = max(min_depth, matched_depth + 1)
     if nearest < min_depth:
         return []
+    base_prefix = [] if absolute else around[:nearest]
+    for index in range(1, len(written)):
+        if has_alias_at(written[index], base_prefix + written[:index]):
+            return []
     if not absolute and nearest < len(around):
         first = written[0]
         others: Iterable[GraphNode] = declaring(first) if declaring is not None else ()
@@ -440,18 +456,29 @@ def cpp_base_matches(
                     _cpp_spells(node_scope, around[:depth] + [first], whole=False)
                 ):
                     return []
+    leaf_prefix = base_prefix + written
     return [
         node
         for node, node_scope, depth in zip(candidates, scopes, depths)
         if depth == nearest
         and node_scope is not None
         and not (node_scope.anonymous and node.file_path != derived.file_path)
+        and not has_alias_at(node.name, leaf_prefix)
     ]
 
 
 def _cpp_string_tuple(value: object) -> tuple[str, ...] | None:
     """Validate a decoded JSON string array, ignoring malformed data."""
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        return None
+    return tuple(value)
+
+
+def _cpp_int_tuple(value: object) -> tuple[int, ...] | None:
+    """Validate a decoded JSON int array, ignoring malformed data."""
+    if not isinstance(value, list) or any(
+        not isinstance(item, int) or isinstance(item, bool) for item in value
+    ):
         return None
     return tuple(value)
 
@@ -4761,7 +4788,7 @@ class GraphStore:
         declarations_by_file: dict[str, list[_CppFileDeclarationFact]] = {}
         directives_by_file: dict[str, list[_CppFileUsingDirectiveFact]] = {}
         for row in rows:
-            path = row["file_path"]
+            path = normalize_file_path(row["file_path"])
             paths.add(path)
             declarations: list[_CppFileDeclarationFact] = []
             raw_declarations = row["declarations"]
@@ -4774,17 +4801,17 @@ class GraphStore:
                     for item in decoded_declarations:
                         if not isinstance(item, list) or len(item) != 4:
                             continue
-                        name, raw_scopes, raw_visible, alias = item
+                        name, raw_scopes, raw_inline, alias = item
                         scopes = _cpp_string_tuple(raw_scopes)
-                        visible = _cpp_string_tuple(raw_visible)
+                        inline = _cpp_int_tuple(raw_inline)
                         if (
                             isinstance(name, str)
                             and scopes is not None
-                            and visible is not None
+                            and inline is not None
                             and isinstance(alias, bool)
                         ):
                             declarations.append(
-                                _CppFileDeclarationFact(name, scopes, visible, alias),
+                                _CppFileDeclarationFact(name, scopes, inline, alias),
                             )
             declarations_by_file[path] = declarations
 
@@ -4800,10 +4827,10 @@ class GraphStore:
                         if not isinstance(item, list) or len(item) != 2:
                             continue
                         scopes = _cpp_string_tuple(item[0])
-                        visible = _cpp_string_tuple(item[1])
-                        if scopes is not None and visible is not None:
+                        inline = _cpp_int_tuple(item[1])
+                        if scopes is not None and inline is not None:
                             directives.append(
-                                _CppFileUsingDirectiveFact(scopes, visible),
+                                _CppFileUsingDirectiveFact(scopes, inline),
                             )
             directives_by_file[path] = directives
 
@@ -4851,24 +4878,41 @@ class GraphStore:
 
         visible_declarations: set[_CppFileDeclarationFact] = set()
         visible_directives: set[_CppFileUsingDirectiveFact] = set()
+        for declaration in declarations_by_file.get(file_path, ()):
+            if declaration.alias:
+                visible_declarations.add(declaration)
         for path in paths - {file_path}:
             is_included = path in included
             header = is_header(path)
             for declaration in declarations_by_file.get(path, ()):
+                reaches_global = _cpp_spells(
+                    _CppScope(declaration.scopes, frozenset(declaration.inline), False),
+                    [],
+                )
                 if not declaration.alias:
                     visible_declarations.add(declaration)
-                elif declaration.scopes == () or declaration.visible_in == ():
+                elif reaches_global:
                     if is_included:
                         visible_declarations.add(declaration)
+                    elif header and declaration.scopes != ():
+                        visible_declarations.add(
+                            _CppFileDeclarationFact(
+                                declaration.name, declaration.scopes, (), True,
+                            ),
+                        )
                 elif header or is_included:
                     visible_declarations.add(declaration)
             for directive in directives_by_file.get(path, ()):
-                if directive.scopes == () or directive.visible_in == ():
+                reaches_global = _cpp_spells(
+                    _CppScope(directive.scopes, frozenset(directive.inline), False),
+                    [],
+                )
+                if reaches_global:
                     if is_included:
                         visible_directives.add(directive)
                     elif header and directive.scopes != ():
                         visible_directives.add(
-                            _CppFileUsingDirectiveFact(directive.scopes, directive.scopes),
+                            _CppFileUsingDirectiveFact(directive.scopes, ()),
                         )
                 elif header or is_included:
                     visible_directives.add(directive)

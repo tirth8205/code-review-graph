@@ -1062,6 +1062,8 @@ class _CppDeclaration(NamedTuple):
     alias: bool
     #: The byte it starts at in the file.
     start: int = 0
+    #: Positions in ``scopes`` that are inline namespaces, which lookup may skip.
+    inline: tuple[int, ...] = ()
 
 
 class _CppFileNames(NamedTuple):
@@ -17061,7 +17063,7 @@ class CodeParser:
             inheritance_extra = {}
             if cpp_scope:
                 inheritance_extra[CPP_BASE_SCOPE_KEY] = cpp_scope
-                inheritance_extra.update(self._cpp_base_lookup(child, cpp_scope))
+                inheritance_extra.update(self._cpp_base_lookup(child, cpp_scope, base))
             if language == "java" and import_map is not None:
                 inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
             edges.append(EdgeInfo(
@@ -24229,7 +24231,35 @@ class CodeParser:
                     pending.append(child)
         return names
 
-    def _cpp_base_lookup(self, node, scope: str) -> dict:
+    @staticmethod
+    def _cpp_scope_match_depth(
+        scopes: Optional[tuple[str, ...]],
+        inline: tuple[int, ...],
+        around: list[str],
+    ) -> Optional[int]:
+        """Deepest prefix depth of *around* spelled by *(scopes, inline)*."""
+        if scopes is None:
+            return None
+        inline_set = frozenset(inline)
+
+        def spells(target: list[str]) -> bool:
+            def walk(at: int, matched: int) -> bool:
+                if matched == len(target):
+                    return all(idx in inline_set for idx in range(at, len(scopes)))
+                if at == len(scopes):
+                    return False
+                if scopes[at] == target[matched] and walk(at + 1, matched + 1):
+                    return True
+                return at in inline_set and walk(at + 1, matched)
+
+            return walk(0, 0)
+
+        return next(
+            (depth for depth in range(len(around), -1, -1) if spells(around[:depth])),
+            None,
+        )
+
+    def _cpp_base_lookup(self, node, scope: str, base_name: str = "") -> dict:
         """Edge extra that stops a scoped C++ base of *node* at the nearest declaration.
 
         C++ looks up the first written part (``Conn`` in ``Conn::Listener``)
@@ -24249,18 +24279,23 @@ class CodeParser:
         is looked in too. A leading ``::`` looks in the global namespace only.
         """
         first = next((part.strip() for part in scope.split("::") if part.strip()), None)
-        if first is None:
-            return {}
         hidden = {CPP_BASE_HIDDEN_KEY: True}
         file_names = self._cpp_file_names(node)
-        declarations = file_names.names.get(first, ())
         if scope.startswith("::"):
-            for declaration in declarations:
-                if declaration.function is None and declaration.visible_in == () and (
-                    declaration.alias or declaration.scopes != ()
+            target_name = first or base_name
+            if not target_name:
+                return {}
+            for declaration in file_names.names.get(target_name, ()):
+                if (
+                    declaration.function is None
+                    and declaration.visible_in == ()
+                    and declaration.alias
                 ):
                     return hidden
             return {}
+        if first is None:
+            return {}
+        declarations = file_names.names.get(first, ())
         around = self._cpp_scope_parts(node)
         if around is None:
             return {}
@@ -24285,23 +24320,16 @@ class CodeParser:
                 depth -= 1
             ancestor = ancestor.parent
 
-        def reaches(scopes: Optional[tuple[str, ...]]) -> bool:
-            return scopes is not None and list(scopes) == around[:len(scopes)]
-
         for declaration in declarations:
             if declaration.function is not None and declaration.function not in functions:
                 continue
-            if declaration.scopes is not None and reaches(declaration.scopes):
+            matched_depth = self._cpp_scope_match_depth(
+                declaration.scopes, declaration.inline, around,
+            )
+            if matched_depth is not None:
                 # An alias is no class, so the class meant must sit deeper.
                 deeper = 1 if declaration.alias else 0
-                min_depth = max(min_depth, len(declaration.scopes) + deeper)
-            elif reaches(declaration.visible_in):
-                # A declaration in an inline namespace is also visible from
-                # its parent. It hides an outer match at that depth, while an
-                # alias still needs one more level because the graph cannot
-                # follow it.
-                deeper = 1 if declaration.alias else 0
-                min_depth = max(min_depth, len(declaration.visible_in or ()) + deeper)
+                min_depth = max(min_depth, matched_depth + deeper)
         for directive in file_names.directives:
             if directive.start > node.start_byte or (
                 directive.function is not None and directive.function not in functions
@@ -24310,9 +24338,11 @@ class CodeParser:
             # ``using namespace impl;`` brings in a namespace the graph cannot
             # place, and its names are found no deeper than the directive, so
             # the class meant must sit deeper still. It acts only after itself.
-            for place in (directive.scopes, directive.visible_in):
-                if reaches(place):
-                    min_depth = max(min_depth, len(place or ()) + 1)
+            matched_depth = self._cpp_scope_match_depth(
+                directive.scopes, directive.inline, around,
+            )
+            if matched_depth is not None:
+                min_depth = max(min_depth, matched_depth + 1)
         if min_depth > len(around):
             return hidden
         return {CPP_BASE_MIN_DEPTH_KEY: min_depth} if min_depth else {}
@@ -24341,29 +24371,43 @@ class CodeParser:
             return None if scopes is None else scopes + parts
 
         pending: list[
-            tuple[Any, Optional[tuple[str, ...]], Optional[tuple[str, ...]], Optional[int]]
-        ] = [(root, (), (), None)]
+            tuple[
+                Any,
+                Optional[tuple[str, ...]],
+                Optional[tuple[str, ...]],
+                tuple[int, ...],
+                Optional[int],
+            ]
+        ] = [(root, (), (), (), None)]
         while pending:
-            current, scopes, visible_in, function = pending.pop()
+            current, scopes, visible_in, inline_idx, function = pending.pop()
             kind = current.type
-            # (name, is an alias, its scopes, the same without inline namespaces).
+            # (name, is an alias, its scopes, without inline namespaces, inline indices).
             declared: list[
-                tuple[str, bool, Optional[tuple[str, ...]], Optional[tuple[str, ...]]]
+                tuple[
+                    str,
+                    bool,
+                    Optional[tuple[str, ...]],
+                    Optional[tuple[str, ...]],
+                    tuple[int, ...],
+                ]
             ] = []
             shared_names: set[str] = set()
             # The scopes the children sit in, as _cpp_scope_parts counts them.
-            inner, visible_inner = scopes, visible_in
+            inner, visible_inner, inline_inner = scopes, visible_in, inline_idx
             if kind == "namespace_definition":
                 for name, inline in self._cpp_namespace_names(current):
-                    declared.append((name, False, inner, visible_inner))
+                    declared.append((name, False, inner, visible_inner, inline_inner))
                     shared_names.add(name)
+                    if inline and inner is not None:
+                        inline_inner = inline_inner + (len(inner),)
                     inner = extend(inner, (name,))
                     if not inline:
                         visible_inner = extend(visible_inner, (name,))
             elif kind in _CPP_CLASS_SPECIFIERS:
                 name_node = current.child_by_field_name("name")
                 if name_node is not None and name_node.type == "type_identifier":
-                    declared = [(text(name_node), False, scopes, visible_in)]
+                    declared = [(text(name_node), False, scopes, visible_in, inline_idx)]
                     inner = extend(scopes, (text(name_node),))
                     visible_inner = extend(visible_in, (text(name_node),))
                 elif name_node is not None and name_node.type == "qualified_identifier":
@@ -24371,31 +24415,46 @@ class CodeParser:
                     leaf = self._cpp_base_type_name(name_node)
                     qualifier = self._cpp_base_scope(name_node) or ""
                     parts = tuple(part for part in qualifier.split("::") if part)
-                    start = ((), ()) if qualifier.startswith("::") else (scopes, visible_in)
+                    if qualifier.startswith("::"):
+                        start_scopes: Optional[tuple[str, ...]] = ()
+                        start_visible: Optional[tuple[str, ...]] = ()
+                        start_inline: tuple[int, ...] = ()
+                    else:
+                        start_scopes = scopes
+                        start_visible = visible_in
+                        start_inline = inline_idx
                     if leaf:
                         # Every qualified prefix has a declaration in the
                         # namespace it names, even when no forward-declaration
                         # AST node exists for it. Keep these on File nodes so
                         # another translation unit cannot fall through to an
                         # outer class with the same name.
-                        for index, part in enumerate(parts):
+                        for part in parts:
                             shared_names.add(part)
-                        place = extend(start[0], parts)
-                        visible_place = extend(start[1], parts)
-                        declared = [(leaf, False, place, visible_place)]
+                        place = extend(start_scopes, parts)
+                        visible_place = extend(start_visible, parts)
+                        declared = [(leaf, False, place, visible_place, start_inline)]
                         declared.extend(
-                            (part, False, extend(start[0], parts[:index]),
-                             extend(start[1], parts[:index]))
+                            (
+                                part,
+                                False,
+                                extend(start_scopes, parts[:index]),
+                                extend(start_visible, parts[:index]),
+                                start_inline,
+                            )
                             for index, part in enumerate(parts)
                         )
                         shared_names.add(leaf)
                         inner = extend(place, (leaf,))
                         visible_inner = extend(visible_place, (leaf,))
+                        inline_inner = start_inline
                     else:
                         inner = visible_inner = None
+                        inline_inner = ()
                 else:
                     # A class with no plain name: the scope inside it is not known.
                     inner = visible_inner = None
+                    inline_inner = ()
             elif kind in ("function_definition", "lambda_expression"):
                 inner = extend(scopes, (CPP_LOCAL_SCOPE,))
                 visible_inner = extend(visible_in, (CPP_LOCAL_SCOPE,))
@@ -24405,12 +24464,12 @@ class CodeParser:
                 if any(child.type == "namespace" for child in current.children):
                     # ``using namespace ext;``
                     directives.append(_CppDeclaration(
-                        scopes, visible_in, function, True, current.start_byte,
+                        scopes, visible_in, function, True, current.start_byte, inline_idx,
                     ))
                 elif named:
                     # ``using ext::Conn;``
                     name = text(named[-1]).rsplit("::", 1)[-1].split("<")[0].strip()
-                    declared = [(name, True, scopes, visible_in)]
+                    declared = [(name, True, scopes, visible_in, inline_idx)]
                     shared_names.add(name)
             elif kind in ("alias_declaration", "namespace_alias_definition"):
                 name_node = current.child_by_field_name("name") or next(
@@ -24420,22 +24479,25 @@ class CodeParser:
                 )
                 if name_node is not None:
                     alias_name = text(name_node)
-                    declared = [(alias_name, True, scopes, visible_in)]
+                    declared = [(alias_name, True, scopes, visible_in, inline_idx)]
                     shared_names.add(alias_name)
             elif kind == "type_definition":
                 for declarator in current.children_by_field_name("declarator"):
                     name_node = self._cpp_declarator_leaf(declarator)
                     if name_node is not None:
                         alias_name = text(name_node)
-                        declared.append((alias_name, True, scopes, visible_in))
+                        declared.append((alias_name, True, scopes, visible_in, inline_idx))
                         shared_names.add(alias_name)
-            for name, alias, place, visible_place in declared:
-                declaration = _CppDeclaration(place, visible_place, function, alias)
+            for name, alias, place, visible_place, place_inline in declared:
+                declaration = _CppDeclaration(
+                    place, visible_place, function, alias, 0, place_inline,
+                )
                 names.setdefault(name, []).append(declaration)
                 if name in shared_names and function is None:
                     file_declarations.append((name, declaration))
             pending.extend(
-                (child, inner, visible_inner, function) for child in current.named_children
+                (child, inner, visible_inner, inline_inner, function)
+                for child in current.named_children
             )
         file_names = _CppFileNames(names, directives, file_declarations)
         self._cpp_file_names_slot = (root, file_names)
@@ -24445,27 +24507,25 @@ class CodeParser:
         """Compact, deduplicated C++ visibility facts for a File node."""
         file_names = self._cpp_file_names(root)
         declarations = sorted({
-            (name, declaration.scopes, declaration.visible_in, declaration.alias)
+            (name, declaration.scopes, declaration.inline, declaration.alias)
             for name, declaration in file_names.file_declarations
-            if declaration.scopes is not None and declaration.visible_in is not None
+            if declaration.scopes is not None
         })
         directives = sorted({
-            (directive.scopes, directive.visible_in)
+            (directive.scopes, directive.inline)
             for directive in file_names.directives
-            if directive.function is None
-            and directive.scopes is not None
-            and directive.visible_in is not None
+            if directive.function is None and directive.scopes is not None
         })
         extra: dict = {}
         if declarations:
             extra[CPP_FILE_DECLS_KEY] = [
-                [name, list(scopes), list(visible_in), alias]
-                for name, scopes, visible_in, alias in declarations
+                [name, list(scopes), list(inline), alias]
+                for name, scopes, inline, alias in declarations
             ]
         if directives:
             extra[CPP_FILE_USING_DIRECTIVES_KEY] = [
-                [list(scopes), list(visible_in)]
-                for scopes, visible_in in directives
+                [list(scopes), list(inline)]
+                for scopes, inline in directives
             ]
         return extra
 

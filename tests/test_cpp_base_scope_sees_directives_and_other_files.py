@@ -223,13 +223,23 @@ def test_parser_persists_deduplicated_cross_file_scope_facts(
     declarations = file_node.extra["cpp_file_decls"]
     assert len(declarations) == len({json.dumps(item) for item in declarations})
     facts = {
-        (name, tuple(scopes), tuple(visible_in), alias)
-        for name, scopes, visible_in, alias in declarations
+        (name, tuple(scopes), tuple(inline), alias)
+        for name, scopes, inline, alias in declarations
     }
     assert ("io", (), (), False) in facts
-    assert ("Pipe", ("io",), ("io",), False) in facts
-    assert ("Pipe", ("io2",), ("io2",), False) in facts
-    assert ("Sink", ("io2", "Pipe"), ("io2", "Pipe"), False) in facts
+    assert ("Pipe", ("io",), (), False) in facts
+    assert ("Pipe", ("io2",), (), False) in facts
+    assert ("Sink", ("io2", "Pipe"), (), False) in facts
+
+    inline_nodes, _ = parser.parse_bytes(
+        Path("inline_namespaces.hpp"), VISIBILITY_FILES["inline_namespaces.hpp"],
+    )
+    inline_file = next(node for node in inline_nodes if node.kind == "File")
+    inline_facts = {
+        (name, tuple(scopes), tuple(inline), alias)
+        for name, scopes, inline, alias in inline_file.extra["cpp_file_decls"]
+    }
+    assert ("util", ("nested_inline", "v1", "v2"), (1, 2), False) in inline_facts
 
     derived_nodes, derived_edges = parser.parse_bytes(
         Path("out_of_line_derived.cpp"), VISIBILITY_FILES["out_of_line_derived.cpp"],
@@ -249,8 +259,11 @@ def test_parser_persists_deduplicated_cross_file_scope_facts(
 VISIBILITY_FILES = {
     "outer.hpp": b"""struct Conn { struct Listener {}; };
 struct Pipe { struct Sink {}; };
+struct Root {};
 namespace util { struct Plain {}; }
-namespace ext { struct Conn { struct Listener {}; }; struct Plain {}; }
+namespace nested_inline { namespace util { struct Plain {}; } }
+namespace seg_a { namespace seg_b { struct Plain {}; } }
+namespace ext { struct Conn { struct Listener {}; }; struct Plain {}; struct Root {}; }
 """,
     "app_using.hpp": b"""namespace app {
 namespace impl { struct Conn { struct Listener {}; }; }
@@ -284,15 +297,21 @@ inline namespace v1 { namespace util {} }
 namespace alias_lib {
 inline namespace v2 { namespace util { using Plain = ext::Plain; } }
 }
+namespace nested_inline {
+inline namespace v1 { inline namespace v2 { namespace util { using Plain = ext::Plain; } } }
+}
 """,
     "inline_namespace_user.cpp": b"""#include "outer.hpp"
 #include "inline_namespaces.hpp"
 namespace empty_inline_lib { struct ViaEmptyInlineNamespace : util::Plain {}; }
 namespace alias_lib { struct ViaInlineNsAliasOnlyNamespace : util::Plain {}; }
+namespace nested_inline { inline namespace v1 { struct ViaNestedInline : util::Plain {}; } }
 """,
     "same_file_inline.cpp": b"""#include "outer.hpp"
 namespace lib { inline namespace v1 { namespace util { struct Plain {}; } } }
 namespace lib { struct ViaSameFileInlineNamespace : util::Plain {}; }
+inline namespace global_v1 { namespace gutil { struct GlobalInlinePlain {}; } }
+struct ViaSameFileGlobalInline : ::gutil::GlobalInlinePlain {};
 """,
     "aliases.hpp": b"""namespace type_alias { using Conn = ext::Conn; }
 namespace using_decl { using ext::Conn; }
@@ -316,9 +335,17 @@ namespace alias_only_namespace { struct ViaAliasOnlyNamespace : util::Plain {}; 
 namespace inline_alias_only { struct ViaInlineAliasOnlyNamespace : util::Plain {}; }
 namespace inner_absolute { struct ViaInnerAliasAbsolute : ::Conn::Listener {}; }
 """,
-    "global_alias.hpp": b"using Conn = ext::Conn;\n",
+    "global_alias.hpp": b"""using Conn = ext::Conn;
+using Root = ext::Root;
+namespace seg_a { namespace seg_b = ext; }
+""",
     "global_alias_user.cpp": b"""#include "global_alias.hpp"
 struct ViaGlobalAliasAbsolute : ::Conn::Listener {};
+struct ViaGlobalRootAlias : ::Root {};
+struct ViaSecondSegmentAlias : seg_a::seg_b::Plain {};
+""",
+    "same_file_root_alias.cpp": b"""using Root = ext::Root;
+struct ViaSameFileRootAlias : ::Root {};
 """,
     "out_of_line.hpp": b"""namespace io {}
 namespace io2 {}
@@ -400,7 +427,9 @@ def _derived_file(name: str) -> str:
         "ViaUnrelatedUsingDirective": "unrelated_using_user.cpp",
         "ViaEmptyInlineNamespace": "inline_namespace_user.cpp",
         "ViaInlineNsAliasOnlyNamespace": "inline_namespace_user.cpp",
+        "ViaNestedInline": "inline_namespace_user.cpp",
         "ViaSameFileInlineNamespace": "same_file_inline.cpp",
+        "ViaSameFileGlobalInline": "same_file_inline.cpp",
         "ViaTypeAlias": "aliases_user.cpp",
         "ViaUsingDeclaration": "aliases_user.cpp",
         "ViaTypedef": "aliases_user.cpp",
@@ -411,6 +440,9 @@ def _derived_file(name: str) -> str:
         "ViaInlineAliasOnlyNamespace": "aliases_user.cpp",
         "ViaInnerAliasAbsolute": "aliases_user.cpp",
         "ViaGlobalAliasAbsolute": "global_alias_user.cpp",
+        "ViaGlobalRootAlias": "global_alias_user.cpp",
+        "ViaSecondSegmentAlias": "global_alias_user.cpp",
+        "ViaSameFileRootAlias": "same_file_root_alias.cpp",
         "ViaOutOfLinePipe": "out_of_line_user.cpp",
         "ViaOutOfLineNestedSink": "out_of_line_user.cpp",
         "RelativeInOutOfLine": "out_of_line_derived.cpp",
@@ -449,6 +481,15 @@ def test_cross_file_alias_namespace_and_out_of_line_facts(visibility_repo: Path)
     global_listener = _qn(visibility_repo, ("outer.hpp", "Conn.Listener"))
     global_plain = _qn(visibility_repo, ("outer.hpp", "Plain"))
     global_pipe_sink = _qn(visibility_repo, ("outer.hpp", "Pipe.Sink"))
+    global_root = _qn(visibility_repo, ("outer.hpp", "Root"))
+    with GraphStore(visibility_repo / ".code-review-graph" / "graph.db") as store:
+        outer_plains = {
+            node.extra.get("cpp_namespace"): node.qualified_name
+            for node in store.get_nodes_by_file(str(visibility_repo / "outer.hpp"))
+            if node.kind == "Class" and node.name == "Plain"
+        }
+    nested_inline_outer_plain = outer_plains["nested_inline.util"]
+    seg_ab_plain = outer_plains["seg_a.seg_b"]
     no_global_listener = {
         "ViaTypeAlias",
         "ViaUsingDeclaration",
@@ -456,6 +497,9 @@ def test_cross_file_alias_namespace_and_out_of_line_facts(visibility_repo: Path)
         "ViaNamespaceAlias",
         "ViaInlineUsingDeclaration",
         "ViaGlobalAliasAbsolute",
+        "ViaGlobalRootAlias",
+        "ViaSameFileRootAlias",
+        "ViaSecondSegmentAlias",
         "ViaOutOfLinePipe",
         "ViaOutOfLineNestedSink",
         "ViaEmptyInlineNamespace",
@@ -463,6 +507,7 @@ def test_cross_file_alias_namespace_and_out_of_line_facts(visibility_repo: Path)
         "ViaAliasOnlyNamespace",
         "ViaInlineAliasOnlyNamespace",
         "ViaInlineNsAliasOnlyNamespace",
+        "ViaNestedInline",
         "RelativeInOutOfLine",
     }
     for name in no_global_listener:
@@ -471,6 +516,12 @@ def test_cross_file_alias_namespace_and_out_of_line_facts(visibility_repo: Path)
             "ViaInlineAliasOnlyNamespace", "ViaInlineNsAliasOnlyNamespace",
         }:
             target = global_plain
+        elif name == "ViaNestedInline":
+            target = nested_inline_outer_plain
+        elif name == "ViaSecondSegmentAlias":
+            target = seg_ab_plain
+        elif name in {"ViaGlobalRootAlias", "ViaSameFileRootAlias"}:
+            target = global_root
         elif name in {"ViaOutOfLinePipe", "ViaOutOfLineNestedSink"}:
             target = global_pipe_sink
         else:
@@ -493,6 +544,11 @@ def test_inline_namespace_lookup_keeps_the_nearest_same_file_class(
     target = _qualified_class(visibility_repo, "same_file_inline.cpp", "Plain")
     assert "ViaSameFileInlineNamespace" in _inheritors_of_qn(visibility_repo, target)
     assert _route_count_to_qn(visibility_repo, "ViaSameFileInlineNamespace", target) == 1
+    global_inline = _qualified_class(
+        visibility_repo, "same_file_inline.cpp", "GlobalInlinePlain",
+    )
+    assert "ViaSameFileGlobalInline" in _inheritors_of_qn(visibility_repo, global_inline)
+    assert _route_count_to_qn(visibility_repo, "ViaSameFileGlobalInline", global_inline) == 1
 
 
 def test_anonymous_namespace_bases_are_file_local_for_bare_and_templated_names(
@@ -534,6 +590,9 @@ def test_full_and_seeded_exports_apply_the_same_cpp_base_rules_and_counts(
             "ViaNamespaceAlias",
             "ViaInlineUsingDeclaration",
             "ViaGlobalAliasAbsolute",
+            "ViaGlobalRootAlias",
+            "ViaSameFileRootAlias",
+            "ViaSecondSegmentAlias",
             "ViaOutOfLinePipe",
             "ViaOutOfLineNestedSink",
             "ViaEmptyInlineNamespace",
@@ -541,11 +600,15 @@ def test_full_and_seeded_exports_apply_the_same_cpp_base_rules_and_counts(
             "ViaAliasOnlyNamespace",
             "ViaInlineAliasOnlyNamespace",
             "ViaInlineNsAliasOnlyNamespace",
+            "ViaNestedInline",
             "RelativeInOutOfLine",
             "UsesSecret",
             "UsesSecretTemplate",
         ):
             assert name not in bases, name
+        assert bases["ViaSameFileGlobalInline"] == _qualified_class(
+            visibility_repo, "same_file_inline.cpp", "GlobalInlinePlain",
+        )
         assert bases["AbsoluteInOutOfLine"] == _qn(
             visibility_repo, ("outer.hpp", "Conn.Listener"),
         )
@@ -620,10 +683,33 @@ def test_relative_include_suffix_and_malformed_file_extra_are_safe(
             # without crashing on malformed JSON in another File row.
             assert isinstance(declarations, list)
             assert isinstance(directives, list)
-            assert all(not (d.scopes == () and d.visible_in == ()) for d in directives)
+            assert all(
+                not (d.scopes == () and d.inline == ()) for d in directives
+            )
         finally:
             store._conn.execute(
                 "UPDATE nodes SET extra = ? WHERE id = ?",
                 (original_extra, row["id"]),
             )
             store._conn.commit()
+
+
+def test_inheritance_index_does_not_bind_scoped_cpp_base_to_same_file_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CRG_PARSER_LOAD_TIMEOUT_SECONDS", "30")
+    source = (
+        b"struct Plain { void ping() {} };\n"
+        b"struct FromOther : ext::Plain { void run() { this->ping(); } };\n"
+    )
+    (tmp_path / "users.cpp").write_bytes(source)
+    with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+        assert full_build(tmp_path, store)["errors"] == []
+        from code_review_graph.inheritance import InheritanceIndex
+
+        import_targets, _, raw_imports = store._import_evidence()
+        index = InheritanceIndex(store._conn, import_targets, raw_imports)
+        derived_qn = f"{tmp_path / 'users.cpp'}::FromOther"
+        parents, unknown = index._parents_of(derived_qn)
+        assert parents == []
+        assert unknown is True
