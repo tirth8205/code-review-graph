@@ -4640,6 +4640,13 @@ class CodeParser:
             )
 
         edges = self._apply_typed_call_targets(edges, typed_call_targets, language)
+        if language == "go":
+            self._apply_go_typed_receivers(
+                edges, self._collect_go_typed_receivers(
+                    tree.root_node, file_path_str, edges,
+                ),
+            )
+            self._stamp_go_embedded_packages(tree.root_node, file_path_str, edges)
         if language == "csharp":
             for edge in edges:
                 if edge.kind != "CALLS":
@@ -17051,6 +17058,13 @@ class CodeParser:
             "interface_declaration", "type_alias_declaration",
         ):
             extra["typescript_kind"] = child.type
+        # A Go struct holds all the methods a value of it can run, in the graph
+        # or in a type it embeds. An interface holds none: a call on it runs
+        # whatever value it is given. See: #1262
+        if language == "go":
+            go_kind = self._go_type_kind(child)
+            if go_kind:
+                extra["go_kind"] = go_kind
         # A PHP interface or trait is not a superclass: a method it declares is
         # not what ``$this->m()`` runs through ``extends``.
         if language == "php" and child.type in (
@@ -24240,6 +24254,634 @@ class CodeParser:
         index = bisect_right(bindings[1], node.start_byte) - 1
         return index >= 0 and node.start_byte < bindings[2][index]
 
+    # -----------------------------------------------------------------------
+    # Go: the type the source writes for a value (#1262)
+    # -----------------------------------------------------------------------
+    #
+    # ``func Handler(c *web.Context) { c.String() }`` can only call
+    # ``Context.String``. The receiver name alone says nothing, so every
+    # ``String`` in the imported package used to be a candidate. These helpers
+    # read the type each name is declared with, in Go's lexical scopes, and
+    # stamp it on the call with the package directory that declares it. The
+    # graph resolver then keeps only that type's method, in whichever file of
+    # the package it is declared.
+
+    _GO_PREDECLARED_TYPES = frozenset({
+        "any", "bool", "byte", "comparable", "complex64", "complex128",
+        "error", "float32", "float64", "int", "int8", "int16", "int32",
+        "int64", "rune", "string", "uint", "uint8", "uint16", "uint32",
+        "uint64", "uintptr",
+    })
+    _GO_BUILTIN_FUNCTIONS = frozenset({
+        "append", "cap", "clear", "close", "complex", "copy", "delete",
+        "imag", "len", "make", "max", "min", "new", "panic", "print",
+        "println", "real", "recover",
+    })
+    _GO_SCOPE_NODES = frozenset({
+        "block", "communication_case", "default_case", "expression_case",
+        "expression_switch_statement", "for_statement", "if_statement",
+        "select_statement", "type_case",
+    })
+    _GO_FUNCTION_NODES = frozenset({
+        "func_literal", "function_declaration", "method_declaration",
+    })
+    # Nodes the walk below never enters: strings, comments and types hold no
+    # method call on a value and bind no name.
+    _GO_SKIPPED_NODES = frozenset({
+        "array_type", "channel_type", "comment", "function_type",
+        "generic_type", "implicit_length_array_type", "interface_type",
+        "interpreted_string_literal", "map_type", "pointer_type",
+        "qualified_type", "raw_string_literal", "slice_type", "struct_type",
+    })
+    # Prefix for a local type name in the binding table. A space never
+    # occurs in a Go identifier, so it cannot collide with a value name.
+    _GO_LOCAL_TYPE = "type "
+
+    @staticmethod
+    def _go_default_package_name(path: str) -> Optional[str]:
+        """The name an unaliased import is used by: the last path segment.
+
+        ``example.com/x/v2`` is used as ``x`` and ``gopkg.in/yaml.v3`` as
+        ``yaml``. A segment that is no identifier (``go-redis``) gives
+        ``None``: the package clause decides that name, and it is not read.
+        """
+        parts = [part for part in path.split("/") if part]
+        if not parts:
+            return None
+        name = parts[-1]
+        if len(parts) > 1 and re.fullmatch(r"v[0-9]+", name):
+            name = parts[-2]
+        name = re.sub(r"\.v[0-9]+$", "", name)
+        return name if name.isidentifier() else None
+
+    def _go_import_qualifiers(self, root) -> tuple[dict[str, Optional[str]], bool]:
+        """Each name the file uses for an imported package, and any dot import.
+
+        A name two imports could claim maps to ``None``: neither is evidence.
+        """
+        qualifiers: dict[str, Optional[str]] = {}
+        dot_import = False
+        for declaration in root.named_children:
+            if declaration.type != "import_declaration":
+                continue
+            specs: list = []
+            for child in declaration.named_children:
+                if child.type == "import_spec_list":
+                    specs.extend(
+                        spec for spec in child.named_children
+                        if spec.type == "import_spec"
+                    )
+                elif child.type == "import_spec":
+                    specs.append(child)
+            for spec in specs:
+                path_node = spec.child_by_field_name("path")
+                if path_node is None:
+                    continue
+                path = path_node.text.decode("utf-8", errors="replace").strip("\"`")
+                name_node = spec.child_by_field_name("name")
+                if name_node is None:
+                    name = self._go_default_package_name(path)
+                elif name_node.type == "dot":
+                    dot_import = True
+                    continue
+                elif name_node.type == "blank_identifier":
+                    continue
+                else:
+                    name = name_node.text.decode("utf-8", errors="replace")
+                if not name or not path:
+                    continue
+                qualifiers[name] = path if name not in qualifiers else None
+        return qualifiers, dot_import
+
+    @staticmethod
+    def _go_named_type(type_node) -> Optional[tuple[Optional[str], str]]:
+        """``(qualifier, name)`` for ``T``, ``*T``, ``pkg.T``, ``*pkg.T``, ``T[P]``.
+
+        ``None`` for any other type (slice, map, func, interface literal,
+        ``**T``): no method call on those reaches a named type's method.
+        """
+        node = type_node
+        pointers = 0
+        while node is not None and node.type in (
+            "generic_type", "parenthesized_type", "pointer_type",
+        ):
+            if node.type == "generic_type":
+                node = node.child_by_field_name("type")
+                continue
+            if node.type == "pointer_type":
+                pointers += 1
+                if pointers > 1:
+                    return None
+            node = next(
+                (child for child in node.named_children if child.type != "comment"),
+                None,
+            )
+        if node is None:
+            return None
+        if node.type == "type_identifier":
+            return None, node.text.decode("utf-8", errors="replace")
+        if node.type == "qualified_type":
+            package = node.child_by_field_name("package")
+            name = node.child_by_field_name("name")
+            if package is not None and name is not None:
+                return (
+                    package.text.decode("utf-8", errors="replace"),
+                    name.text.decode("utf-8", errors="replace"),
+                )
+        return None
+
+    @staticmethod
+    def _go_bound_names(node, field: str) -> list[str]:
+        """The identifiers a declaration's ``field`` binds, ``_`` left out."""
+        names: list[str] = []
+        for field_node in node.children_by_field_name(field):
+            candidates = (
+                field_node.named_children
+                if field_node.type == "expression_list"
+                else (field_node,)
+            )
+            names.extend(
+                candidate.text.decode("utf-8", errors="replace")
+                for candidate in candidates
+                if candidate.type == "identifier" and candidate.text != b"_"
+            )
+        return names
+
+    @staticmethod
+    def _go_expressions(node, field: str) -> list:
+        """The expressions in one field, unwrapping an ``expression_list``."""
+        expressions: list = []
+        for field_node in node.children_by_field_name(field):
+            if field_node.type == "expression_list":
+                expressions.extend(
+                    child for child in field_node.named_children
+                    if child.type != "comment"
+                )
+            else:
+                expressions.append(field_node)
+        return expressions
+
+    @staticmethod
+    def _go_type_parameter_names(node) -> set[str]:
+        """The type parameters a Go function or method declaration brings in.
+
+        ``func Each[T any]()`` brings ``T``, and so does the method
+        ``func (s *Set[T]) Add(v T)`` through its receiver.
+        """
+        names: set[str] = set()
+        parameters = node.child_by_field_name("type_parameters")
+        if parameters is not None:
+            for declaration in parameters.named_children:
+                if declaration.type == "type_parameter_declaration":
+                    names.update(CodeParser._go_bound_names(declaration, "name"))
+        if node.type == "method_declaration":
+            receiver = node.child_by_field_name("receiver")
+            stack = [receiver] if receiver is not None else []
+            while stack:
+                current = stack.pop()
+                if current.type == "type_arguments":
+                    for argument in current.named_children:
+                        name_nodes = (
+                            [argument] if argument.type == "type_identifier"
+                            else [
+                                child for child in argument.named_children
+                                if child.type == "type_identifier"
+                            ]
+                        )
+                        names.update(
+                            name_node.text.decode("utf-8", errors="replace")
+                            for name_node in name_nodes
+                        )
+                    continue
+                stack.extend(current.named_children)
+        return names
+
+    @staticmethod
+    def _go_stampable(edge: EdgeInfo) -> bool:
+        """Is *edge* a Go method call on a value other than the method's own receiver?"""
+        return (
+            edge.kind == "CALLS"
+            and isinstance(edge.extra.get("receiver"), str)
+            and not edge.extra.get("go_method_receiver")
+        )
+
+    def _collect_go_typed_receivers(
+        self, root, file_path: str, edges: list[EdgeInfo],
+    ) -> dict[tuple[int, str, str], Optional[dict[str, str]]]:
+        """What each Go method call's receiver is declared as, by call site.
+
+        Keyed by ``(line, receiver, method)``, as the call extractor writes
+        the edge. The value is the extra to stamp: ``receiver_type`` with
+        ``receiver_package_dir`` when the source writes the type (parameter,
+        ``var``, ``&T{}``, ``T{}``, ``new(T)``, ``x.(T)``), or
+        ``receiver_call`` with ``receiver_call_package_dir`` when the value
+        comes from a package-level function, whose declared result the graph
+        reads. ``None`` when nothing is known, or when two calls with the
+        same key disagree.
+
+        A type from outside the repository (the standard library, a module
+        that is not vendored) gets nothing, and neither does an unqualified
+        name in a file with a dot import. A function with no such call among
+        *edges* is not read.
+        """
+        found: dict[tuple[int, str, str], Optional[dict[str, str]]] = {}
+        call_lines = sorted({edge.line for edge in edges if self._go_stampable(edge)})
+        if not call_lines:
+            return found
+        qualifiers, dot_import = self._go_import_qualifiers(root)
+        own_dir = file_path.rpartition("/")[0]
+        package_dirs: dict[str, Optional[str]] = {}
+        local_type = self._GO_LOCAL_TYPE
+        predeclared_types = self._GO_PREDECLARED_TYPES
+        builtin_functions = self._GO_BUILTIN_FUNCTIONS
+        scope_nodes = self._GO_SCOPE_NODES
+        function_nodes = self._GO_FUNCTION_NODES
+        skipped = self._GO_SKIPPED_NODES
+        max_depth = self._MAX_AST_DEPTH
+
+        # One table of what each name means where the walk is. Entering a
+        # scope notes how long ``undo`` is; leaving it puts back every name
+        # bound since. Copying the table for each scope instead made a file
+        # with many package-level names slow.
+        env: dict[str, Optional[dict[str, str]]] = {}
+        undo: list[tuple[str, bool, Optional[dict[str, str]]]] = []
+
+        def assign(name: str, binding: Optional[dict[str, str]]) -> None:
+            undo.append((name, name in env, env.get(name)))
+            env[name] = binding
+
+        def leave(mark: int) -> None:
+            while len(undo) > mark:
+                name, existed, previous = undo.pop()
+                if existed:
+                    env[name] = previous
+                else:
+                    env.pop(name, None)
+
+        def package_dir(qualifier: str) -> Optional[str]:
+            if qualifier not in package_dirs:
+                path = qualifiers.get(qualifier)
+                resolved = (
+                    self._resolve_go_package_dir(path, file_path) if path else None
+                )
+                package_dirs[qualifier] = (
+                    normalize_file_path(resolved) if resolved is not None else None
+                )
+            return package_dirs[qualifier]
+
+        def type_binding(
+            reference: Optional[tuple[Optional[str], str]],
+        ) -> Optional[dict[str, str]]:
+            if reference is None:
+                return None
+            qualifier, name = reference
+            if qualifier is None:
+                if (
+                    dot_import
+                    or name in predeclared_types
+                    or local_type + name in env
+                ):
+                    return None
+                directory: Optional[str] = own_dir
+            else:
+                directory = package_dir(qualifier)
+            if directory is None:
+                return None
+            return {
+                "receiver_type": name,
+                "receiver_resolution": "go_declared_type",
+                "receiver_package_dir": directory,
+            }
+
+        def call_binding(call) -> Optional[dict[str, str]]:
+            function = call.child_by_field_name("function")
+            if function is None:
+                return None
+            if function.type == "identifier":
+                name = function.text.decode("utf-8", errors="replace")
+                if name in env or local_type + name in env:
+                    return None
+                if name == "new":
+                    arguments = call.child_by_field_name("arguments")
+                    first = next(
+                        (
+                            child for child in arguments.named_children
+                            if child.type != "comment"
+                        ),
+                        None,
+                    ) if arguments is not None else None
+                    return type_binding(
+                        self._go_named_type(first) if first is not None else None,
+                    )
+                if dot_import or name in builtin_functions:
+                    return None
+                return {
+                    "receiver_call": name,
+                    "receiver_call_package_dir": own_dir,
+                }
+            if function.type == "selector_expression":
+                operand = function.child_by_field_name("operand")
+                field_node = function.child_by_field_name("field")
+                if (
+                    operand is None
+                    or field_node is None
+                    or operand.type != "identifier"
+                ):
+                    return None
+                qualifier = operand.text.decode("utf-8", errors="replace")
+                if qualifier in env:
+                    return None
+                directory = package_dir(qualifier)
+                if directory is None:
+                    return None
+                return {
+                    "receiver_call": field_node.text.decode("utf-8", errors="replace"),
+                    "receiver_call_package_dir": directory,
+                }
+            return None
+
+        def value_binding(value) -> Optional[dict[str, str]]:
+            while (
+                value.type == "parenthesized_expression"
+                and len(value.named_children) == 1
+            ):
+                value = value.named_children[0]
+            if (
+                value.type == "unary_expression"
+                and value.children
+                and value.children[0].type == "&"
+            ):
+                operand = value.child_by_field_name("operand")
+                if operand is None or operand.type != "composite_literal":
+                    return None
+                value = operand
+            if value.type in ("composite_literal", "type_assertion_expression"):
+                return type_binding(
+                    self._go_named_type(value.child_by_field_name("type")),
+                )
+            if value.type == "call_expression":
+                return call_binding(value)
+            if value.type == "identifier":
+                return env.get(value.text.decode("utf-8", errors="replace"))
+            return None
+
+        def bind(names: list, values: list) -> None:
+            """Bind each name; ``None`` names a blank ``_``."""
+            if len(names) == len(values):
+                # Every value is read before any name changes: ``a, b := b, a``.
+                bindings = [value_binding(value) for value in values]
+            elif (
+                len(values) == 1
+                and values[0].type == "type_assertion_expression"
+            ):
+                # ``c, ok := x.(*T)``: the first name holds a ``*T``.
+                bindings = [value_binding(values[0])] + [None] * len(names)
+            else:
+                bindings = [None] * len(names)
+            for name, binding in zip(names, bindings):
+                if name is not None:
+                    assign(name, binding)
+
+        def bind_parameters(node) -> None:
+            for name in self._go_type_parameter_names(node):
+                assign(local_type + name, None)
+            for field_name in ("receiver", "parameters", "result"):
+                for parameter_list in node.children_by_field_name(field_name):
+                    for parameter in parameter_list.named_children:
+                        if parameter.type == "parameter_declaration":
+                            binding = type_binding(
+                                self._go_named_type(
+                                    parameter.child_by_field_name("type"),
+                                ),
+                            )
+                        elif parameter.type == "variadic_parameter_declaration":
+                            binding = None
+                        else:
+                            continue
+                        for name in self._go_bound_names(parameter, "name"):
+                            assign(name, binding)
+
+        def record(call) -> None:
+            receiver, method = self._get_member_call_receiver_method(call, "go")
+            if not receiver or not method:
+                return
+            key = (call.start_point[0] + 1, receiver, method)
+            binding = env.get(receiver)
+            if key in found and found[key] != binding:
+                binding = None
+            found[key] = binding
+
+        def walk(node, depth: int = 0) -> None:
+            if depth > max_depth:
+                return
+            kind = node.type
+            if kind in function_nodes:
+                index = bisect_left(call_lines, node.start_point[0] + 1)
+                if index == len(call_lines) or call_lines[index] > node.end_point[0] + 1:
+                    # No call to stamp in it, and its names end with it.
+                    return
+                mark = len(undo)
+                bind_parameters(node)
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    walk(body, depth + 1)
+                leave(mark)
+                return
+            if kind == "type_switch_statement":
+                mark = len(undo)
+                aliases = self._go_bound_names(node, "alias")
+                for child in node.named_children:
+                    if child.type in ("type_case", "default_case"):
+                        case_mark = len(undo)
+                        for alias in aliases:
+                            assign(alias, None)
+                        walk(child, depth + 1)
+                        leave(case_mark)
+                    elif child.type != "expression_list":
+                        walk(child, depth + 1)
+                leave(mark)
+                return
+            if kind == "call_expression":
+                record(node)
+            elif kind == "short_var_declaration":
+                values = self._go_expressions(node, "right")
+                for value in values:
+                    walk(value, depth + 1)
+                names = [
+                    name.text.decode("utf-8", errors="replace")
+                    if name.type == "identifier" and name.text != b"_" else None
+                    for name in self._go_expressions(node, "left")
+                ]
+                bind(names, values)
+                return
+            elif kind == "var_spec":
+                values = self._go_expressions(node, "value")
+                for value in values:
+                    walk(value, depth + 1)
+                names = [
+                    name.text.decode("utf-8", errors="replace")
+                    if name.text != b"_" else None
+                    for name in node.children_by_field_name("name")
+                ]
+                declared = node.child_by_field_name("type")
+                if declared is not None:
+                    binding = type_binding(self._go_named_type(declared))
+                    for name in names:
+                        if name is not None:
+                            assign(name, binding)
+                else:
+                    bind(names, values)
+                return
+            elif kind == "const_spec":
+                for child in node.named_children:
+                    walk(child, depth + 1)
+                for name in self._go_bound_names(node, "name"):
+                    assign(name, None)
+                return
+            elif kind in ("type_spec", "type_alias"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    assign(local_type + name_node.text.decode(
+                        "utf-8", errors="replace",
+                    ), None)
+                return
+            elif kind in ("range_clause", "receive_statement") and any(
+                child.type == ":=" for child in node.children
+            ):
+                for value in self._go_expressions(node, "right"):
+                    walk(value, depth + 1)
+                for name in self._go_bound_names(node, "left"):
+                    assign(name, None)
+                return
+            mark = len(undo)
+            for child in node.named_children:
+                # A leaf, or a type, holds no call and binds no name.
+                if child.named_child_count and child.type not in skipped:
+                    walk(child, depth + 1)
+            if kind in scope_nodes:
+                leave(mark)
+
+        # Package-level declarations are in scope everywhere in the file, so
+        # they are read before any function body.
+        for child in root.named_children:
+            if child.type in ("var_declaration", "const_declaration"):
+                walk(child)
+        for child in root.named_children:
+            if child.type not in (
+                "const_declaration", "type_declaration", "var_declaration",
+            ):
+                walk(child)
+        return found
+
+    @staticmethod
+    def _apply_go_typed_receivers(
+        edges: list[EdgeInfo],
+        bindings: dict[tuple[int, str, str], Optional[dict[str, str]]],
+    ) -> None:
+        """Stamp each Go method call with what its receiver is declared as.
+
+        A call on the method's own receiver keeps ``go_method_receiver``,
+        which the same-file pass already answers.
+        """
+        if not bindings:
+            return
+        for edge in edges:
+            if not CodeParser._go_stampable(edge):
+                continue
+            receiver = edge.extra["receiver"]
+            method = edge.target.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            binding = bindings.get((edge.line, receiver, method))
+            if binding:
+                edge.extra = {**edge.extra, **binding}
+
+    @staticmethod
+    def _go_type_kind(node) -> Optional[str]:
+        """What a Go type declaration defines: ``struct``, ``interface``,
+        ``named`` or ``other``.
+
+        ``named`` is a type defined from another named type
+        (``type Reader io.Reader``): it may be an interface underneath.
+        ``other`` is a slice, map, func, channel, array or pointer type, which
+        has only the methods declared on it.
+        """
+        spec = node if node.type == "type_spec" else next(
+            (child for child in node.named_children if child.type == "type_spec"),
+            None,
+        )
+        body = spec.child_by_field_name("type") if spec is not None else None
+        if body is None:
+            return None
+        if body.type == "struct_type":
+            return "struct"
+        if body.type == "interface_type":
+            return "interface"
+        if body.type in (
+            "generic_type", "parenthesized_type", "qualified_type", "type_identifier",
+        ):
+            return "named"
+        return "other"
+
+    def _stamp_go_embedded_packages(
+        self, root, file_path: str, edges: list[EdgeInfo],
+    ) -> None:
+        """Stamp the package directory each qualified Go embedding names.
+
+        ``struct { web.Context }`` embeds the ``Context`` of the package this
+        file imports as ``web``, not a ``Context`` of whatever other package
+        it imports. An embedding from outside the repository (``sync.Mutex``)
+        gets no stamp. See: #1262
+        """
+        embedded = [
+            edge for edge in edges
+            if edge.kind == "INHERITS"
+            and "::" not in edge.target
+            and "." in edge.target
+        ]
+        if not embedded:
+            return
+        qualifiers, _ = self._go_import_qualifiers(root)
+        for edge in embedded:
+            path = qualifiers.get(edge.target.rpartition(".")[0])
+            resolved = self._resolve_go_package_dir(path, file_path) if path else None
+            if resolved is not None:
+                edge.extra = {
+                    **edge.extra, "go_package_dir": normalize_file_path(resolved),
+                }
+
+    @classmethod
+    def _get_go_single_result(cls, node) -> Optional[str]:
+        """The one result type a Go function declares, or ``None``.
+
+        ``func New() *Echo`` gives ``*Echo``, and so does ``(e *Echo)``.
+        Several results give ``None``, and so does a result that is one of
+        the declaration's own type parameters: ``func Must[V any](v V) V``
+        returns whatever ``V`` is, not a package type called ``V``.
+        """
+        result = node.child_by_field_name("result")
+        if result is None:
+            return None
+        if result.type == "parameter_list":
+            parameters = [
+                child for child in result.named_children if child.type != "comment"
+            ]
+            if (
+                len(parameters) != 1
+                or parameters[0].type != "parameter_declaration"
+                or len(parameters[0].children_by_field_name("name")) > 1
+            ):
+                return None
+            result = parameters[0].child_by_field_name("type")
+            if result is None:
+                return None
+        named = cls._go_named_type(result)
+        if (
+            named is not None
+            and named[0] is None
+            and named[1] in cls._go_type_parameter_names(node)
+        ):
+            return None
+        return result.text.decode("utf-8", errors="replace")
+
     @staticmethod
     def _cpp_scope_join(
         outer: Optional[str],
@@ -24525,6 +25167,8 @@ class CodeParser:
 
     def _get_return_type(self, node, language: str, source: bytes) -> Optional[str]:
         """Extract return type annotation if present."""
+        if language == "go":
+            return self._get_go_single_result(node)
         for child in node.children:
             if child.type in ("type", "return_type", "type_annotation", "return_type_definition"):
                 return child.text.decode("utf-8", errors="replace")

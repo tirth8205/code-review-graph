@@ -95,6 +95,21 @@
   `X`; a method `X` inherits can be pinned to a same-named method in another
   class; and `$this->service = app(X::class)` in `setUp` does not count as
   testing `X`. Run `build` to pick this up (#850).
+- A Go method call on a value whose type the source writes out now goes to
+  that type's method. `func Handler(c *web.Context) { c.String() }` was
+  AMBIGUOUS between every `String` in the `web` package; it now calls
+  `Context.String`, wherever in the package that method is declared, or the
+  method the type gets from a type it embeds. This covers parameters, `var`,
+  `&T{}`, `T{}`, `new(T)`, `x.(T)`, and a value from a package-level function
+  that returns one named type (`e := web.New()`). A call on an interface, on
+  a type alias, or on a type that embeds an interface or a type from outside
+  the repository keeps every method of that name as a candidate, but no
+  longer a package-level function. A call on a struct that has no such
+  method, in itself or in a type it embeds, such as `opts.Remotes()` on a
+  func-typed field, is left unresolved rather than given another type's
+  method. A result that is the function's own type parameter changes
+  nothing. Go functions now also store their single result type. Run `build`
+  once to update a graph (#1262).
 - Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
   aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
