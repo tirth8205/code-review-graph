@@ -373,10 +373,14 @@
   method with no annotation, two that disagree, an `async def`, one wrapped by
   an unknown decorator, or one written `-> Any`, `-> object`, `-> Self`, or
   a type variable or type alias, made in the file or imported, still types
-  nothing. A `self.x` field now also reads `self.m()` and `self.prop` this
-  way, so a field one method sets with `Http()` and another with a method or
-  property that returns another class, such as its base, is now left
-  untyped, as other clashes are (#1261).
+  nothing. Nor does a return written `A | B`, on a method or a top-level
+  `def`, which before linked to `A` alone; `A | None` is still `A`. A
+  dotted return on a method or `@property`, such as `-> models.Pool`, is read
+  in the module `models` names, so `-> asyncio.Task` is no longer the `Task`
+  class the file defines. A `self.x` field now also reads `self.m()` and
+  `self.prop` this way, so a field one method sets with `Http()` and another
+  with a method or property that returns another class, such as its base, is
+  now left untyped, as other clashes are (#1261).
 
 ## [2.4.0] - 2026-11-10
 

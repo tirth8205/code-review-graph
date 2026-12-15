@@ -9297,12 +9297,22 @@ class CodeParser:
     @classmethod
     def _base_type_name(cls, annotation: str) -> Optional[str]:
         """Return the receiver class from a generic/nullable annotation."""
+        path = cls._base_type_path(annotation)
+        return path.rsplit(".", 1)[-1] if path is not None else None
+
+    @classmethod
+    def _base_type_path(cls, annotation: str) -> Optional[str]:
+        """Like :meth:`_base_type_name`, with any dotted prefix kept.
+
+        ``Optional[asyncio.Task]`` gives ``asyncio.Task``.
+        """
         current = annotation.strip()
         for _ in range(4):
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
             if match is None:
                 return None
-            outer = match.group(1).rsplit(".", 1)[-1]
+            path = match.group(1)
+            outer = path.rsplit(".", 1)[-1]
             remainder = current[match.end():].lstrip()
             if remainder.startswith("[]"):
                 return None
@@ -9322,7 +9332,7 @@ class CodeParser:
                 "string", "unknown", "void",
             ):
                 return None
-            return outer
+            return path
         return None
 
     def _resolve_typed_method_target(
@@ -10421,10 +10431,20 @@ class CodeParser:
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
-        if type_name in _PY_OPAQUE_RETURN_NAMES:
-            # ``Any``, ``object`` and ``Self`` name no one class: no evidence,
+        if (
+            type_name in _PY_OPAQUE_RETURN_NAMES
+            or self._python_annotation_is_union(annotation)
+        ):
+            # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
             # so a constructor elsewhere still types the name.
             return "unknown", ""
+        type_path = self._base_type_path(annotation) or type_name
+        if "." in type_path:
+            dotted = self._python_dotted_annotation_evidence(
+                type_path, defining_file, context,
+            )
+            if dotted is not None:
+                return dotted
         if defining_file == context.file_path:
             if type_name in context.type_var_names:
                 return "unknown", ""
@@ -10447,6 +10467,48 @@ class CodeParser:
         if identity is None or not self._python_module_defines_class(*identity):
             return "unknown", ""
         return "class", _python_qualified_class_identity(*identity)
+
+    def _python_dotted_annotation_evidence(
+        self,
+        type_path: str,
+        defining_file: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """What ``-> models.Pool`` says a value is.
+
+        The class lives in the module the prefix names, never in this file
+        or under a name it imports, so ``-> asyncio.Task`` is not a ``Task``
+        class of the repository. Only a prefix this file binds to a module of
+        the repository counts; another file's module prefixes are not read.
+        A prefix that is a class, as in ``Outer.Inner``, gives None: the last
+        name answers, as for any other annotation.
+        """
+        root, _, rest = type_path.partition(".")
+        type_name = type_path.rsplit(".", 1)[-1]
+        if defining_file != context.file_path:
+            if root in self._python_module_class_identities(defining_file):
+                return None
+            return "unknown", ""
+        if root in context.symbol_origins:
+            # ``from .shapes import Outer`` then ``-> Outer.Inner``.
+            return None
+        modules = context.module_bindings.get(root)
+        if not modules:
+            # A class this file defines answers by name; an import from
+            # outside the repository is no class of it.
+            return ("unknown", "") if root in context.imported_names else None
+        if "." in rest:
+            # ``pkg.models.Pool`` is left to the name, as before, unless this
+            # file has a ``Pool`` of its own, which it cannot mean.
+            if type_name in context.class_names or type_name in context.imported_names:
+                return "unknown", ""
+            return "class", type_name
+        if len(modules) != 1:
+            return "unknown", ""
+        module_file = next(iter(modules))
+        if not self._python_module_defines_class(module_file, type_name):
+            return "unknown", ""
+        return "class", _python_qualified_class_identity(module_file, type_name)
 
     def _python_module_defines_class(self, module_file: str, class_name: str) -> bool:
         """Whether *module_file* defines one class named *class_name*.
@@ -10639,6 +10701,8 @@ class CodeParser:
             element = self._python_annotation_at_path(annotation, path)
             if element is not None:
                 type_name = self._base_type_name(element)
+                if type_name and self._python_annotation_is_union(element):
+                    return "unknown", ""
                 return ("class", type_name) if type_name else ("builtin", "")
             return "unknown", ""
         method = (
@@ -10882,6 +10946,34 @@ class CodeParser:
                 start = position + 1
         elements.append(inner[start:].strip())
         return [element for element in elements if element]
+
+    @staticmethod
+    def _python_annotation_is_union(annotation: str) -> bool:
+        """Whether *annotation* is ``A | B``: two or more types besides None.
+
+        Such a value may be either one, so it names no one class.
+        ``A | None`` is just ``A``.
+        """
+        current = annotation.strip()
+        if len(current) >= 2 and current[0] in "\"'" and current[-1] == current[0]:
+            current = current[1:-1]
+        members: list[str] = []
+        depth = 0
+        start = 0
+        for position, character in enumerate(current):
+            if character in "[({":
+                depth += 1
+            elif character in "])}":
+                depth -= 1
+            elif character == "|" and depth == 0:
+                members.append(current[start:position])
+                start = position + 1
+        members.append(current[start:])
+        others = [
+            member for member in (part.strip().strip("\"'").strip() for part in members)
+            if member and member != "None"
+        ]
+        return len(others) > 1
 
     def _python_module_return_annotations(
         self, module_file: str,

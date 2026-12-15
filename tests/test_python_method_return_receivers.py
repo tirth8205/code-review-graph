@@ -6,10 +6,10 @@ bare ``urlopen`` even though the file says plainly which class it is. Only
 module-level ``def`` annotations and ``@property`` getters were read.
 
 The method's own annotation is the only thing read: no method body is
-inspected for a return type. Everything else keeps the honest default: a
+inspected for a return type. Everything else keeps the default: a
 method with no annotation, two answers for one method, a builtin return, a
 return that names no one class (``Any``, ``object``, ``Self``, a type
-variable), a decorator that may wrap the method, and an ``async def`` all
+variable, ``A | B``), a decorator that may wrap the method, and an ``async def`` all
 leave the call unresolved.
 
 Assertions go through ``query_graph``, the entry point the MCP tool calls,
@@ -450,6 +450,192 @@ def test_a_return_that_names_no_class_adds_no_evidence(
     assert set(_bindings(tmp_path, "models.py", "raw").values()) == {"unknown"}
 
 
+# ``-> Pool | Spare`` may give back either class, so it is no one class, the
+# same for a method and a top-level ``def``. ``-> Pool | None`` is still Pool.
+_UNION_HOLDER = '''\
+class Pool:
+    def urlopen(self, url):
+        return url
+
+
+class Spare:
+    def urlopen(self, url):
+        return None
+
+
+def make_either() -> {annotation}:
+    return Pool()
+
+
+class Holder:
+    def __init__(self):
+        self.conn = Pool()
+
+    def reset(self):
+        self.conn = self._raw()
+
+    def _raw(self) -> {annotation}:
+        return None
+
+    def maybe(self) -> "Pool | None":
+        return None
+
+    def use_field(self):
+        return self.conn.urlopen("/")
+
+    def use_local(self):
+        raw = self._raw()
+        return raw.urlopen("/")
+
+    def use_function(self):
+        either = make_either()
+        return either.urlopen("/")
+
+    def use_optional(self):
+        found = self.maybe()
+        return found.urlopen("/")
+'''
+
+
+@pytest.mark.parametrize(
+    "annotation", ["Pool | Spare", "Spare | Pool", '"Pool | None | Spare"'],
+)
+def test_a_return_that_may_be_two_classes_adds_no_evidence(tmp_path, annotation):
+    (tmp_path / "models.py").write_text(
+        _UNION_HOLDER.format(annotation=annotation), encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(
+        "from models import Holder\n\n"
+        "def outside(holder: Holder):\n"
+        "    raw = holder._raw()\n"
+        "    return raw.urlopen('/')\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    pool_callers = _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+    spare_callers = _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+    assert {"use_field", "use_optional"} <= pool_callers
+    assert not {"use_local", "use_function", "outside"} & (pool_callers | spare_callers)
+    assert set(_bindings(tmp_path, "models.py", "raw").values()) == {"unknown"}
+    assert set(_bindings(tmp_path, "models.py", "either").values()) == {"unknown"}
+    assert set(_bindings(tmp_path, "use.py", "raw").values()) == {"unknown"}
+
+
+# ``-> asyncio.Task`` is not the ``Task`` this file defines; ``-> models.Pool``
+# is the ``Pool`` of the module ``models`` names, not a same-named decoy; and
+# ``-> Outer.Inner`` and ``-> Frame.Part`` are still the nested classes.
+_DOTTED_RUNNER = '''\
+import asyncio
+
+import pkg.shapes
+from pkg import models
+
+from .shapes import Frame
+
+
+class Task:
+    def cancel(self):
+        return None
+
+
+class Outer:
+    class Inner:
+        def go(self):
+            return 1
+
+
+class Runner:
+    def spawn(self) -> asyncio.Task:
+        return None
+
+    @property
+    def current(self) -> "asyncio.Task":
+        return None
+
+    def pool(self) -> models.Pool:
+        return models.Pool()
+
+    def use_spawn(self):
+        task = self.spawn()
+        return task.cancel()
+
+    def use_current(self):
+        running = self.current
+        return running.cancel()
+
+    def inner(self) -> Outer.Inner:
+        return Outer.Inner()
+
+    def use_pool(self):
+        conn = self.pool()
+        return conn.urlopen("/")
+
+    def use_inner(self):
+        found = self.inner()
+        return found.go()
+
+    def part(self) -> Frame.Part:
+        return Frame.Part()
+
+    def use_part(self):
+        piece = self.part()
+        return piece.bend()
+
+    def shaped(self) -> pkg.shapes.Task:
+        return None
+
+    def use_shaped(self):
+        task = self.shaped()
+        return task.cancel()
+'''
+
+_SHAPES = '''\
+class Frame:
+    class Part:
+        def bend(self):
+            return 1
+
+
+class Task:
+    def cancel(self):
+        return 2
+'''
+
+
+def test_a_dotted_return_is_read_in_the_module_its_prefix_names(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "models.py").write_text(_PLAIN_POOL, encoding="utf-8")
+    (package / "decoy.py").write_text(_PLAIN_POOL, encoding="utf-8")
+    (package / "shapes.py").write_text(_SHAPES, encoding="utf-8")
+    (package / "runner.py").write_text(_DOTTED_RUNNER, encoding="utf-8")
+    (package / "use.py").write_text(
+        "from .runner import Runner\n\n"
+        "def outside(runner: Runner):\n"
+        "    task = runner.spawn()\n"
+        "    return task.cancel()\n\n"
+        "def outside_inner(runner: Runner):\n"
+        "    found = runner.inner()\n"
+        "    return found.go()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert not _callers(tmp_path, _qn(tmp_path, "pkg/runner.py", "Task.cancel"))
+    assert {"use_inner", "outside_inner"} <= _callers(
+        tmp_path, _qn(tmp_path, "pkg/runner.py", "Inner.go"),
+    )
+    assert "use_part" in _callers(
+        tmp_path, _qn(tmp_path, "pkg/shapes.py", "Part.bend"),
+    )
+    assert set(_bindings(tmp_path, "pkg/runner.py", "task").values()) == {"unknown"}
+    assert set(_bindings(tmp_path, "pkg/use.py", "task").values()) == {"unknown"}
+    assert "use_pool" in _callers(
+        tmp_path, _qn(tmp_path, "pkg/models.py", "Pool.urlopen"),
+    )
+    assert not _callers(tmp_path, _qn(tmp_path, "pkg/decoy.py", "Pool.urlopen"))
+
+
 # ---------------------------------------------------------------------------
 # (g) a tuple return annotation
 # ---------------------------------------------------------------------------
@@ -551,7 +737,7 @@ Alias = int
 '''
 
 _IMPORTED_OPAQUE_HOLDER = '''\
-from ._types import {annotation}
+{import_line}
 from .pool import Pool
 
 
@@ -580,8 +766,18 @@ class Pool:
 '''
 
 
-@pytest.mark.parametrize("annotation", ["T", "Alias"])
-def test_an_imported_name_that_is_no_class_adds_no_evidence(tmp_path, annotation):
+@pytest.mark.parametrize(
+    ("import_line", "annotation"),
+    [
+        ("from ._types import T", "T"),
+        ("from ._types import Alias", "Alias"),
+        ("from . import _types", "_types.T"),
+        ("from . import _types", "_types.Alias"),
+    ],
+)
+def test_an_imported_name_that_is_no_class_adds_no_evidence(
+    tmp_path, import_line, annotation,
+):
     """``from ._types import T`` then ``-> T``: there is no class ``T``."""
     package = tmp_path / "pkg"
     package.mkdir()
@@ -589,7 +785,10 @@ def test_an_imported_name_that_is_no_class_adds_no_evidence(tmp_path, annotation
     (package / "_types.py").write_text(_TYPES, encoding="utf-8")
     (package / "pool.py").write_text(_PLAIN_POOL, encoding="utf-8")
     (package / "models.py").write_text(
-        _IMPORTED_OPAQUE_HOLDER.format(annotation=annotation), encoding="utf-8",
+        _IMPORTED_OPAQUE_HOLDER.format(
+            import_line=import_line, annotation=annotation,
+        ),
+        encoding="utf-8",
     )
     (package / "use.py").write_text(
         "from .models import Holder\n\n"
