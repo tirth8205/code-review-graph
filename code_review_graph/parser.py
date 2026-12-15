@@ -3178,6 +3178,115 @@ def _php_namespaces(root_node) -> list[str]:
     return namespaces
 
 
+# Laravel's container: ``app()``/``resolve()``, its ``make``/``makeWith``
+# methods, and the ``App`` facade. PHP function and method names ignore case.
+_PHP_CONTAINER_FUNCTIONS = frozenset({"app", "resolve"})
+_PHP_CONTAINER_METHODS = frozenset({"make", "makewith"})
+_PHP_CONTAINER_FACADES = frozenset({"app", "illuminate\\support\\facades\\app"})
+
+
+class _PhpContainerBinding(str):
+    """A PHP variable's class, read from a Laravel container lookup (#850).
+
+    The value is the class text, so every consumer reads it as a plain string;
+    the type only tells the receiver evidence apart from ``new X()``.
+    """
+
+    __slots__ = ()
+
+
+def _php_is_container(node) -> bool:
+    """Is *node* the container itself: ``app()`` or ``$this->app``?"""
+    if node is None:
+        return False
+    if node.type == "function_call_expression":
+        function = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        return (
+            function is not None
+            and function.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
+            == "app"
+            and (arguments is None or not arguments.named_children)
+        )
+    if node.type == "member_access_expression":
+        owner = node.child_by_field_name("object")
+        name = node.child_by_field_name("name")
+        return (
+            owner is not None
+            and owner.text == b"$this"
+            and name is not None
+            and name.text == b"app"
+        )
+    return False
+
+
+def _php_container_lookup_class(node) -> Optional[str]:
+    """The class a Laravel container lookup of ``X::class`` gives, else None.
+
+    ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
+    ``$this->app->make(X::class)`` and ``App::make(X::class)`` (and
+    ``makeWith``) return an ``X``, as ``new X()`` does (#850). A string key,
+    no argument, or any other shape names no class.
+    """
+    if node is None:
+        return None
+    if node.type == "function_call_expression":
+        function = node.child_by_field_name("function")
+        if function is None or function.type not in ("name", "qualified_name"):
+            return None
+        name = function.text.decode("utf-8", errors="replace").lstrip("\\")
+        if name.casefold() not in _PHP_CONTAINER_FUNCTIONS:
+            return None
+    elif node.type in ("member_call_expression", "nullsafe_member_call_expression"):
+        method = node.child_by_field_name("name")
+        if (
+            method is None
+            or method.text.decode("utf-8", errors="replace").casefold()
+            not in _PHP_CONTAINER_METHODS
+            or not _php_is_container(node.child_by_field_name("object"))
+        ):
+            return None
+    elif node.type == "scoped_call_expression":
+        scope = node.child_by_field_name("scope")
+        method = node.child_by_field_name("name")
+        if (
+            scope is None
+            or method is None
+            or scope.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
+            not in _PHP_CONTAINER_FACADES
+            or method.text.decode("utf-8", errors="replace").casefold()
+            not in _PHP_CONTAINER_METHODS
+        ):
+            return None
+    else:
+        return None
+
+    arguments = node.child_by_field_name("arguments")
+    first = next(
+        (
+            child for child in (arguments.named_children if arguments else ())
+            if child.type == "argument"
+        ),
+        None,
+    )
+    # A named or unpacked argument has more than the one expression.
+    if first is None or len(first.named_children) != 1:
+        return None
+    constant = first.named_children[0]
+    if constant.type != "class_constant_access_expression":
+        return None
+    parts = constant.named_children
+    if (
+        len(parts) != 2
+        or parts[0].type not in ("name", "qualified_name")
+        or parts[1].type != "name"
+        or parts[1].text.decode("utf-8", errors="replace").casefold() != "class"
+    ):
+        return None
+    class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
+    return class_name or None
+
+
 def _csharp_namespaces(root_node) -> list[str]:
     """Return all namespaces declared in a C# compilation unit.
 
@@ -8750,6 +8859,11 @@ class CodeParser:
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
+        # PHP calls on an expression, such as ``app(X::class)->run()``, have no
+        # receiver name, so they are filed under their line and method. Count
+        # them, so two such calls on one line are not taken for each other.
+        expression_calls: dict[tuple[int, str], int] = {}
+        container_targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -8812,7 +8926,17 @@ class CodeParser:
                             scoped[_csharp_name(child.child_by_field_name("name"))] = ""
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
+                if language == "php":
+                    # PHP has no block scope: a variable set again inside the
+                    # block may hold either value after it.
+                    for name in [n for n in bindings if scoped.get(n) != bindings[n]]:
+                        bindings.pop(name)
                 return
+
+            if language == "php" and node.type == "foreach_statement":
+                # ``foreach ($xs as $k => $v)`` sets ``$k`` and ``$v`` again.
+                for name in self._php_foreach_variables(node):
+                    bindings.pop(name, None)
 
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
@@ -8848,11 +8972,12 @@ class CodeParser:
                     type_name = (
                         class_fields.get(receiver) if this_field else bindings.get(receiver)
                     )
-                    evidence = (
-                        "constructed_receiver"
-                        if language == "php"
-                        else "typed_receiver"
-                    )
+                    evidence = "typed_receiver"
+                    if isinstance(type_name, _PhpContainerBinding):
+                        # Edge extras hold plain strings.
+                        type_name, evidence = str(type_name), "container_receiver"
+                    elif language == "php":
+                        evidence = "constructed_receiver"
                     if (
                         type_name is None
                         and not this_field
@@ -8910,11 +9035,38 @@ class CodeParser:
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
+                elif method and language == "php" and node.type in (
+                    "member_call_expression", "nullsafe_member_call_expression",
+                ):
+                    # ``app(X::class)->run()`` runs ``X::run`` (#850).
+                    line = node.start_point[0] + 1
+                    expression_calls[(line, method)] = (
+                        expression_calls.get((line, method), 0) + 1
+                    )
+                    looked_up = _php_container_lookup_class(
+                        node.child_by_field_name("object"),
+                    )
+                    if looked_up:
+                        target = self._resolve_typed_method_target(
+                            looked_up,
+                            method,
+                            file_path,
+                            language,
+                            import_map,
+                            defined_names,
+                        )
+                        if target:
+                            container_targets[(line, "", method)] = (
+                                target, looked_up, "container_receiver",
+                            )
 
             for child in node.children:
                 walk(child, bindings, class_fields, depth + 1)
 
         walk(root, {}, {})
+        for key, value in container_targets.items():
+            if expression_calls.get((key[0], key[2])) == 1:
+                targets[key] = value
         return targets
 
     def _collect_class_typed_fields(
@@ -9161,6 +9313,12 @@ class CodeParser:
                     ).strip("\\")
                     if name and type_name:
                         result[name] = type_name
+            elif name_node is not None and name_node.type == "variable_name":
+                # ``$x = app(X::class)`` gives an ``X`` just as ``new X()`` does.
+                looked_up = _php_container_lookup_class(value_node)
+                name = name_node.text.decode("utf-8", errors="replace")
+                if name and looked_up:
+                    result[name] = _PhpContainerBinding(looked_up)
 
         return result
 
@@ -9174,6 +9332,26 @@ class CodeParser:
             return set()
         name = name_node.text.decode("utf-8", errors="replace")
         return {name} if name else set()
+
+    @staticmethod
+    def _php_foreach_variables(node) -> set[str]:
+        """Variables a PHP ``foreach (... as $k => $v)`` header sets."""
+        names: set[str] = set()
+        after_as = False
+        for child in node.children:
+            if child.type == "as":
+                after_as = True
+            elif child.type == ")" or child == node.child_by_field_name("body"):
+                break
+            elif after_as:
+                stack = [child]
+                while stack:
+                    current = stack.pop()
+                    if current.type == "variable_name":
+                        names.add(current.text.decode("utf-8", errors="replace"))
+                    else:
+                        stack.extend(current.named_children)
+        return names
 
     @classmethod
     def _store_typed_binding(
@@ -9315,7 +9493,15 @@ class CodeParser:
             position = edge.extra.get("source_offset", -1) if language == "csharp" else edge.line
             evidence = (
                 targets.get((position, receiver or "", method))
-                if receiver or language == "csharp" else None
+                if (
+                    receiver
+                    or language == "csharp"
+                    or (
+                        language == "php"
+                        and edge.extra.get("receiver_form") == "expression"
+                    )
+                )
+                else None
             )
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
@@ -9328,7 +9514,10 @@ class CodeParser:
                 if target is None:
                     # Only the type is known; the target stays as written.
                     resolved_target = edge.target
-                elif evidence_kind == "constructed_receiver" or language == "csharp":
+                elif (
+                    evidence_kind in ("constructed_receiver", "container_receiver")
+                    or language == "csharp"
+                ):
                     # Keep PHP/C# parse-only CALLS output backward-compatible
                     # (bare method target) while preserving the receiver
                     # class scope for the graph-wide resolver.
@@ -17801,6 +17990,23 @@ class CodeParser:
                 line=child.start_point[0] + 1,
                 extra=call_extra,
             ))
+            looked_up = (
+                _php_container_lookup_class(child) if language == "php" else None
+            )
+            if looked_up:
+                # ``app(X::class)`` builds an ``X`` as ``new X()`` does, so it
+                # is a call to the class too (#850).
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=caller,
+                    target=self._resolve_call_target(
+                        looked_up, file_path, language,
+                        import_map or {}, defined_names or set(),
+                    ),
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                    extra={"framework": "laravel", "laravel_kind": "container_lookup"},
+                ))
 
         return False
 

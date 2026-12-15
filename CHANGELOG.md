@@ -81,6 +81,20 @@
   same file, such as `x := &T{}; x.M()`, a parameter `x *T` or a range
   variable, now also stays unresolved until the parser can type Go values.
   Run `build` once to fix a graph already stored (#1260).
+- PHP: a class taken from the Laravel container (`app(X::class)`,
+  `resolve(X::class)`, `app()->make(X::class)`, `$this->app->make(X::class)`,
+  `App::make(X::class)`) now counts as a call to `X`, as `new X()` does. A
+  call made on it, inline or through a local variable, is pinned to `X`'s
+  method, so the test is no longer a guess. A framework class such as
+  `Illuminate\Contracts\Config\Repository`, from `app()` or `new`, is no
+  longer taken for a class with the same short name in another namespace,
+  which made a test look like it covered code it never runs. A variable set
+  again inside an `if`, a loop or a `foreach` header is no longer taken to
+  keep its first class. Some cases, shared with `new`, are still missed:
+  `X::class` written in full or through an alias does not count as a call to
+  `X`; a method `X` inherits can be pinned to a same-named method in another
+  class; and `$this->service = app(X::class)` in `setUp` does not count as
+  testing `X`. Run `build` to pick this up (#850).
 - Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
   aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
