@@ -45,6 +45,7 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .helm import VALUES_LINE_KEY, template_values_line
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -773,6 +774,18 @@ def _parser_load_timeout_seconds() -> float:
     return timeout
 
 
+def _language_pack_parent() -> str | None:
+    """Return the folder the parent imports ``tree_sitter_language_pack`` from."""
+    try:
+        spec = importlib.util.find_spec("tree_sitter_language_pack")
+    except (ImportError, OSError, ValueError):
+        return None
+    module_file = spec.origin if spec is not None else None
+    if not module_file:
+        return None
+    return str(Path(module_file).resolve().parent.parent)
+
+
 def _parser_probe_env() -> dict[str, str]:
     """Build the environment for a disposable grammar-load probe.
 
@@ -780,18 +793,15 @@ def _parser_probe_env() -> dict[str, str]:
     grammar cannot take down the parent. The child must still be able to
     import the same ``tree_sitter_language_pack`` the parent can see
     (venv site-packages, ``pip install --user``, or a non-standard
-    ``sys.path`` entry). Isolated mode (``python -I``) is intentionally
-    avoided for this reason (#760, #807).
+    ``sys.path`` entry). Isolated mode (``python -I``) would also ignore
+    ``PYTHONPATH`` and the user site, so it is not used (#760, #807). The
+    child leaves the working folder off ``sys.path`` instead and starts in
+    :func:`_parser_probe_cwd`; see :func:`_parser_probe_command`.
     """
     env = os.environ.copy()
-    try:
-        spec = importlib.util.find_spec("tree_sitter_language_pack")
-    except (ImportError, OSError, ValueError):
+    pack_parent = _language_pack_parent()
+    if pack_parent is None:
         return env
-    module_file = spec.origin if spec is not None else None
-    if not module_file:
-        return env
-    pack_parent = str(Path(module_file).resolve().parent.parent)
     existing = env.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]
     if pack_parent not in parts:
@@ -827,22 +837,57 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
     return None
 
 
+# ``python -c`` puts the folder it starts in first on ``sys.path``, and a build
+# usually starts in the repository it parses, so a ``tree_sitter_language_pack``
+# or ``tree_sitter`` module there would be imported instead of the installed
+# one. The probe passes ``-P`` where it exists (3.11+), drops that entry as its
+# first statement for 3.10 (``sys`` is built in, so no file can stand in for
+# it), and starts in :func:`_parser_probe_cwd`, never in the repository.
+_PARSER_PROBE_CODE = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '':\n"
+    "    del sys.path[0]\n"
+    "from tree_sitter_language_pack import get_parser\n"
+    "get_parser(sys.argv[1])\n"
+)
+
+
+def _parser_probe_command(grammar: str) -> list[str]:
+    """Return the probe's command line; see ``_PARSER_PROBE_CODE``."""
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe_path, "-c", _PARSER_PROBE_CODE, grammar]
+
+
+def _parser_probe_cwd() -> str | None:
+    """Return a folder for the probe to start in that the parsed repository is not.
+
+    The folder holding the installed language pack, else the interpreter's
+    own prefix. None (start where the parent is) only when none exists; the
+    probe still leaves that folder off ``sys.path``.
+    """
+    for candidate in (
+        _language_pack_parent(),
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
     """Probe one native grammar in a disposable interpreter process."""
-    code = (
-        "from tree_sitter_language_pack import get_parser\n"
-        "import sys\n"
-        "get_parser(sys.argv[1])\n"
-    )
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", code, grammar],
+            _parser_probe_command(grammar),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=timeout_seconds,
             check=False,
             env=_parser_probe_env(),
+            cwd=_parser_probe_cwd(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _PARSER_PROBE_FAILURE_DETAILS[grammar] = str(exc)
@@ -1890,6 +1935,27 @@ _TEST_RUNNER_NAMES = frozenset({
     "suite",
 })
 
+# Classes the JavaScript runtime, a browser or Node.js provides. ``new Map()``
+# in a file that neither imports nor declares ``Map`` means the runtime's, so it
+# must not be matched by name to a class of the repository.
+_JS_BUILTIN_CONSTRUCTORS = frozenset({
+    "AggregateError", "Array", "ArrayBuffer", "BigInt64Array", "BigUint64Array",
+    "Boolean", "DataView", "Date", "Error", "EvalError", "FinalizationRegistry",
+    "Float32Array", "Float64Array", "Function", "Int16Array", "Int32Array",
+    "Int8Array", "Map", "Number", "Object", "Promise", "Proxy", "RangeError",
+    "ReferenceError", "RegExp", "Set", "SharedArrayBuffer", "String",
+    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet",
+    "AbortController", "Audio", "Blob", "BroadcastChannel", "Buffer",
+    "CustomEvent", "DOMException", "DOMParser", "Event", "EventSource",
+    "EventTarget", "File", "FileReader", "FormData", "Headers", "Image",
+    "IntersectionObserver", "KeyboardEvent", "MessageChannel", "MessageEvent",
+    "MouseEvent", "MutationObserver", "Notification", "PerformanceObserver",
+    "ReadableStream", "Request", "ResizeObserver", "Response", "TextDecoder",
+    "TextEncoder", "TransformStream", "URL", "URLSearchParams", "WebSocket",
+    "Worker", "WritableStream", "XMLHttpRequest",
+})
+
 # Ruby block-style tests: Minitest::Spec, RSpec and ActiveSupport::TestCase.
 # ``before``, ``let`` and ``setup`` count because the calls written in them run
 # for the tests beside them, and the file has no other node to credit them to.
@@ -1969,6 +2035,10 @@ _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
 _JS_IMPORT_ORIGINAL_PREFIX_KEY = "__crg_js_import_original__:"
+# Marks a JS/TS local name bound to a whole module (``import * as ns`` or
+# ``const ns = require(...)``), not to one of its exports. Only such a name
+# makes ``new ns.X()`` mean the module's own ``X``.
+_JS_NAMESPACE_IMPORT_KEY = "__crg_js_namespace_import__:"
 # Marks a Python local name bound to a MODULE rather than to a symbol inside
 # one (``from . import cli``). The value is that module's file; a reference to
 # the name belongs to the file node, not to ``<file>::<name>``.
@@ -4168,6 +4238,22 @@ class CodeParser:
         actually parsed (issue #746).
         """
         nodes, edges = self._extract_bytes(path, source)
+        if (
+            path.suffix.lower() in (".yaml", ".yml")
+            and "templates" in path.parent.parts
+            and len(source) <= self._MAX_GENERIC_YAML_BYTES
+            and b".Values" in source
+            and (values_line := template_values_line(source)) is not None
+        ):
+            # Unrendered Go actions often make the YAML invalid. Keep the
+            # source file so the chart resolver can attach its dependency.
+            if not nodes:
+                file_path = normalize_file_path(path)
+                nodes.append(NodeInfo(
+                    kind="File", name=file_path, file_path=file_path, line_start=1,
+                    line_end=source.count(b"\n") + 1, language="yaml",
+                ))
+            nodes[0].extra[VALUES_LINE_KEY] = values_line
         # Every node from a test file is test code, whatever its kind: the
         # test classes, the fixtures and the private helpers as much as the
         # test functions.  Marking them here rather than at each of the ~40
@@ -17382,6 +17468,23 @@ class CodeParser:
         if language != "python" and _is_in_static_dead_guard(child):
             return True
 
+        if child.type == "new_expression" and language in ("javascript", "typescript", "tsx"):
+            target = self._resolve_js_constructor_target(
+                child, file_path, language, import_map or {}, defined_names or set(),
+            )
+            if target:
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=(
+                        self._qualify(enclosing_func, file_path, enclosing_class)
+                        if enclosing_func else file_path
+                    ),
+                    target=target,
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                ))
+            return False
+
         call_name = self._get_call_name(child, language, source)
 
         # For member expressions like describe.only / it.skip / test.each,
@@ -17631,6 +17734,91 @@ class CodeParser:
             ))
 
         return False
+
+    def _resolve_js_constructor_target(
+        self,
+        node,
+        file_path: str,
+        language: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """Return the class a JS/TS ``new X()`` or ``new ns.X()`` constructs.
+
+        ``ns.X`` counts only when ``ns`` is a whole imported module of this
+        repository (``import * as ns`` or ``const ns = require(...)``) that
+        has ``X``: the bare name would also match a class of the repository
+        for ``new THREE.Scene()``, and ``import { Foo }`` binds one export, so
+        ``new Foo.Bar()`` is not the module's ``Bar``. A built-in such as
+        ``Map`` counts only when the file imports it or declares it as more
+        than a type.
+        """
+        constructor = node.child_by_field_name("constructor")
+        if constructor is None:
+            return None
+        if constructor.type == "identifier":
+            name = constructor.text.decode("utf-8", errors="replace")
+            target = self._resolve_call_target(
+                name, file_path, language, import_map, defined_names,
+            )
+            if name in _JS_BUILTIN_CONSTRUCTORS and (
+                target == name
+                or (name in defined_names and self._js_declares_only_a_type(node, name))
+            ):
+                return None
+            return target
+        if constructor.type != "member_expression":
+            return None
+        base = constructor.child_by_field_name("object")
+        member = constructor.child_by_field_name("property")
+        if base is None or base.type != "identifier" or member is None:
+            return None
+        module = import_map.get(
+            f"{_JS_NAMESPACE_IMPORT_KEY}{base.text.decode('utf-8', errors='replace')}",
+        )
+        module_file = (
+            self._resolve_module_to_file(module, file_path, language) if module else None
+        )
+        if not module_file:
+            return None
+        return self._resolve_exported_symbol(
+            module_file, member.text.decode("utf-8", errors="replace"),
+        )
+
+    @staticmethod
+    def _js_declares_only_a_type(node, name: str) -> bool:
+        """Whether the file around *node* declares *name* only as a TS type.
+
+        ``type Response = ...`` and ``interface Headers {}`` put the name in
+        ``defined_names``, but a type cannot be constructed. A class, function,
+        enum or variable of the same name is a value, so it still counts.
+        """
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        is_type = False
+        for child in root.children:
+            declaration = (
+                child.child_by_field_name("declaration")
+                if child.type == "export_statement" else child
+            )
+            if declaration is None:
+                continue
+            if declaration.type in ("lexical_declaration", "variable_declaration"):
+                names = [
+                    declarator.child_by_field_name("name")
+                    for declarator in declaration.named_children
+                    if declarator.type == "variable_declarator"
+                ]
+            else:
+                names = [declaration.child_by_field_name("name")]
+            if not any(n is not None and n.text.decode("utf-8", errors="replace") == name
+                       for n in names):
+                continue
+            if declaration.type not in ("interface_declaration", "type_alias_declaration"):
+                return False
+            is_type = True
+        return is_type
 
     @staticmethod
     def _get_js_member_call_name(node) -> Optional[str]:
@@ -21101,7 +21289,9 @@ class CodeParser:
             if name is None:
                 continue
             if name.type == "identifier":
-                import_map[name.text.decode("utf-8", errors="replace")] = module
+                local_name = name.text.decode("utf-8", errors="replace")
+                import_map[local_name] = module
+                import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                 continue
             if name.type != "object_pattern":
                 continue
@@ -21321,7 +21511,9 @@ class CodeParser:
             elif child.type == "namespace_import":
                 for sub in child.children:
                     if sub.type == "identifier":
-                        import_map[sub.text.decode("utf-8", errors="replace")] = module
+                        local_name = sub.text.decode("utf-8", errors="replace")
+                        import_map[local_name] = module
+                        import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                         break
             elif child.type == "named_imports":
                 for spec in child.children:

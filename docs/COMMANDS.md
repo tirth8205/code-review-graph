@@ -80,6 +80,12 @@ code-review-graph visualize --format graphml   # Formats: html, json, graphml, c
                                                 #   pip install "code-review-graph[eval]" (without it: exit 1)
 code-review-graph visualize --mode community   # Modes: auto (default), full, community, file
 code-review-graph visualize --serve            # Serve graph.html on localhost:8765
+                                                #   Only the page, its D3 copy and its
+                                                #   --sidecar file; nothing else in the folder.
+                                                #   Host must be localhost, 127.0.0.1 or [::1]
+                                                #   (any port, so forwarded ports work); a tunnel
+                                                #   or proxy must pass that on, or open
+                                                #   graph.html as a file instead
 
 # Neighbourhood view: draw a symbol's surroundings instead of the repository.
 # The whole-repo page collapses to one bubble per community past 3000 nodes or
@@ -175,6 +181,7 @@ code-review-graph enrich                       # Graph context for a search or r
 code-review-graph serve                        # Start MCP server (stdio)
 code-review-graph serve --auto-watch           # Also watch for file changes while the server runs
 code-review-graph serve --http                 # Streamable HTTP on 127.0.0.1:5555 (--host, --port)
+code-review-graph serve --http --host 0.0.0.0 --allow-remote  # Listen beyond localhost (no login)
 code-review-graph serve --multi-repo           # One stdio server for every registered repository
 code-review-graph serve --http --multi-repo    # One HTTP server for every registered repository
 code-review-graph serve --tools query_graph_tool,detect_changes_tool  # Tool allowlist (or CRG_TOOLS)
@@ -194,6 +201,22 @@ or the server's working directory. The usual project-root check still applies.
 `--auto-watch`, `--multi-worktree` or `CRG_DATA_DIR`. To keep several graphs
 current, run the daemon (`code-review-graph daemon`). Without `--multi-repo`,
 `serve` keeps the usual repository fallback.
+
+`serve --http` listens on localhost. A `--host` that is not localhost, such as
+`0.0.0.0` in a container, is refused unless you add `--allow-remote`. Then
+anyone who can reach the port can run every tool, with no login, and the server
+prints a warning saying so. Without `--multi-repo`, a call can also pass any
+project folder on the machine (one with `.git`, `.svn` or `.code-review-graph`)
+in `repo_root`, not only the served one; `--multi-repo` keeps calls to
+registered repositories. The `Host` and `Origin` checks stay on: clients must
+connect by IP address, by `localhost` or by the `--host` name, and a browser
+`Origin` must match the address it connects to. To connect by another name,
+such as a Compose service name, a `.local` name or a name a proxy passes on,
+add `--allow-host NAME` once for each name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
 
 `--multi-worktree` is an opt-in stdio mode for parallel reviews. The server
 starts one regular `serve --repo <root>` child lazily for the primary checkout
@@ -300,8 +323,8 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `install`: `poetry run code-review-graph` or `uv run code-review-graph`
   inside a Poetry or uv project, `uvx code-review-graph` only when `install`
   itself ran from `uvx` or a `uv tool` install, and otherwise
-  `<python> -m code_review_graph`, with the full path of the Python that ran
-  `install`. Hooks name that Python (or `uvx`) and fall back to
+  `<python> -P -m code_review_graph` (on Python 3.10, a one-line `-c`
+  start-up), with the full path of the Python that ran `install`. Hooks name that Python (or `uvx`) and fall back to
   `code-review-graph` on PATH when it is gone, as on a teammate's machine.
   Run `install` again after you move or upgrade the package.
 - `install` keeps a record of the files it writes inside the repository in
@@ -317,7 +340,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the
   graph's schema, whether it was built at HEAD and whether the last build
-  finished, and the git and editor hooks and the copy each one runs. Each
+  finished, and the git and editor hooks and the copy each one runs. An MCP
+  entry or hook that starts the package with `-m` but no `-P`, as older
+  releases wrote, fails: `install` rewrites it. Each
   failed check has a `Fix:` line. It ends with `All good.` (exit 0) or a count
   such as `1 problem found.` (exit 1), so it also fails when there is no graph
   yet.
@@ -418,6 +443,12 @@ alias = "project-a"
 path = "/home/user/project-b"
 alias = "project-b"
 ```
+
+An alias names the repo's log file, `<log_dir>/<alias>.log`, so it must be a
+plain name: no `/`, and not `.` or `..`. On Windows it also cannot hold `\`,
+`:` or any other character a file name cannot have, or be a device name such
+as `CON` or `NUL`. If an alias in `watch.toml` breaks these rules, the daemon
+uses the folder name instead and logs a warning.
 
 The daemon spawns one `code-review-graph watch` child process per repo with
 `subprocess.Popen`. It polls the config file and starts or stops children as

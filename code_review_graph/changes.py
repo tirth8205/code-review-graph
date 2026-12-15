@@ -21,6 +21,7 @@ from .constants import SECURITY_KEYWORDS as _SECURITY_KEYWORDS
 from .constants import env_float, env_int
 from .errors import ChangeDiscoveryError
 from .flows import _trace_single_flow, detect_entry_points, get_affected_flows
+from .git_runner import run_git
 from .graph import (
     GraphEdge,
     GraphNode,
@@ -105,6 +106,11 @@ _SAFE_GIT_REF = re.compile(r"^[A-Za-z0-9_.~^/@{}\-]+$")
 _SAFE_SVN_REV = re.compile(r"^r?\d+(:r?\d+|:HEAD|:BASE|:COMMITTED)?$", re.IGNORECASE)
 
 
+def _is_safe_git_ref(ref: str) -> bool:
+    """True for a ref git can only read as a revision, never as an option."""
+    return bool(ref) and not ref.startswith("-") and _SAFE_GIT_REF.fullmatch(ref) is not None
+
+
 # ---------------------------------------------------------------------------
 # 1. parse_git_diff_ranges / parse_svn_diff_ranges
 # ---------------------------------------------------------------------------
@@ -149,14 +155,13 @@ def parse_git_diff_ranges(
         Mapping of file paths to lists of ``(start_line, end_line)`` tuples.
         Returns an empty dict on error.
     """
-    if not _SAFE_GIT_REF.match(base):
-        logger.warning("Invalid git ref rejected: %s", base)
+    if not _is_safe_git_ref(base):
+        logger.warning("Invalid git ref rejected: %r", base)
         return {}
     try:
-        result = subprocess.run(
-            ["git", "diff", "--unified=0", base, "--"],
+        result = run_git(
+            ["diff", "--unified=0", base, "--"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -193,12 +198,11 @@ def _untracked_among(repo_root: str, rel_paths: list[str]) -> set[str]:
     for start in range(0, len(rel_paths), _LS_FILES_CHUNK):
         chunk = rel_paths[start:start + _LS_FILES_CHUNK]
         try:
-            result = subprocess.run(
-                ["git", "--literal-pathspecs", "ls-files", "-z", "--", *chunk],
+            result = run_git(
+                ["--literal-pathspecs", "ls-files", "-z", "--", *chunk],
                 capture_output=True,
                 cwd=repo_root,
                 timeout=_GIT_TIMEOUT,
-                stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError):
             logger.debug("git ls-files failed while looking for new files", exc_info=True)
@@ -606,10 +610,9 @@ def _churn_cache_key(repo_root: str, window_days: int) -> tuple[str, str, int] |
     unavailable rather than retrying it on every subsequent call.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--verify", "HEAD"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -710,9 +713,8 @@ def compute_file_churn_with_status(
         return dict(cached), CHURN_OK
 
     try:
-        result = subprocess.run(
+        result = run_git(
             [
-                "git",
                 "-c",
                 "core.quotepath=off",
                 "log",
@@ -725,7 +727,6 @@ def compute_file_churn_with_status(
                 "--",
             ],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -875,13 +876,12 @@ def _old_side_nodes(
     with the stored ones even across a rename. None means "unknown": git
     could not produce the old file, or the parser does not read its language.
     """
-    if not _SAFE_GIT_REF.match(base):
+    if not _is_safe_git_ref(base):
         return None
     try:
-        shown = subprocess.run(
-            ["git", "show", f"{base}:{old_path}"],
+        shown = run_git(
+            ["show", f"{base}:{old_path}"],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             cwd=repo_root,
             timeout=_GIT_TIMEOUT,
         )
@@ -1735,9 +1735,11 @@ def analyze_changes(
     # withheld from the payload.
     test_gaps: list[dict[str, Any]] = []
     indirect_gaps: list[dict[str, Any]] = []
+    has_php_test_gap = False
     for node in gap_candidates:
         if node.qualified_name in directly_tested:
             continue
+        has_php_test_gap |= node.language == "php"
         entry: dict[str, Any] = {
             "name": _sanitize_name(node.name),
             "qualified_name": _sanitize_name(node.qualified_name),
@@ -1824,10 +1826,7 @@ def analyze_changes(
             "  - Reached only through a caller: "
             f"{', '.join(_gap_names(indirect_gaps))}"
         )
-    if any(
-        node.language == "php" and node.qualified_name not in directly_tested
-        for node in gap_candidates
-    ):
+    if has_php_test_gap:
         # A Laravel test reaches code through the container or an HTTP call,
         # and the graph traces neither, so a PHP gap is a guess (#850, #851).
         summary_parts.append(
@@ -1888,6 +1887,7 @@ def analyze_changes(
         "test_gaps_total": len(test_gaps),
         "test_gaps_uncovered": uncovered_count,
         "test_gaps_indirect": indirect_count,
+        "test_gaps_php_uncertain": has_php_test_gap,
         # Symbols the diff deleted outright, each with what still uses it.
         # They are not in ``changed_functions``: nothing of them is left to
         # score, and the code around the hole did not change.
