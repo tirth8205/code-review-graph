@@ -312,6 +312,13 @@
   to be written no longer grow with the size of the repository (#1232,
   PR #1233 by @Bakul2006; thanks to @geeknik for the report and the first
   patch).
+- A function passed by name as a JSX prop value, such as
+  `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
+  component that passes it, so `dead-code` no longer reports it and
+  `references_to` finds the component. This covers functions declared at the
+  top of the file, exported functions and imported names; a handler defined
+  inside the component, or a top-level arrow function that is not exported, is
+  not covered yet. Run `build` to pick it up (#1235, PR #1237).
 - `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
   alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
   also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
