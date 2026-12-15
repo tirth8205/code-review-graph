@@ -3359,10 +3359,22 @@ class GraphStore:
             # a type outside the graph says nothing about itself. Any method
             # may answer; a package-level function never does.
             return [], methods, False
+        def through_alias(directories: set[str]) -> bool:
+            # ``type T = S`` with ``func (t T) Ping()`` declares ``S.Ping``,
+            # but the method names ``T``, which has no type node. Such a
+            # method may belong to any type of its package.
+            return any(
+                _directory_of(candidate_file) in directories
+                and not index.declares(
+                    str(parent_lookup.get(qualified)), _directory_of(candidate_file),
+                )
+                for qualified, candidate_file in methods
+            )
+
         # An interface runs the method of whatever value it holds, and that
         # may be a type with the interface's own name (``gh.Config`` holding
         # a ``config.Config``).
-        hidden = not index.is_closed(receiver)
+        hidden = not index.is_closed(receiver) or through_alias({package_dir})
         for level, level_hidden in index.promoted_from(type_name, package_dir):
             # ``type Context struct { *web.Context }`` has ``web.Context``'s
             # methods.
@@ -3373,7 +3385,10 @@ class GraphStore:
                     # as an interface, may have the method first.
                     return [], methods, False
                 return promoted, candidates, False
-            hidden = hidden or level_hidden
+            hidden = (
+                hidden or level_hidden
+                or through_alias({directory for _, directory in level})
+            )
         if hidden:
             # The method may come from an interface, or from a type outside
             # the graph that is one (``struct { io.Reader }``).

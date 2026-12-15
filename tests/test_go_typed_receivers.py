@@ -805,6 +805,25 @@ class TestWhatTheGraphCannotSee:
                 "Lock", ["lock/lock.go::Mutex.Lock", "store/store.go::guard.Lock"],
             )
 
+    @pytest.mark.parametrize("caller", [
+        "func Run(s *web.S) {\n\ts.Ping()\n}\n",
+        "type W struct {\n\tweb.S\n}\n\nfunc Run(w *W) {\n\tw.Ping()\n}\n",
+    ], ids=["declared", "embedded"])
+    def test_method_declared_through_an_alias_is_not_dropped(self, tmp_path, caller):
+        # ``func (t T) Ping()`` with ``type T = S`` is ``S.Ping``, but the
+        # method names ``T``, which has no type node. The call must not be
+        # settled as one no method answers.
+        _issue_repo(
+            tmp_path,
+            web__alias=(
+                "package web\n\ntype S struct{}\n\ntype T = S\n\nfunc (t T) Ping() {}\n"
+            ),
+            mw__mw='package mw\n\nimport "example.com/demo/web"\n\n' + caller,
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(_call(store, tmp_path, "mw.go::Run", "Ping"), "web/alias.go::T.Ping")
+
 
 _GENERIC = (
     "package web\n"
