@@ -1504,6 +1504,24 @@ class TestRealObserver:
             time.sleep(interval)
         return False
 
+    def _wait_until_watching(self, repo: Path) -> bool:
+        """Wait until startup has finished, not merely begun.
+
+        The health file first appears with phase ``initial-build``, before a
+        single watch is scheduled. A change made then lands inside startup,
+        where the watches are planned and the observer starts, and not in the
+        running watch these tests exercise. On a busy machine startup is slow
+        enough for the change to land there.
+        """
+        def watching() -> bool:
+            try:
+                health = json.loads(watch_health_path(repo).read_text("utf-8"))
+            except (OSError, ValueError):
+                return False
+            return health.get("phase") == "watching"
+
+        return self._wait_for(watching)
+
     def _polling_watch_survives_failed_replan(
         self,
         tmp_path,
@@ -1642,9 +1660,7 @@ class TestRealObserver:
             thread = threading.Thread(target=run_watch, name="watch-under-test", daemon=True)
             thread.start()
             try:
-                assert self._wait_for(
-                    lambda: watch_health_path(repo).exists()
-                ), "the watch loop never started"
+                assert self._wait_until_watching(repo), "the watch loop never started"
 
                 # The whole point: this directory did not exist when the
                 # watches were planned.
@@ -1699,7 +1715,7 @@ class TestRealObserver:
             thread = threading.Thread(target=run_watch, name="watch-under-test", daemon=True)
             thread.start()
             try:
-                assert self._wait_for(lambda: watch_health_path(repo).exists())
+                assert self._wait_until_watching(repo)
 
                 # Delete and recreate back to back, well inside one tick.
                 shutil.rmtree(repo / "src")
@@ -1744,7 +1760,7 @@ class TestRealObserver:
             thread = threading.Thread(target=run_watch, name="watch-under-test", daemon=True)
             thread.start()
             try:
-                assert self._wait_for(lambda: watch_health_path(repo).exists())
+                assert self._wait_until_watching(repo)
                 shutil.rmtree(repo / "lib")
                 time.sleep(1.0)  # several ticks
                 still_running = thread.is_alive()

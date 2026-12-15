@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .constants import GIT_TIMEOUT
+from .git_runner import run_git
 from .graph import _sanitize_name
 from .incremental import _load_ignore_patterns, _should_ignore
 from .parser import normalize_file_path
@@ -49,6 +50,18 @@ MAX_CONFIDENCE_CHARS = 140
 # Synthetic pattern names for the entry points that take no ``pattern``
 # argument, so one table can serve every caller.
 IMPACT_PATTERN = "impact_radius"
+
+MEDIATOR_DISPATCH_WARNING = (
+    "C# mediator dispatch through Send or Publish is not traced, so "
+    "handler calls can be missing from the graph."
+)
+# An empty C# call query in a repo that uses a mediator can be missing a
+# handler call or an interface call wired by the DI container, so the note
+# names both causes rather than replacing the DI note.
+MEDIATOR_AND_DI_NOTE = (
+    "c# mediator dispatch (Send/Publish) and di-container wiring are not "
+    "statically traced, so callers can be missing here"
+)
 
 _UPDATE_HINT = "run `code-review-graph update`"
 
@@ -195,9 +208,10 @@ def _clean(text: str) -> str:
     """Make attacker-controlled source text safe to embed in one line.
 
     ``_sanitize_name`` is the project's established defence: it strips ASCII
-    control characters and caps length. It deliberately keeps tabs and
-    newlines, which would let a crafted node name break this single-line
-    advisory into fake extra lines, so they are collapsed here as well.
+    control characters, escapes characters that draw nothing, and caps
+    length. It deliberately keeps tabs and newlines, which would let a
+    crafted node name break this single-line advisory into fake extra lines,
+    so they are collapsed here as well.
     """
     cleaned = _sanitize_name(text, max_len=MAX_CONFIDENCE_CHARS)
     return _WHITESPACE.sub(" ", cleaned).strip()
@@ -329,12 +343,11 @@ def _untracked_sources(root: Path, store: GraphStore) -> int | None:
     way. A clean tree returns before the graph's file inventory is read.
     """
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "."],
+        result = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
             capture_output=True,
             cwd=str(root),
             timeout=GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -486,7 +499,14 @@ def empty_query_confidence(
         if stale:
             return _bounded(stale)
 
-        gap = gap_note(getattr(node, "language", None), pattern)
+        language = getattr(node, "language", None)
+        if (
+            language == "csharp"
+            and pattern in {"callers_of", "callees_of", "tests_for"}
+            and store.has_unresolved_csharp_mediator_calls()
+        ):
+            return _bounded(MEDIATOR_AND_DI_NOTE)
+        gap = gap_note(language, pattern)
         if gap:
             return _bounded(gap)
 

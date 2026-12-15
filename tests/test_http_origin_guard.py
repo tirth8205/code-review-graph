@@ -17,6 +17,7 @@ from starlette.testclient import TestClient
 from code_review_graph.http_origin_guard import (
     LoopbackOriginGuard,
     build_http_middleware,
+    is_loopback_bind,
     is_loopback_host,
     split_host_port,
 )
@@ -126,16 +127,38 @@ class TestFastMcpSignatureContract:
         assert "middleware" in inspect.signature(FastMCP.run_http_async).parameters
 
 
-class TestGuardDisabledForNonLoopbackBinds:
-    """Binding off-loopback is an explicit exposure; the guard steps aside."""
+class TestGuardStaysOnForNetworkBinds:
+    """A bind beyond localhost (``serve --http --allow-remote``) keeps the checks."""
 
-    def test_guard_is_disabled_when_bound_to_all_interfaces(self) -> None:
-        guard = LoopbackOriginGuard(lambda *_: None, host="0.0.0.0", port=PORT)
-        assert guard.enabled is False
+    @pytest.fixture(scope="class")
+    def network_client(self) -> TestClient:
+        mcp: FastMCP = FastMCP("network-bind-guard-test")
+        app = mcp.http_app(middleware=build_http_middleware("0.0.0.0", PORT))
+        with TestClient(app, base_url=f"http://192.168.1.20:{PORT}") as test_client:
+            yield test_client
 
-    def test_guard_is_enabled_for_loopback(self) -> None:
+    def test_rebound_host_is_rejected(self, network_client: TestClient) -> None:
+        assert _post(network_client, headers={"Host": "evil.example"}) == 403
+        assert _post(network_client, headers={"Host": f"evil.example:{PORT}"}) == 403
+
+    def test_rebound_host_reaching_loopback_is_rejected(self, network_client: TestClient) -> None:
+        """A 0.0.0.0 bind also answers on 127.0.0.1; a rebound name is still refused."""
+        assert _post(network_client, headers={"Host": "localhost.evil.example"}) == 403
+
+    def test_foreign_origin_is_rejected(self, network_client: TestClient) -> None:
+        assert _post(network_client, headers={"Origin": "http://evil.example"}) == 403
+        assert _post(network_client, headers={"Origin": "null"}) == 403
+
+    def test_ip_host_and_same_origin_are_allowed(self, network_client: TestClient) -> None:
+        assert _post(network_client) != 403
+        assert _post(network_client, headers={"Origin": f"http://192.168.1.20:{PORT}"}) != 403
+        assert _post(network_client, headers={"Host": f"localhost:{PORT}"}) != 403
+
+    def test_loopback_rules_apply_only_to_loopback_binds(self) -> None:
         for host in ("127.0.0.1", "localhost", "::1"):
-            assert LoopbackOriginGuard(lambda *_: None, host=host, port=PORT).enabled
+            assert LoopbackOriginGuard(lambda *_: None, host=host, port=PORT).loopback
+        for host in ("0.0.0.0", "::", "devbox.example"):
+            assert not LoopbackOriginGuard(lambda *_: None, host=host, port=PORT).loopback
 
 
 class TestHelpers:
@@ -155,3 +178,10 @@ class TestHelpers:
         assert is_loopback_host("LocalHost")
         assert not is_loopback_host("0.0.0.0")
         assert not is_loopback_host("evil.example")
+
+    def test_is_loopback_bind_refuses_padded_values(self) -> None:
+        assert is_loopback_bind("127.0.0.1")
+        assert is_loopback_bind("::1")
+        assert not is_loopback_bind(" 127.0.0.1")
+        assert not is_loopback_bind("")
+        assert not is_loopback_bind("0.0.0.0")

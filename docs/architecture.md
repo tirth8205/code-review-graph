@@ -65,6 +65,7 @@ All modules live in `code_review_graph/`.
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
 | `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
 | `inheritance.py` | Which class a name means, and which ancestor declares an inherited method |
@@ -211,6 +212,8 @@ immediate type. A field or property of an enclosing type names its type from the
 type that declares it, not from the nested type where it is used.
 Unqualified calls hidden by recorded local, parameter, field or property bindings
 stay unresolved.
+`new T(...)` is a call to the type `T`, found by the same type lookup; the edge goes
+to the type, not to one of its constructors. The target-typed `new()` is not followed.
 This follows the lookup order in the C# specification's
 [namespace and type names](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/basic-concepts#78-namespace-and-type-names)
 and [using directives](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/namespaces#146-using-directives).
@@ -238,9 +241,10 @@ update parses no files; successful full flow replacement clears it atomically.
 This reuses the existing full trace until the binder can provide a complete
 affected set for incremental tracing.
 
-`CSHARP_IDENTITY_VERSION = "5"` upgrades the old namespace-free format, the
+`CSHARP_IDENTITY_VERSION = "6"` upgrades the old namespace-free format, the
 nested-type-only format proposed in #937, and graphs lacking per-call lexical
-context, static/callable evidence, or generic arity. Incremental updates reparse existing C# files
+context, static/callable evidence, generic arity, attribute-marked tests such as
+xUnit `[Fact]`, or `new T()` calls. Incremental updates reparse existing C# files
 despite matching hashes.
 The attempted version is recorded together with
 failed file paths; subsequent updates retry those files alone and preserve their
