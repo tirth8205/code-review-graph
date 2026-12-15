@@ -61,10 +61,12 @@ def _test_kind(store: GraphStore) -> str:
     return row["kind"]
 
 
-def _tested_by(store: GraphStore) -> int:
-    return store._conn.execute(
-        "SELECT COUNT(*) FROM edges WHERE kind = 'TESTED_BY'",
-    ).fetchone()[0]
+def _tested(store: GraphStore) -> set[str]:
+    """Names of the nodes a TESTED_BY edge says are tested."""
+    rows = store._conn.execute(
+        "SELECT source_qualified FROM edges WHERE kind = 'TESTED_BY'",
+    ).fetchall()
+    return {row[0].rsplit("::", 1)[-1] for row in rows}
 
 
 def test_update_rereads_a_graph_built_before_attribute_tests(tmp_path, monkeypatch):
@@ -81,12 +83,13 @@ def test_update_rereads_a_graph_built_before_attribute_tests(tmp_path, monkeypat
             full_build(tmp_path, store)
         store.set_metadata("csharp_identity_version", _BEFORE_ATTRIBUTE_TESTS)
         assert _test_kind(store) == "Function"
-        assert _tested_by(store) == 0
+        assert _tested(store) == set()
 
         # No file changed: only the version tells update to read them again.
         result = incremental_update(tmp_path, store, changed_files=[])
 
         assert result.get("identity_rebuild") is True
         assert _test_kind(store) == "Test"
-        assert _tested_by(store) == 1
+        # ``new Basket()`` is a call too (#1227), so Basket may be tested as well.
+        assert "Shop.Core.Basket.Count" in _tested(store)
         assert store.get_metadata("csharp_identity_version") == CSHARP_IDENTITY_VERSION
