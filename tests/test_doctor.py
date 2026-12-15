@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import __version__, cli, doctor
+from code_review_graph.constants import PY310_CLI_ARGS, SAFE_PATH_CLI_ARGS
 from code_review_graph.graph import GraphStore
 from code_review_graph.migrations import LATEST_VERSION
 from code_review_graph.parser import NodeInfo
@@ -158,6 +159,56 @@ def test_the_same_file_twice_on_path_is_listed_once(repo, env, tmp_path, monkeyp
 
 
 # ---------------------------------------------------------------------------
+# Four-number versions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        ("2.4.0", "2.4.0.1"),
+        ("2.4.0.1", "2.4.0.2"),
+        ("2.4.0.1", "2.4.1"),
+        ("2.3.9", "2.4.0.1"),
+        ("2.4.0.9", "2.4.0.10"),
+        ("2.4.0.1", "2.10.0"),
+    ],
+)
+def test_versions_are_ordered_by_every_number(older, newer):
+    """2.4.0.1 comes after 2.4.0 and before 2.4.1, as pip orders them.
+
+    The key read only the first three numbers, so 2.4.0 and 2.4.0.1 were equal.
+    """
+    assert doctor._version_key(older) < doctor._version_key(newer)
+
+
+def test_a_trailing_zero_does_not_make_a_version_newer():
+    assert doctor._version_key("2.4.0.0") == doctor._version_key("2.4.0")
+
+
+@pytest.mark.parametrize(
+    ("theirs", "upgrade_them"),
+    [("2.4.0", True), ("2.4.0.0", True), ("2.4.0.2", False), ("2.4.1", False)],
+)
+def test_a_four_number_copy_names_the_older_side(
+    theirs, upgrade_them, repo, env, tmp_path, monkeypatch,
+):
+    """With 2.4.0.1 running, a 2.4.0 copy is the one to upgrade, not this one."""
+    monkeypatch.setattr(doctor, "__version__", "2.4.0.1")
+    other = _copy(tmp_path / "other", theirs)
+    _set_path(monkeypatch, env, other.parent)
+
+    report = doctor.diagnose(repo)
+
+    assert [c.version for c in report.path_copies] == [theirs]
+    [failed] = _with(report, doctor.FAIL, f"On PATH: {other} {theirs}")
+    if upgrade_them:
+        assert f"Upgrade the copy at {other}" in failed.fix
+    else:
+        assert "This copy (2.4.0.1) is the older one" in failed.fix
+
+
+# ---------------------------------------------------------------------------
 # MCP entries
 # ---------------------------------------------------------------------------
 
@@ -216,15 +267,51 @@ def test_pinned_uvx_entry_reads_the_pin(repo, env, tmp_path, monkeypatch):
     assert "install again" in failed.fix
 
 
-def test_python_module_entry_asks_that_python(repo, env, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["-m", "code_review_graph"], id="module"),
+        pytest.param(list(SAFE_PATH_CLI_ARGS), id="safe-path"),
+        pytest.param(list(PY310_CLI_ARGS), id="py310-bootstrap"),
+    ],
+)
+def test_python_module_entry_asks_that_python(repo, env, tmp_path, monkeypatch, args):
     _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
-    _mcp(repo, sys.executable, ["-m", "code_review_graph", "serve"])
+    _mcp(repo, sys.executable, [*args, "serve"])
 
     report = doctor.diagnose(repo)
 
     assert report.mcp_entries[0].version == __version__
     assert _with(report, doctor.OK, f"MCP entry in .mcp.json (Claude Code, CodeBuddy Code) "
                                     f"runs {__version__}")
+
+
+@pytest.mark.parametrize(
+    ("args", "out_of_date"),
+    [
+        pytest.param(["-m", "code_review_graph"], True, id="module"),
+        pytest.param(list(SAFE_PATH_CLI_ARGS), False, id="safe-path"),
+        pytest.param(list(PY310_CLI_ARGS), False, id="py310-bootstrap"),
+    ],
+)
+def test_a_plain_module_entry_is_reported_out_of_date(
+    repo, env, tmp_path, monkeypatch, args, out_of_date
+):
+    """A plain ``-m`` loads modules from the project folder before the installed ones."""
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    _mcp(repo, sys.executable, [*args, "serve"])
+
+    report = doctor.diagnose(repo)
+
+    failed = _with(report, doctor.FAIL, "MCP entry in .mcp.json")
+    if out_of_date:
+        [finding] = failed
+        assert "-m" in finding.message and "-P" in finding.message
+        assert "install again" in finding.fix
+        assert not report.healthy
+    else:
+        assert failed == []
+        assert report.healthy, _statuses(report)
 
 
 def test_absolute_program_entry_asks_that_program(repo, env, tmp_path, monkeypatch):
@@ -402,11 +489,11 @@ def test_a_hook_that_names_an_older_copy_by_path_fails(repo, env, tmp_path, monk
     assert _with(report, doctor.FAIL, f"The hooks run {old}, which is {OLD}")
 
 
-def _pinned_program(python: Path):
+def _pinned_program(python: Path, args: tuple[str, ...] = ("-m", "code_review_graph")):
     from code_review_graph import skills
 
     exe = skills._sh_single_quote(python.as_posix())
-    return skills._HookProgram(f"[ -x {exe} ]", f"{exe} -m code_review_graph")
+    return skills._HookProgram(f"[ -x {exe} ]", f"{exe} {skills._sh_words(args)}")
 
 
 def test_hooks_install_writes_now_check_the_copy_they_name(repo, env, monkeypatch):
@@ -437,7 +524,17 @@ def test_hooks_install_writes_now_check_the_copy_they_name(repo, env, monkeypatc
     assert report.healthy, _statuses(report)
 
 
-def test_a_pinned_hook_with_a_space_in_its_path_is_checked(repo, env, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("-m", "code_review_graph"), id="module"),
+        pytest.param(SAFE_PATH_CLI_ARGS, id="safe-path"),
+        pytest.param(PY310_CLI_ARGS, id="py310-bootstrap"),
+    ],
+)
+def test_a_pinned_hook_with_a_space_in_its_path_is_checked(
+    repo, env, tmp_path, monkeypatch, args
+):
     from code_review_graph import skills
 
     _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
@@ -447,13 +544,49 @@ def test_a_pinned_hook_with_a_space_in_its_path_is_checked(repo, env, tmp_path, 
     hooks = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
     hooks.mkdir(exist_ok=True)
     (hooks / "pre-commit").write_text(
-        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(old_python)),
+        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(old_python, args)),
         encoding="utf-8",
     )
 
     report = doctor.diagnose(repo)
 
     assert _with(report, doctor.FAIL, f"The hooks run {old_python}, which is {OLD}")
+
+
+@pytest.mark.parametrize(
+    ("args", "out_of_date"),
+    [
+        pytest.param(("-m", "code_review_graph"), True, id="module"),
+        pytest.param(SAFE_PATH_CLI_ARGS, False, id="safe-path"),
+        pytest.param(PY310_CLI_ARGS, False, id="py310-bootstrap"),
+    ],
+)
+def test_a_hook_with_a_plain_module_run_is_reported_out_of_date(
+    repo, env, tmp_path, monkeypatch, args, out_of_date
+):
+    from code_review_graph import skills
+
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    python = _program(
+        tmp_path / "env" / "bin", "python3", f'echo "code-review-graph {__version__}"\n',
+    )
+    hooks = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit").write_text(
+        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(python, args)),
+        encoding="utf-8",
+    )
+
+    report = doctor.diagnose(repo)
+
+    failed = _with(report, doctor.FAIL, "The hooks")
+    if out_of_date:
+        [finding] = failed
+        assert "-m" in finding.message and "-P" in finding.message
+        assert "install again" in finding.fix
+    else:
+        assert failed == []
+        assert report.healthy, _statuses(report)
 
 
 def _uvx_hook(repo: Path) -> None:

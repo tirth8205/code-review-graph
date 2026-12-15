@@ -21,6 +21,7 @@ those changes by accident.
 
 ```bash
 uv run pytest tests/ --tb=short -q                                                    # all tests
+uv run pytest tests/ -n auto --dist loadfile -q                                       # all tests on every CPU, each file on one worker
 uv run pytest --cov=code_review_graph --cov-report=term-missing --cov-fail-under=65   # with the CI coverage gate
 uv run pytest tests/test_parser.py -v                                                 # one file
 ```
@@ -55,7 +56,7 @@ The `minimum-dependencies` job installs every direct dependency at the lowest ve
 1. Fork the repository and create a branch from `staging`: `git checkout -b feature/your-feature origin/staging`.
 2. Make the change and add tests for new behaviour.
 3. Run the tests, ruff and mypy as above.
-4. Update docs where behaviour changed (README, `docs/`, docstrings). README.md has four translations: README.zh-CN.md, README.ja-JP.md, README.ko-KR.md and README.hi-IN.md. If you add or remove a heading, change a code block or a link, or add or remove a table row in README.md, make the same change in all four. `tests/test_readme_parity.py` checks this. Add a bullet under `## [Unreleased]` in `CHANGELOG.md` for anything a user will notice, in user terms, not function names. Changes only contributors see (tests, CI, internal names) go under `### Internal`.
+4. Update docs where behaviour changed (README, `docs/`, docstrings). README.md has four translations: README.zh-CN.md, README.ja-JP.md, README.ko-KR.md and README.hi-IN.md. If you add or remove a heading, change a code block or a link, or add or remove a table row in README.md, make the same change in all four. `tests/test_readme_parity.py` checks this. README.md is the front page: keep it short, show figures inline, put detail in `docs/` and link to it. Add a bullet under `## [Unreleased]` in `CHANGELOG.md` for anything a user will notice, in user terms, not function names. Changes only contributors see (tests, CI, internal names) go under `### Internal`.
 5. Open a pull request against `staging` (the default branch, so GitHub picks it for you). The template asks for the linked issue, what changed and why, and the commands you ran.
 
 ## Branching and promotion

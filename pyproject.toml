@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "code-review-graph"
-version = "2.4.0"
+version = "2.4.0.1"
 description = "Local-first knowledge graph for token-efficient code review through MCP and CLI"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "MIT"
@@ -27,18 +27,21 @@ classifiers = [
 dependencies = [
     # The floors are the oldest direct versions exercised by CI; see
     # .github/workflows/ci.yml and .github/requirements-minimum.txt.
-    "mcp>=1.29.0,<3",
-    # fastmcp >=3.2.4 is required for Message-based prompts and includes the
-    # CVE-2025-62800/62801/66416 fixes. 4.x is tested: it brings the mcp SDK
-    # 2.x, which also serves the 2026-07-28 protocol (server/discover, #919).
-    # <5 stops the next major release from breaking the server the way
-    # fastmcp 3.0 did. See: #488, #970
-    "fastmcp>=3.2.4,<5",
+    # mcp 1.30.0, fastmcp 3.4.10 and anyio 4.14.2 are the oldest releases with
+    # bug fixes the server needs. mcp 2.0 to 2.1.1 and fastmcp 4.0 to 4.1.1
+    # lack the same fixes, which came in mcp 2.2.0 and fastmcp 4.1.2, so the
+    # ranges leave them out: `pip install -U` keeps any release a range allows.
+    # tests/test_dependency_floors.py keeps all of this.
+    "mcp>=1.30.0,<3,!=2.0.*,!=2.1.*",
+    # fastmcp 4.x is tested: it brings the mcp SDK 2.x, which also serves the
+    # 2026-07-28 protocol (server/discover, #919). <5 stops the next major
+    # release from breaking the server the way fastmcp 3.0 did. See: #488, #970
+    "fastmcp>=3.4.10,<5,!=4.0.*,!=4.1.0,!=4.1.1",
     # main.py imports anyio directly: the MCP tool offload has to use the
     # same thread limiter FastMCP dispatches sync tool bodies through, not
     # asyncio's smaller default executor. A direct import gets a direct
     # dependency rather than relying on fastmcp to keep pulling it in.
-    "anyio>=4.8.0,<5",
+    "anyio>=4.14.2,<5",
     "tree-sitter>=0.26.0,<1",
     "tree-sitter-language-pack>=0.13.0,<1",
     # 6.0.2 is the first release with wheels for every supported Python; 6.0
@@ -63,6 +66,10 @@ crg-daemon = "code_review_graph.daemon_cli:main"
 [project.optional-dependencies]
 embeddings = [
     "sentence-transformers>=3.0.0,<7",
+    # torch 2.6 is the first that reads pickle weights safely with
+    # weights_only=True. Intel Macs have no wheel that new, so they keep the
+    # older torch, and the loader there refuses weights that need torch.load.
+    "torch>=2.6,<3; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "numpy>=1.26,<3",
 ]
 google-embeddings = [
@@ -97,6 +104,8 @@ dev = [
     "pytest>=8.0,<10",
     "pytest-asyncio>=0.23,<2",
     "pytest-cov>=4.0,<8",
+    # Runs the suite across every CPU (`pytest -n auto`), as CI does.
+    "pytest-xdist>=3.6,<4",
     "ruff>=0.3.0,<1",
     "tomli>=2.0; python_version < '3.11'",
 ]
@@ -188,4 +197,5 @@ markers = [
 dev = [
     "pytest>=8.4.2",
     "pytest-asyncio>=0.23,<2",
+    "pytest-xdist>=3.6,<4",
 ]

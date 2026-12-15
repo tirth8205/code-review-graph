@@ -7,6 +7,7 @@ Extracts structural nodes (classes, functions, imports, types) and edges
 from __future__ import annotations
 
 import ast
+import contextvars
 import hashlib
 import html
 import importlib
@@ -45,6 +46,7 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .helm import VALUES_LINE_KEY, template_values_line
 from .npm_alias_resolver import NpmAliasResolver
 
 try:
@@ -103,13 +105,24 @@ _PYTHON_MODULE_ALIAS_CACHE_LOCK = threading.Lock()
 # from a function body.
 _PYTHON_RETURN_ANNOTATION_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 _PYTHON_RETURN_ANNOTATION_CACHE_LOCK = threading.RLock()
-_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE: dict[
-    tuple[str, int, int], dict[tuple[str, str], str],
+# ``{module file: (property returns, method returns)}``, each keyed by
+# ``(class, member)``. Held under the return-annotation lock above.
+_PYTHON_CLASS_RETURN_ANNOTATION_CACHE: dict[
+    tuple[str, int, int],
+    tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
     tuple[str, int, int], dict[str, tuple[str, str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
+
+# ``{body node: names of the functions its own statements define}`` for one
+# :meth:`CodeParser.parse_bytes` call, so each body is read once however many
+# values inside it are checked (#1235). A node key holds its tree, so bodies
+# of two trees never share an entry; a context variable keeps threads apart.
+_LOCAL_FUNCTION_NAMES: contextvars.ContextVar[Optional[dict[Any, frozenset[str]]]] = (
+    contextvars.ContextVar("_LOCAL_FUNCTION_NAMES", default=None)
+)
 
 # Marker separating expression-receiver evidence from name-receiver evidence
 # in the receiver-evidence map. ``\x00`` cannot occur in a Python identifier,
@@ -118,6 +131,19 @@ _PY_EXPR_RECEIVER_KEY = "\x00expr:"
 _PY_CLASS_IDENTITY_PREFIX = "\x00python-class\x00"
 
 _PY_TUPLE_ANNOTATION_NAMES = frozenset({"Tuple", "tuple"})
+# Decorators that leave what a call to the method gives back as its own
+# annotation says. Any other decorator may wrap the method in anything.
+_PY_RETURN_KEEPING_DECORATORS = frozenset({
+    "abstractmethod", "classmethod", "overload", "override", "staticmethod",
+})
+# Return annotations that name no one class, so they say nothing about a value.
+_PY_OPAQUE_RETURN_NAMES = frozenset({"Any", "Self", "object"})
+# Calls that make the name they are bound to a type variable.
+_PY_TYPE_VAR_FACTORIES = frozenset({"ParamSpec", "TypeVar", "TypeVarTuple"})
+# The only nodes that can make a type variable, so others skip the check.
+_PY_TYPE_VAR_NODE_TYPES = frozenset({
+    "assignment", "class_definition", "function_definition",
+})
 _PY_TARGET_PATTERN_TYPES = frozenset({
     # ``a, b = ...`` parses as a pattern; ``with f() as (a, b)`` spells the
     # same target as an ordinary tuple.
@@ -161,6 +187,11 @@ class _PyReceiverContext(NamedTuple):
     symbol_names: dict[str, str]
     local_returns: dict[str, str]
     property_returns: dict[tuple[str, str], str]
+    # ``(class, method)`` -> return annotation of an ordinary method.
+    method_returns: dict[tuple[str, str], str]
+    # Names this file makes a type variable: ``T = TypeVar("T")`` or the
+    # ``[T]`` of a ``def`` or ``class``. None of them is a class.
+    type_var_names: frozenset[str]
 
 
 class _NodeGroup(NamedTuple):
@@ -773,6 +804,18 @@ def _parser_load_timeout_seconds() -> float:
     return timeout
 
 
+def _language_pack_parent() -> str | None:
+    """Return the folder the parent imports ``tree_sitter_language_pack`` from."""
+    try:
+        spec = importlib.util.find_spec("tree_sitter_language_pack")
+    except (ImportError, OSError, ValueError):
+        return None
+    module_file = spec.origin if spec is not None else None
+    if not module_file:
+        return None
+    return str(Path(module_file).resolve().parent.parent)
+
+
 def _parser_probe_env() -> dict[str, str]:
     """Build the environment for a disposable grammar-load probe.
 
@@ -780,18 +823,15 @@ def _parser_probe_env() -> dict[str, str]:
     grammar cannot take down the parent. The child must still be able to
     import the same ``tree_sitter_language_pack`` the parent can see
     (venv site-packages, ``pip install --user``, or a non-standard
-    ``sys.path`` entry). Isolated mode (``python -I``) is intentionally
-    avoided for this reason (#760, #807).
+    ``sys.path`` entry). Isolated mode (``python -I``) would also ignore
+    ``PYTHONPATH`` and the user site, so it is not used (#760, #807). The
+    child leaves the working folder off ``sys.path`` instead and starts in
+    :func:`_parser_probe_cwd`; see :func:`_parser_probe_command`.
     """
     env = os.environ.copy()
-    try:
-        spec = importlib.util.find_spec("tree_sitter_language_pack")
-    except (ImportError, OSError, ValueError):
+    pack_parent = _language_pack_parent()
+    if pack_parent is None:
         return env
-    module_file = spec.origin if spec is not None else None
-    if not module_file:
-        return env
-    pack_parent = str(Path(module_file).resolve().parent.parent)
     existing = env.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]
     if pack_parent not in parts:
@@ -827,22 +867,57 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
     return None
 
 
+# ``python -c`` puts the folder it starts in first on ``sys.path``, and a build
+# usually starts in the repository it parses, so a ``tree_sitter_language_pack``
+# or ``tree_sitter`` module there would be imported instead of the installed
+# one. The probe passes ``-P`` where it exists (3.11+), drops that entry as its
+# first statement for 3.10 (``sys`` is built in, so no file can stand in for
+# it), and starts in :func:`_parser_probe_cwd`, never in the repository.
+_PARSER_PROBE_CODE = (
+    "import sys\n"
+    "if sys.path and sys.path[0] == '':\n"
+    "    del sys.path[0]\n"
+    "from tree_sitter_language_pack import get_parser\n"
+    "get_parser(sys.argv[1])\n"
+)
+
+
+def _parser_probe_command(grammar: str) -> list[str]:
+    """Return the probe's command line; see ``_PARSER_PROBE_CODE``."""
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe_path, "-c", _PARSER_PROBE_CODE, grammar]
+
+
+def _parser_probe_cwd() -> str | None:
+    """Return a folder for the probe to start in that the parsed repository is not.
+
+    The folder holding the installed language pack, else the interpreter's
+    own prefix. None (start where the parent is) only when none exists; the
+    probe still leaves that folder off ``sys.path``.
+    """
+    for candidate in (
+        _language_pack_parent(),
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
     """Probe one native grammar in a disposable interpreter process."""
-    code = (
-        "from tree_sitter_language_pack import get_parser\n"
-        "import sys\n"
-        "get_parser(sys.argv[1])\n"
-    )
     try:
         completed = subprocess.run(
-            [sys.executable, "-c", code, grammar],
+            _parser_probe_command(grammar),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=timeout_seconds,
             check=False,
             env=_parser_probe_env(),
+            cwd=_parser_probe_cwd(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _PARSER_PROBE_FAILURE_DETAILS[grammar] = str(exc)
@@ -1467,7 +1542,10 @@ _CLASS_TYPES: dict[str, list[str]] = {
     # impl_item is a scope for methods, not a second type definition. It is
     # dispatched separately so repeated impl blocks cannot overwrite structs.
     "rust": ["struct_item", "enum_item", "trait_item"],
-    "java": ["class_declaration", "interface_declaration", "enum_declaration"],
+    "java": [
+        "class_declaration", "interface_declaration", "enum_declaration",
+        "record_declaration",
+    ],
     "c": ["struct_specifier", "type_definition"],
     "cpp": ["class_specifier", "struct_specifier"],
     "csharp": [
@@ -1548,29 +1626,36 @@ _TS_TYPE_DECLARATIONS = frozenset({
 
 _FUNCTION_TYPES: dict[str, list[str]] = {
     "python": ["function_definition"],
+    # JS/TS/TSX: omit ``arrow_function`` here — arrow functions are anonymous
+    # expressions whose direct ``identifier`` child is a single unparenthesised
+    # parameter (``r => ...``) or an expression body (``() => value``), not a
+    # function name. Named arrow bindings (``const f = () => {}``, class
+    # fields, member assignments) are handled by ``_extract_js_var_functions``,
+    # ``_extract_js_field_function`` and ``_extract_js_member_functions``;
+    # inline callbacks remain part of their enclosing function (#1236).
     "javascript": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
-        "arrow_function",
     ],
     "typescript": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
         "abstract_method_signature",
-        "arrow_function",
     ],
     "tsx": [
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
         "abstract_method_signature",
-        "arrow_function",
     ],
     "go": ["function_declaration", "method_declaration"],
     "rust": ["function_item", "function_signature_item"],
-    "java": ["method_declaration", "constructor_declaration"],
+    "java": [
+        "method_declaration", "constructor_declaration",
+        "compact_constructor_declaration",
+    ],
     "c": ["function_definition"],
     "cpp": ["function_definition", "declaration", "field_declaration"],
     "csharp": ["method_declaration", "constructor_declaration"],
@@ -1886,6 +1971,27 @@ _TEST_RUNNER_NAMES = frozenset({
     "suite",
 })
 
+# Classes the JavaScript runtime, a browser or Node.js provides. ``new Map()``
+# in a file that neither imports nor declares ``Map`` means the runtime's, so it
+# must not be matched by name to a class of the repository.
+_JS_BUILTIN_CONSTRUCTORS = frozenset({
+    "AggregateError", "Array", "ArrayBuffer", "BigInt64Array", "BigUint64Array",
+    "Boolean", "DataView", "Date", "Error", "EvalError", "FinalizationRegistry",
+    "Float32Array", "Float64Array", "Function", "Int16Array", "Int32Array",
+    "Int8Array", "Map", "Number", "Object", "Promise", "Proxy", "RangeError",
+    "ReferenceError", "RegExp", "Set", "SharedArrayBuffer", "String",
+    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet",
+    "AbortController", "Audio", "Blob", "BroadcastChannel", "Buffer",
+    "CustomEvent", "DOMException", "DOMParser", "Event", "EventSource",
+    "EventTarget", "File", "FileReader", "FormData", "Headers", "Image",
+    "IntersectionObserver", "KeyboardEvent", "MessageChannel", "MessageEvent",
+    "MouseEvent", "MutationObserver", "Notification", "PerformanceObserver",
+    "ReadableStream", "Request", "ResizeObserver", "Response", "TextDecoder",
+    "TextEncoder", "TransformStream", "URL", "URLSearchParams", "WebSocket",
+    "Worker", "WritableStream", "XMLHttpRequest",
+})
+
 # Ruby block-style tests: Minitest::Spec, RSpec and ActiveSupport::TestCase.
 # ``before``, ``let`` and ``setup`` count because the calls written in them run
 # for the tests beside them, and the file has no other node to credit them to.
@@ -1912,6 +2018,30 @@ _TEST_ANNOTATIONS = frozenset({
     "test", "tokio::test", "async_std::test",
     "rstest", "rstest::rstest", "proptest",
 })
+
+# C# test-framework attributes that mark a method as a test: xUnit
+# (`[Fact]`, `[Theory]`), MSTest (`[TestMethod]`, `[DataTestMethod]`) and
+# NUnit's parameterised forms. NUnit's and TUnit's plain `[Test]` is already
+# in `_TEST_ANNOTATIONS`. Looked up for C# only, after the namespace and the
+# optional `Attribute` suffix are dropped, so `[Xunit.Fact]` and
+# `[FactAttribute]` match too.
+_CSHARP_TEST_ATTRIBUTES = frozenset({
+    "Fact", "Theory",
+    "TestMethod", "DataTestMethod",
+    "Test", "TestCase", "TestCaseSource",
+})
+
+
+def _csharp_attribute_marks_test(names: "list[str] | tuple[str, ...]") -> bool:
+    """Whether any C# attribute name in *names* is a test-framework marker."""
+    for name in names:
+        short = name.rsplit(".", 1)[-1]
+        if short.endswith("Attribute") and short != "Attribute":
+            short = short[: -len("Attribute")]
+        if short in _CSHARP_TEST_ATTRIBUTES:
+            return True
+    return False
+
 
 # Spring stereotype annotations that mark classes as managed beans
 _SPRING_STEREOTYPE_ANNOTATIONS = frozenset({
@@ -1965,6 +2095,10 @@ _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
 _JS_IMPORT_ORIGINAL_PREFIX_KEY = "__crg_js_import_original__:"
+# Marks a JS/TS local name bound to a whole module (``import * as ns`` or
+# ``const ns = require(...)``), not to one of its exports. Only such a name
+# makes ``new ns.X()`` mean the module's own ``X``.
+_JS_NAMESPACE_IMPORT_KEY = "__crg_js_namespace_import__:"
 # Marks a Python local name bound to a MODULE rather than to a symbol inside
 # one (``from . import cli``). The value is that module's file; a reference to
 # the name belongs to the file node, not to ``<file>::<name>``.
@@ -2827,6 +2961,62 @@ def _python_decorator_names(node) -> list[str]:
     return names
 
 
+def _python_method_return_annotation(node) -> str:
+    """Return annotation a call to this method gives back, or ``""``.
+
+    Only the method's own annotation is read. An ``async def`` gives back a
+    coroutine, and a decorator outside ``_PY_RETURN_KEEPING_DECORATORS`` may
+    wrap the method in anything, so neither says what the call returns.
+    """
+    return_node = node.child_by_field_name("return_type")
+    if return_node is None or any(child.type == "async" for child in node.children):
+        return ""
+    for decorator in _python_decorator_names(node):
+        name = decorator.split("(", 1)[0].strip().rsplit(".", 1)[-1]
+        if name not in _PY_RETURN_KEEPING_DECORATORS:
+            return ""
+    return return_node.text.decode("utf-8", errors="replace")
+
+
+def _python_type_var_names(node) -> list[str]:
+    """Names *node* makes a type variable, or ``[]``.
+
+    ``T = TypeVar("T")`` (also ``ParamSpec`` and ``TypeVarTuple``) binds one,
+    and so does each ``[T]`` a ``def`` or ``class`` declares.
+    """
+    if node.type in ("class_definition", "function_definition"):
+        declared = node.child_by_field_name("type_parameters")
+        if declared is None:
+            return []
+        names = []
+        for parameter in declared.named_children:
+            # ``T``, ``T: int``, ``*Ts`` and ``**P``: the name comes first.
+            stack = [parameter]
+            while stack:
+                current = stack.pop()
+                if current.type == "identifier":
+                    names.append(current.text.decode("utf-8", errors="replace"))
+                    break
+                stack.extend(reversed(current.named_children))
+        return names
+    if node.type != "assignment":
+        return []
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if (
+        left is None or left.type != "identifier"
+        or right is None or right.type != "call"
+    ):
+        return []
+    factory = right.child_by_field_name("function")
+    if factory is None or factory.type not in ("identifier", "attribute"):
+        return []
+    name = factory.text.decode("utf-8", errors="replace").rsplit(".", 1)[-1]
+    if name not in _PY_TYPE_VAR_FACTORIES:
+        return []
+    return [left.text.decode("utf-8", errors="replace")]
+
+
 def _csharp_attribute_names(node) -> list[str]:
     """Return C# attribute names from ``attribute_list`` children of *node*.
 
@@ -2998,6 +3188,12 @@ class _OuterBinding(str):
         binding.levels = levels
         return binding
 
+    def __reduce__(self) -> tuple[type["_OuterBinding"], tuple[str, int]]:
+        # Pickle rebuilds a str subclass through ``__new__(cls, str(self))``,
+        # which drops *levels*. Workers of the process-pool parser return this
+        # value, so it has to survive the round trip.
+        return (_OuterBinding, (str(self), self.levels))
+
 
 def _csharp_name(node) -> str:
     """Read a C# name without folding trivia into its identity."""
@@ -3057,6 +3253,115 @@ def _php_namespaces(root_node) -> list[str]:
                 if name and name not in namespaces:
                     namespaces.append(name)
     return namespaces
+
+
+# Laravel's container: ``app()``/``resolve()``, its ``make``/``makeWith``
+# methods, and the ``App`` facade. PHP function and method names ignore case.
+_PHP_CONTAINER_FUNCTIONS = frozenset({"app", "resolve"})
+_PHP_CONTAINER_METHODS = frozenset({"make", "makewith"})
+_PHP_CONTAINER_FACADES = frozenset({"app", "illuminate\\support\\facades\\app"})
+
+
+class _PhpContainerBinding(str):
+    """A PHP variable's class, read from a Laravel container lookup (#850).
+
+    The value is the class text, so every consumer reads it as a plain string;
+    the type only tells the receiver evidence apart from ``new X()``.
+    """
+
+    __slots__ = ()
+
+
+def _php_is_container(node) -> bool:
+    """Is *node* the container itself: ``app()`` or ``$this->app``?"""
+    if node is None:
+        return False
+    if node.type == "function_call_expression":
+        function = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        return (
+            function is not None
+            and function.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
+            == "app"
+            and (arguments is None or not arguments.named_children)
+        )
+    if node.type == "member_access_expression":
+        owner = node.child_by_field_name("object")
+        name = node.child_by_field_name("name")
+        return (
+            owner is not None
+            and owner.text == b"$this"
+            and name is not None
+            and name.text == b"app"
+        )
+    return False
+
+
+def _php_container_lookup_class(node) -> Optional[str]:
+    """The class a Laravel container lookup of ``X::class`` gives, else None.
+
+    ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
+    ``$this->app->make(X::class)`` and ``App::make(X::class)`` (and
+    ``makeWith``) return an ``X``, as ``new X()`` does (#850). A string key,
+    no argument, or any other shape names no class.
+    """
+    if node is None:
+        return None
+    if node.type == "function_call_expression":
+        function = node.child_by_field_name("function")
+        if function is None or function.type not in ("name", "qualified_name"):
+            return None
+        name = function.text.decode("utf-8", errors="replace").lstrip("\\")
+        if name.casefold() not in _PHP_CONTAINER_FUNCTIONS:
+            return None
+    elif node.type in ("member_call_expression", "nullsafe_member_call_expression"):
+        method = node.child_by_field_name("name")
+        if (
+            method is None
+            or method.text.decode("utf-8", errors="replace").casefold()
+            not in _PHP_CONTAINER_METHODS
+            or not _php_is_container(node.child_by_field_name("object"))
+        ):
+            return None
+    elif node.type == "scoped_call_expression":
+        scope = node.child_by_field_name("scope")
+        method = node.child_by_field_name("name")
+        if (
+            scope is None
+            or method is None
+            or scope.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
+            not in _PHP_CONTAINER_FACADES
+            or method.text.decode("utf-8", errors="replace").casefold()
+            not in _PHP_CONTAINER_METHODS
+        ):
+            return None
+    else:
+        return None
+
+    arguments = node.child_by_field_name("arguments")
+    first = next(
+        (
+            child for child in (arguments.named_children if arguments else ())
+            if child.type == "argument"
+        ),
+        None,
+    )
+    # A named or unpacked argument has more than the one expression.
+    if first is None or len(first.named_children) != 1:
+        return None
+    constant = first.named_children[0]
+    if constant.type != "class_constant_access_expression":
+        return None
+    parts = constant.named_children
+    if (
+        len(parts) != 2
+        or parts[0].type not in ("name", "qualified_name")
+        or parts[1].type != "name"
+        or parts[1].text.decode("utf-8", errors="replace").casefold() != "class"
+    ):
+        return None
+    class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
+    return class_name or None
 
 
 def _csharp_namespaces(root_node) -> list[str]:
@@ -3285,17 +3590,41 @@ def _is_ansible_path(path: Path) -> bool:
     return bool(parts & _ANSIBLE_PATH_COMPONENTS) or path.name.lower() in _ANSIBLE_PLAYBOOK_NAMES
 
 
+# The Ansible check reads at most this much of a file. The keys it looks for
+# sit near the top of a real playbook or tasks file.
+_ANSIBLE_SNIFF_BYTES = 64 * 1024
+
+# Keys that mark a file as Ansible on their own.
+_ANSIBLE_PLAY_MARKERS: frozenset[str] = frozenset({
+    "hosts", "tasks", "handlers", "import_playbook",
+})
+
+_ANSIBLE_FQCN_KEY = re.compile(r"ansible\.\w+\.\w+")
+
+
+def _yaml_line_key(body: str) -> str | None:
+    """Return the key before the first ``:`` of *body*, or None.
+
+    *body* is a line with its indent removed. ``"shell : ls"`` gives
+    ``"shell"``; a body with no ``:`` gives None.
+    """
+    colon = body.find(":")
+    if colon <= 0:
+        return None
+    return body[:colon].rstrip()
+
+
 def _is_ansible_content(source: bytes) -> bool:
     """Lightweight byte-scan: does this YAML look like an Ansible file?
 
     Checks that the file is a top-level list and contains at least one
     Ansible-specific structural marker (hosts, tasks, handlers, import_playbook,
     or a known module key / FQCN pattern).
+
+    Only the first ``_ANSIBLE_SNIFF_BYTES`` are read, and each line is looked
+    at once, so the time taken grows in step with the size of that head.
     """
-    try:
-        text = source.decode("utf-8", errors="replace")
-    except Exception:
-        return False
+    text = source[:_ANSIBLE_SNIFF_BYTES].decode("utf-8", errors="replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped == "---":
@@ -3305,16 +3634,33 @@ def _is_ansible_content(source: bytes) -> bool:
         break
     else:
         return False
-    has_hosts = bool(re.search(r"^\s+hosts\s*:", text, re.MULTILINE))
-    has_tasks = bool(re.search(r"^\s+tasks\s*:", text, re.MULTILINE))
-    has_handlers = bool(re.search(r"^\s+handlers\s*:", text, re.MULTILINE))
-    has_import_pb = bool(re.search(r"^\s+import_playbook\s*:", text, re.MULTILINE))
-    has_name = bool(re.search(r"^\s+-?\s*name\s*:", text, re.MULTILINE))
-    has_module = any(
-        re.search(rf"^\s+{re.escape(k)}\s*:", text, re.MULTILINE)
-        for k in _ANSIBLE_MODULE_KEYS
-    ) or bool(re.search(r"^\s+ansible\.\w+\.\w+\s*:", text, re.MULTILINE))
-    return has_hosts or has_import_pb or has_tasks or has_handlers or (has_name and has_module)
+    # A key counts when its line is indented, or when it sits at column 0
+    # straight after a blank line. That is what the earlier patterns
+    # (``^\s+key\s*:`` over the whole text) matched, so the answers stay the
+    # same. Only ``name`` may follow a ``-`` list marker.
+    has_name = has_module = False
+    prev_blank = False
+    for line in text.split("\n"):
+        body = line.lstrip()
+        if not body:
+            prev_blank = True
+            continue
+        counts = prev_blank or len(body) < len(line)
+        prev_blank = False
+        if not counts:
+            continue
+        key = _yaml_line_key(body)
+        if key in _ANSIBLE_PLAY_MARKERS:
+            return True
+        if key == "name" or (body[0] == "-" and _yaml_line_key(body[1:].lstrip()) == "name"):
+            has_name = True
+        elif key is not None and (
+            key in _ANSIBLE_MODULE_KEYS or _ANSIBLE_FQCN_KEY.fullmatch(key)
+        ):
+            has_module = True
+        if has_name and has_module:
+            return True
+    return False
 
 
 def _ansible_file_type(path: Path) -> str:
@@ -3968,6 +4314,7 @@ class CodeParser:
             _PYTHON_STAR_EXPORT_CACHE.clear()
         with _PYTHON_RETURN_ANNOTATION_CACHE_LOCK:
             _PYTHON_RETURN_ANNOTATION_CACHE.clear()
+            _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.clear()
         for _cached_fn in (
             _read_cargo_manifest,
             _python_unreachable_call_positions,
@@ -4116,7 +4463,27 @@ class CodeParser:
         *source* so the stored file hash always describes the bytes that were
         actually parsed (issue #746).
         """
-        nodes, edges = self._extract_bytes(path, source)
+        token = _LOCAL_FUNCTION_NAMES.set({})
+        try:
+            nodes, edges = self._extract_bytes(path, source)
+        finally:
+            _LOCAL_FUNCTION_NAMES.reset(token)
+        if (
+            path.suffix.lower() in (".yaml", ".yml")
+            and "templates" in path.parent.parts
+            and len(source) <= self._MAX_GENERIC_YAML_BYTES
+            and b".Values" in source
+            and (values_line := template_values_line(source)) is not None
+        ):
+            # Unrendered Go actions often make the YAML invalid. Keep the
+            # source file so the chart resolver can attach its dependency.
+            if not nodes:
+                file_path = normalize_file_path(path)
+                nodes.append(NodeInfo(
+                    kind="File", name=file_path, file_path=file_path, line_start=1,
+                    line_end=source.count(b"\n") + 1, language="yaml",
+                ))
+            nodes[0].extra[VALUES_LINE_KEY] = values_line
         # Every node from a test file is test code, whatever its kind: the
         # test classes, the fixtures and the private helpers as much as the
         # test functions.  Marking them here rather than at each of the ~40
@@ -4351,6 +4718,13 @@ class CodeParser:
             )
 
         edges = self._apply_typed_call_targets(edges, typed_call_targets, language)
+        if language == "go":
+            self._apply_go_typed_receivers(
+                edges, self._collect_go_typed_receivers(
+                    tree.root_node, file_path_str, edges,
+                ),
+            )
+            self._stamp_go_embedded_packages(tree.root_node, file_path_str, edges)
         if language == "csharp":
             for edge in edges:
                 if edge.kind != "CALLS":
@@ -5573,12 +5947,27 @@ class CodeParser:
         except (json.JSONDecodeError, UnicodeDecodeError):
             return [], []
 
+        if not isinstance(nb, dict):
+            return [], []
+
         # Determine kernel language
-        kernel_lang = (
-            nb.get("metadata", {}).get("kernelspec", {}).get("language")
-            or nb.get("metadata", {}).get("language_info", {}).get("name")
-            or "python"
-        ).lower()
+        metadata = nb.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        kernelspec = metadata.get("kernelspec")
+        kernelspec = kernelspec if isinstance(kernelspec, dict) else {}
+        language_info = metadata.get("language_info")
+        language_info = language_info if isinstance(language_info, dict) else {}
+        # Take the first value that is non-empty text, so a kernelspec language
+        # of the wrong type still falls back to language_info.
+        raw_lang = next(
+            (
+                value
+                for value in (kernelspec.get("language"), language_info.get("name"))
+                if isinstance(value, str) and value
+            ),
+            "python",
+        )
+        kernel_lang = raw_lang.lower()
 
         # Only parse supported languages
         supported = {"python", "r"}
@@ -5594,12 +5983,17 @@ class CodeParser:
         }
         skip_magics = {"%scala", "%md", "%sh"}
 
-        for cell_idx, cell in enumerate(nb.get("cells", [])):
-            if cell.get("cell_type") != "code":
+        raw_cells = nb.get("cells")
+        for cell_idx, cell in enumerate(raw_cells if isinstance(raw_cells, list) else []):
+            if not isinstance(cell, dict) or cell.get("cell_type") != "code":
                 continue
-            lines = cell.get("source", [])
-            if isinstance(lines, str):
-                lines = lines.splitlines(keepends=True)
+            raw_source = cell.get("source")
+            if isinstance(raw_source, str):
+                lines = raw_source.splitlines(keepends=True)
+            elif isinstance(raw_source, list):
+                lines = [ln for ln in raw_source if isinstance(ln, str)]
+            else:
+                lines = []
             if not lines:
                 continue
 
@@ -8536,6 +8930,8 @@ class CodeParser:
         function_types = set(self._function_types.get(language, []))
         if language == "csharp":
             function_types.add("local_function_statement")
+        elif language in ("javascript", "typescript", "tsx"):
+            function_types.add("arrow_function")
         call_types = set(self._call_types.get(language, []))
         block_types = {
             "java": {"block"},
@@ -8548,6 +8944,11 @@ class CodeParser:
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
+        # PHP calls on an expression, such as ``app(X::class)->run()``, have no
+        # receiver name, so they are filed under their line and method. Count
+        # them, so two such calls on one line are not taken for each other.
+        expression_calls: dict[tuple[int, str], int] = {}
+        container_targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -8610,7 +9011,17 @@ class CodeParser:
                             scoped[_csharp_name(child.child_by_field_name("name"))] = ""
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
+                if language == "php":
+                    # PHP has no block scope: a variable set again inside the
+                    # block may hold either value after it.
+                    for name in [n for n in bindings if scoped.get(n) != bindings[n]]:
+                        bindings.pop(name)
                 return
+
+            if language == "php" and node.type == "foreach_statement":
+                # ``foreach ($xs as $k => $v)`` sets ``$k`` and ``$v`` again.
+                for name in self._php_foreach_variables(node):
+                    bindings.pop(name, None)
 
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
@@ -8646,11 +9057,12 @@ class CodeParser:
                     type_name = (
                         class_fields.get(receiver) if this_field else bindings.get(receiver)
                     )
-                    evidence = (
-                        "constructed_receiver"
-                        if language == "php"
-                        else "typed_receiver"
-                    )
+                    evidence = "typed_receiver"
+                    if isinstance(type_name, _PhpContainerBinding):
+                        # Edge extras hold plain strings.
+                        type_name, evidence = str(type_name), "container_receiver"
+                    elif language == "php":
+                        evidence = "constructed_receiver"
                     if (
                         type_name is None
                         and not this_field
@@ -8708,11 +9120,38 @@ class CodeParser:
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
+                elif method and language == "php" and node.type in (
+                    "member_call_expression", "nullsafe_member_call_expression",
+                ):
+                    # ``app(X::class)->run()`` runs ``X::run`` (#850).
+                    line = node.start_point[0] + 1
+                    expression_calls[(line, method)] = (
+                        expression_calls.get((line, method), 0) + 1
+                    )
+                    looked_up = _php_container_lookup_class(
+                        node.child_by_field_name("object"),
+                    )
+                    if looked_up:
+                        target = self._resolve_typed_method_target(
+                            looked_up,
+                            method,
+                            file_path,
+                            language,
+                            import_map,
+                            defined_names,
+                        )
+                        if target:
+                            container_targets[(line, "", method)] = (
+                                target, looked_up, "container_receiver",
+                            )
 
             for child in node.children:
                 walk(child, bindings, class_fields, depth + 1)
 
         walk(root, {}, {})
+        for key, value in container_targets.items():
+            if expression_calls.get((key[0], key[2])) == 1:
+                targets[key] = value
         return targets
 
     def _collect_class_typed_fields(
@@ -8760,12 +9199,14 @@ class CodeParser:
             "csharp": {"parameter"},
         }.get(language, set())
 
+        stop_types = set(self._function_types.get(language, []))
+        if language in ("javascript", "typescript", "tsx"):
+            stop_types.add("arrow_function")
+
         def visit(node, depth: int = 0) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
-            if node is not function_node and node.type in self._function_types.get(
-                language, []
-            ):
+            if node is not function_node and node.type in stop_types:
                 return
             if node.type in parameter_types:
                 bindings.update(self._typed_bindings_from_node(node, language))
@@ -8957,6 +9398,12 @@ class CodeParser:
                     ).strip("\\")
                     if name and type_name:
                         result[name] = type_name
+            elif name_node is not None and name_node.type == "variable_name":
+                # ``$x = app(X::class)`` gives an ``X`` just as ``new X()`` does.
+                looked_up = _php_container_lookup_class(value_node)
+                name = name_node.text.decode("utf-8", errors="replace")
+                if name and looked_up:
+                    result[name] = _PhpContainerBinding(looked_up)
 
         return result
 
@@ -8970,6 +9417,26 @@ class CodeParser:
             return set()
         name = name_node.text.decode("utf-8", errors="replace")
         return {name} if name else set()
+
+    @staticmethod
+    def _php_foreach_variables(node) -> set[str]:
+        """Variables a PHP ``foreach (... as $k => $v)`` header sets."""
+        names: set[str] = set()
+        after_as = False
+        for child in node.children:
+            if child.type == "as":
+                after_as = True
+            elif child.type == ")" or child == node.child_by_field_name("body"):
+                break
+            elif after_as:
+                stack = [child]
+                while stack:
+                    current = stack.pop()
+                    if current.type == "variable_name":
+                        names.add(current.text.decode("utf-8", errors="replace"))
+                    else:
+                        stack.extend(current.named_children)
+        return names
 
     @classmethod
     def _store_typed_binding(
@@ -9015,12 +9482,22 @@ class CodeParser:
     @classmethod
     def _base_type_name(cls, annotation: str) -> Optional[str]:
         """Return the receiver class from a generic/nullable annotation."""
+        path = cls._base_type_path(annotation)
+        return path.rsplit(".", 1)[-1] if path is not None else None
+
+    @classmethod
+    def _base_type_path(cls, annotation: str) -> Optional[str]:
+        """Like :meth:`_base_type_name`, with any dotted prefix kept.
+
+        ``Optional[asyncio.Task]`` gives ``asyncio.Task``.
+        """
         current = annotation.strip()
         for _ in range(4):
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
             if match is None:
                 return None
-            outer = match.group(1).rsplit(".", 1)[-1]
+            path = match.group(1)
+            outer = path.rsplit(".", 1)[-1]
             remainder = current[match.end():].lstrip()
             if remainder.startswith("[]"):
                 return None
@@ -9040,7 +9517,7 @@ class CodeParser:
                 "string", "unknown", "void",
             ):
                 return None
-            return outer
+            return path
         return None
 
     def _resolve_typed_method_target(
@@ -9111,7 +9588,15 @@ class CodeParser:
             position = edge.extra.get("source_offset", -1) if language == "csharp" else edge.line
             evidence = (
                 targets.get((position, receiver or "", method))
-                if receiver or language == "csharp" else None
+                if (
+                    receiver
+                    or language == "csharp"
+                    or (
+                        language == "php"
+                        and edge.extra.get("receiver_form") == "expression"
+                    )
+                )
+                else None
             )
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
@@ -9124,7 +9609,10 @@ class CodeParser:
                 if target is None:
                     # Only the type is known; the target stays as written.
                     resolved_target = edge.target
-                elif evidence_kind == "constructed_receiver" or language == "csharp":
+                elif (
+                    evidence_kind in ("constructed_receiver", "container_receiver")
+                    or language == "csharp"
+                ):
                     # Keep PHP/C# parse-only CALLS output backward-compatible
                     # (bare method target) while preserving the receiver
                     # class scope for the graph-wide resolver.
@@ -9205,7 +9693,10 @@ class CodeParser:
         symbol_binding_candidates: dict[str, set[tuple[str, str]]] = {}
         local_returns: dict[str, str] = {}
         property_returns: dict[tuple[str, str], str] = {}
+        method_returns: dict[tuple[str, str], str] = {}
         ambiguous_returns: set[str] = set()
+        ambiguous_methods: set[tuple[str, str]] = set()
+        type_var_names: set[str] = set()
 
         def scan_declarations(
             node, owner_class: Optional[str], in_function: bool = False,
@@ -9213,6 +9704,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if node.type in _PY_TYPE_VAR_NODE_TYPES:
+                type_var_names.update(_python_type_var_names(node))
             if node.type == "class_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
@@ -9242,6 +9735,17 @@ class CodeParser:
                         if return_node is not None
                         else ""
                     )
+                elif name_node is not None:
+                    # An ordinary method types the name its call is bound to.
+                    # A method written twice must say the same both times.
+                    key = (
+                        owner_class,
+                        name_node.text.decode("utf-8", errors="replace"),
+                    )
+                    annotation = _python_method_return_annotation(node)
+                    if method_returns.get(key, annotation) != annotation:
+                        ambiguous_methods.add(key)
+                    method_returns[key] = annotation
             elif (
                 node.type == "function_definition"
                 and owner_class is None and not in_function
@@ -9301,6 +9805,14 @@ class CodeParser:
                 for key, annotation in property_returns.items()
                 if key[0] not in ambiguous_property_classes
             }
+        method_returns = {
+            key: annotation
+            for key, annotation in method_returns.items()
+            if annotation
+            and key not in ambiguous_methods
+            and key not in property_returns
+            and key[0] not in ambiguous_property_classes
+        }
 
         context = _PyReceiverContext(
             file_path=file_path,
@@ -9311,6 +9823,8 @@ class CodeParser:
             symbol_names=symbol_names,
             local_returns=local_returns,
             property_returns=property_returns,
+            method_returns=method_returns,
+            type_var_names=frozenset(type_var_names),
         )
 
         module_env: dict[str, tuple[str, str]] = {}
@@ -9345,45 +9859,6 @@ class CodeParser:
                 )
                 if bound is not None:
                     env[name] = bound
-
-        def first_parameter_name(function_node) -> Optional[str]:
-            parameters = function_node.child_by_field_name("parameters")
-            if parameters is None or not parameters.named_children:
-                return None
-            first = parameters.named_children[0]
-            if first.type == "identifier":
-                return first.text.decode("utf-8", errors="replace")
-            if first.type in (
-                "typed_parameter", "typed_default_parameter", "default_parameter",
-            ):
-                name = next(
-                    (child for child in first.children if child.type == "identifier"),
-                    None,
-                )
-                return (
-                    name.text.decode("utf-8", errors="replace")
-                    if name is not None
-                    else None
-                )
-            return None
-
-        def instance_receiver_parameter(function_node) -> Optional[str]:
-            """Name the implicit instance parameter of an ordinary method."""
-            if any(
-                decorator.rsplit(".", 1)[-1] in {"classmethod", "staticmethod"}
-                for decorator in _python_decorator_names(function_node)
-            ):
-                return None
-            return first_parameter_name(function_node)
-
-        def class_receiver_parameter(function_node) -> Optional[str]:
-            """Name the implicit class-object parameter of a class method."""
-            if any(
-                decorator.rsplit(".", 1)[-1] == "classmethod"
-                for decorator in _python_decorator_names(function_node)
-            ):
-                return first_parameter_name(function_node)
-            return None
 
         def is_named_receiver(expression, receiver_name: Optional[str]) -> bool:
             return (
@@ -9477,7 +9952,7 @@ class CodeParser:
                 )
                 # A closure still sees the method's receiver unless it hides it.
                 receiver_name = (
-                    instance_receiver_parameter(node)
+                    self._python_instance_receiver_parameter(node)
                     if current_class and current_function is None
                     else (
                         instance_receiver_name
@@ -9487,7 +9962,7 @@ class CodeParser:
                     )
                 )
                 class_receiver = (
-                    class_receiver_parameter(node)
+                    self._python_class_receiver_parameter(node)
                     if current_class and current_function is None
                     else (
                         class_receiver_name
@@ -9636,6 +10111,61 @@ class CodeParser:
             evidence[key] = self._merge_python_evidence(found)
         return evidence, property_read_edges
 
+    @staticmethod
+    def _python_first_parameter_name(function_node) -> Optional[str]:
+        """Name the first parameter of a ``def``, or None.
+
+        A comment such as ``def urlopen(  # type: ignore[override]`` comes
+        before the parameters in the tree, so it is skipped.
+        """
+        parameters = function_node.child_by_field_name("parameters")
+        if parameters is None:
+            return None
+        first = next(
+            (
+                child for child in parameters.named_children
+                if child.type != "comment"
+            ),
+            None,
+        )
+        if first is None:
+            return None
+        if first.type == "identifier":
+            return first.text.decode("utf-8", errors="replace")
+        if first.type in (
+            "typed_parameter", "typed_default_parameter", "default_parameter",
+        ):
+            name = next(
+                (child for child in first.children if child.type == "identifier"),
+                None,
+            )
+            return (
+                name.text.decode("utf-8", errors="replace")
+                if name is not None
+                else None
+            )
+        return None
+
+    @classmethod
+    def _python_instance_receiver_parameter(cls, function_node) -> Optional[str]:
+        """Name the implicit instance parameter of an ordinary method."""
+        if any(
+            decorator.rsplit(".", 1)[-1] in {"classmethod", "staticmethod"}
+            for decorator in _python_decorator_names(function_node)
+        ):
+            return None
+        return cls._python_first_parameter_name(function_node)
+
+    @classmethod
+    def _python_class_receiver_parameter(cls, function_node) -> Optional[str]:
+        """Name the implicit class-object parameter of a class method."""
+        if any(
+            decorator.rsplit(".", 1)[-1] == "classmethod"
+            for decorator in _python_decorator_names(function_node)
+        ):
+            return cls._python_first_parameter_name(function_node)
+        return None
+
     def _collect_python_class_fields(
         self,
         class_node,
@@ -9648,24 +10178,52 @@ class CodeParser:
         usually lives, and where the shared typed-field collector stops.
         """
         gathered: dict[str, list[tuple[str, str]]] = {}
+        class_name_node = class_node.child_by_field_name("name")
+        class_name = (
+            class_name_node.text.decode("utf-8", errors="replace")
+            if class_name_node is not None
+            else None
+        )
 
-        def record(left, value, type_node, nested: bool) -> None:
+        def record(
+            left, value, type_node, nested: bool,
+            receivers: tuple[Optional[str], Optional[str]],
+        ) -> None:
             for name, path in self._python_binding_targets(left):
                 # Inside a method only ``self.x``/``cls.x`` is a field; a bare
                 # name there is a local and says nothing about the class.
                 if nested and not self._python_target_is_attribute(left, name):
                     continue
+                # ``self.conn = self.connect()`` reads ``connect``'s return
+                # annotation through the method's own receiver.
                 bound = self._python_binding_evidence(
                     value, type_node, path, context,
+                    current_class=class_name,
+                    instance_receiver_name=receivers[0],
+                    class_receiver_name=receivers[1],
                 )
                 if bound is not None:
                     gathered.setdefault(name, []).append(bound)
 
-        def visit(node, in_function: bool, depth: int = 0) -> None:
+        def visit(
+            node, in_function: bool,
+            receivers: tuple[Optional[str], Optional[str]], depth: int = 0,
+        ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
             if node is not class_node and node.type == "class_definition":
                 return
+            if node is not class_node and node.type == "function_definition":
+                # Only a method of this class names its receiver; a function
+                # nested in one may hide it, so it is given none.
+                receivers = (
+                    (
+                        self._python_instance_receiver_parameter(node),
+                        self._python_class_receiver_parameter(node),
+                    )
+                    if not in_function
+                    else (None, None)
+                )
             nested = in_function or (
                 node is not class_node and node.type == "function_definition"
             )
@@ -9680,6 +10238,7 @@ class CodeParser:
                         value,
                         None,
                         nested,
+                        receivers,
                     )
             if node.type == "assignment":
                 left = node.child_by_field_name("left")
@@ -9689,11 +10248,12 @@ class CodeParser:
                         node.child_by_field_name("right"),
                         node.child_by_field_name("type"),
                         nested,
+                        receivers,
                     )
             for child in node.children:
-                visit(child, nested, depth + 1)
+                visit(child, nested, receivers, depth + 1)
 
-        visit(class_node, False)
+        visit(class_node, False, (None, None))
         return {
             name: self._merge_python_evidence(found)
             for name, found in gathered.items()
@@ -9734,38 +10294,73 @@ class CodeParser:
             return None
         return origin, actual_class, annotations[key]
 
+    def _python_method_return_definition(
+        self,
+        owner_type: str,
+        method: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """Return the defining file and return annotation of a method.
+
+        Found the way a property is: a class identity names its module, a
+        class this file defines is read here, and an imported class is read
+        from the module its ``from`` import names. Kept apart from property
+        returns, so reading ``obj.method`` without calling it is never a
+        getter call.
+        """
+        identity = _python_split_class_identity(owner_type)
+        if identity is None:
+            local = context.method_returns.get((owner_type, method))
+            if local is not None:
+                return context.file_path, local
+            origin = context.symbol_origins.get(owner_type)
+            if not origin:
+                return None
+            identity = origin, context.symbol_names.get(owner_type, owner_type)
+        origin, actual_class = identity
+        annotation = self._python_module_class_return_annotations(origin)[1].get(
+            (actual_class, method),
+        )
+        return (origin, annotation) if annotation else None
+
     def _python_module_property_return_annotations(
         self, module_file: str,
     ) -> dict[tuple[str, str], str]:
         """Read explicitly decorated property getters from one Python module."""
+        return self._python_module_class_return_annotations(module_file)[0]
+
+    def _python_module_class_return_annotations(
+        self, module_file: str,
+    ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+        """Read property and method return annotations from one Python module."""
         if not module_file.endswith(".py"):
-            return {}
+            return {}, {}
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
         except (OSError, ValueError):
-            return {}
+            return {}, {}
         resolved = normalize_file_path(module_path)
         if self._excluded_files and resolved in self._excluded_files:
-            return {}
+            return {}, {}
         cache_key = (resolved, file_stat.st_mtime_ns, file_stat.st_size)
         with _PYTHON_RETURN_ANNOTATION_CACHE_LOCK:
-            cached = _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.get(cache_key)
+            cached = _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-            properties = self._read_python_property_return_annotations(module_path)
+            annotations = self._read_python_class_return_annotations(module_path)
             for stale in [
-                key for key in _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE
+                key for key in _PYTHON_CLASS_RETURN_ANNOTATION_CACHE
                 if key[0] == resolved and key != cache_key
             ]:
-                _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.pop(stale, None)
-            if len(_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE) >= _PYTHON_STAR_CACHE_MAX:
-                for oldest in list(_PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE)[
+                _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.pop(stale, None)
+            if len(_PYTHON_CLASS_RETURN_ANNOTATION_CACHE) >= _PYTHON_STAR_CACHE_MAX:
+                for oldest in list(_PYTHON_CLASS_RETURN_ANNOTATION_CACHE)[
                     : _PYTHON_STAR_CACHE_MAX // 2
                 ]:
-                    _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE.pop(oldest, None)
-            _PYTHON_PROPERTY_RETURN_ANNOTATION_CACHE[cache_key] = properties
-            return properties
+                    _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.pop(oldest, None)
+            _PYTHON_CLASS_RETURN_ANNOTATION_CACHE[cache_key] = annotations
+            return annotations
 
     def _python_module_class_identities(
         self, module_file: str,
@@ -9774,7 +10369,6 @@ class CodeParser:
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
-            source = module_path.read_bytes()
         except (OSError, RuntimeError, ValueError):
             return {}
         resolved = normalize_file_path(module_path)
@@ -9785,6 +10379,10 @@ class CodeParser:
             cached = _PYTHON_MODULE_CLASS_IDENTITY_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+        try:
+            source = module_path.read_bytes()
+        except OSError:
+            return {}
 
         parser = self._get_parser("python")
         if not parser:
@@ -9851,24 +10449,30 @@ class CodeParser:
             _PYTHON_MODULE_CLASS_IDENTITY_CACHE[cache_key] = identities
         return identities
 
-    def _read_python_property_return_annotations(
+    def _read_python_class_return_annotations(
         self, module_path: Path,
-    ) -> dict[tuple[str, str], str]:
-        """Parse class property declarations without evaluating their bodies."""
+    ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+        """Parse property and method declarations without evaluating their bodies.
+
+        Gives ``(property returns, method returns)``, the same split
+        :meth:`_collect_python_receiver_evidence` makes for its own file.
+        """
         try:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
-            return {}
+            return {}, {}
         parser = self._get_parser("python")
         if not parser:
-            return {}
+            return {}, {}
         try:
             tree = parser.parse(source)  # type: ignore[union-attr]
         except (RecursionError, ValueError) as exc:  # pragma: no cover
             logger.debug("Property-annotation parse failed for %s: %s", module_path, exc)
-            return {}
+            return {}, {}
 
         properties: dict[tuple[str, str], str] = {}
+        methods: dict[tuple[str, str], str] = {}
+        ambiguous_methods: set[tuple[str, str]] = set()
         class_names: set[str] = set()
         ambiguous_classes: set[str] = set()
 
@@ -9908,6 +10512,15 @@ class CodeParser:
                             if return_node is not None
                             else ""
                         )
+                    elif name_node is not None:
+                        key = (
+                            owner_class,
+                            name_node.text.decode("utf-8", errors="replace"),
+                        )
+                        annotation = _python_method_return_annotation(node)
+                        if methods.get(key, annotation) != annotation:
+                            ambiguous_methods.add(key)
+                        methods[key] = annotation
                 for child in node.children:
                     visit(child, owner_class, True, depth + 1)
                 return
@@ -9921,7 +10534,15 @@ class CodeParser:
                 for key, annotation in properties.items()
                 if key[0] not in ambiguous_classes
             }
-        return properties
+        methods = {
+            key: annotation
+            for key, annotation in methods.items()
+            if annotation
+            and key not in ambiguous_methods
+            and key not in properties
+            and key[0] not in ambiguous_classes
+        }
+        return properties, methods
 
     def _python_expression_class_evidence(
         self,
@@ -9983,34 +10604,135 @@ class CodeParser:
         )
         if definition is None:
             return None
-        annotation = definition[2]
+        return self._python_annotation_evidence(
+            definition[2], definition[0], context,
+        )
+
+    def _python_annotation_evidence(
+        self,
+        annotation: str,
+        defining_file: str,
+        context: _PyReceiverContext,
+    ) -> tuple[str, str]:
+        """What a return annotation written in *defining_file* says a value is.
+
+        The class name is read in the module that wrote it. A name that module
+        imports becomes the class identity of the module that defines it; a
+        name this file both defines and imports has two answers, so it has
+        none. A type variable or type alias is no class, whether this file
+        makes it or imports it, so it has none either.
+        """
         if not annotation:
             return ("unknown", "")
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
-        defining_file = definition[0]
+        if (
+            type_name in _PY_OPAQUE_RETURN_NAMES
+            or self._python_annotation_is_union(annotation)
+        ):
+            # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
+            # so a constructor elsewhere still types the name.
+            return "unknown", ""
+        type_path = self._base_type_path(annotation) or type_name
+        if "." in type_path:
+            dotted = self._python_dotted_annotation_evidence(
+                type_path, defining_file, context,
+            )
+            if dotted is not None:
+                return dotted
         if defining_file == context.file_path:
+            if type_name in context.type_var_names:
+                return "unknown", ""
             origin = context.symbol_origins.get(type_name)
             if origin:
+                actual_name = context.symbol_names.get(type_name, type_name)
                 if (
                     type_name in context.class_names
-                    or type_name in context.imported_names
+                    or not self._python_module_defines_class(origin, actual_name)
                 ):
                     return "unknown", ""
                 return (
                     "class",
-                    _python_qualified_class_identity(
-                        origin, context.symbol_names.get(type_name, type_name),
-                    ),
+                    _python_qualified_class_identity(origin, actual_name),
                 )
             return "class", type_name
         identity = self._python_module_class_identities(defining_file).get(
             type_name,
         )
-        if identity is None:
+        if identity is None or not self._python_module_defines_class(*identity):
             return "unknown", ""
         return "class", _python_qualified_class_identity(*identity)
+
+    def _python_dotted_annotation_evidence(
+        self,
+        type_path: str,
+        defining_file: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """What ``-> models.Pool`` says a value is.
+
+        The class lives in the module the prefix names, never in this file
+        or under a name it imports, so ``-> asyncio.Task`` is not a ``Task``
+        class of the repository. Only a prefix this file binds to a module of
+        the repository counts; another file's module prefixes are not read.
+        A prefix that is a class, as in ``Outer.Inner``, gives None: the last
+        name answers, as for any other annotation.
+        """
+        root, _, rest = type_path.partition(".")
+        type_name = type_path.rsplit(".", 1)[-1]
+        if defining_file != context.file_path:
+            if root in self._python_module_class_identities(defining_file):
+                return None
+            return "unknown", ""
+        if root in context.symbol_origins:
+            # ``from .shapes import Outer`` then ``-> Outer.Inner``.
+            return None
+        modules = context.module_bindings.get(root)
+        if not modules:
+            # A class this file defines answers by name; an import from
+            # outside the repository is no class of it.
+            return ("unknown", "") if root in context.imported_names else None
+        if "." in rest:
+            # ``pkg.models.Pool`` is left to the name, as before, unless this
+            # file has a ``Pool`` of its own, which it cannot mean.
+            if type_name in context.class_names or type_name in context.imported_names:
+                return "unknown", ""
+            return "class", type_name
+        if len(modules) != 1:
+            return "unknown", ""
+        module_file = next(iter(modules))
+        if not self._python_module_defines_class(module_file, type_name):
+            return "unknown", ""
+        return "class", _python_qualified_class_identity(module_file, type_name)
+
+    def _python_module_defines_class(self, module_file: str, class_name: str) -> bool:
+        """Whether *module_file* defines one class named *class_name*.
+
+        An import may bring in a type variable (``from ._types import T``) or
+        a type alias, which is no class, so it must not become a class
+        identity. A name the module only imports is followed to the module
+        that defines it, a few steps at most.
+        """
+        seen: set[tuple[str, str]] = set()
+        current = (module_file, class_name)
+        for _ in range(8):
+            if current in seen:
+                return False
+            seen.add(current)
+            identity = self._python_module_class_identities(current[0]).get(
+                current[1],
+            )
+            if identity is None:
+                return False
+            try:
+                own_file = normalize_file_path(Path(current[0]).resolve())
+            except (OSError, RuntimeError, ValueError):
+                return False
+            if identity == (own_file, current[1]):
+                return True
+            current = identity
+        return False
 
     @staticmethod
     def _merge_python_evidence(
@@ -10136,7 +10858,11 @@ class CodeParser:
         if value.type in _PY_LITERAL_VALUE_TYPES:
             return "builtin", ""
         if value.type == "call":
-            return self._python_call_evidence(value, path, context)
+            return self._python_call_evidence(
+                value, path, context,
+                env, class_fields, current_class, instance_receiver_name,
+                class_receiver_name,
+            )
         if value.type == "attribute":
             return self._python_expression_class_evidence(
                 value, env or {}, class_fields or {}, current_class, context,
@@ -10149,12 +10875,19 @@ class CodeParser:
         call,
         path: tuple[int, ...],
         context: _PyReceiverContext,
+        env: Optional[dict[str, tuple[str, str]]] = None,
+        class_fields: Optional[dict[str, tuple[str, str]]] = None,
+        current_class: Optional[str] = None,
+        instance_receiver_name: Optional[str] = None,
+        class_receiver_name: Optional[str] = None,
     ) -> tuple[str, str]:
         """What a call expression says the value it returns is.
 
         An annotated return type wins over the constructor rule, because it
         is what the source actually claims; the constructor rule is the
         fallback for a class that, being a class, has no return annotation.
+        A function's annotation is looked for first, then that of a method
+        on a receiver whose class the scope knows (``self.connect()``).
         """
         callee = call.child_by_field_name("function")
         if callee is None:
@@ -10164,8 +10897,37 @@ class CodeParser:
             element = self._python_annotation_at_path(annotation, path)
             if element is not None:
                 type_name = self._base_type_name(element)
+                if type_name and self._python_annotation_is_union(element):
+                    return "unknown", ""
                 return ("class", type_name) if type_name else ("builtin", "")
             return "unknown", ""
+        method = (
+            callee.child_by_field_name("attribute")
+            if callee.type == "attribute"
+            else None
+        )
+        if method is not None:
+            owner = self._python_expression_class_evidence(
+                callee.child_by_field_name("object"), env or {},
+                class_fields or {}, current_class, context,
+                instance_receiver_name, class_receiver_name,
+            )
+            definition = (
+                self._python_method_return_definition(
+                    owner[1], method.text.decode("utf-8", errors="replace"),
+                    context,
+                )
+                if owner is not None and owner[0] == "class"
+                else None
+            )
+            if definition is not None:
+                defining_file, annotation = definition
+                element = self._python_annotation_at_path(annotation, path)
+                if element is None:
+                    return "unknown", ""
+                return self._python_annotation_evidence(
+                    element, defining_file, context,
+                )
         if path:
             # Nothing says how many values this call returns, so a position
             # in it cannot be typed.
@@ -10380,6 +11142,34 @@ class CodeParser:
                 start = position + 1
         elements.append(inner[start:].strip())
         return [element for element in elements if element]
+
+    @staticmethod
+    def _python_annotation_is_union(annotation: str) -> bool:
+        """Whether *annotation* is ``A | B``: two or more types besides None.
+
+        Such a value may be either one, so it names no one class.
+        ``A | None`` is just ``A``.
+        """
+        current = annotation.strip()
+        if len(current) >= 2 and current[0] in "\"'" and current[-1] == current[0]:
+            current = current[1:-1]
+        members: list[str] = []
+        depth = 0
+        start = 0
+        for position, character in enumerate(current):
+            if character in "[({":
+                depth += 1
+            elif character in "])}":
+                depth -= 1
+            elif character == "|" and depth == 0:
+                members.append(current[start:position])
+                start = position + 1
+        members.append(current[start:])
+        others = [
+            member for member in (part.strip().strip("\"'").strip() for part in members)
+            if member and member != "None"
+        ]
+        return len(others) > 1
 
     def _python_module_return_annotations(
         self, module_file: str,
@@ -12512,7 +13302,7 @@ class CodeParser:
             # --- JS/TS class field arrow functions (handler = () => {}) ---
             if (
                 language in ("javascript", "typescript", "tsx")
-                and node_type == "public_field_definition"
+                and node_type in ("public_field_definition", "field_definition")
                 and self._extract_js_field_function(
                     child, source, language, file_path, nodes, edges,
                     enclosing_class, enclosing_func,
@@ -15111,11 +15901,14 @@ class CodeParser:
         """Handle class field arrow functions: handler = (e) => { ... }"""
         prop_name = None
         func_node = None
+        rest: list = []
         for sub in child.children:
             if sub.type == "property_identifier" and prop_name is None:
                 prop_name = sub.text.decode("utf-8", errors="replace")
-            elif sub.type in self._JS_FUNC_VALUE_TYPES:
+            elif sub.type in self._JS_FUNC_VALUE_TYPES and func_node is None:
                 func_node = sub
+            elif sub.is_named:
+                rest.append(sub)
 
         if not prop_name or not func_node:
             return False
@@ -15156,6 +15949,18 @@ class CodeParser:
             defined_names=defined_names,
             _depth=_depth + 1,
         )
+        # Walk non-function siblings (decorators, TS type annotations) in the
+        # outer scope so decorator calls and type references are not dropped
+        # or misattributed to the field function itself.
+        if rest:
+            self._extract_from_tree(
+                _NodeGroup(rest), source, language, file_path, nodes, edges,
+                enclosing_class=enclosing_class,
+                enclosing_func=enclosing_func,
+                import_map=import_map,
+                defined_names=defined_names,
+                _depth=_depth + 1,
+            )
         return True
 
     def _extract_js_member_functions(
@@ -16643,6 +17448,13 @@ class CodeParser:
             "interface_declaration", "type_alias_declaration",
         ):
             extra["typescript_kind"] = child.type
+        # A Go struct holds all the methods a value of it can run, in the graph
+        # or in a type it embeds. An interface holds none: a call on it runs
+        # whatever value it is given. See: #1262
+        if language == "go":
+            go_kind = self._go_type_kind(child)
+            if go_kind:
+                extra["go_kind"] = go_kind
         # A PHP interface or trait is not a superclass: a method it declares is
         # not what ``$this->m()`` runs through ``extends``.
         if language == "php" and child.type in (
@@ -16931,6 +17743,10 @@ class CodeParser:
             decorators = tuple(deco_list)
 
         is_test = _is_test_function(name, file_path, decorators, repo_root=self._repo_root)
+        # xUnit and MSTest mark tests with attributes that no naming
+        # convention reveals (`[Fact] public void Returns_zero()`).
+        if language == "csharp" and not is_test and _csharp_attribute_marks_test(decorators):
+            is_test = True
         # PowerShell's Test-* verb and DSC Test() methods are production
         # declarations unless the containing file is test code.
         if language == "powershell":
@@ -17090,7 +17906,9 @@ class CodeParser:
         modifiers_str: Optional[str] = ",".join(deco_list) if deco_list else None
         if deco_list:
             method_extra["decorators"] = list(deco_list)
-        if language == "java" and child.type == "constructor_declaration":
+        if language == "java" and child.type in (
+            "constructor_declaration", "compact_constructor_declaration",
+        ):
             # Lets consumers tell a constructor from a method; Spring AOP,
             # for one, cannot intercept constructors.
             method_extra["java_constructor"] = True
@@ -17311,6 +18129,23 @@ class CodeParser:
             return True
         if language != "python" and _is_in_static_dead_guard(child):
             return True
+
+        if child.type == "new_expression" and language in ("javascript", "typescript", "tsx"):
+            target = self._resolve_js_constructor_target(
+                child, file_path, language, import_map or {}, defined_names or set(),
+            )
+            if target:
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=(
+                        self._qualify(enclosing_func, file_path, enclosing_class)
+                        if enclosing_func else file_path
+                    ),
+                    target=target,
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                ))
+            return False
 
         call_name = self._get_call_name(child, language, source)
 
@@ -17559,8 +18394,110 @@ class CodeParser:
                 line=child.start_point[0] + 1,
                 extra=call_extra,
             ))
+            looked_up = (
+                _php_container_lookup_class(child) if language == "php" else None
+            )
+            if looked_up:
+                # ``app(X::class)`` builds an ``X`` as ``new X()`` does, so it
+                # is a call to the class too (#850).
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=caller,
+                    target=self._resolve_call_target(
+                        looked_up, file_path, language,
+                        import_map or {}, defined_names or set(),
+                    ),
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                    extra={"framework": "laravel", "laravel_kind": "container_lookup"},
+                ))
 
         return False
+
+    def _resolve_js_constructor_target(
+        self,
+        node,
+        file_path: str,
+        language: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """Return the class a JS/TS ``new X()`` or ``new ns.X()`` constructs.
+
+        ``ns.X`` counts only when ``ns`` is a whole imported module of this
+        repository (``import * as ns`` or ``const ns = require(...)``) that
+        has ``X``: the bare name would also match a class of the repository
+        for ``new THREE.Scene()``, and ``import { Foo }`` binds one export, so
+        ``new Foo.Bar()`` is not the module's ``Bar``. A built-in such as
+        ``Map`` counts only when the file imports it or declares it as more
+        than a type.
+        """
+        constructor = node.child_by_field_name("constructor")
+        if constructor is None:
+            return None
+        if constructor.type == "identifier":
+            name = constructor.text.decode("utf-8", errors="replace")
+            target = self._resolve_call_target(
+                name, file_path, language, import_map, defined_names,
+            )
+            if name in _JS_BUILTIN_CONSTRUCTORS and (
+                target == name
+                or (name in defined_names and self._js_declares_only_a_type(node, name))
+            ):
+                return None
+            return target
+        if constructor.type != "member_expression":
+            return None
+        base = constructor.child_by_field_name("object")
+        member = constructor.child_by_field_name("property")
+        if base is None or base.type != "identifier" or member is None:
+            return None
+        module = import_map.get(
+            f"{_JS_NAMESPACE_IMPORT_KEY}{base.text.decode('utf-8', errors='replace')}",
+        )
+        module_file = (
+            self._resolve_module_to_file(module, file_path, language) if module else None
+        )
+        if not module_file:
+            return None
+        return self._resolve_exported_symbol(
+            module_file, member.text.decode("utf-8", errors="replace"),
+        )
+
+    @staticmethod
+    def _js_declares_only_a_type(node, name: str) -> bool:
+        """Whether the file around *node* declares *name* only as a TS type.
+
+        ``type Response = ...`` and ``interface Headers {}`` put the name in
+        ``defined_names``, but a type cannot be constructed. A class, function,
+        enum or variable of the same name is a value, so it still counts.
+        """
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        is_type = False
+        for child in root.children:
+            declaration = (
+                child.child_by_field_name("declaration")
+                if child.type == "export_statement" else child
+            )
+            if declaration is None:
+                continue
+            if declaration.type in ("lexical_declaration", "variable_declaration"):
+                names = [
+                    declarator.child_by_field_name("name")
+                    for declarator in declaration.named_children
+                    if declarator.type == "variable_declarator"
+                ]
+            else:
+                names = [declaration.child_by_field_name("name")]
+            if not any(n is not None and n.text.decode("utf-8", errors="replace") == name
+                       for n in names):
+                continue
+            if declaration.type not in ("interface_declaration", "type_alias_declaration"):
+                return False
+            is_type = True
+        return is_type
 
     @staticmethod
     def _get_js_member_call_name(node) -> Optional[str]:
@@ -19123,7 +20060,10 @@ class CodeParser:
 
         # --- JS/TS/Python: object literal pair values  { key: fnRef } ---
         if node_type in self._PAIR_TYPES:
-            self._ref_from_pair(child, source, language, file_path, caller, edges, imap, dnames)
+            self._ref_from_pair(
+                child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
+            )
             return
 
         # --- JS/TS: shorthand property identifiers  { fnRef } ---
@@ -19134,7 +20074,8 @@ class CodeParser:
             name = child.text.decode("utf-8", errors="replace")
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges, imap, dnames,
-                line=child.start_point[0] + 1,
+                line=child.start_point[0] + 1, value_node=child,
+                enclosing_class=enclosing_class,
             )
             return
 
@@ -19142,18 +20083,40 @@ class CodeParser:
         if node_type in ("assignment_expression", "augmented_assignment", "assignment"):
             self._ref_from_assignment(
                 child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
             )
             return
 
         # --- JS/TS/Python: array / list elements ---
         if node_type in self._ARRAY_TYPES:
-            self._ref_from_array(child, source, language, file_path, caller, edges, imap, dnames)
+            self._ref_from_array(
+                child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
+            )
+            return
+
+        # --- JSX attribute values  <button onClick={handler} /> ---
+        if (
+            node_type == "jsx_expression"
+            and language in ("javascript", "typescript", "tsx")
+            and child.parent is not None
+            and child.parent.type == "jsx_attribute"
+        ):
+            inner = [c for c in child.children if c.type not in ("{", "}", "comment")]
+            if len(inner) == 1 and inner[0].type == "identifier":
+                self._emit_reference_if_known(
+                    inner[0].text.decode("utf-8", errors="replace"),
+                    language, file_path, caller, edges, imap, dnames,
+                    line=inner[0].start_point[0] + 1, value_node=inner[0],
+                    enclosing_class=enclosing_class,
+                )
             return
 
         # --- Callback arguments (identifier args inside call_expression) ---
         if node_type in self._ARGUMENTS_TYPES:
             self._ref_from_arguments(
                 child, source, language, file_path, caller, edges, imap, dnames,
+                enclosing_class,
             )
 
     def _emit_reference_if_known(
@@ -19166,20 +20129,41 @@ class CodeParser:
         import_map: dict[str, str],
         defined_names: set[str],
         line: int = 0,
+        value_node=None,
+        enclosing_class: Optional[str] = None,
     ) -> None:
-        """Emit a ``REFERENCES`` edge if *name* is a known function/import."""
+        """Emit a ``REFERENCES`` edge if *name* is a known function/import.
+
+        *value_node* is the identifier itself. Given it, a function defined in
+        a body around the identifier counts as known too (#1235): file-scope
+        names do not include ``_post_batch`` in
+        ``def send(): def _post_batch(): ...; return retry(_post_batch)``.
+        *enclosing_class* is the class scope of the identifier.
+        """
         if not name or name in self._VALUE_REF_SKIP_NAMES:
             return
         # Skip all-uppercase names (likely constants) and single-char names.
         if name.isupper() or len(name) <= 1:
             return
         # Must be a known local definition or import to be worth tracking.
-        if name not in defined_names and name not in import_map:
-            return
-
-        target = self._resolve_call_target(
-            name, file_path, language, import_map, defined_names,
-        )
+        if name in defined_names or name in import_map:
+            target = self._resolve_call_target(
+                name, file_path, language, import_map, defined_names,
+            )
+        else:
+            beyond_class = (
+                self._find_local_function(value_node, name, language)
+                if value_node is not None
+                else None
+            )
+            if beyond_class is None:
+                return
+            # In the identifier's own class scope the function's qualified name
+            # is known. Past a class it is not, so leave the name bare, as a
+            # direct call does, for _resolve_call_targets to bind.
+            target = name if beyond_class else self._qualify(
+                name, file_path, enclosing_class,
+            )
         edges.append(EdgeInfo(
             kind="REFERENCES",
             source=caller,
@@ -19187,6 +20171,140 @@ class CodeParser:
             file_path=file_path,
             line=line,
         ))
+
+    # Bodies whose own statements can define a function the rest of the body
+    # sees by bare name, the functions whose parameters can hide one, and the
+    # nodes that start a new class scope. The JS/TS ``program`` is here for a
+    # top-level ``const f = () => {}`` that is not exported, which file-scope
+    # names leave out; Python's are all there already.
+    _JS_LOCAL_FUNCTION_SCOPES = (
+        frozenset({"statement_block", "program"}),
+        frozenset({
+            "function_declaration", "generator_function_declaration",
+            "function_expression", "function", "generator_function",
+            "arrow_function", "method_definition",
+        }),
+        frozenset({"class_body", "internal_module", "module"}),
+    )
+    _LOCAL_FUNCTION_SCOPES: dict[str, tuple[frozenset[str], ...]] = {
+        "python": (
+            frozenset({"block"}),
+            frozenset({"function_definition", "lambda"}),
+            frozenset({"class_definition"}),
+        ),
+        "javascript": _JS_LOCAL_FUNCTION_SCOPES,
+        "typescript": _JS_LOCAL_FUNCTION_SCOPES,
+        "tsx": _JS_LOCAL_FUNCTION_SCOPES,
+    }
+
+    def _find_local_function(self, node, name: str, language: str) -> Optional[bool]:
+        """Find the function *name* means at *node* in a body around *node*.
+
+        Walks out from *node* and checks the statements of each enclosing body,
+        so a nested ``h`` in one function says nothing about an ``h`` in
+        another. A parameter called *name* hides it, and from inside a method a
+        Python class body is out of reach, as it is at run time.
+
+        Returns None when no such function is found. Otherwise returns whether
+        the walk left a class on the way, as the function then sits in a
+        different class scope from *node*.
+        """
+        scope_types = self._LOCAL_FUNCTION_SCOPES.get(language)
+        if scope_types is None:
+            return None
+        bodies, functions, classes = scope_types
+        cache = _LOCAL_FUNCTION_NAMES.get()
+        crossed = []  # functions between *node* and the body being checked
+        beyond_class = False
+        current = node.parent
+        while current is not None:
+            node_type = current.type
+            if node_type in functions:
+                crossed.append(current)
+            elif node_type in classes:
+                beyond_class = True
+            elif node_type in bodies and not (
+                crossed
+                and current.parent is not None
+                and current.parent.type == "class_definition"
+            ):
+                names = cache.get(current) if cache is not None else None
+                if names is None:
+                    names = self._body_function_names(current, language)
+                    if cache is not None:
+                        cache[current] = names
+                if name in names:
+                    wanted = name.encode("utf-8")
+                    if any(self._parameters_bind_name(scope, wanted) for scope in crossed):
+                        return None
+                    return beyond_class
+            current = current.parent
+        return None
+
+    def _body_function_names(self, body, language: str) -> frozenset[str]:
+        """Names of the function nodes that *body*'s own statements define.
+
+        Python decorators wrap the ``def``. In JS/TS a ``const name = () => {}``
+        is a function node too, as ``_extract_js_var_functions`` makes it one.
+        """
+        function_types = self._function_types.get(language, [])
+        names: set[str] = set()
+        for statement in body.named_children:
+            target = statement
+            if statement.type == "decorated_definition":
+                target = statement.child_by_field_name("definition") or statement
+            if target.type in function_types:
+                name = self._get_name(target, language, "function")
+                if name:
+                    names.add(name)
+                continue
+            if statement.type not in ("lexical_declaration", "variable_declaration"):
+                continue
+            for declarator in statement.named_children:
+                if declarator.type != "variable_declarator":
+                    continue
+                name_node = declarator.child_by_field_name("name")
+                value = declarator.child_by_field_name("value")
+                if (
+                    name_node is not None
+                    and name_node.type == "identifier"
+                    and value is not None
+                    and value.type in self._JS_FUNC_VALUE_TYPES
+                ):
+                    names.add(name_node.text.decode("utf-8", errors="replace"))
+        return frozenset(names)
+
+    @staticmethod
+    def _parameters_bind_name(function, wanted: bytes) -> bool:
+        """Whether a function's own parameters bind *wanted*.
+
+        Covers plain, typed, default and rest parameters in Python and JS/TS.
+        A destructured parameter is not looked into.
+        """
+        params = (
+            function.child_by_field_name("parameters")
+            or function.child_by_field_name("parameter")
+        )
+        if params is None:
+            return False
+        candidates = [params] if params.type == "identifier" else params.named_children
+        for param in candidates:
+            binding = param
+            while binding is not None and binding.type != "identifier":
+                inner = None
+                for field_name in ("name", "pattern", "left"):
+                    inner = binding.child_by_field_name(field_name)
+                    if inner is not None:
+                        break
+                if inner is None and binding.type in (
+                    "typed_parameter", "list_splat_pattern",
+                    "dictionary_splat_pattern", "rest_pattern",
+                ):
+                    inner = binding.named_children[0] if binding.named_children else None
+                binding = inner
+            if binding is not None and binding.text == wanted:
+                return True
+        return False
 
     def _ref_from_pair(
         self,
@@ -19198,6 +20316,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract a REFERENCES edge from an object/dict literal pair value."""
         # pair children: key, ":", value
@@ -19215,7 +20334,8 @@ class CodeParser:
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
-                line=value_node.start_point[0] + 1,
+                line=value_node.start_point[0] + 1, value_node=value_node,
+                enclosing_class=enclosing_class,
             )
 
     def _ref_from_assignment(
@@ -19228,6 +20348,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from ``obj.key = fnRef`` or ``obj['key'] = fnRef``."""
         children = assign_node.children
@@ -19252,7 +20373,8 @@ class CodeParser:
         self._emit_reference_if_known(
             name, language, file_path, caller, edges,
             import_map, defined_names,
-            line=rhs.start_point[0] + 1,
+            line=rhs.start_point[0] + 1, value_node=rhs,
+            enclosing_class=enclosing_class,
         )
 
     def _ref_from_array(
@@ -19265,6 +20387,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from array/list elements that are identifiers."""
         for ch in array_node.children:
@@ -19273,7 +20396,8 @@ class CodeParser:
                 self._emit_reference_if_known(
                     name, language, file_path, caller, edges,
                     import_map, defined_names,
-                    line=ch.start_point[0] + 1,
+                    line=ch.start_point[0] + 1, value_node=ch,
+                    enclosing_class=enclosing_class,
                 )
 
     def _ref_from_arguments(
@@ -19286,6 +20410,7 @@ class CodeParser:
         edges: list[EdgeInfo],
         import_map: dict[str, str],
         defined_names: set[str],
+        enclosing_class: Optional[str] = None,
     ) -> None:
         """Extract REFERENCES from identifier arguments (callbacks)."""
         for ch in args_node.children:
@@ -19298,7 +20423,8 @@ class CodeParser:
             self._emit_reference_if_known(
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
-                line=reference_node.start_point[0] + 1,
+                line=reference_node.start_point[0] + 1, value_node=reference_node,
+                enclosing_class=enclosing_class,
             )
 
     def _extract_solidity_constructs(
@@ -21031,7 +22157,9 @@ class CodeParser:
             if name is None:
                 continue
             if name.type == "identifier":
-                import_map[name.text.decode("utf-8", errors="replace")] = module
+                local_name = name.text.decode("utf-8", errors="replace")
+                import_map[local_name] = module
+                import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                 continue
             if name.type != "object_pattern":
                 continue
@@ -21251,7 +22379,9 @@ class CodeParser:
             elif child.type == "namespace_import":
                 for sub in child.children:
                     if sub.type == "identifier":
-                        import_map[sub.text.decode("utf-8", errors="replace")] = module
+                        local_name = sub.text.decode("utf-8", errors="replace")
+                        import_map[local_name] = module
+                        import_map[f"{_JS_NAMESPACE_IMPORT_KEY}{local_name}"] = module
                         break
             elif child.type == "named_imports":
                 for spec in child.children:
@@ -23277,6 +24407,16 @@ class CodeParser:
                         if sub.type == "constant":
                             return sub.text.decode("utf-8", errors="replace")
 
+        # JS/TS arrow functions are anonymous expressions; their direct
+        # ``identifier`` children are a single unparenthesised parameter
+        # (``r => ...``) or an expression body (``() => value``), never a
+        # function name.
+        if (
+            language in ("javascript", "typescript", "tsx")
+            and node.type == "arrow_function"
+        ):
+            return None
+
         # Most built-in languages use a 'name' child.
         # field_identifier covers C++ class member function names inside
         # function_declarator (e.g. virtual std::string get_name() = 0).
@@ -23503,6 +24643,634 @@ class CodeParser:
         """Return whether a pre-indexed Go binding shadows the receiver."""
         index = bisect_right(bindings[1], node.start_byte) - 1
         return index >= 0 and node.start_byte < bindings[2][index]
+
+    # -----------------------------------------------------------------------
+    # Go: the type the source writes for a value (#1262)
+    # -----------------------------------------------------------------------
+    #
+    # ``func Handler(c *web.Context) { c.String() }`` can only call
+    # ``Context.String``. The receiver name alone says nothing, so every
+    # ``String`` in the imported package used to be a candidate. These helpers
+    # read the type each name is declared with, in Go's lexical scopes, and
+    # stamp it on the call with the package directory that declares it. The
+    # graph resolver then keeps only that type's method, in whichever file of
+    # the package it is declared.
+
+    _GO_PREDECLARED_TYPES = frozenset({
+        "any", "bool", "byte", "comparable", "complex64", "complex128",
+        "error", "float32", "float64", "int", "int8", "int16", "int32",
+        "int64", "rune", "string", "uint", "uint8", "uint16", "uint32",
+        "uint64", "uintptr",
+    })
+    _GO_BUILTIN_FUNCTIONS = frozenset({
+        "append", "cap", "clear", "close", "complex", "copy", "delete",
+        "imag", "len", "make", "max", "min", "new", "panic", "print",
+        "println", "real", "recover",
+    })
+    _GO_SCOPE_NODES = frozenset({
+        "block", "communication_case", "default_case", "expression_case",
+        "expression_switch_statement", "for_statement", "if_statement",
+        "select_statement", "type_case",
+    })
+    _GO_FUNCTION_NODES = frozenset({
+        "func_literal", "function_declaration", "method_declaration",
+    })
+    # Nodes the walk below never enters: strings, comments and types hold no
+    # method call on a value and bind no name.
+    _GO_SKIPPED_NODES = frozenset({
+        "array_type", "channel_type", "comment", "function_type",
+        "generic_type", "implicit_length_array_type", "interface_type",
+        "interpreted_string_literal", "map_type", "pointer_type",
+        "qualified_type", "raw_string_literal", "slice_type", "struct_type",
+    })
+    # Prefix for a local type name in the binding table. A space never
+    # occurs in a Go identifier, so it cannot collide with a value name.
+    _GO_LOCAL_TYPE = "type "
+
+    @staticmethod
+    def _go_default_package_name(path: str) -> Optional[str]:
+        """The name an unaliased import is used by: the last path segment.
+
+        ``example.com/x/v2`` is used as ``x`` and ``gopkg.in/yaml.v3`` as
+        ``yaml``. A segment that is no identifier (``go-redis``) gives
+        ``None``: the package clause decides that name, and it is not read.
+        """
+        parts = [part for part in path.split("/") if part]
+        if not parts:
+            return None
+        name = parts[-1]
+        if len(parts) > 1 and re.fullmatch(r"v[0-9]+", name):
+            name = parts[-2]
+        name = re.sub(r"\.v[0-9]+$", "", name)
+        return name if name.isidentifier() else None
+
+    def _go_import_qualifiers(self, root) -> tuple[dict[str, Optional[str]], bool]:
+        """Each name the file uses for an imported package, and any dot import.
+
+        A name two imports could claim maps to ``None``: neither is evidence.
+        """
+        qualifiers: dict[str, Optional[str]] = {}
+        dot_import = False
+        for declaration in root.named_children:
+            if declaration.type != "import_declaration":
+                continue
+            specs: list = []
+            for child in declaration.named_children:
+                if child.type == "import_spec_list":
+                    specs.extend(
+                        spec for spec in child.named_children
+                        if spec.type == "import_spec"
+                    )
+                elif child.type == "import_spec":
+                    specs.append(child)
+            for spec in specs:
+                path_node = spec.child_by_field_name("path")
+                if path_node is None:
+                    continue
+                path = path_node.text.decode("utf-8", errors="replace").strip("\"`")
+                name_node = spec.child_by_field_name("name")
+                if name_node is None:
+                    name = self._go_default_package_name(path)
+                elif name_node.type == "dot":
+                    dot_import = True
+                    continue
+                elif name_node.type == "blank_identifier":
+                    continue
+                else:
+                    name = name_node.text.decode("utf-8", errors="replace")
+                if not name or not path:
+                    continue
+                qualifiers[name] = path if name not in qualifiers else None
+        return qualifiers, dot_import
+
+    @staticmethod
+    def _go_named_type(type_node) -> Optional[tuple[Optional[str], str]]:
+        """``(qualifier, name)`` for ``T``, ``*T``, ``pkg.T``, ``*pkg.T``, ``T[P]``.
+
+        ``None`` for any other type (slice, map, func, interface literal,
+        ``**T``): no method call on those reaches a named type's method.
+        """
+        node = type_node
+        pointers = 0
+        while node is not None and node.type in (
+            "generic_type", "parenthesized_type", "pointer_type",
+        ):
+            if node.type == "generic_type":
+                node = node.child_by_field_name("type")
+                continue
+            if node.type == "pointer_type":
+                pointers += 1
+                if pointers > 1:
+                    return None
+            node = next(
+                (child for child in node.named_children if child.type != "comment"),
+                None,
+            )
+        if node is None:
+            return None
+        if node.type == "type_identifier":
+            return None, node.text.decode("utf-8", errors="replace")
+        if node.type == "qualified_type":
+            package = node.child_by_field_name("package")
+            name = node.child_by_field_name("name")
+            if package is not None and name is not None:
+                return (
+                    package.text.decode("utf-8", errors="replace"),
+                    name.text.decode("utf-8", errors="replace"),
+                )
+        return None
+
+    @staticmethod
+    def _go_bound_names(node, field: str) -> list[str]:
+        """The identifiers a declaration's ``field`` binds, ``_`` left out."""
+        names: list[str] = []
+        for field_node in node.children_by_field_name(field):
+            candidates = (
+                field_node.named_children
+                if field_node.type == "expression_list"
+                else (field_node,)
+            )
+            names.extend(
+                candidate.text.decode("utf-8", errors="replace")
+                for candidate in candidates
+                if candidate.type == "identifier" and candidate.text != b"_"
+            )
+        return names
+
+    @staticmethod
+    def _go_expressions(node, field: str) -> list:
+        """The expressions in one field, unwrapping an ``expression_list``."""
+        expressions: list = []
+        for field_node in node.children_by_field_name(field):
+            if field_node.type == "expression_list":
+                expressions.extend(
+                    child for child in field_node.named_children
+                    if child.type != "comment"
+                )
+            else:
+                expressions.append(field_node)
+        return expressions
+
+    @staticmethod
+    def _go_type_parameter_names(node) -> set[str]:
+        """The type parameters a Go function or method declaration brings in.
+
+        ``func Each[T any]()`` brings ``T``, and so does the method
+        ``func (s *Set[T]) Add(v T)`` through its receiver.
+        """
+        names: set[str] = set()
+        parameters = node.child_by_field_name("type_parameters")
+        if parameters is not None:
+            for declaration in parameters.named_children:
+                if declaration.type == "type_parameter_declaration":
+                    names.update(CodeParser._go_bound_names(declaration, "name"))
+        if node.type == "method_declaration":
+            receiver = node.child_by_field_name("receiver")
+            stack = [receiver] if receiver is not None else []
+            while stack:
+                current = stack.pop()
+                if current.type == "type_arguments":
+                    for argument in current.named_children:
+                        name_nodes = (
+                            [argument] if argument.type == "type_identifier"
+                            else [
+                                child for child in argument.named_children
+                                if child.type == "type_identifier"
+                            ]
+                        )
+                        names.update(
+                            name_node.text.decode("utf-8", errors="replace")
+                            for name_node in name_nodes
+                        )
+                    continue
+                stack.extend(current.named_children)
+        return names
+
+    @staticmethod
+    def _go_stampable(edge: EdgeInfo) -> bool:
+        """Is *edge* a Go method call on a value other than the method's own receiver?"""
+        return (
+            edge.kind == "CALLS"
+            and isinstance(edge.extra.get("receiver"), str)
+            and not edge.extra.get("go_method_receiver")
+        )
+
+    def _collect_go_typed_receivers(
+        self, root, file_path: str, edges: list[EdgeInfo],
+    ) -> dict[tuple[int, str, str], Optional[dict[str, str]]]:
+        """What each Go method call's receiver is declared as, by call site.
+
+        Keyed by ``(line, receiver, method)``, as the call extractor writes
+        the edge. The value is the extra to stamp: ``receiver_type`` with
+        ``receiver_package_dir`` when the source writes the type (parameter,
+        ``var``, ``&T{}``, ``T{}``, ``new(T)``, ``x.(T)``), or
+        ``receiver_call`` with ``receiver_call_package_dir`` when the value
+        comes from a package-level function, whose declared result the graph
+        reads. ``None`` when nothing is known, or when two calls with the
+        same key disagree.
+
+        A type from outside the repository (the standard library, a module
+        that is not vendored) gets nothing, and neither does an unqualified
+        name in a file with a dot import. A function with no such call among
+        *edges* is not read.
+        """
+        found: dict[tuple[int, str, str], Optional[dict[str, str]]] = {}
+        call_lines = sorted({edge.line for edge in edges if self._go_stampable(edge)})
+        if not call_lines:
+            return found
+        qualifiers, dot_import = self._go_import_qualifiers(root)
+        own_dir = file_path.rpartition("/")[0]
+        package_dirs: dict[str, Optional[str]] = {}
+        local_type = self._GO_LOCAL_TYPE
+        predeclared_types = self._GO_PREDECLARED_TYPES
+        builtin_functions = self._GO_BUILTIN_FUNCTIONS
+        scope_nodes = self._GO_SCOPE_NODES
+        function_nodes = self._GO_FUNCTION_NODES
+        skipped = self._GO_SKIPPED_NODES
+        max_depth = self._MAX_AST_DEPTH
+
+        # One table of what each name means where the walk is. Entering a
+        # scope notes how long ``undo`` is; leaving it puts back every name
+        # bound since. Copying the table for each scope instead made a file
+        # with many package-level names slow.
+        env: dict[str, Optional[dict[str, str]]] = {}
+        undo: list[tuple[str, bool, Optional[dict[str, str]]]] = []
+
+        def assign(name: str, binding: Optional[dict[str, str]]) -> None:
+            undo.append((name, name in env, env.get(name)))
+            env[name] = binding
+
+        def leave(mark: int) -> None:
+            while len(undo) > mark:
+                name, existed, previous = undo.pop()
+                if existed:
+                    env[name] = previous
+                else:
+                    env.pop(name, None)
+
+        def package_dir(qualifier: str) -> Optional[str]:
+            if qualifier not in package_dirs:
+                path = qualifiers.get(qualifier)
+                resolved = (
+                    self._resolve_go_package_dir(path, file_path) if path else None
+                )
+                package_dirs[qualifier] = (
+                    normalize_file_path(resolved) if resolved is not None else None
+                )
+            return package_dirs[qualifier]
+
+        def type_binding(
+            reference: Optional[tuple[Optional[str], str]],
+        ) -> Optional[dict[str, str]]:
+            if reference is None:
+                return None
+            qualifier, name = reference
+            if qualifier is None:
+                if (
+                    dot_import
+                    or name in predeclared_types
+                    or local_type + name in env
+                ):
+                    return None
+                directory: Optional[str] = own_dir
+            else:
+                directory = package_dir(qualifier)
+            if directory is None:
+                return None
+            return {
+                "receiver_type": name,
+                "receiver_resolution": "go_declared_type",
+                "receiver_package_dir": directory,
+            }
+
+        def call_binding(call) -> Optional[dict[str, str]]:
+            function = call.child_by_field_name("function")
+            if function is None:
+                return None
+            if function.type == "identifier":
+                name = function.text.decode("utf-8", errors="replace")
+                if name in env or local_type + name in env:
+                    return None
+                if name == "new":
+                    arguments = call.child_by_field_name("arguments")
+                    first = next(
+                        (
+                            child for child in arguments.named_children
+                            if child.type != "comment"
+                        ),
+                        None,
+                    ) if arguments is not None else None
+                    return type_binding(
+                        self._go_named_type(first) if first is not None else None,
+                    )
+                if dot_import or name in builtin_functions:
+                    return None
+                return {
+                    "receiver_call": name,
+                    "receiver_call_package_dir": own_dir,
+                }
+            if function.type == "selector_expression":
+                operand = function.child_by_field_name("operand")
+                field_node = function.child_by_field_name("field")
+                if (
+                    operand is None
+                    or field_node is None
+                    or operand.type != "identifier"
+                ):
+                    return None
+                qualifier = operand.text.decode("utf-8", errors="replace")
+                if qualifier in env:
+                    return None
+                directory = package_dir(qualifier)
+                if directory is None:
+                    return None
+                return {
+                    "receiver_call": field_node.text.decode("utf-8", errors="replace"),
+                    "receiver_call_package_dir": directory,
+                }
+            return None
+
+        def value_binding(value) -> Optional[dict[str, str]]:
+            while (
+                value.type == "parenthesized_expression"
+                and len(value.named_children) == 1
+            ):
+                value = value.named_children[0]
+            if (
+                value.type == "unary_expression"
+                and value.children
+                and value.children[0].type == "&"
+            ):
+                operand = value.child_by_field_name("operand")
+                if operand is None or operand.type != "composite_literal":
+                    return None
+                value = operand
+            if value.type in ("composite_literal", "type_assertion_expression"):
+                return type_binding(
+                    self._go_named_type(value.child_by_field_name("type")),
+                )
+            if value.type == "call_expression":
+                return call_binding(value)
+            if value.type == "identifier":
+                return env.get(value.text.decode("utf-8", errors="replace"))
+            return None
+
+        def bind(names: list, values: list) -> None:
+            """Bind each name; ``None`` names a blank ``_``."""
+            if len(names) == len(values):
+                # Every value is read before any name changes: ``a, b := b, a``.
+                bindings = [value_binding(value) for value in values]
+            elif (
+                len(values) == 1
+                and values[0].type == "type_assertion_expression"
+            ):
+                # ``c, ok := x.(*T)``: the first name holds a ``*T``.
+                bindings = [value_binding(values[0])] + [None] * len(names)
+            else:
+                bindings = [None] * len(names)
+            for name, binding in zip(names, bindings):
+                if name is not None:
+                    assign(name, binding)
+
+        def bind_parameters(node) -> None:
+            for name in self._go_type_parameter_names(node):
+                assign(local_type + name, None)
+            for field_name in ("receiver", "parameters", "result"):
+                for parameter_list in node.children_by_field_name(field_name):
+                    for parameter in parameter_list.named_children:
+                        if parameter.type == "parameter_declaration":
+                            binding = type_binding(
+                                self._go_named_type(
+                                    parameter.child_by_field_name("type"),
+                                ),
+                            )
+                        elif parameter.type == "variadic_parameter_declaration":
+                            binding = None
+                        else:
+                            continue
+                        for name in self._go_bound_names(parameter, "name"):
+                            assign(name, binding)
+
+        def record(call) -> None:
+            receiver, method = self._get_member_call_receiver_method(call, "go")
+            if not receiver or not method:
+                return
+            key = (call.start_point[0] + 1, receiver, method)
+            binding = env.get(receiver)
+            if key in found and found[key] != binding:
+                binding = None
+            found[key] = binding
+
+        def walk(node, depth: int = 0) -> None:
+            if depth > max_depth:
+                return
+            kind = node.type
+            if kind in function_nodes:
+                index = bisect_left(call_lines, node.start_point[0] + 1)
+                if index == len(call_lines) or call_lines[index] > node.end_point[0] + 1:
+                    # No call to stamp in it, and its names end with it.
+                    return
+                mark = len(undo)
+                bind_parameters(node)
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    walk(body, depth + 1)
+                leave(mark)
+                return
+            if kind == "type_switch_statement":
+                mark = len(undo)
+                aliases = self._go_bound_names(node, "alias")
+                for child in node.named_children:
+                    if child.type in ("type_case", "default_case"):
+                        case_mark = len(undo)
+                        for alias in aliases:
+                            assign(alias, None)
+                        walk(child, depth + 1)
+                        leave(case_mark)
+                    elif child.type != "expression_list":
+                        walk(child, depth + 1)
+                leave(mark)
+                return
+            if kind == "call_expression":
+                record(node)
+            elif kind == "short_var_declaration":
+                values = self._go_expressions(node, "right")
+                for value in values:
+                    walk(value, depth + 1)
+                names = [
+                    name.text.decode("utf-8", errors="replace")
+                    if name.type == "identifier" and name.text != b"_" else None
+                    for name in self._go_expressions(node, "left")
+                ]
+                bind(names, values)
+                return
+            elif kind == "var_spec":
+                values = self._go_expressions(node, "value")
+                for value in values:
+                    walk(value, depth + 1)
+                names = [
+                    name.text.decode("utf-8", errors="replace")
+                    if name.text != b"_" else None
+                    for name in node.children_by_field_name("name")
+                ]
+                declared = node.child_by_field_name("type")
+                if declared is not None:
+                    binding = type_binding(self._go_named_type(declared))
+                    for name in names:
+                        if name is not None:
+                            assign(name, binding)
+                else:
+                    bind(names, values)
+                return
+            elif kind == "const_spec":
+                for child in node.named_children:
+                    walk(child, depth + 1)
+                for name in self._go_bound_names(node, "name"):
+                    assign(name, None)
+                return
+            elif kind in ("type_spec", "type_alias"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    assign(local_type + name_node.text.decode(
+                        "utf-8", errors="replace",
+                    ), None)
+                return
+            elif kind in ("range_clause", "receive_statement") and any(
+                child.type == ":=" for child in node.children
+            ):
+                for value in self._go_expressions(node, "right"):
+                    walk(value, depth + 1)
+                for name in self._go_bound_names(node, "left"):
+                    assign(name, None)
+                return
+            mark = len(undo)
+            for child in node.named_children:
+                # A leaf, or a type, holds no call and binds no name.
+                if child.named_child_count and child.type not in skipped:
+                    walk(child, depth + 1)
+            if kind in scope_nodes:
+                leave(mark)
+
+        # Package-level declarations are in scope everywhere in the file, so
+        # they are read before any function body.
+        for child in root.named_children:
+            if child.type in ("var_declaration", "const_declaration"):
+                walk(child)
+        for child in root.named_children:
+            if child.type not in (
+                "const_declaration", "type_declaration", "var_declaration",
+            ):
+                walk(child)
+        return found
+
+    @staticmethod
+    def _apply_go_typed_receivers(
+        edges: list[EdgeInfo],
+        bindings: dict[tuple[int, str, str], Optional[dict[str, str]]],
+    ) -> None:
+        """Stamp each Go method call with what its receiver is declared as.
+
+        A call on the method's own receiver keeps ``go_method_receiver``,
+        which the same-file pass already answers.
+        """
+        if not bindings:
+            return
+        for edge in edges:
+            if not CodeParser._go_stampable(edge):
+                continue
+            receiver = edge.extra["receiver"]
+            method = edge.target.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            binding = bindings.get((edge.line, receiver, method))
+            if binding:
+                edge.extra = {**edge.extra, **binding}
+
+    @staticmethod
+    def _go_type_kind(node) -> Optional[str]:
+        """What a Go type declaration defines: ``struct``, ``interface``,
+        ``named`` or ``other``.
+
+        ``named`` is a type defined from another named type
+        (``type Reader io.Reader``): it may be an interface underneath.
+        ``other`` is a slice, map, func, channel, array or pointer type, which
+        has only the methods declared on it.
+        """
+        spec = node if node.type == "type_spec" else next(
+            (child for child in node.named_children if child.type == "type_spec"),
+            None,
+        )
+        body = spec.child_by_field_name("type") if spec is not None else None
+        if body is None:
+            return None
+        if body.type == "struct_type":
+            return "struct"
+        if body.type == "interface_type":
+            return "interface"
+        if body.type in (
+            "generic_type", "parenthesized_type", "qualified_type", "type_identifier",
+        ):
+            return "named"
+        return "other"
+
+    def _stamp_go_embedded_packages(
+        self, root, file_path: str, edges: list[EdgeInfo],
+    ) -> None:
+        """Stamp the package directory each qualified Go embedding names.
+
+        ``struct { web.Context }`` embeds the ``Context`` of the package this
+        file imports as ``web``, not a ``Context`` of whatever other package
+        it imports. An embedding from outside the repository (``sync.Mutex``)
+        gets no stamp. See: #1262
+        """
+        embedded = [
+            edge for edge in edges
+            if edge.kind == "INHERITS"
+            and "::" not in edge.target
+            and "." in edge.target
+        ]
+        if not embedded:
+            return
+        qualifiers, _ = self._go_import_qualifiers(root)
+        for edge in embedded:
+            path = qualifiers.get(edge.target.rpartition(".")[0])
+            resolved = self._resolve_go_package_dir(path, file_path) if path else None
+            if resolved is not None:
+                edge.extra = {
+                    **edge.extra, "go_package_dir": normalize_file_path(resolved),
+                }
+
+    @classmethod
+    def _get_go_single_result(cls, node) -> Optional[str]:
+        """The one result type a Go function declares, or ``None``.
+
+        ``func New() *Echo`` gives ``*Echo``, and so does ``(e *Echo)``.
+        Several results give ``None``, and so does a result that is one of
+        the declaration's own type parameters: ``func Must[V any](v V) V``
+        returns whatever ``V`` is, not a package type called ``V``.
+        """
+        result = node.child_by_field_name("result")
+        if result is None:
+            return None
+        if result.type == "parameter_list":
+            parameters = [
+                child for child in result.named_children if child.type != "comment"
+            ]
+            if (
+                len(parameters) != 1
+                or parameters[0].type != "parameter_declaration"
+                or len(parameters[0].children_by_field_name("name")) > 1
+            ):
+                return None
+            result = parameters[0].child_by_field_name("type")
+            if result is None:
+                return None
+        named = cls._go_named_type(result)
+        if (
+            named is not None
+            and named[0] is None
+            and named[1] in cls._go_type_parameter_names(node)
+        ):
+            return None
+        return result.text.decode("utf-8", errors="replace")
 
     @staticmethod
     def _cpp_scope_join(
@@ -23789,6 +25557,8 @@ class CodeParser:
 
     def _get_return_type(self, node, language: str, source: bytes) -> Optional[str]:
         """Extract return type annotation if present."""
+        if language == "go":
+            return self._get_go_single_result(node)
         for child in node.children:
             if child.type in ("type", "return_type", "type_annotation", "return_type_definition"):
                 return child.text.decode("utf-8", errors="replace")
@@ -23926,14 +25696,14 @@ class CodeParser:
                 for fields in body.named_children:
                     if fields.type != "field_declaration_list":
                         continue
-                    for field in fields.named_children:
+                    for field_node in fields.named_children:
                         if (
-                            field.type == "field_declaration"
-                            and field.child_by_field_name("name") is None
+                            field_node.type == "field_declaration"
+                            and field_node.child_by_field_name("name") is None
                         ):
                             # The optional '*' and tag are siblings of the
                             # type; named fields are composition, not embedding.
-                            embedded_types.append(field.child_by_field_name("type"))
+                            embedded_types.append(field_node.child_by_field_name("type"))
             elif body is not None and body.type == "interface_type":
                 for element in body.named_children:
                     if element.type != "type_elem":
@@ -24604,6 +26374,11 @@ class CodeParser:
                 return method
             if node.type == "object_creation_expression":
                 return self._java_type_name(node)
+
+        # C# ``new T(...)``: the first child is the ``new`` keyword, so the
+        # generic callee reading below finds nothing. The type is the callee.
+        if language == "csharp" and node.type == "object_creation_expression":
+            return _csharp_name(node.child_by_field_name("type")) or None
 
         # Julia macrocall: ``@test expr`` — name is inside
         # ``macro_identifier > identifier``. Prefix with ``@`` to distinguish

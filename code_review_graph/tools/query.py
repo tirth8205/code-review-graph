@@ -31,6 +31,7 @@ from ..graph import (
     GraphStore,
     _compatible_edge_languages,
     _sanitize_name,
+    _unescape_name,
     edge_to_dict,
     import_scope_ancestors,
     node_to_dict,
@@ -45,10 +46,14 @@ from ..incremental import (
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
+    NOT_LOOKED_UP,
+    NotLookedUp,
     empty_impact_confidence,
     empty_query_confidence,
     empty_search_confidence,
     guessed_calls_confidence,
+    unbound_inheritance_edges,
+    unbound_inheritors_note,
 )
 from ._common import (
     _BUILTIN_CALL_NAMES,
@@ -254,6 +259,21 @@ def _namespaced_member_candidates(store: GraphStore, target: str) -> list[GraphN
     ]
 
 
+def _lookup_form(store: GraphStore, target: str) -> str:
+    """Return *target* as the names in the graph are stored.
+
+    Tools show hidden characters in a name as ``\\u{...}`` escapes, so a name
+    sent back in that form is read back to the stored text. A node whose name
+    or symbol holds the escape text itself keeps the name as given.
+    """
+    stored = _unescape_name(target)
+    if stored == target or store.get_nodes_by_name(target) or (
+        "." in target and store.search_nodes_by_qualified_tail(target, limit=1)
+    ):
+        return target
+    return stored
+
+
 def _exact_name_candidates(
     store: GraphStore, root: Path, target: str,
 ) -> tuple[list[GraphNode], int]:
@@ -275,6 +295,24 @@ def _exact_name_candidates(
     return exact, 0
 
 
+def _node_for_target(store: GraphStore, root: Path, target: str) -> GraphNode | None:
+    """Find the node a qualified name means, as given or relative to *root*.
+
+    A name a tool showed with its hidden characters escaped is read back when
+    the name as given finds nothing.
+    """
+    for name in dict.fromkeys((target, _unescape_name(target))):
+        node = store.get_node(name)
+        if node is None:
+            # Only the path part is a path: the symbol in ``a.xsl::match=/``
+            # must keep the slash that normalising would strip.
+            path, separator, symbol = name.partition("::")
+            node = store.get_node(f"{normalize_file_path(root / path)}{separator}{symbol}")
+        if node is not None:
+            return node
+    return None
+
+
 def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
     """Return a qualified name that still selects *node* when sent back.
 
@@ -284,7 +322,10 @@ def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
     """
     qualified = node.qualified_name
     prefix = f"{normalize_file_path(root)}/"
-    if len(qualified) > _SANITIZED_NAME_MAX and qualified.startswith(prefix):
+    if (
+        len(_sanitize_name(qualified, max_len=None)) > _SANITIZED_NAME_MAX
+        and qualified.startswith(prefix)
+    ):
         qualified = qualified[len(prefix):]
     return _sanitize_name(qualified)
 
@@ -567,10 +608,15 @@ def _route_endpoint_candidates(
     store: GraphStore, root: Path, graph: _RouteGraph, name: str,
 ) -> tuple[list[GraphNode], int]:
     """Return the nodes *name* could mean and how many there are in all."""
-    for key in (name, normalize_file_path(root / name)):
+    stored = _unescape_name(name)
+    for key in dict.fromkeys((
+        name, normalize_file_path(root / name),
+        stored, normalize_file_path(root / stored),
+    )):
         if (node := graph.node(key)) is not None:
             return [node], 1
-    exact = store.get_nodes_by_name(name)
+    lookup = _lookup_form(store, name)
+    exact = store.get_nodes_by_name(lookup)
     real = [
         candidate
         for candidate in exact
@@ -579,15 +625,15 @@ def _route_endpoint_candidates(
     candidates = sorted(real or exact, key=lambda node: node.qualified_name)
     if candidates:
         return candidates, len(candidates)
-    if java_candidates := _java_fqn_candidates(store, name):
+    if java_candidates := _java_fqn_candidates(store, lookup):
         return java_candidates, len(java_candidates)
-    if "." in name:
+    if "." in lookup:
         tail = store.search_nodes_by_qualified_tail(
-            name, limit=_MAX_DOTTED_TARGET_CANDIDATES,
+            lookup, limit=_MAX_DOTTED_TARGET_CANDIDATES,
         )
         if tail:
-            return tail, store.count_nodes_by_qualified_tail(name)
-    return store.search_nodes(name, limit=20), store.count_search_nodes(name)
+            return tail, store.count_nodes_by_qualified_tail(lookup)
+    return store.search_nodes(lookup, limit=20), store.count_search_nodes(lookup)
 
 
 def _unresolved_route_endpoint(
@@ -661,8 +707,8 @@ def _query_route(
     response: dict[str, Any] = {
         "status": "ok",
         "pattern": "path_to",
-        "target": start.qualified_name,
-        "to": finish.qualified_name,
+        "target": _selectable_qualified_name(start, root),
+        "to": _selectable_qualified_name(finish, root),
         "description": _QUERY_PATTERNS["path_to"],
         "result_count": 0,
         "results_omitted": 0,
@@ -1087,6 +1133,10 @@ def query_graph(
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
+        # inheritors_of: edges to a base spelling no node is bound to, or
+        # ``None`` when that lookup failed. The empty note reuses it, since
+        # the lookup scans every inheritance edge.
+        unbound_inheritance: list[GraphEdge] | None | NotLookedUp = NOT_LOOKED_UP
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
@@ -1147,26 +1197,23 @@ def query_graph(
         same_name_tests = 0
         raw_config_target = pattern == "consumers_of" and "::" not in target
         if pattern != "file_summary" and not raw_config_target:
-            node = store.get_node(target)
+            node = _node_for_target(store, root, target)
             if not node:
-                # Only the path part is a path: the symbol in ``a.xsl::match=/``
-                # must keep the slash that normalising would strip.
-                target_path, separator, symbol = target.partition("::")
-                abs_target = f"{normalize_file_path(root / target_path)}{separator}{symbol}"
-                node = store.get_node(abs_target)
-            if not node:
+                # A name a tool showed with its hidden characters escaped is
+                # looked up as stored; *target* stays as given for messages.
+                lookup = _lookup_form(store, target)
                 exact_candidates: list[GraphNode] = []
                 qualified_tail_candidates = []
-                if "." in target:
+                if "." in lookup:
                     # Nested type paths are exact indexed tails but also look
                     # Java-shaped; recognize the exact node before the Java
                     # FQN guard, without changing bare-name disambiguation.
                     qualified_tail_candidates = (
                         store.search_nodes_by_qualified_tail(
-                            target, limit=_MAX_DOTTED_TARGET_CANDIDATES,
+                            lookup, limit=_MAX_DOTTED_TARGET_CANDIDATES,
                         )
                     )
-                java_candidates = _java_fqn_candidates(store, target)
+                java_candidates = _java_fqn_candidates(store, lookup)
                 if java_candidates:
                     # Established behavior: a Java-shaped target that has real
                     # Java matches resolves against Java, and the unfiltered
@@ -1184,19 +1231,19 @@ def query_graph(
                     # Java-shaped with no safe match: do not fall back to a
                     # fuzzy search. A namespaced Ruby or C# method is an exact
                     # match on the type and method, so it is still safe.
-                    candidates = _namespaced_member_candidates(store, target)
+                    candidates = _namespaced_member_candidates(store, lookup)
                 else:
                     exact_candidates, same_name_tests = _exact_name_candidates(
-                        store, root, target,
+                        store, root, lookup,
                     )
                     candidates = exact_candidates or store.search_nodes(
-                        target, limit=_MAX_BARE_TARGET_CANDIDATES,
+                        lookup, limit=_MAX_BARE_TARGET_CANDIDATES,
                     )
-                if pattern == "inheritors_of" and "::" not in target:
+                if pattern == "inheritors_of" and "::" not in lookup:
                     exact_type_candidates = [
                         candidate
                         for candidate in candidates
-                        if candidate.name == target
+                        if candidate.name == lookup
                         and candidate.kind
                         in {"Class", "Interface", "Type", "Struct", "Enum", "Trait"}
                     ]
@@ -1212,15 +1259,15 @@ def query_graph(
                     if java_candidates:
                         candidate_count = len(candidates)
                     elif qualified_tail_candidates:
-                        candidate_count = store.count_nodes_by_qualified_tail(target)
+                        candidate_count = store.count_nodes_by_qualified_tail(lookup)
                     elif java_candidates is not None:
                         candidate_count = len(candidates)
                     elif exact_candidates:
                         candidate_count = len(candidates)
                         candidates = candidates[:_MAX_BARE_TARGET_CANDIDATES]
                     else:
-                        candidate_count = store.count_search_nodes(target)
-                    ranked = _rank_disambiguation_candidates(candidates, target, root)
+                        candidate_count = store.count_search_nodes(lookup)
+                    ranked = _rank_disambiguation_candidates(candidates, lookup, root)
                     if minimal:
                         # Names only, once: the agent needs one of these to
                         # re-run the query, not a full row for each.
@@ -1400,8 +1447,10 @@ def query_graph(
                     )
                     result: dict[str, Any] = {
                         "kind": "Function",
-                        "name": e.target_qualified,
-                        "qualified_name": e.target_qualified,
+                        "name": _sanitize_name(e.target_qualified),
+                        "qualified_name": _sanitize_name(
+                            e.target_qualified, max_len=None,
+                        ),
                     }
                     first_sighting = e.target_qualified not in described_targets
                     described_targets.add(e.target_qualified)
@@ -1436,7 +1485,12 @@ def query_graph(
         elif pattern == "imports_of":
             for e in store.iter_edges_by_source(qn):
                 if e.kind == "IMPORTS_FROM":
-                    row: dict[str, Any] = {"import_target": e.target_qualified}
+                    row: dict[str, Any] = {
+                        # A module path, escaped for display but not cut.
+                        "import_target": _sanitize_name(
+                            e.target_qualified, max_len=None,
+                        ),
+                    }
                     scope = e.extra.get(IMPORT_SCOPE_KEY)
                     if scope:
                         # The target is a directory, not a file: say so
@@ -1528,10 +1582,10 @@ def query_graph(
                     result["indirect"] = bool(match.get("indirect", False))
                     add_result(result)
                     seen.add(test_qn)
-            # A PHP test may reach this through the container, as in
-            # ``app(Service::class)->run()``, with a call the graph could not
-            # pin to one class. Name it, labelled, so the answer says the link
-            # is a guess (#850).
+            # A PHP test may reach this through a service it keeps in a
+            # property, as in ``$this->service->run()``, with a call the graph
+            # could not pin to one class. Name it, labelled, so the answer says
+            # the link is a guess (#850).
             for test_qn in store.get_ambiguous_call_tests(qn):
                 test = store.get_node(test_qn)
                 if test is None or test_qn in seen or not test.is_test:
@@ -1609,6 +1663,17 @@ def query_graph(
                             if ambiguous_base:
                                 child_result["inferred_by"] = "bare_name"
                             add_result(child_result, e)
+            if node:
+                # ``extends GenericBase<String>`` and ``: App.Plain`` are stored
+                # as written and are bound to no node until #943, so they are
+                # no rows here. Show the edges in the room the rows left, so
+                # the spelling is visible, and say the answer can be short
+                # (#935).
+                unbound_inheritance = unbound_inheritance_edges(store, node)
+                room = max(0, response_limit - len(edges_out))
+                edges_out.extend(
+                    edge_to_dict(e) for e in (unbound_inheritance or [])[:room]
+                )
 
         elif pattern == "triggers_of":
             for edge in store.get_edges_by_source(qn):
@@ -1718,15 +1783,17 @@ def query_graph(
                 add_result(row, edge)
 
         results_omitted = max(0, total_results - len(results))
+        # A resolved bare name leaves the stored qualified name in target.
+        shown_target = _sanitize_name(target, max_len=None)
         if pattern in _CALL_SITE_PATTERNS:
             summary = (
                 f"Found {total_results} call site(s) across {distinct_nodes} "
-                f"node(s) for {pattern}('{target}')"
+                f"node(s) for {pattern}('{shown_target}')"
             )
         else:
             summary = (
                 f"Found {total_results} result(s) "
-                f"for {pattern}('{target}')"
+                f"for {pattern}('{shown_target}')"
             )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
@@ -1744,7 +1811,13 @@ def query_graph(
         # they filtered by resolution and so already know.
         confidence: str | None = None
         if total_results == 0:
-            confidence = empty_query_confidence(store, root, pattern, target, node)
+            confidence = empty_query_confidence(
+                store, root, pattern, target, node, unbound_inheritance=unbound_inheritance,
+            )
+        elif isinstance(unbound_inheritance, list) and unbound_inheritance and node:
+            confidence = unbound_inheritors_note(
+                node.name, [e.target_qualified for e in unbound_inheritance],
+            )
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)
 
@@ -1770,7 +1843,7 @@ def query_graph(
             minimal_response: dict[str, Any] = {
                 "status": "ok",
                 "pattern": pattern,
-                "target": target,
+                "target": shown_target,
                 "description": _QUERY_PATTERNS[pattern],
                 "summary": summary,
                 "result_count": total_results,
@@ -1787,7 +1860,7 @@ def query_graph(
         response: dict[str, Any] = {
             "status": "ok",
             "pattern": pattern,
-            "target": target,
+            "target": shown_target,
             "description": _QUERY_PATTERNS[pattern],
             "summary": summary,
             "result_count": total_results,
@@ -1912,7 +1985,7 @@ def _neighbor_entry(node: GraphNode) -> dict[str, Any]:
 def _stored_qualified_name(store: GraphStore, hit: dict[str, Any]) -> str | None:
     """Return the name edges are keyed on; a hit's own may be cut for display."""
     qname = hit.get("qualified_name")
-    if not qname or len(qname) < _SANITIZED_NAME_MAX:
+    if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
         return qname
     for node in store.get_nodes_by_file(hit.get("file_path") or ""):
         if (
@@ -2386,7 +2459,7 @@ def traverse_graph_func(
             if seen_at is None:
                 entry = {
                     "name": _sanitize_name(node.name),
-                    "qualified_name": node.qualified_name,
+                    "qualified_name": _selectable_qualified_name(node, root),
                     "kind": node.kind,
                     "file": node.file_path,
                     "depth": cur_depth,

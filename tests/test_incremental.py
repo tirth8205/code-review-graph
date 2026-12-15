@@ -1,11 +1,15 @@
 """Tests for the incremental graph update module."""
 
+import concurrent.futures
+import errno
 import hashlib
 import io
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch  # noqa: F401 – used in tests
 
@@ -18,6 +22,7 @@ from code_review_graph.constants import discovery_timeout
 from code_review_graph.daemon import DaemonConfig, WatchDaemon, WatchRepo
 from code_review_graph.errors import ChangeDiscoveryError
 from code_review_graph.event_resolver import _clear_derived_event_data
+from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import (
     _create_watch_handler,
@@ -182,6 +187,15 @@ class TestParseExecutorSelection:
         assert incremental_module._stdin_is_interactive() is False
         assert incremental_module._select_executor_kind() == "thread"
 
+    def test_http_mcp_uses_threads(self, monkeypatch):
+        """Other requests run while a build does; a pool would move the working folder."""
+        monkeypatch.delenv("CRG_PARSE_EXECUTOR", raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_STDIO_ACTIVE", False, raising=False)
+        monkeypatch.setattr(incremental_module, "_MCP_HTTP_ACTIVE", True, raising=False)
+        monkeypatch.setattr(incremental_module.sys, "platform", "linux")
+
+        assert incremental_module._select_executor_kind() == "thread"
+
     def test_explicit_process_override_wins_in_stdio_mcp(self, monkeypatch):
         monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
         monkeypatch.setattr(
@@ -189,6 +203,121 @@ class TestParseExecutorSelection:
         )
 
         assert incremental_module._select_executor_kind() == "process"
+
+
+class TestPoolWorkersStartOutsideRepo:
+    """Fresh worker interpreters must not start in the repository being parsed."""
+
+    def test_children_that_read_pythonsafepath_need_no_folder_change(
+        self, tmp_path, monkeypatch
+    ):
+        """Python 3.11+ reads PYTHONSAFEPATH, so the working folder can stay."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: True,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+            assert os.environ["PYTHONSAFEPATH"] == "1"
+        assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_new_interpreters_read_safe_path_from_311(self):
+        expected = sys.version_info >= (3, 11) and (
+            bool(sys.flags.safe_path) or not sys.flags.ignore_environment
+        )
+        assert incremental_module._new_interpreters_read_safe_path() is expected
+
+    def test_spawn_works_from_a_private_empty_folder_then_returns(
+        self, tmp_path, monkeypatch
+    ):
+        """Python 3.10 has no PYTHONSAFEPATH, so the working folder must move."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PYTHONSAFEPATH", "keep-me")
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            inside = Path(os.getcwd())
+            assert inside.resolve() != tmp_path.resolve()
+            assert list(inside.iterdir()) == []
+            if os.name == "posix":
+                assert inside.stat().st_mode & 0o777 == 0o700
+            assert os.environ["PYTHONSAFEPATH"] == "1"
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert os.environ["PYTHONSAFEPATH"] == "keep-me"
+        assert not inside.exists()
+
+    def test_falls_back_to_the_interpreter_folder_without_a_temp_folder(
+        self, tmp_path, monkeypatch
+    ):
+        """A read-only or full temp folder must not stop the build."""
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+
+        def no_temp(*_args, **_kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(incremental_module.tempfile, "mkdtemp", no_temp)
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._pool_workers_start_outside_repo("spawn") as ready:
+            assert ready is True
+            inside = Path(os.getcwd()).resolve()
+            assert inside != tmp_path.resolve()
+            assert inside == Path(incremental_module._interpreter_folder()).resolve()
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert inside.is_dir()
+
+    def test_parses_with_threads_when_no_folder_outside_the_repo_is_usable(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+
+        def no_temp(*_args, **_kwargs):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(incremental_module.tempfile, "mkdtemp", no_temp)
+        monkeypatch.setattr(incremental_module, "_interpreter_folder", lambda: None)
+        spawn = incremental_module.multiprocessing.get_context("spawn")
+        monkeypatch.setattr(
+            incremental_module.multiprocessing, "get_context", lambda *_args: spawn,
+        )
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "process")
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._parse_executor(2) as executor:
+            assert isinstance(executor, concurrent.futures.ThreadPoolExecutor)
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+
+    def test_restores_after_an_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            incremental_module, "_new_interpreters_read_safe_path", lambda: False,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with pytest.raises(RuntimeError):
+            with incremental_module._pool_workers_start_outside_repo("forkserver"):
+                raise RuntimeError("worker failed")
+        assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+        assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_fork_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        with incremental_module._pool_workers_start_outside_repo("fork"):
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
+            assert "PYTHONSAFEPATH" not in os.environ
+
+    def test_thread_executor_changes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")
+        monkeypatch.chdir(tmp_path)
+        with incremental_module._parse_executor(2) as executor:
+            assert executor.submit(os.getcwd).result() == os.getcwd()
+            assert Path(os.getcwd()).resolve() == tmp_path.resolve()
 
 
 class TestFindRepoRoot:
@@ -737,9 +866,9 @@ class TestGitOperations:
         assert diff_call.kwargs.get("timeout") == 30
         assert "text" not in diff_call.kwargs
         untracked_call = mock_run.call_args_list[1]
-        assert untracked_call.args[0] == [
-            "git", "ls-files", "--others", "--exclude-standard", "-z",
-        ]
+        assert untracked_call.args[0] == git_argv(
+            ["ls-files", "--others", "--exclude-standard", "-z"]
+        )
 
     @patch("code_review_graph.incremental.subprocess.run")
     def test_get_changed_files_fallback(self, mock_run, tmp_path):
@@ -752,7 +881,7 @@ class TestGitOperations:
         assert result == ["staged.py"]
         assert mock_run.call_count == 2
         fallback_call = mock_run.call_args_list[1].args[0]
-        assert fallback_call[:2] == ["git", "status"]
+        assert fallback_call[:len(git_argv(["status"]))] == git_argv(["status"])
         assert "--untracked-files=all" in fallback_call
 
     @patch("code_review_graph.incremental.subprocess.run")
@@ -938,6 +1067,95 @@ class TestFullBuild:
             assert store.get_metadata("last_build_type") == "full"
         finally:
             store.close()
+
+    def test_full_build_skips_tracked_symlink_to_unreadable_path(
+        self, tmp_path, caplog
+    ):
+        if sys.platform == "win32" or (
+            hasattr(os, "geteuid") and os.geteuid() == 0
+        ):
+            pytest.skip("chmod 000 does not make the target unreadable here")
+
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        (locked / "x.sh").write_text("#!/bin/sh\n")
+        locked.chmod(0o000)
+        try:
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            (repo / "m.py").write_text("def f():\n    return 1\n")
+            (repo / "link.sh").symlink_to(locked / "x.sh")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+                cwd=repo,
+                check=True,
+            )
+
+            store = GraphStore(tmp_path / "graph.db")
+            try:
+                with caplog.at_level(
+                    logging.WARNING,
+                    logger="code_review_graph.incremental",
+                ):
+                    build_error: PermissionError | None = None
+                    result = None
+                    try:
+                        result = full_build(repo, store)
+                    except PermissionError as exc:
+                        build_error = exc
+
+                    assert build_error is None, (
+                        f"full_build aborted on unreadable symlink: {build_error}"
+                    )
+                    assert result is not None
+
+                assert result["files_parsed"] == 1
+                assert store.get_nodes_by_file(str(repo / "m.py"))
+                assert str(repo / "link.sh") not in store.get_all_files()
+                assert any(
+                    record.levelno == logging.WARNING
+                    and "link.sh" in record.getMessage()
+                    for record in caplog.records
+                )
+            finally:
+                store.close()
+        finally:
+            locked.chmod(0o700)
+
+    def test_keep_candidate_skips_path_on_permission_error(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        def raise_permission_error(_path: Path) -> bool:
+            raise PermissionError(errno.EACCES, "Permission denied", "link.sh")
+
+        monkeypatch.setattr(Path, "is_file", raise_permission_error)
+        with caplog.at_level(
+            logging.WARNING,
+            logger="code_review_graph.incremental",
+        ):
+            kept = incremental_module._keep_candidate(
+                tmp_path,
+                "link.sh",
+                [],
+                MagicMock(),
+            )
+
+        assert kept is False
+        assert any(
+            record.levelno == logging.WARNING and "link.sh" in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_full_build_removes_offline_deleted_directory_tree(self, tmp_path):
         package = tmp_path / "package"
@@ -1768,6 +1986,185 @@ class TestRacingSaveSnapshotCoherence:
 
 
 class TestParallelParsing:
+    class _TrackedFuture:
+        def __init__(self, value=None, error=None):
+            self.value = value
+            self.error = error
+            self.cancelled = False
+
+        def result(self):
+            if self.error is not None:
+                raise self.error
+            return self.value
+
+        def cancel(self):
+            self.cancelled = True
+            return True
+
+    class _ImmediateExecutor:
+        def __init__(self, results=None, errors=None):
+            self.results = iter(results or [])
+            self.errors = iter(errors or [])
+            self.futures = []
+            self.submitted = []
+
+        def submit(self, function, chunk):
+            self.submitted.extend(rel_path for rel_path, _root in chunk)
+            error = next(self.errors, None)
+            future = TestParallelParsing._TrackedFuture(
+                value=[
+                    next(self.results, (rel_path, [], [], None, ""))
+                    for rel_path, _root in chunk
+                ],
+                error=error,
+            )
+            self.futures.append(future)
+            return future
+
+    @pytest.mark.parametrize("operation", ["full", "incremental"])
+    def test_parallel_build_bounds_slow_consumer(self, tmp_path, monkeypatch, operation):
+        (tmp_path / ".git").mkdir()
+        files = [f"mod{i}.py" for i in range(12)]
+        for filename in files:
+            (tmp_path / filename).write_text("value = 1\n")
+
+        class TrackingFuture:
+            def __init__(self, future, executor):
+                self.future = future
+                self.executor = executor
+                self.consumed = False
+
+            def result(self):
+                try:
+                    return self.future.result()
+                finally:
+                    if not self.consumed:
+                        self.consumed = True
+                        self.executor.outstanding -= 1
+
+            def cancel(self):
+                return self.future.cancel()
+
+        class TrackingExecutor:
+            def __init__(self, max_workers):
+                self.pool = incremental_module.concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers,
+                )
+                self.outstanding = 0
+                self.max_outstanding = 0
+                self.submitted_files = []
+
+            def submit(self, function, args):
+                self.outstanding += 1
+                self.max_outstanding = max(self.max_outstanding, self.outstanding)
+                files_in_task = args if isinstance(args, list) else [args]
+                self.submitted_files.extend(rel_path for rel_path, _root in files_in_task)
+                return TrackingFuture(self.pool.submit(function, args), self)
+
+            def map(self, function, iterable, chunksize=1):
+                futures = [self.submit(function, args) for args in iterable]
+                return (future.result() for future in futures)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.pool.shutdown(wait=True)
+
+        monkeypatch.setattr(incremental_module, "_MAX_PARSE_WORKERS", 2)
+        executors = []
+
+        def make_executor(_max_workers):
+            executor = TrackingExecutor(max_workers=2)
+            executors.append(executor)
+            return executor
+
+        monkeypatch.setattr(incremental_module, "_parse_executor", make_executor)
+        monkeypatch.setattr(
+            incremental_module,
+            "_parse_single_file",
+            lambda args: (args[0], [], [], None, "hash"),
+        )
+        if operation == "full":
+            monkeypatch.setattr(
+                incremental_module,
+                "_collect_files",
+                lambda *_args, **_kwargs: (files, [], {}),
+            )
+
+        store = GraphStore(tmp_path / f"{operation}.db")
+        stored_files = []
+        store_file_nodes_edges = store.store_file_nodes_edges
+
+        def slow_store(path, nodes, edges, file_hash):
+            time.sleep(0.01)
+            stored_files.append(Path(path).name)
+            store_file_nodes_edges(path, nodes, edges, file_hash)
+
+        monkeypatch.setattr(store, "store_file_nodes_edges", slow_store)
+        try:
+            if operation == "full":
+                result = full_build(tmp_path, store)
+                expected_order = files
+            else:
+                result = incremental_update(
+                    tmp_path,
+                    store,
+                    changed_files=files,
+                    reconcile_stale=False,
+                )
+                expected_order = executors[0].submitted_files
+        finally:
+            store.close()
+
+        assert result["errors"] == []
+        assert executors[0].max_outstanding <= 4
+        assert executors[0].max_outstanding > 1
+        assert stored_files == expected_order
+
+    def test_bounded_parse_results_cancels_pending_on_close(self):
+        executor = self._ImmediateExecutor()
+        results = incremental_module._bounded_parse_results(
+            executor,
+            [(f"mod{i}.py", "/repo") for i in range(5)],
+            max_outstanding=2,
+            chunk_size=1,
+        )
+
+        assert next(results)[0] == "mod0.py"
+        # Taking mod0 refills the window before mod0 is handed out.
+        assert executor.submitted == ["mod0.py", "mod1.py", "mod2.py"]
+        results.close()
+
+        assert executor.futures[1].cancelled
+        assert executor.futures[2].cancelled
+        assert executor.submitted == ["mod0.py", "mod1.py", "mod2.py"]
+
+    def test_bounded_parse_results_preserves_parse_errors(self):
+        error_result = ("mod0.py", [], [], "parse failed", "")
+        executor = self._ImmediateExecutor(results=[error_result])
+
+        results = incremental_module._bounded_parse_results(
+            executor,
+            [("mod0.py", "/repo")],
+            max_outstanding=2,
+        )
+
+        assert list(results) == [error_result]
+
+    def test_bounded_parse_results_propagates_future_errors_and_cancels_pending(self):
+        executor = self._ImmediateExecutor(errors=[RuntimeError("worker failed")])
+        results = incremental_module._bounded_parse_results(
+            executor,
+            [(f"mod{i}.py", "/repo") for i in range(5)],
+            max_outstanding=3,
+        )
+
+        with pytest.raises(RuntimeError, match="worker failed"):
+            next(results)
+
+        assert all(future.cancelled for future in executor.futures[1:])
+
     def test_parse_single_file(self, tmp_path):
         py_file = tmp_path / "single.py"
         py_file.write_text("def foo():\n    pass\n")
