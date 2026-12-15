@@ -178,6 +178,12 @@ def test_each_container_lookup_pins_the_call(
     "        app()->execute(1);\n",
     "        app(static::class)->execute(1);\n",
     "        app($name)->execute(1);\n",
+    # ``make`` on something other than the container is not a lookup.
+    "        $this->factory->make(A::class)->execute(1);\n",
+    "        $service = $this->factory->make(A::class);\n        $service->execute(1);\n",
+    "        app('cache')->make(A::class)->execute(1);\n",
+    "        Other::make(A::class)->execute(1);\n",
+    "        $service = Other::make(A::class);\n        $service->execute(1);\n",
 ])
 def test_a_lookup_that_names_no_class_pins_nothing(
     tmp_path: Path, body: str,
