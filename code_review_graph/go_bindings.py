@@ -1,7 +1,7 @@
 """Source-only evidence for Go's unqualified package function calls.
 
-This is not a Go type checker or build planner. Member calls and imports retain
-their existing resolution, and conditional files cannot prove cross-file calls.
+This is not a Go type checker or build planner. Member calls retain their
+existing resolution; package declarations and dot imports supply bare-name evidence.
 """
 
 from __future__ import annotations
@@ -61,12 +61,12 @@ def _declaration_specs(node: Node) -> Iterator[Node]:
             yield from child.named_children
 
 
-def _file_bindings(root: Node, path: Path) -> tuple[dict, set[str], bool]:
+def _file_bindings(root: Node, path: Path) -> tuple[dict, set[str]]:
     """Collect literal package identity, its declarations, and import shadowing."""
     package = ""
     symbols: dict[str, bool] = {}
     file_names: set[str] = set()
-    dot_import = False
+    dot_imports: list[str] = []
     stem = path.stem.removesuffix("_test")
     constrained = (
         stem.startswith((".", "_"))
@@ -96,7 +96,8 @@ def _file_bindings(root: Node, path: Path) -> tuple[dict, set[str], bool]:
                     constrained = True
                 if alias is not None:
                     name = _text(alias)
-                    dot_import |= name == "."
+                    if name == "." and literal is not None:
+                        dot_imports.append(_text(literal).strip('"`'))
                     file_names.add(name)
         elif child.type == "function_declaration":
             for name in _names(child, "name"):
@@ -106,14 +107,16 @@ def _file_bindings(root: Node, path: Path) -> tuple[dict, set[str], bool]:
             for spec in _declaration_specs(child):
                 for name in _names(spec, "name"):
                     if name != "_":
-                        symbols[name] = False
-    if not package or package == "_" or root.has_error:
-        return {}, file_names, dot_import
+                        # A named type can be the target of a conversion.
+                        symbols[name] = spec.type in _TYPE_DECLARATIONS and name not in symbols
+    if not package or package == "_":
+        return {}, file_names
     return {
         "go_package": package,
         "go_package_names": symbols,
         "go_build_constrained": constrained,
-    }, file_names, dot_import
+        **({"go_dot_imports": dot_imports} if dot_imports else {}),
+    }, file_names
 
 
 def _visible_ranges(
@@ -193,8 +196,10 @@ def _visible_ranges(
 
 def go_package_evidence(root: Node, path: Path) -> tuple[dict, set[int]]:
     """Return storable file data and the call IDs with no visible local binding."""
-    file_extra, file_names, dot_import = _file_bindings(root, path)
-    if not file_extra:
+    file_extra, file_names = _file_bindings(root, path)
+    if not file_extra or root.has_error:
+        # Recovered declarations still help other files. The lexical bindings
+        # in an incomplete tree cannot safely override a caller's legacy path.
         return file_extra, set()
 
     by_name, calls = _visible_ranges(root)
@@ -219,7 +224,5 @@ def go_package_evidence(root: Node, path: Path) -> tuple[dict, set[int]]:
         call.id for call, name in calls
         if name not in file_names
         and name not in {"_", "init"}
-        # Dot imports make exported names available in the file block.
-        and not (dot_import and name[:1].isupper())
         and not shadows(name, call.start_byte)
     }

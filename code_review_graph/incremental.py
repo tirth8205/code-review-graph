@@ -328,6 +328,9 @@ _CPP_IDENTITY_METADATA_KEY = "cpp_identity_version"
 CSHARP_IDENTITY_VERSION = "5"  # Namespace/call context, static and generic-arity evidence.
 _CSHARP_IDENTITY_METADATA_KEY = "csharp_identity_version"
 _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
+GO_IDENTITY_VERSION = "1"
+_GO_IDENTITY_METADATA_KEY = "go_identity_version"
+_GO_PENDING_METADATA_KEY = "go_identity_pending_files"
 # Nested class members take the full scope chain (#934). A graph built before
 # holds leaf-scoped identities for them, and an importer re-parsed with
 # unchanged bytes keeps its node rows, so its new edges would name nodes that
@@ -3274,6 +3277,10 @@ def full_build(
     store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
         error["file"] for error in errors if error["file"].endswith(".cs")
     )))
+    store.set_metadata(_GO_IDENTITY_METADATA_KEY, GO_IDENTITY_VERSION)
+    store.set_metadata(_GO_PENDING_METADATA_KEY, json.dumps(sorted(
+        error["file"] for error in errors if error["file"].endswith(".go")
+    )))
     # Post-processing cannot redo these, so they run while the marker still
     # says in progress: a process killed here gets a full rebuild.
     python_stats = _run_python_resolver(store)
@@ -3423,6 +3430,19 @@ def incremental_update(
             )
             if Path(row[0]).is_relative_to(repo_root)
         )
+    go_upgrade = (
+        store.get_metadata(_GO_IDENTITY_METADATA_KEY) != GO_IDENTITY_VERSION
+        and store.has_nodes_for_language("go")
+    )
+    pending_go = _load_pending_paths(store, _GO_PENDING_METADATA_KEY)
+    if go_upgrade:
+        pending_go.update(
+            str(Path(row[0]).relative_to(repo_root))
+            for row in store._conn.execute(
+                "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'go'",
+            )
+            if Path(row[0]).is_relative_to(repo_root)
+        )
     nested_upgrade = (
         store.get_metadata(_NESTED_SCOPE_METADATA_KEY) != NESTED_SCOPE_IDENTITY_VERSION
     )
@@ -3478,7 +3498,8 @@ def incremental_update(
                 _relative_update_input(repo_root, p)
                 for p in [
                     *changed_files, *content_mismatches,
-                    *sorted(pending_csharp), *sorted(pending_nested), *followed_new,
+                    *sorted(pending_csharp), *sorted(pending_go), *sorted(pending_nested),
+                    *followed_new,
                 ]
             ]
         )
@@ -3610,6 +3631,7 @@ def incremental_update(
             existing_nodes = store.get_nodes_by_file(str(abs_path))
             if (
                 rel_path not in pending_csharp
+                and rel_path not in pending_go
                 and rel_path not in pending_nested
                 and rel_path not in remaining_identity
                 and fhash is not None
@@ -3766,6 +3788,11 @@ def incremental_update(
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
             error["file"] for error in errors if error["file"].endswith(".cs")
         )))
+    if go_upgrade or pending_go or any(p.endswith(".go") for p in all_files):
+        store.set_metadata(_GO_IDENTITY_METADATA_KEY, GO_IDENTITY_VERSION)
+        store.set_metadata(_GO_PENDING_METADATA_KEY, json.dumps(sorted(
+            error["file"] for error in errors if error["file"].endswith(".go")
+        )))
     if identity_pending is not None and remaining_identity != identity_pending:
         _store_cpp_identity_pending(store, remaining_identity)
         store.commit()
@@ -3871,7 +3898,7 @@ def incremental_update(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
-        **({"identity_rebuild": True} if csharp_upgrade else {}),
+        **({"identity_rebuild": True} if csharp_upgrade or go_upgrade else {}),
     }
 
 

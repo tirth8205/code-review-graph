@@ -101,12 +101,6 @@ def test_build_and_query_go_package_functions(tmp_path, monkeypatch, capsys):
         ("helpers_test.go", "package demo_test\nfunc Helper() {}\n", "Helper"),
         ("helpers_test.go", "package demo\nfunc Helper() {}\n", "Helper"),
         ("helpers.go", "package demo\ntype T struct{}\nfunc (T) Helper() {}\n", "T.Helper"),
-        ("helpers.go", "package demo\n// not a function\ntype Helper int\n", "Helper"),
-        ("helpers_linux_amd64.go", "package demo\nfunc Helper() {}\n", "Helper"),
-        ("helpers_amd64.go", "package demo\nfunc Helper() {}\n", "Helper"),
-        ("helpers_linux.go", "package demo\nfunc Helper() {}\n", "Helper"),
-        ("helpers.go", "//go:build linux\n\npackage demo\nfunc Helper() {}\n", "Helper"),
-        ("helpers.go", "// +build linux\n\npackage demo\nfunc Helper() {}\n", "Helper"),
     ],
 )
 def test_go_bare_name_is_not_a_match(filename, source, definition, tmp_path):
@@ -174,7 +168,7 @@ def test_go_binding_starts_after_initializer_and_ends_with_block(tmp_path):
     }
 
 
-def test_go_dot_import_never_proves_a_package_function_call(tmp_path):
+def test_go_dot_import_does_not_hide_package_functions(tmp_path):
     _fixture(tmp_path, {
         "check.go": (
             "package demo\nimport . \"fmt\"\nfunc Check() { Helper(); unexported(); Println() }\n"
@@ -183,8 +177,9 @@ def test_go_dot_import_never_proves_a_package_function_call(tmp_path):
     })
     _build(tmp_path)
     targets = _call_targets(tmp_path, "Check")
-    assert "Helper" in targets
+    assert _qualified(tmp_path, "helper.go", "Helper") in targets
     assert _qualified(tmp_path, "helper.go", "unexported") in targets
+    assert "Println" in targets  # The stdlib is not indexed by this fixture.
 
 
 def test_go_duplicate_and_incrementally_replaced_candidates(tmp_path):
@@ -267,3 +262,126 @@ def test_go_alternative_platform_files_keep_their_same_file_calls(tmp_path):
         expected = _qualified(tmp_path, f"helper_{platform.lower()}.go", "Helper")
         assert [node["qualified_name"] for node in result["results"]] == [expected]
         assert result["edges"][0]["confidence_tier"] == "EXTRACTED"
+
+
+def test_go_reviewer_keeps_calls_in_a_partially_parsed_file(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": (
+            "package demo\nfunc helper() int { return 1 }\n"
+            "func Run() int {\n"
+            "    make := func(n int) int { return n }\n"
+            "    return make(1 - 1) + helper()\n"
+            "}\n"
+        ),
+        "other.go": "package demo\nfunc Other() int { return helper() }\n",
+    })
+    _build(tmp_path)
+
+    helper = _qualified(tmp_path, "run.go", "helper")
+    assert helper in _call_targets(tmp_path, "Run")
+    assert helper in _call_targets(tmp_path, "Other")
+    assert {r["name"] for r in _query(tmp_path, "callers_of", helper)["results"]} == {
+        "Run", "Other",
+    }
+
+
+def test_go_reviewer_keeps_type_conversion_edges(tmp_path):
+    _fixture(tmp_path, {
+        "convert.go": (
+            "package demo\ntype Celsius float64\n"
+            "func Convert(x float64) Celsius { return Celsius(x) }\n"
+        ),
+    })
+    _build(tmp_path)
+
+    celsius = _qualified(tmp_path, "convert.go", "Celsius")
+    assert celsius in _call_targets(tmp_path, "Convert")
+    assert {r["name"] for r in _query(tmp_path, "callers_of", celsius)["results"]} == {
+        "Convert",
+    }
+
+
+def test_go_reviewer_keeps_local_and_dot_imported_calls(tmp_path):
+    _fixture(tmp_path, {
+        "check.go": (
+            'package demo\nimport . "fmt"\nimport . "example.com/demo/util"\n'
+            'func Helper() {}\nfunc Check() { Helper(); NewClient(); Shared(); Println("ok") }\n'
+        ),
+        "client.go": "package demo\nfunc NewClient() {}\n",
+        "util/util.go": "package util\nfunc Shared() {}\n",
+        "other/other.go": "package other\nfunc Shared() {}\n",
+    })
+    _build(tmp_path)
+
+    assert {
+        _qualified(tmp_path, "check.go", "Helper"),
+        _qualified(tmp_path, "client.go", "NewClient"),
+        _qualified(tmp_path, "util/util.go", "Shared"),
+    } <= set(_call_targets(tmp_path, "Check"))
+
+
+@pytest.mark.parametrize(("caller", "definition", "tag"), [
+    ("run.go", "helper_linux.go", ""),
+    ("run.go", "helper_linux_amd64.go", ""),
+    ("run.go", "helper_amd64.go", ""),
+    ("run_linux.go", "helper.go", ""),
+    ("run.go", "helper.go", "//go:build linux\n\n"),
+    ("run.go", "helper.go", "// +build linux\n\n"),
+])
+def test_go_reviewer_keeps_unique_platform_calls(caller, definition, tag, tmp_path):
+    _fixture(tmp_path, {
+        caller: "package demo\nfunc Run() { helper() }\n",
+        definition: tag + "package demo\nfunc helper() {}\n",
+    })
+    _build(tmp_path)
+
+    helper = _qualified(tmp_path, definition, "helper")
+    assert helper in _call_targets(tmp_path, "Run")
+    assert {r["name"] for r in _query(tmp_path, "callers_of", helper)["results"]} == {"Run"}
+
+
+def test_go_reviewer_keeps_ambiguous_platform_callers(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": "package demo\nfunc Run() { platformInit() }\n",
+        "init_linux.go": "package demo\nfunc platformInit() {}\n",
+        "init_windows.go": "package demo\nfunc platformInit() {}\n",
+    })
+    _build(tmp_path)
+
+    call = _query(tmp_path, "callees_of", "Run")["results"][0]
+    assert call["resolution"] == "ambiguous"
+    for filename in ("init_linux.go", "init_windows.go"):
+        target = _qualified(tmp_path, filename, "platformInit")
+        assert {r["name"] for r in _query(tmp_path, "callers_of", target)["results"]} == {"Run"}
+
+
+def test_go_reviewer_update_reindexes_pre_identity_go_files(tmp_path):
+    _fixture(tmp_path, {
+        "check.go": "package demo\nfunc Check() { helper() }\n",
+        "helper.go": "package demo\nfunc helper() {}\n",
+    })
+    _build(tmp_path)
+    helper_file = (tmp_path / "helper.go").as_posix()
+    with GraphStore(get_db_path(tmp_path)) as store:
+        store._conn.execute(
+            "UPDATE nodes SET extra = '{}' WHERE kind = 'File' AND file_path = ?",
+            (helper_file,),
+        )
+        store.set_metadata("go_identity_version", "0")
+        store.commit()
+
+    _update(tmp_path, "check.go")
+    helper = _qualified(tmp_path, "helper.go", "helper")
+    assert helper in _call_targets(tmp_path, "Check")
+
+
+def test_go_reviewer_deduplicates_same_binding_on_one_line(tmp_path):
+    _fixture(tmp_path, {
+        "check.go": "package demo\nfunc Check() { helper(); helper() }\n",
+        "helper.go": "package demo\nfunc helper() {}\n",
+    })
+    _build(tmp_path)
+
+    helper = _qualified(tmp_path, "helper.go", "helper")
+    assert _call_targets(tmp_path, "Check") == [helper]
+    assert [r["name"] for r in _query(tmp_path, "callers_of", helper)["results"]] == ["Check"]

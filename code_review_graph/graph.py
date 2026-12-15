@@ -3995,11 +3995,13 @@ class GraphStore:
         dict[str, tuple[str, str]],
         dict[tuple[str, str], dict[str, list[tuple[str, bool]]]],
         set[str],
+        dict[str, set[str]],
     ]:
-        """Index literal Go packages and their package-level declarations."""
+        """Index Go package declarations and resolved dot-import directories."""
         file_packages: dict[str, tuple[str, str]] = {}
         packages: dict[tuple[str, str], dict[str, list[tuple[str, bool]]]] = {}
         constrained: set[str] = set()
+        dot_import_dirs: dict[str, set[str]] = {}
         for row in conn.execute(
             "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'go'",
         ):
@@ -4012,11 +4014,16 @@ class GraphStore:
             key = (PurePosixPath(path).parent.as_posix(), package)
             file_packages[path] = key
             declarations = packages.setdefault(key, {})
-            for name, is_function in names.items():
-                declarations.setdefault(name, []).append((path, is_function is True))
+            for name, can_call in names.items():
+                declarations.setdefault(name, []).append((path, can_call is True))
             if extra.get("go_build_constrained"):
                 constrained.add(path)
-        return file_packages, packages, constrained
+            dirs = extra.get("go_dot_import_dirs")
+            if isinstance(dirs, list):
+                dot_import_dirs[path] = {
+                    directory for directory in dirs if isinstance(directory, str)
+                }
+        return file_packages, packages, constrained, dot_import_dirs
 
     def _resolve_bare_endpoints(self, kind: str, endpoint: str) -> int:
         """Resolve a bare edge endpoint only when one candidate has evidence."""
@@ -4146,29 +4153,43 @@ class GraphStore:
                 inheritance,
             )
             ambiguity_supported: list[str]
+            go_platform_alternatives = False
             if go_call:
                 if go_index is None:
                     go_index = self._go_package_index(conn)
-                go_files, go_packages, constrained_go_files = go_index
+                go_files, go_packages, constrained_go_files, go_dot_dirs = go_index
                 package = go_files.get(context_file)
                 declarations = [
                     (path, is_function)
                     for path, is_function in go_packages.get(package, {}).get(bare_name, ())
                     if context_file.endswith("_test.go") or not path.endswith("_test.go")
                 ] if package is not None else []
+                local_declarations = bool(declarations)
+                if not declarations and bare_name[:1].isupper():
+                    # A dot-imported identifier is a fallback only if the
+                    # package does not declare that name itself.
+                    directories = go_dot_dirs.get(context_file, set())
+                    if directories:
+                        imported_packages = {
+                            pkg for path in import_targets.get(context_file, set())
+                            if (pkg := go_files.get(path)) is not None and pkg[0] in directories
+                        }
+                        declarations = [
+                            (path, can_call)
+                            for imported_package in sorted(imported_packages)
+                            for path, can_call in go_packages[imported_package].get(bare_name, ())
+                            if not path.endswith("_test.go")
+                        ]
                 candidates = [
                     (f"{path}::{bare_name}", path)
-                    for path, is_function in declarations
-                    if is_function and language_lookup.get(f"{path}::{bare_name}") == "go"
+                    for path, can_call in declarations
+                    if can_call and f"{path}::{bare_name}" in parent_lookup
                 ]
-                supported = [
-                    qualified
-                    for qualified, path in candidates
-                    if path == context_file or (
-                        path not in constrained_go_files
-                        and context_file not in constrained_go_files
-                    )
-                ] if len(declarations) == 1 else []
+                # One known declaration remains evidence on any platform
+                # where it builds. Multiple build variants stay ambiguous.
+                supported = (
+                    [qualified for qualified, _ in candidates] if len(declarations) == 1 else []
+                )
                 if not supported and any(
                     path == context_file for _, path in candidates
                 ) and all(
@@ -4183,6 +4204,12 @@ class GraphStore:
                 ambiguity_supported = [qualified for qualified, _ in candidates] if (
                     len(declarations) > 1
                 ) else []
+                go_platform_alternatives = (
+                    local_declarations
+                    and not supported
+                    and len(ambiguity_supported) > 1
+                    and all(path in constrained_go_files for path, _ in declarations)
+                )
             elif class_backed is not None:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
@@ -4258,6 +4285,10 @@ class GraphStore:
             ):
                 continue
             desired_extra = dict(edge_extra)
+            if go_platform_alternatives:
+                desired_extra["go_platform_alternatives"] = True
+            else:
+                desired_extra.pop("go_platform_alternatives", None)
             if go_call and supported == [f"{context_file}::{bare_name}"]:
                 # Preserve the same-file parser's direct tier. The call's raw
                 # spelling is already in GO_BARE_CALL_KEY for future passes.

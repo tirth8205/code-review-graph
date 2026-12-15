@@ -232,6 +232,12 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- JavaScript and TypeScript `new Mailer()` is now a call to the `Mailer` class,
+  as is `new lib.Mailer()` when `lib` is a whole file of the repository
+  (`import * as lib` or `const lib = require(...)`). Before, a class that was
+  only ever constructed had no callers and no tests, and `dead-code` could list
+  it. Built-in classes such as `Map` are left out unless the file imports that
+  name or declares it as more than a type. Rebuild the graph to pick this up.
 - `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
   follow links in the wiki folder. A link at a page name is replaced with a
   real page and the file it points at is left alone, a read skips links and
