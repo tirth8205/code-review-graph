@@ -439,6 +439,59 @@ def test_a_class_from_the_container_does_not_hide_a_guess_for_another_call(
     assert _rows(update) == {"test_it_runs_both": None}
 
 
+@pytest.mark.parametrize("build", [
+    "        $job = app(UpdateBooks::class);\n",
+    "        $job = new UpdateBooks();\n",
+], ids=["container", "new"])
+def test_a_class_whose_own_call_is_pinned_does_not_hide_a_guess(
+    tmp_path: Path, build: str,
+) -> None:
+    job = (
+        "<?php\n"
+        "namespace App\\Jobs;\n"
+        "\n"
+        "class {name}\n"
+        "{{\n"
+        "    public function handle(): void {{}}\n"
+        "}}\n"
+    )
+    _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Jobs/UpdateBooks.php": job.format(name="UpdateBooks"),
+        "app/Jobs/SyncBooks.php": job.format(name="SyncBooks"),
+        "tests/Jobs/BooksTest.php": (
+            "<?php\n"
+            "namespace Tests\\Jobs;\n"
+            "\n"
+            "use App\\Jobs\\SyncBooks;\n"
+            "use App\\Jobs\\UpdateBooks;\n"
+            "use Tests\\TestCase;\n"
+            "\n"
+            "class BooksTest extends TestCase\n"
+            "{\n"
+            "    public function test_it_runs_both(): void\n"
+            "    {\n"
+            f"{build}"
+            "        $job->handle();\n"
+            "        $this->sync->handle();\n"
+            "    }\n"
+            "}\n"
+        ),
+    }).close()
+
+    sync = query_graph(
+        "tests_for", "app/Jobs/SyncBooks.php", repo_root=str(tmp_path),
+    )
+    update = query_graph(
+        "tests_for", "app/Jobs/UpdateBooks.php", repo_root=str(tmp_path),
+    )
+
+    # ``$job->handle()`` is pinned to UpdateBooks::handle, so the class built
+    # a line earlier has its call; it does not settle ``$this->sync->handle()``.
+    assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+    assert _rows(update) == {"test_it_runs_both": None}
+
+
 def test_a_class_built_on_its_own_line_still_settles_a_later_call(
     tmp_path: Path,
 ) -> None:

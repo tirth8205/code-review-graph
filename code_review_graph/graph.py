@@ -2603,7 +2603,8 @@ class GraphStore:
         so it is not a guess for the others. A class built on the call's own
         line settles only that call. A class built on a line with no such
         call, as in ``$job = new UpdateBooks()`` and a later
-        ``$job->withBatchId($id)->handle()``, settles the test's other calls.
+        ``$job->withBatchId($id)->handle()``, settles the test's other calls,
+        unless one of them is already pinned to that class.
 
         Only PHP is answered (#850). A class or file target is expanded to its
         methods, as :meth:`get_transitive_tests` does. A list cut at 20
@@ -2611,21 +2612,26 @@ class GraphStore:
         """
         conn = self._conn
         calls_by_test: dict[
-            str, tuple[set[tuple[str, int]], dict[str, set[int]]]
+            str,
+            tuple[set[tuple[str, int]], dict[str, set[int]], dict[str, set[str]]],
         ] = {}
 
         def owner(method_qn: str) -> str:
             path, _, tail = method_qn.rpartition("::")
             return f"{path}::{tail.rpartition('.')[0]}"
 
-        def calls(test: str) -> tuple[set[tuple[str, int]], dict[str, set[int]]]:
+        def calls(
+            test: str,
+        ) -> tuple[set[tuple[str, int]], dict[str, set[int]], dict[str, set[str]]]:
             # ``new Cart()`` or ``app(Cart::class)`` in a test is a traced call
             # to the class node, so its line says where the class was built.
             # Every other call is filed under its method name, pinned or not:
             # ``app(Cart::class)->add()`` is pinned, yet its line has an ``add``.
+            # A pinned call also names the class it ran on.
             if test not in calls_by_test:
                 made: set[tuple[str, int]] = set()
                 lines: dict[str, set[int]] = {}
+                pinned: dict[str, set[str]] = {}
                 for r in conn.execute(
                     "SELECT e.source_qualified, e.line, n.kind FROM edges e "
                     "LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
@@ -2638,7 +2644,9 @@ class GraphStore:
                     else:
                         name = source.rpartition("::")[2].rpartition(".")[2]
                         lines.setdefault(name, set()).add(r["line"])
-                calls_by_test[test] = (made, lines)
+                        if r["kind"] is not None:
+                            pinned.setdefault(name, set()).add(owner(source))
+                calls_by_test[test] = (made, lines, pinned)
             return calls_by_test[test]
 
         row = conn.execute(
@@ -2694,11 +2702,15 @@ class GraphStore:
                 ):
                     continue
                 possible = {owner(c) for c in candidates if isinstance(c, str)}
-                made, call_lines = calls(test)
+                made, call_lines, pinned_on = calls(test)
                 owners = {qn for qn, at in made if at == edge["line"]} & possible
                 if not owners:
+                    # A class whose own call is pinned has its call already.
                     same_name = call_lines.get(symbol_name, set())
-                    owners = {qn for qn, at in made if at not in same_name} & possible
+                    used = pinned_on.get(symbol_name, set())
+                    owners = {
+                        qn for qn, at in made if at not in same_name and qn not in used
+                    } & possible
                 if owners and owner(symbol_qn) not in owners:
                     continue
                 tests.append(test)
