@@ -3032,6 +3032,8 @@ class GraphStore:
         ``class``
             the name is annotated, constructed, or is itself an imported
             symbol, so the method has to belong to a class of that name.
+            A Python method that class inherits is found by
+            ``_class_backed_candidates`` instead.
         anything else
             a container literal, or a local with no evidence at all. There is
             nothing to attribute the call to, so nothing is attributed and the
@@ -3092,7 +3094,9 @@ class GraphStore:
         ``getName`` that ``Pet`` inherits; a same-named method elsewhere is no
         answer, not even in the same file. ``$this->run()`` and Java's
         ``this.run()`` name the caller's own class the same way, and
-        ``super.run()`` its parent. See: #984
+        ``super.run()`` its parent. See: #984. ``manager.request()`` on a
+        Python ``PoolManager()`` names ``PoolManager`` the same way, but only
+        answers here when ``request`` is inherited. See: #1261
 
         None when the receiver says nothing about a class, so the usual file
         and import evidence applies.
@@ -3126,6 +3130,30 @@ class GraphStore:
             owner = inheritance.resolve_type(receiver, context_file, "java")
             if owner is None:
                 return None
+        elif (
+            caller_language == "python"
+            and edge_extra.get("receiver_binding") == "class"
+            and (
+                edge_extra.get("receiver_form") == "expression"
+                or (
+                    isinstance(receiver, str)
+                    and bool(receiver)
+                    and receiver not in _SELF_RECEIVERS
+                    and receiver not in _SUPER_RECEIVERS
+                )
+            )
+        ):
+            # ``manager.request()`` on a ``PoolManager()``: when the class does
+            # not declare ``request`` itself, the base class that does is the
+            # answer. A method the class declares keeps the usual path, and a
+            # bare ``helper()`` never reaches an inherited method in Python.
+            owner = GraphStore._class_binding_owner(
+                edge_extra, context_file, caller_language, inheritance,
+            )
+            if owner is None or inheritance.method_of(owner, bare_name) is not None:
+                return None
+            inherited = inheritance.inherited_method(owner, bare_name)
+            return ([inherited], owner) if inherited is not None else None
         else:
             return None
 
@@ -3141,6 +3169,25 @@ class GraphStore:
             # the call to the usual evidence, as before.
             return None
         return [], None
+
+    @staticmethod
+    def _class_binding_owner(
+        edge_extra: dict,
+        context_file: str,
+        caller_language: str,
+        inheritance: InheritanceIndex,
+    ) -> Optional[str]:
+        """The class node a ``receiver_binding == "class"`` edge names, if sure."""
+        class_name = edge_extra.get("receiver_class")
+        if not isinstance(class_name, str) or not class_name:
+            return None
+        class_file = edge_extra.get("receiver_class_file")
+        if class_file is not None and not isinstance(class_file, str):
+            return None
+        if class_file:
+            qualified = f"{class_file}::{class_name}"
+            return qualified if inheritance.is_class(qualified) else None
+        return inheritance.resolve_type(class_name, context_file, caller_language)
 
     @staticmethod
     def _receiver_is_untyped(edge_extra: dict, caller_language: str) -> bool:

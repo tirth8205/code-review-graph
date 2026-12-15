@@ -70,6 +70,12 @@
 
 ### Fixed
 
+- In Python, a method called on an instance of a subclass now links to the
+  base class that defines it. `manager = PoolManager()` followed by
+  `manager.request()`, where `request` is defined on `PoolManager`'s base
+  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
+  report the base method as dead. Run `build` once to relink calls already
+  stored (#1261).
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
