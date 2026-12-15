@@ -94,6 +94,13 @@ checks the tag is on `main`, builds the wheel and sdist, and uploads them to
 PyPI. If the check fails, the tag is on the wrong commit: delete the tag and the
 release, then tag the merge commit on `main` and publish again.
 
+The release page shows only this version's notes, so a link to another
+version's heading, such as `#upgrade-notes-1`, leads nowhere there. In the
+release text, point it at that heading in `CHANGELOG.md` at the tag instead,
+such as
+`https://github.com/tirth8205/code-review-graph/blob/vX.Y.Z/CHANGELOG.md#upgrade-notes-1`.
+Leave `CHANGELOG.md` as it is.
+
 ## 6. Ship the VS Code extension, when needed
 
 Only when step 2 bumped the extension. `publish.yml` does not ship it, and an
