@@ -96,6 +96,8 @@
   `Function` nodes, as they already did in TypeScript. Run `build` to clear
   the old nodes from a graph you already have; `update` only re-reads files
   that changed.
+- On Windows, two processes writing the context-history log at once no longer
+  lose the older log.
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as

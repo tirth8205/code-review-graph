@@ -263,6 +263,7 @@ jobs:
           tests/test_changes.py
           tests/test_git_ignores_repo_programs.py
           tests/test_communities.py
+          tests/test_context_history.py
           tests/test_flows.py
           tests/test_graph.py
           tests/test_incremental.py
