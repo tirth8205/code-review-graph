@@ -7,15 +7,20 @@ and updates the graph accordingly. Also supports CLI invocation for hooks.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import fnmatch
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import re
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -23,7 +28,7 @@ import uuid
 from collections import deque
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, NamedTuple, Optional
 
 from . import install_plan
 from .build_state import advance_to_postprocess_pending
@@ -37,6 +42,7 @@ from .constants import (
 )
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
+from .git_runner import run_git
 from .graph import GraphStore
 from .locking import WriteLock, write_lock_path
 
@@ -68,6 +74,12 @@ _MAX_PARSE_WORKERS = env_int("CRG_PARSE_WORKERS", min(os.cpu_count() or 4, 8))
 # redirected CLI builds also have non-TTY stdin, but do not share the MCP
 # transport's file-descriptor lifetime problem.
 _MCP_STDIO_ACTIVE = False
+
+# Set only while the in-process FastMCP server is using the HTTP transport. Its
+# requests run on other threads, so a build there must not change the working
+# folder or environment of the whole process, which a process pool does (see
+# ``_pool_workers_start_outside_repo``). It parses with threads instead.
+_MCP_HTTP_ACTIVE = False
 
 # Each process-pool worker runs this module in its own process, while each
 # thread-pool worker needs isolated parser state.  A thread-local cache covers
@@ -120,12 +132,14 @@ def _select_executor_kind() -> str:
     Defaults to ``process`` (the original behavior, fastest on Linux/macOS).
     Auto-switches to ``thread`` for an active MCP stdio server on every
     platform, where ``ProcessPoolExecutor`` workers can inherit the transport
-    pipe/socket and prevent EOF shutdown. The older Windows non-TTY fallback
-    remains for direct integrations that predate the explicit transport flag
-    (issues #46, #136, PR #615). On Windows, stdin redirected from the
-    ``NUL`` device counts as non-interactive even though ``isatty()`` is
-    True for it, because a caller that kills such a run leaves its pool
-    workers behind as orphans.
+    pipe/socket and prevent EOF shutdown, and for an MCP HTTP server, whose
+    other requests must not see the working folder change while a process
+    pool runs (see ``_pool_workers_start_outside_repo``). The older Windows
+    non-TTY fallback remains for direct integrations that predate the
+    explicit transport flag (issues #46, #136, PR #615). On Windows, stdin
+    redirected from the ``NUL`` device counts as non-interactive even though
+    ``isatty()`` is True for it, because a caller that kills such a run
+    leaves its pool workers behind as orphans.
 
     Override explicitly with ``CRG_PARSE_EXECUTOR={process,thread}``.
 
@@ -137,18 +151,171 @@ def _select_executor_kind() -> str:
     explicit = os.environ.get("CRG_PARSE_EXECUTOR", "").strip().lower()
     if explicit in ("process", "thread"):
         return explicit
-    if _MCP_STDIO_ACTIVE:
+    if _MCP_STDIO_ACTIVE or _MCP_HTTP_ACTIVE:
         return "thread"
     if sys.platform == "win32" and not _stdin_is_interactive():
         return "thread"
     return "process"
 
 
-def _make_executor(max_workers: int):
-    """Construct the parallel-parse executor selected by [_select_executor_kind]."""
+# The working folder and PYTHONSAFEPATH are process-wide; one pool at a time.
+_POOL_START_LOCK = threading.Lock()
+
+
+def _new_interpreters_read_safe_path() -> bool:
+    """Whether the Pythons multiprocessing starts leave their working folder off ``sys.path``.
+
+    From Python 3.11 they do when ``PYTHONSAFEPATH`` is set, unless this
+    process ignores the environment (``-E``); with ``-P`` or ``-I`` they are
+    started with that flag. Python 3.10 has no such setting.
+    """
+    if sys.version_info < (3, 11):
+        return False
+    return bool(sys.flags.safe_path) or not sys.flags.ignore_environment
+
+
+def _interpreter_folder() -> str | None:
+    """Return the running Python's own folder, which the parsed repository is not."""
+    for candidate in (
+        sys.prefix,
+        sys.base_prefix,
+        os.path.dirname(os.path.abspath(sys.executable)),
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+@contextlib.contextmanager
+def _working_folder_outside_repo() -> Iterator[bool]:
+    """Work from a folder the repository is not, then go back; yield whether that worked.
+
+    A new empty folder only this user can write to (a shared temporary folder
+    would not do: anyone could add modules there). When none can be made, as
+    on a read-only or full disk, the running Python's own folder.
+    """
+    try:
+        private_dir: str | None = tempfile.mkdtemp(prefix="crg-parse-")
+    except OSError as exc:
+        logger.debug("No private folder to start workers in (%s)", exc)
+        private_dir = None
+    try:
+        previous_cwd: str | None = os.getcwd()
+    except OSError:
+        previous_cwd = None
+    moved = False
+    try:
+        for folder in (private_dir, _interpreter_folder()):
+            if folder is None:
+                continue
+            try:
+                os.chdir(folder)
+            except OSError as exc:
+                logger.debug("Could not work from %s: %s", folder, exc)
+                continue
+            moved = True
+            break
+        yield moved
+    finally:
+        if moved and previous_cwd is not None:
+            try:
+                os.chdir(previous_cwd)
+            except OSError as exc:
+                logger.warning(
+                    "Could not return to %s after parsing: %s", previous_cwd, exc,
+                )
+        if private_dir is not None:
+            shutil.rmtree(private_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _pool_workers_start_outside_repo(start_method: str) -> Iterator[bool]:
+    """Keep the interpreters a process pool starts from importing the repository's modules.
+
+    Spawn and forkserver workers, and the helper processes multiprocessing
+    starts with them, run ``python -c ...`` in this process's working folder,
+    which is usually the repository being parsed. ``-c`` puts that folder first
+    on ``sys.path``, so a ``multiprocessing/`` package in the repository would
+    be imported in place of the standard library's. While the pool starts and
+    runs, this sets ``PYTHONSAFEPATH``, which keeps that folder off
+    ``sys.path`` from Python 3.11. Where it does not (3.10, or ``-E``), this
+    process also works from another folder (see
+    :func:`_working_folder_outside_repo`); workers take the folder from this
+    process, and every path they are given is absolute. Both are put back
+    afterwards. Fork workers start no interpreter, so nothing changes for them.
+
+    Yields False when no other folder could be used, so the caller can parse
+    with threads instead.
+    """
+    if start_method == "fork":
+        yield True
+        return
+    with _POOL_START_LOCK:
+        previous_safe_path = os.environ.get("PYTHONSAFEPATH")
+        os.environ["PYTHONSAFEPATH"] = "1"
+        try:
+            if _new_interpreters_read_safe_path():
+                yield True
+            else:
+                with _working_folder_outside_repo() as moved:
+                    yield moved
+        finally:
+            if previous_safe_path is None:
+                os.environ.pop("PYTHONSAFEPATH", None)
+            else:
+                os.environ["PYTHONSAFEPATH"] = previous_safe_path
+
+
+@contextlib.contextmanager
+def _parse_executor(max_workers: int) -> Iterator[concurrent.futures.Executor]:
+    """Yield the parallel-parse executor selected by [_select_executor_kind]."""
     if _select_executor_kind() == "thread":
-        return concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    return concurrent.futures.ProcessPoolExecutor(max_workers=max_workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+            yield threads
+        return
+    context = multiprocessing.get_context()
+    with _pool_workers_start_outside_repo(context.get_start_method()) as ready:
+        if not ready:
+            logger.warning(
+                "Parsing with threads: there is no folder outside the repository "
+                "to start worker processes in.",
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as threads:
+                yield threads
+            return
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers, mp_context=context,
+        ) as processes:
+            yield processes
+
+
+def start_resource_tracker_outside_repo() -> None:
+    """Start multiprocessing's resource tracker so that it cannot import the repository's modules.
+
+    On POSIX, under the spawn and forkserver start methods, the first lock or
+    semaphore this process makes starts that helper as ``python -c ...`` in the
+    working folder. tqdm makes one for each progress bar, as when a
+    sentence-transformers model loads. Later locks reuse a running tracker, so
+    starting it here first, through :func:`_pool_workers_start_outside_repo`,
+    covers them. Does nothing on Windows and under fork, which start no tracker.
+    """
+    if os.name != "posix":
+        return
+    start_method = (
+        multiprocessing.get_start_method(allow_none=True)
+        or multiprocessing.get_all_start_methods()[0]
+    )
+    if start_method == "fork":
+        return
+    from multiprocessing import resource_tracker
+
+    with _pool_workers_start_outside_repo(start_method) as ready:
+        if not ready:
+            return
+        try:
+            resource_tracker.ensure_running()
+        except OSError as exc:
+            logger.warning("Could not start the multiprocessing resource tracker: %s", exc)
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +543,16 @@ def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
     except Exception as exc:  # noqa: BLE001 - best-effort post-pass
         logger.warning("Scoped call resolver failed: %s", exc)
         return None
+
+
+def _run_helm_resolver(store: GraphStore) -> None:
+    """Recompute dependencies on chart defaults from indexed YAML files."""
+    from .helm import resolve_helm_values
+
+    try:
+        resolve_helm_values(store)
+    except sqlite3.OperationalError as exc:
+        logger.warning("Helm values resolution failed: %s", exc)
 
 
 def _enrichment_skip_reason(enrich: Optional[bool]) -> Optional[str]:
@@ -1071,26 +1248,24 @@ def _git_branch_info(repo_root: Path) -> tuple[str, str]:
     branch = ""
     sha = ""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             branch = result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError, UnicodeDecodeError):
         pass
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+        result = run_git(
+            ["rev-parse", "HEAD"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0:
             sha = result.stdout.strip()
@@ -1194,12 +1369,11 @@ def _commit_object_exists(repo_root: Path, ref: str) -> bool:
     if not ref or ref.startswith("-") or not _SAFE_GIT_REF.fullmatch(ref):
         return False
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1280,15 +1454,14 @@ def resolve_review_base(
         return base
 
     try:
-        symbolic = subprocess.run(
-            ["git", "rev-parse", "--symbolic-full-name", "--verify", base],
+        symbolic = run_git(
+            ["rev-parse", "--symbolic-full-name", "--verify", base],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         symbolic_ref = symbolic.stdout.strip()
         if symbolic.returncode != 0 or not symbolic_ref.startswith(
@@ -1296,15 +1469,14 @@ def resolve_review_base(
         ):
             return base
 
-        result = subprocess.run(
-            ["git", "merge-base", base, "HEAD"],
+        result = run_git(
+            ["merge-base", base, "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         resolved = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", resolved):
@@ -1406,12 +1578,11 @@ def get_changed_files(
     try:
         # --name-status (not --name-only): renames/copies must report BOTH
         # paths, or the old path never reaches the purge loop (issue #684).
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", base, "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", base, "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             if strict:
@@ -1615,9 +1786,8 @@ def get_staged_and_unstaged(
             repo_root, timeout=timeout, require_vcs=require_vcs,
         )
     try:
-        result = subprocess.run(
+        result = run_git(
             [
-                "git",
                 "status",
                 "--porcelain=v1",
                 "-z",
@@ -1628,7 +1798,6 @@ def get_staged_and_unstaged(
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git status failed while discovering working-tree files")
@@ -1686,12 +1855,11 @@ def _git_is_shallow(repo_root: Path, timeout: float) -> bool:
     as "not shallow", the same answer as before this check existed.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
+        result = run_git(
+            ["rev-parse", "--is-shallow-repository"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1705,12 +1873,11 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
     the folder is not a repository at all. Only the first is an answer.
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        result = run_git(
+            ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _vcs_unavailable("git", exc, timeout=timeout) from exc
@@ -1724,8 +1891,8 @@ def _git_commit_known(repo_root: Path, ref: str, timeout: float) -> bool | None:
 def _empty_tree(repo_root: Path, timeout: float) -> str:
     """Return the id of the empty tree in this repository's hash format."""
     try:
-        result = subprocess.run(
-            ["git", "hash-object", "-t", "tree", "--stdin"],
+        result = run_git(
+            ["hash-object", "-t", "tree", "--stdin"],
             capture_output=True,
             input=b"",
             cwd=str(repo_root),
@@ -1909,12 +2076,11 @@ def files_hold_commits(
         return False
     repo_root = _canonical_repo_root(repo_root)
     try:
-        result = subprocess.run(
-            ["git", "diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
+        result = run_git(
+            ["diff", "--relative", "--name-status", "-z", built_at, "HEAD", "--", "."],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         logger.debug("git diff failed while checking graph freshness", exc_info=True)
@@ -1977,18 +2143,17 @@ def get_all_tracked_files(
     # inventory because that spelling does not exist on disk. With -z the
     # paths arrive raw and NUL-separated, and a newline in a path is no
     # longer a record separator either.
-    cmd = ["git", "ls-files", "-z"]
+    cmd = ["ls-files", "-z"]
     if recurse_submodules:
         cmd.append("--recurse-submodules")
 
     try:
-        result = subprocess.run(
+        result = run_git(
             cmd,
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
         )
         return [f for f in result.stdout.split("\0") if f]
     except (FileNotFoundError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -2056,12 +2221,11 @@ def _get_untracked_files(
     if timeout is None:
         timeout = _GIT_TIMEOUT
     try:
-        result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        result = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z"],
             capture_output=True,
             cwd=str(repo_root),
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             logger.warning("git ls-files failed while discovering untracked files")
@@ -3098,7 +3262,7 @@ def full_build(
         # CRG_PARSE_EXECUTOR env.
         _prewarm_parser_probes(parser, files)
         args_list = [(rel_path, str(repo_root)) for rel_path in files]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
             for i, (rel_path, nodes, edges, error, fhash) in enumerate(
                 executor.map(_parse_single_file, args_list, chunksize=20),
                 1,
@@ -3148,6 +3312,7 @@ def full_build(
     spring_event_stats = _run_spring_event_resolver(store)
     temporal_stats = _run_temporal_resolver(store)
     hcl_stats = _run_hcl_resolver(store)
+    _run_helm_resolver(store)
     scoped_stats = _run_scoped_resolver(store, repo_root)
     jedi_stats = _run_jedi_enrichment(store, repo_root, enrich=enrich)
     _relink_stored_edges(store, repo_root, followed_dirs)
@@ -3579,7 +3744,7 @@ def incremental_update(
         # See full-build comment above for executor kind rationale.
         _prewarm_parser_probes(parser, to_parse)
         args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
-        with _make_executor(_MAX_PARSE_WORKERS) as executor:
+        with _parse_executor(_MAX_PARSE_WORKERS) as executor:
             for rel_path, nodes, edges, error, fhash in executor.map(
                 _parse_single_file,
                 args_list,
@@ -3678,6 +3843,10 @@ def incremental_update(
         rp.endswith((".tf", ".hcl")) for rp in all_files
     )
     hcl_stats = _run_hcl_resolver(store) if hcl_changed else None
+    if has_graph_changes and any(
+        path.lower().endswith((".yaml", ".yml")) for path in candidate_paths
+    ):
+        _run_helm_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
     scoped_changed = any(

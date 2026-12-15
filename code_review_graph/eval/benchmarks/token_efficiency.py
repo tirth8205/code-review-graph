@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import statistics
-import subprocess
 from pathlib import Path
+
+from ...git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -25,16 +26,16 @@ def _count_tokens(text: str) -> int:
 
 def _get_changed_files(repo_path: Path, sha: str) -> list[str]:
     """Get list of changed files for a commit."""
-    result = subprocess.run(
-        ["git", "diff", "--name-only", f"{sha}~1", sha],
+    result = run_git(
+        ["diff", "--name-only", f"{sha}~1", sha],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         # Fallback: diff against parent
-        result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
+        result = run_git(
+            ["diff", "--name-only", "HEAD~1", "HEAD"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
@@ -57,15 +58,15 @@ def _count_file_tokens(repo_path: Path, files: list[str]) -> int:
 
 def _count_diff_tokens(repo_path: Path, sha: str) -> int:
     """Count tokens from git diff output (standard approach)."""
-    result = subprocess.run(
-        ["git", "diff", f"{sha}~1", sha],
+    result = run_git(
+        ["diff", f"{sha}~1", sha],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
-        result = subprocess.run(
-            ["git", "diff", "HEAD~1", "HEAD"],
+        result = run_git(
+            ["diff", "HEAD~1", "HEAD"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
