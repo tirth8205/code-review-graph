@@ -10,8 +10,9 @@ graph and grep the whole repository.
 One short sentence on the empty case is therefore a *token saving*, not a
 cost: it replaces a multi-thousand-token fallback search with roughly thirty
 tokens of honesty. To keep that trade favourable the marker is hard-capped at
-``MAX_CONFIDENCE_CHARS`` and is attached only when a result list is empty, or
-when call-site rows in it are name matches rather than confirmed links, so a
+``MAX_CONFIDENCE_CHARS`` and is attached only when a result list is empty,
+when call-site rows in it are name matches rather than confirmed links, or when
+inheritance edges name a generic base that no node is bound to (#935), so a
 response whose results are all certain stays byte-identical to before.
 
 The language table below is data, not scattered conditionals. Every entry
@@ -26,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -302,6 +304,67 @@ def _confirmed_note(target: str, current: bool) -> str:
     )
 
 
+def unbound_generic_inheritors_note(name: str, count: int) -> str:
+    """Say that *count* inheritance edges name a constructed *name* nobody binds.
+
+    ``class A : GenericBase<string>`` is stored against the text
+    ``GenericBase<string>``, which ``inheritors_of GenericBase`` cannot see
+    until #943 binds it. The spelling is named so the reader can search for it.
+    Bounded here because ``query_graph`` also attaches it to non-empty answers.
+    """
+    return _bounded(_interpolated_target(
+        f"{count} inheritance edge(s) name '",
+        name,
+        "<...>' and are not bound to this type (#943), so inheritors can be missing here",
+    ))
+
+
+# ``csharp_identity_version`` from which every C# type carries ``csharp_arity``
+# when it is generic. An older graph lacks it on generic types too, so the
+# absence of arity proves nothing there.
+_CSHARP_ARITY_IDENTITY = 5
+
+
+def _known_csharp_arity(store: GraphStore, node: Any) -> int | None:
+    """The generic arity of a C# type node, or ``None`` when it cannot be trusted."""
+    if getattr(node, "language", None) != "csharp":
+        return None
+    try:
+        identity = int(store.get_metadata("csharp_identity_version") or 0)
+    except ValueError:
+        return None
+    if identity < _CSHARP_ARITY_IDENTITY:
+        return None
+    extra = getattr(node, "extra", None)
+    arity = extra.get("csharp_arity", 0) if isinstance(extra, dict) else 0
+    if isinstance(arity, bool) or not isinstance(arity, int) or arity < 0:
+        return None
+    return arity
+
+
+def unbound_generic_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
+    """Inheritance edges naming *node*'s type with arguments, bound to no node (#935).
+
+    Each one may be an inheritor ``inheritors_of`` cannot report yet. C# types
+    are matched by arity where the graph records it, so ``I<int>`` does not
+    caveat a plain ``I``. Returns ``None`` when the lookup fails, which proves
+    nothing either way, and never raises: this only withdraws a claim, so it
+    must not break the query.
+    """
+    name = getattr(node, "name", None)
+    if not isinstance(name, str) or not name:
+        return []
+    try:
+        return list(store.iter_unbound_constructed_inheritance_edges(
+            name,
+            language=getattr(node, "language", None) or None,
+            arity=_known_csharp_arity(store, node),
+        ))
+    except sqlite3.Error:
+        logger.warning("Could not look up unbound generic bases of %s", name, exc_info=True)
+        return None
+
+
 def _live_git_head(root: Path) -> str | None:
     """Read the checked-out commit.
 
@@ -478,9 +541,10 @@ def empty_query_confidence(
     """Return the marker for an empty ``query_graph`` result, or ``None``.
 
     The priority order is deliberate: an unresolved target makes the zero
-    meaningless, a stale graph makes it untrustworthy, and a known language
-    gap makes it incomplete. Only when none of those hold is the zero worth
-    believing, and saying so is what stops an agent grepping anyway.
+    meaningless, a stale graph makes it untrustworthy, and unbound generic
+    bases or a known language gap make it incomplete. Only when none of those
+    hold is the zero worth believing, and saying so is what stops an agent
+    grepping anyway.
     """
     try:
         if node is None:
@@ -506,6 +570,13 @@ def empty_query_confidence(
             and store.has_unresolved_csharp_mediator_calls()
         ):
             return _bounded(MEDIATOR_AND_DI_NOTE)
+        if pattern == "inheritors_of":
+            unbound = unbound_generic_inheritance_edges(store, node)
+            if unbound is None:
+                # The lookup failed, so the zero may not be called real.
+                return None
+            if unbound:
+                return unbound_generic_inheritors_note(node.name, len(unbound))
         gap = gap_note(language, pattern)
         if gap:
             return _bounded(gap)

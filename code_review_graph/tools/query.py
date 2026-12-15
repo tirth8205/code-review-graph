@@ -50,6 +50,8 @@ from ..uncertainty import (
     empty_query_confidence,
     empty_search_confidence,
     guessed_calls_confidence,
+    unbound_generic_inheritance_edges,
+    unbound_generic_inheritors_note,
 )
 from ._common import (
     _BUILTIN_CALL_NAMES,
@@ -1129,6 +1131,8 @@ def query_graph(
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
+        # inheritors_of: edges to a constructed base no node is bound to.
+        unbound_inheritance: list[GraphEdge] = []
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
@@ -1655,6 +1659,15 @@ def query_graph(
                             if ambiguous_base:
                                 child_result["inferred_by"] = "bare_name"
                             add_result(child_result, e)
+            if node:
+                # ``extends GenericBase<String>`` is stored as written and is
+                # bound to no node until #943, so it is no row here. Show the
+                # edges, so the spelling is visible, and say the answer can be
+                # short (#935).
+                unbound_inheritance = unbound_generic_inheritance_edges(store, node) or []
+                edges_out.extend(
+                    edge_to_dict(e) for e in unbound_inheritance[:response_limit]
+                )
 
         elif pattern == "triggers_of":
             for edge in store.get_edges_by_source(qn):
@@ -1793,6 +1806,8 @@ def query_graph(
         confidence: str | None = None
         if total_results == 0:
             confidence = empty_query_confidence(store, root, pattern, target, node)
+        elif unbound_inheritance and node:
+            confidence = unbound_generic_inheritors_note(node.name, len(unbound_inheritance))
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)
 

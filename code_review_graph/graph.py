@@ -222,6 +222,49 @@ def _compatible_edge_languages(language: str) -> tuple[str, ...]:
     return (language,)
 
 
+_OPENING_BRACKETS = "<([{"
+_CLOSING_BRACKETS = ">)]}"
+
+
+def _constructed_type_arity(target: str, name: str) -> int | None:
+    """Count the type arguments of *target* when it constructs *name*.
+
+    ``GenericBase<string>`` and ``Lib.GenericBase<string>`` construct
+    ``GenericBase`` with one argument; ``Map<string, List<int>>`` has two,
+    since commas inside nested brackets belong to an inner type. ``None``
+    when the trailing argument list is not *name*'s, as in
+    ``GenericBase<int>.Inner``.
+    """
+    if not target.endswith(">"):
+        return None
+    depth = 0
+    opening = -1
+    for index in range(len(target) - 1, -1, -1):
+        char = target[index]
+        if char == ">":
+            depth += 1
+        elif char == "<":
+            depth -= 1
+            if depth == 0:
+                opening = index
+                break
+    if opening < 0:
+        return None
+    head = target[:opening]
+    if head != name and not head.endswith(f".{name}"):
+        return None
+    arguments = 1
+    depth = 0
+    for char in target[opening + 1:-1]:
+        if char in _OPENING_BRACKETS:
+            depth += 1
+        elif char in _CLOSING_BRACKETS:
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments += 1
+    return arguments
+
+
 def _symbol_of(qualified_name: str) -> str:
     """Return the symbol portion of a qualified name (after the first "::").
 
@@ -2358,6 +2401,53 @@ class GraphStore:
             )
         for row in rows:
             yield self._row_to_edge(row)
+
+    def iter_unbound_constructed_inheritance_edges(
+        self, name: str, language: str | None = None, arity: int | None = None,
+    ) -> Iterator[GraphEdge]:
+        """Yield inheritance edges that name *name* with type arguments, bound to no node.
+
+        The parser stores a constructed base as written, so ``class A :
+        GenericBase<string>`` targets ``GenericBase<string>`` and
+        ``inheritors_of GenericBase`` cannot see it. Binding it is #943; these
+        edges are what stops a zero there being called a real absence (#935).
+
+        Matching uses ``substr`` and ``instr`` with bound parameters rather than
+        LIKE or GLOB, so ``_`` and ``[`` in a name stay literal. Only an
+        argument list that closes the target counts: ``Base<int>.Inner`` is a
+        base named ``Inner``. With *arity*, only lists with that many top-level
+        arguments count, so ``I<int>`` is not read as a base of a plain ``I``.
+        With *language*, only edges from compatible source languages count.
+        """
+        if not name:
+            return
+        head = f"{name}<"
+        conditions = [
+            "edges.kind IN ('INHERITS', 'IMPLEMENTS')",
+            "(substr(edges.target_qualified, 1, ?) = ? "
+            "OR instr(edges.target_qualified, ?) > 0)",
+            "NOT EXISTS (SELECT 1 FROM nodes AS bound "
+            "WHERE bound.qualified_name = edges.target_qualified)",
+        ]
+        params: list[Any] = [len(head), head, f".{head}"]
+        join = ""
+        if language:
+            languages = _compatible_edge_languages(language)
+            placeholders = ", ".join("?" for _ in languages)
+            join = "JOIN nodes ON nodes.qualified_name = edges.source_qualified "
+            conditions.append(f"nodes.language IN ({placeholders})")
+            params.extend(languages)
+        # The clauses are fixed text; every value is a bound parameter.
+        sql = (  # nosec B608
+            f"SELECT edges.* FROM edges {join}"
+            f"WHERE {' AND '.join(conditions)} ORDER BY edges.id"
+        )
+        for row in self._conn.execute(sql, params):
+            edge = self._row_to_edge(row)
+            arguments = _constructed_type_arity(edge.target_qualified, name)
+            if arguments is None or (arity is not None and arguments != arity):
+                continue
+            yield edge
 
     def get_transitive_tests(
         self,
