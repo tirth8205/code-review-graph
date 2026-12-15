@@ -2610,26 +2610,36 @@ class GraphStore:
         entries can leave a guess out, never put a wrong one in.
         """
         conn = self._conn
-        built_by_test: dict[str, set[tuple[str, int]]] = {}
+        calls_by_test: dict[
+            str, tuple[set[tuple[str, int]], dict[str, set[int]]]
+        ] = {}
 
         def owner(method_qn: str) -> str:
             path, _, tail = method_qn.rpartition("::")
             return f"{path}::{tail.rpartition('.')[0]}"
 
-        def built(test: str) -> set[tuple[str, int]]:
+        def calls(test: str) -> tuple[set[tuple[str, int]], dict[str, set[int]]]:
             # ``new Cart()`` or ``app(Cart::class)`` in a test is a traced call
             # to the class node, so its line says where the class was built.
-            if test not in built_by_test:
-                built_by_test[test] = {
-                    (r["source_qualified"], r["line"]) for r in conn.execute(
-                        "SELECT e.source_qualified, e.line FROM edges e "
-                        "JOIN nodes n ON n.qualified_name = e.source_qualified "
-                        "WHERE e.kind = 'TESTED_BY' AND e.target_qualified = ? "
-                        "AND n.kind = 'Class'",
-                        (test,),
-                    ).fetchall()
-                }
-            return built_by_test[test]
+            # Every other call is filed under its method name, pinned or not:
+            # ``app(Cart::class)->add()`` is pinned, yet its line has an ``add``.
+            if test not in calls_by_test:
+                made: set[tuple[str, int]] = set()
+                lines: dict[str, set[int]] = {}
+                for r in conn.execute(
+                    "SELECT e.source_qualified, e.line, n.kind FROM edges e "
+                    "LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
+                    "WHERE e.kind = 'TESTED_BY' AND e.target_qualified = ?",
+                    (test,),
+                ).fetchall():
+                    source = r["source_qualified"]
+                    if r["kind"] == "Class":
+                        made.add((source, r["line"]))
+                    else:
+                        name = source.rpartition("::")[2].rpartition(".")[2]
+                        lines.setdefault(name, set()).add(r["line"])
+                calls_by_test[test] = (made, lines)
+            return calls_by_test[test]
 
         row = conn.execute(
             "SELECT qualified_name, kind, name, file_path, language FROM nodes "
@@ -2669,9 +2679,6 @@ class GraphStore:
                 "AND instr(extra, ?) > 0",
                 (symbol_name, json.dumps(symbol_qn)),
             ).fetchall()
-            call_lines: dict[str, set[int]] = {}
-            for edge in edges:
-                call_lines.setdefault(edge["target_qualified"], set()).add(edge["line"])
             for edge in edges:
                 try:
                     extra = json.loads(edge["extra"] or "{}")
@@ -2687,12 +2694,11 @@ class GraphStore:
                 ):
                     continue
                 possible = {owner(c) for c in candidates if isinstance(c, str)}
-                made = built(test)
+                made, call_lines = calls(test)
                 owners = {qn for qn, at in made if at == edge["line"]} & possible
                 if not owners:
-                    owners = {
-                        qn for qn, at in made if at not in call_lines[test]
-                    } & possible
+                    same_name = call_lines.get(symbol_name, set())
+                    owners = {qn for qn, at in made if at not in same_name} & possible
                 if owners and owner(symbol_qn) not in owners:
                     continue
                 tests.append(test)

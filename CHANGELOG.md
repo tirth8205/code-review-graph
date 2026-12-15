@@ -70,7 +70,12 @@
 
 ### Fixed
 
-- PHP: a class taken from the Laravel container (`app(X::class)`, `resolve(X::class)`, `app()->make(X::class)`, `$this->app->make(X::class)`, `App::make(X::class)`) now types the call made on it, as `new X()` does, and counts as a call to `X`; tests that do this are no longer guesses or test gaps. Run `build` to pick this up (#850).
+- PHP: a class taken from the Laravel container (`app(X::class)`,
+  `resolve(X::class)`, `app()->make(X::class)`, `$this->app->make(X::class)`,
+  `App::make(X::class)`) now counts as a call to `X`, as `new X()` does. A
+  call made on it, inline or through a local variable, is pinned to `X`'s
+  method, so the test is no longer a guess. Run `build` to pick this up
+  (#850).
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at

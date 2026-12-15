@@ -1834,9 +1834,9 @@ def analyze_changes(
         # services or an HTTP call, which the graph does not trace, so a PHP
         # gap is a guess (#850, #851). ``app(X::class)`` itself is traced.
         summary_parts.append(
-            "  - PHP gaps are a guess: tests that reach code through the "
-            "container or an HTTP call are not traced (tests_for names "
-            "likely ones)"
+            "  - PHP gaps are a guess: tests that reach code through a "
+            "container binding, an injected service or an HTTP call are not "
+            "traced (tests_for names likely ones)"
         )
     if funcs_truncated:
         summary_parts.append(

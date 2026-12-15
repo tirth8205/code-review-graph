@@ -276,8 +276,7 @@ def test_a_test_that_does_not_import_the_class_is_not_a_guess(
             "{\n"
             "    public function test_it_archives(): void\n"
             "    {\n"
-            "        $job = app(ArchiveSupplier::class);\n"
-            "        $job->execute(1);\n"
+            "        $this->job->execute(1);\n"
             "    }\n"
             "}\n"
         ),
@@ -286,10 +285,17 @@ def test_a_test_that_does_not_import_the_class_is_not_a_guess(
         tmp_path, "app/Actions/CompleteSupplierCount.php",
         "CompleteSupplierCount.execute",
     )
+    imported = _qn(
+        tmp_path, "app/Actions/ArchiveSupplier.php", "ArchiveSupplier.execute",
+    )
 
     result = query_graph("tests_for", target, repo_root=str(tmp_path))
+    guessed = query_graph("tests_for", imported, repo_root=str(tmp_path))
 
+    # The call is unpinned, so a class the test imports gets the guess and one
+    # it does not import gets nothing.
     assert result["results"] == []
+    assert _rows(guessed) == {"test_it_archives": "ambiguous_call"}
 
 
 def test_a_test_that_builds_one_candidate_is_no_guess_for_the_others(
@@ -382,6 +388,55 @@ def test_building_one_class_does_not_hide_a_guess_for_another_call(
     # ``new UpdateBooks`` settles only the call made on it; the second call
     # could still mean SyncBooks::handle.
     assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+
+
+def test_a_class_from_the_container_does_not_hide_a_guess_for_another_call(
+    tmp_path: Path,
+) -> None:
+    job = (
+        "<?php\n"
+        "namespace App\\Jobs;\n"
+        "\n"
+        "class {name}\n"
+        "{{\n"
+        "    public function handle(): void {{}}\n"
+        "}}\n"
+    )
+    _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Jobs/UpdateBooks.php": job.format(name="UpdateBooks"),
+        "app/Jobs/SyncBooks.php": job.format(name="SyncBooks"),
+        "tests/Jobs/BooksTest.php": (
+            "<?php\n"
+            "namespace Tests\\Jobs;\n"
+            "\n"
+            "use App\\Jobs\\SyncBooks;\n"
+            "use App\\Jobs\\UpdateBooks;\n"
+            "use Tests\\TestCase;\n"
+            "\n"
+            "class BooksTest extends TestCase\n"
+            "{\n"
+            "    public function test_it_runs_both(): void\n"
+            "    {\n"
+            "        app(UpdateBooks::class)->handle();\n"
+            "        $this->sync->handle();\n"
+            "    }\n"
+            "}\n"
+        ),
+    }).close()
+
+    sync = query_graph(
+        "tests_for", "app/Jobs/SyncBooks.php", repo_root=str(tmp_path),
+    )
+    update = query_graph(
+        "tests_for", "app/Jobs/UpdateBooks.php", repo_root=str(tmp_path),
+    )
+
+    # The first call is pinned to UpdateBooks::handle, so the class taken on
+    # its line settles only that call; the second could still mean
+    # SyncBooks::handle.
+    assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+    assert _rows(update) == {"test_it_runs_both": None}
 
 
 def test_a_class_built_on_its_own_line_still_settles_a_later_call(
