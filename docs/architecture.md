@@ -212,6 +212,8 @@ immediate type. A field or property of an enclosing type names its type from the
 type that declares it, not from the nested type where it is used.
 Unqualified calls hidden by recorded local, parameter, field or property bindings
 stay unresolved.
+`new T(...)` is a call to the type `T`, found by the same type lookup; the edge goes
+to the type, not to one of its constructors. The target-typed `new()` is not followed.
 This follows the lookup order in the C# specification's
 [namespace and type names](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/basic-concepts#78-namespace-and-type-names)
 and [using directives](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/language-specification/namespaces#146-using-directives).
@@ -241,8 +243,9 @@ affected set for incremental tracing.
 
 `CSHARP_IDENTITY_VERSION = "6"` upgrades the old namespace-free format, the
 nested-type-only format proposed in #937, and graphs lacking per-call lexical
-context, static/callable evidence, generic arity, or attribute-marked tests such as
-xUnit `[Fact]`. Incremental updates reparse existing C# files despite matching hashes.
+context, static/callable evidence, generic arity, attribute-marked tests such as
+xUnit `[Fact]`, or `new T()` calls. Incremental updates reparse existing C# files
+despite matching hashes.
 The attempted version is recorded together with
 failed file paths; subsequent updates retry those files alone and preserve their
 last stored data until parsing succeeds. This avoids extending #944's repeated
