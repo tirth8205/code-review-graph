@@ -67,8 +67,8 @@
 
 ### Fixed
 
-- Concurrent Windows processes preserve rotated context history when they
-  write to the same log.
+- On Windows, two processes writing the context-history log at once no longer
+  lose the older log.
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
