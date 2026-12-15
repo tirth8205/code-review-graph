@@ -31,6 +31,8 @@ from .constants import (
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
+    CPP_BASE_HIDDEN_KEY,
+    CPP_BASE_MIN_DEPTH_KEY,
     CPP_BASE_SCOPE_KEY,
     CPP_ENCLOSING_CLASSES_KEY,
     CPP_LOCAL_SCOPE,
@@ -237,31 +239,58 @@ def _cpp_scope_chain(node: GraphNode) -> list[str] | None:
     return chain + [part for part in classes.split(".") if part]
 
 
-def cpp_base_scope_admits(edge_extra: dict, node: GraphNode, derived: GraphNode) -> bool:
-    """Can a C++ base written under a scope, in class *derived*, mean *node*?
+def _cpp_base_depth(scope: str, node: GraphNode, derived: GraphNode) -> int | None:
+    """How many of *derived*'s scopes a base written under *scope* keeps to mean *node*.
 
-    The edge target is only the leaf (``Plain``). C++ looks up the written
-    scope from the scope that holds *derived*, then each scope around it, so
-    ``util::Plain`` written inside ``namespace lib`` can mean
-    ``lib::util::Plain`` or ``util::Plain``, but never ``ext::util::Plain``. A
-    leading ``::`` must name the whole chain. A namespace alias, an inline
-    namespace or a ``using`` directive is not followed, so such a base finds
-    nothing rather than the wrong class (#943). No qualified name reaches a
-    class declared in a function. An edge with no scope is admitted unchanged.
+    None when it cannot mean *node*. A leading ``::`` names the whole chain, so
+    only 0 fits it.
     """
-    scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
-    if not isinstance(scope, str) or not scope:
-        return True
     chain = _cpp_scope_chain(node)
     if chain is None or CPP_LOCAL_SCOPE in chain:
-        return False
+        return None
     written = [part for part in scope.split("::") if part]
     if scope.startswith("::"):
-        return chain == written
+        return 0 if chain == written else None
     around = _cpp_scope_chain(derived)
-    if around is None:
-        return False
-    return any(chain == around[:depth] + written for depth in range(len(around) + 1))
+    depth = len(chain) - len(written)
+    if around is None or not 0 <= depth <= len(around):
+        return None
+    return depth if chain == around[:depth] + written else None
+
+
+def cpp_base_matches(
+    edge_extra: dict, candidates: Iterable[GraphNode], derived: GraphNode,
+) -> list[GraphNode]:
+    """The *candidates* a C++ base of class *derived* can mean, in their order.
+
+    *candidates* are the nodes that share the edge's target name, as the
+    target is only the leaf (``Plain``). An edge with no written scope keeps
+    them all. C++ looks up the first written part from the scope that holds
+    *derived*, then each scope around it, and stops at the first that
+    declares it. So ``util::Plain`` written inside ``namespace lib`` means
+    ``lib::util::Plain`` when the graph holds it, else ``util::Plain``, and
+    never ``ext::util::Plain``. A leading ``::`` names the whole chain.
+
+    The graph holds classes only, so the parser marks a nearer name it cannot
+    follow: a template parameter, alias, typedef, ``using`` declaration or
+    namespace alias in the derived class's file, a class in the function
+    around it, or a member that a class around it may inherit. Such a base
+    finds nothing, or nothing further out than that name, rather than the
+    wrong class (#943). An inline namespace and a ``using`` directive are not
+    followed. No qualified name reaches a class declared in a function.
+    """
+    candidates = list(candidates)
+    scope = edge_extra.get(CPP_BASE_SCOPE_KEY)
+    if not isinstance(scope, str) or not scope:
+        return candidates
+    if edge_extra.get(CPP_BASE_HIDDEN_KEY):
+        return []
+    depths = [_cpp_base_depth(scope, node, derived) for node in candidates]
+    nearest = max((depth for depth in depths if depth is not None), default=None)
+    min_depth = edge_extra.get(CPP_BASE_MIN_DEPTH_KEY, 0)
+    if nearest is None or (isinstance(min_depth, int) and nearest < min_depth):
+        return []
+    return [node for node, depth in zip(candidates, depths) if depth == nearest]
 
 
 def _symbol_of(qualified_name: str) -> str:

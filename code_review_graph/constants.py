@@ -386,8 +386,21 @@ INHERITED_THROUGH_KEY = "inherited_through"
 #: ``edges.extra`` key on a C++ ``INHERITS`` edge whose base was written under a
 #: scope: ``lib::util`` for ``lib::util::Base<A, int>``, ``::`` for ``::Root``.
 #: The target keeps the leaf name, so this says which class of that name it can
-#: mean. See ``cpp_base_scope_admits`` in graph.py and #943.
+#: mean. See ``cpp_base_matches`` in graph.py and #943.
 CPP_BASE_SCOPE_KEY = "cpp_base_scope"
+
+#: ``edges.extra`` key on a scoped C++ base: True when the derived class's file
+#: shows that the first written name means something the graph holds no class
+#: for, such as a template parameter, alias, typedef, ``using`` declaration or
+#: namespace alias, or is looked up in a scope the graph does not record. Such a
+#: base links to no class.
+CPP_BASE_HIDDEN_KEY = "cpp_base_hidden"
+
+#: ``edges.extra`` key on a scoped C++ base: how many of the derived class's
+#: scopes, outermost first, the class it means must sit in. A scope that deep
+#: declares the first written name, or is a class with bases that may, so it
+#: hides every scope further out. No key means 0.
+CPP_BASE_MIN_DEPTH_KEY = "cpp_base_min_depth"
 
 #: ``nodes.extra`` key on a C++ class: the namespace it is declared in, dotted
 #: (``lib.util``), or ``""`` for the global namespace. No key means a node

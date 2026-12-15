@@ -34,7 +34,7 @@ from .graph import (
     GraphNode,
     GraphStore,
     _sanitize_name,
-    cpp_base_scope_admits,
+    cpp_base_matches,
     edge_to_dict,
     node_to_dict,
 )
@@ -240,7 +240,7 @@ class _EdgeResolver:
     ``class Other : public ext::Plain`` stores the leaf ``Plain`` as its target
     and keeps ``ext`` on the edge. A match on the name alone would draw
     ``Other`` under the repository's ``mine::Plain``, so such a C++ base
-    resolves only to a class ``cpp_base_scope_admits`` accepts, as
+    resolves only to a class ``cpp_base_matches`` keeps, as
     ``inheritors_of`` does (#943).
     """
 
@@ -288,12 +288,13 @@ class _EdgeResolver:
         derived = self._node(src)
         if derived is None:
             return None
-        admitted = [
-            qualified_name
+        named = {
+            qualified_name: node
             for qualified_name in self._name_index.get(target, ())
             if (node := self._node(qualified_name)) is not None
-            and cpp_base_scope_admits(edge.extra, node, derived)
-        ]
+        }
+        kept = {id(node) for node in cpp_base_matches(edge.extra, named.values(), derived)}
+        admitted = [name for name, node in named.items() if id(node) in kept]
         if len(admitted) <= 1:
             return admitted[0] if admitted else None
         # The same preferences as _resolve_target, over the admitted classes.
