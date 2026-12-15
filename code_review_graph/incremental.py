@@ -2119,7 +2119,7 @@ def files_hold_commits(
             if current != stored_hash:
                 return False
             continue
-        if not full_path.exists():
+        if not os.path.lexists(full_path):
             continue
         if parser is None:
             parser = _get_code_parser_cls()(repo_root)
@@ -2336,17 +2336,29 @@ def _inventory_candidates(
     else:
         candidates = tracked
     if not candidates:
-        # Fallback: walk directory. ``rglob`` never descends into a symlinked
-        # folder; the link itself is kept so it can be followed when asked.
-        # No VCS tracks anything here, so the files ``install`` wrote are
-        # left out just as Git's untracked ones are.
+        # Fallback: walk directory with ``os.walk`` rather than ``rglob``.
+        # On Python 3.10, ``rglob`` stops descending into sibling directories
+        # once it encounters a symlink whose target cannot be stat'd.
+        # ``os.walk`` (default ``followlinks=False``) never descends into
+        # symlinked folders; keep symlinked directories in ``candidates`` so
+        # followed-folder discovery can still find them. No VCS tracks
+        # anything here, so the files ``install`` wrote are left out just as
+        # Git's untracked ones are.
         installed = install_manifest_paths(repo_root)
-        candidates = [
-            str(p.relative_to(repo_root))
-            for p in repo_root.rglob("*")
-            if (p.is_symlink() or p.is_file())
-            and p.relative_to(repo_root).as_posix() not in installed
-        ]
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dir_path = Path(dirpath)
+            for name in dirnames:
+                entry = dir_path / name
+                if entry.is_symlink():
+                    rel = entry.relative_to(repo_root)
+                    if rel.as_posix() not in installed:
+                        candidates.append(str(rel))
+            for name in filenames:
+                entry = dir_path / name
+                rel = entry.relative_to(repo_root)
+                if rel.as_posix() not in installed:
+                    candidates.append(str(rel))
     return candidates
 
 
@@ -2374,12 +2386,22 @@ def _keep_candidate(
         logger.debug("Skipping overlong path: %s", rel_path[:120])
         return False
     try:
-        is_file = full_path.is_file()
-        is_symlink = full_path.is_symlink()
+        if full_path.is_symlink():
+            # Probe the target with ``os.stat`` so Python 3.14 (where
+            # ``Path.is_file()`` returns False instead of raising
+            # ``PermissionError``) logs the same warning as 3.10-3.13, while
+            # readable and dangling links stay quiet.
+            try:
+                os.stat(full_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
+            return False
+        if not full_path.is_file():
+            return False
     except OSError as exc:
         logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
-        return False
-    if not is_file or is_symlink:
         return False
     if parser.detect_language(full_path) is None:
         return False

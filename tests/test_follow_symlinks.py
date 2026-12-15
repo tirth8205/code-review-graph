@@ -17,6 +17,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -60,6 +61,21 @@ def outside(tmp_path: Path) -> Path:
     folder.mkdir()
     (folder / "secret.py").write_text("def secret():\n    pass\n")
     return folder.resolve()
+
+
+@pytest.fixture
+def locked_target(tmp_path: Path) -> Iterator[Path]:
+    if os.geteuid() == 0:
+        pytest.skip("chmod 000 does not block root")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    target = locked / "x.sh"
+    target.write_text("#!/bin/sh\n")
+    locked.chmod(0o000)
+    try:
+        yield target
+    finally:
+        locked.chmod(0o700)
 
 
 @pytest.fixture()
@@ -112,6 +128,40 @@ def _build(root: Path, db: Path, **kwargs) -> tuple[dict, set[str]]:
 
 
 # -- full build ----------------------------------------------------------
+
+
+def test_walk_keeps_sibling_folders_after_unreadable_links(
+    tmp_path: Path, locked_target: Path, caplog,
+) -> None:
+    root = tmp_path / "plain"
+    (root / ".code-review-graph").mkdir(parents=True)
+    (root / "root.py").write_text("value = 0\n")
+    for link in ("bb_link.sh", "nn_link.sh"):
+        (root / link).symlink_to(locked_target)
+    for folder in ("aa", "mm", "zz"):
+        (root / folder).mkdir()
+        (root / folder / "mod.py").write_text("value = 1\n")
+
+    result, files = _build(root, tmp_path / "graph.db")
+
+    assert result["files_parsed"] == 4
+    assert files == {"root.py", "aa/mod.py", "mm/mod.py", "zz/mod.py"}
+    for link in ("bb_link.sh", "nn_link.sh"):
+        assert f"Skipping inaccessible path {link}" in caplog.text
+
+
+def test_walk_skips_readable_and_broken_file_links_quietly(
+    tmp_path: Path, outside: Path, caplog,
+) -> None:
+    root = tmp_path / "plain"
+    (root / ".code-review-graph").mkdir(parents=True)
+    (root / "alias.py").symlink_to(outside / "secret.py")
+    (root / "broken.py").symlink_to(outside / "missing.py")
+    (root / "lib").symlink_to(outside, target_is_directory=True)
+
+    assert collect_all_files(root) == []
+    assert collect_all_files(root, follow_symlinks=True) == ["lib/secret.py"]
+    assert "Skipping inaccessible path" not in caplog.text
 
 
 def test_off_by_default_nothing_changes(repo: Path, tmp_path: Path) -> None:
@@ -382,6 +432,59 @@ def _built_tool_repo(repo: Path) -> None:
         full_rebuild=True, repo_root=str(repo), postprocess="minimal", follow_symlinks=True,
     )
     assert result["files_parsed"] == len(ON)
+
+
+def test_minimal_context_after_committing_unreadable_link_before_update(
+    repo: Path, locked_target: Path, caplog,
+) -> None:
+    from code_review_graph.tools.context import get_minimal_context
+
+    _built_tool_repo(repo)
+    (repo / "link.sh").symlink_to(locked_target)
+    _git(repo, "add", "link.sh")
+    _git(repo, "commit", "-qm", "add link")
+
+    result = get_minimal_context(repo_root=str(repo))
+
+    assert result["status"] == "ok", result
+    assert "Skipping inaccessible path link.sh" in caplog.text
+
+
+def test_review_context_skips_new_unreadable_link(
+    repo: Path, locked_target: Path,
+) -> None:
+    from code_review_graph.tools.review import get_review_context
+
+    (repo / "link.sh").symlink_to(locked_target)
+    (repo / "app" / "main.py").write_text("def main():\n    return 42\n")
+    _git(repo, "add", "link.sh", "app/main.py")
+    _git(repo, "commit", "-qm", "add link and edit main")
+    _built_tool_repo(repo)
+
+    result = get_review_context(repo_root=str(repo))
+
+    assert result["status"] == "ok", result
+    context = result["context"]
+    assert set(context["changed_files"]) == {"link.sh", "app/main.py"}
+    assert "link.sh" not in context["source_snippets"]
+    assert "return 42" in context["source_snippets"]["app/main.py"]
+
+
+def test_detect_changes_skips_source_replaced_by_unreadable_link(
+    repo: Path, locked_target: Path,
+) -> None:
+    from code_review_graph.tools.review import detect_changes_func
+
+    _built_tool_repo(repo)
+    main = repo / "app" / "main.py"
+    main.unlink()
+    main.symlink_to(locked_target)
+
+    result = detect_changes_func(repo_root=str(repo), base="HEAD", include_source=True)
+
+    assert result["status"] == "ok", result
+    assert result["changed_functions"]
+    assert all("source" not in func for func in result["changed_functions"])
 
 
 def test_search_source_reads_followed_files_only(repo: Path) -> None:

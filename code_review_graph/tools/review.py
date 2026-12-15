@@ -765,7 +765,10 @@ def get_review_context(
             readable = _snippet_files(store, root, shown_files)
             for rel_path in shown_files:
                 full_path = root / rel_path
-                if not full_path.is_file():
+                try:
+                    if full_path.is_symlink() or not full_path.is_file():
+                        continue
+                except OSError:
                     continue
                 if not path_within_repo(root, full_path, followed):
                     # Never read outside the repository, unless through a
@@ -1208,7 +1211,13 @@ def detect_changes_func(
                 le = func.get("line_end")
                 if fp and ls and le:
                     file_path = Path(fp)
-                    if file_path.is_file() and path_within_repo(root, file_path, followed):
+                    try:
+                        is_readable_file = (
+                            not file_path.is_symlink() and file_path.is_file()
+                        )
+                    except OSError:
+                        is_readable_file = False
+                    if is_readable_file and path_within_repo(root, file_path, followed):
                         try:
                             lines = file_path.read_text(encoding="utf-8",
                                 errors="replace"
