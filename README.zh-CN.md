@@ -9,11 +9,11 @@
   <strong>本地代码知识图谱，通过 MCP 为 AI 编码工具提供精准的审查上下文。</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a> |
-  <a href="README.ja-JP.md">日本語</a> |
-  <a href="README.ko-KR.md">한국어</a> |
-  <a href="README.hi-IN.md">हिन्दी</a>
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.md">English</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">简体中文</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ja-JP.md">日本語</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ko-KR.md">한국어</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.hi-IN.md">हिन्दी</a>
 </p>
 
 <p align="center">
@@ -74,8 +74,6 @@ Review my changes
 ```
 
 `install` 只配置它找到的 AI 工具：为每个工具写入一条 MCP 配置，并在工具支持的地方加入钩子、技能和规则文件中的一段说明。`install --dry-run` 显示每处改动，什么都不写。MCP 配置和钩子运行的是执行 `install` 的那一份 code-review-graph，所以升级之后请再运行一次 `install`。`code-review-graph uninstall` 可以全部撤销（[选项](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#uninstall)），`code-review-graph doctor` 检查当前设置，不做任何改动。详情见[用户指南](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#installation)。
-
-对于 Codex，`install` 还会在 `$CODEX_HOME/skills/code-review-graph/`（默认 `~/.codex`）下添加一个全局技能。它优先使用 MCP 工具，MCP 不可用时改用只读 CLI。WSL 和 Windows 各有自己的 `CODEX_HOME`，所以请在实际运行任务的那一边安装。
 
 从旧版本升级？再运行一次 `install`，并运行一次 `build`；见[升级](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#upgrading)。
 
@@ -151,11 +149,11 @@ jobs:
 
 ## 基准测试
 
-在 6 个开源仓库上，图谱给出的回答比读取整个代码库少用约 **63 倍** token（中位数；范围 35 倍到 358 倍，358 倍是最大的 fastapi）。与一个先 grep、再读取前 3 个文件的智能体相比，上一次采集的中位数是 **6.65 倍**。影响半径分析的平均 F1 为 **0.69**；它的召回率 1.0 只是上限，因为基准答案来自同一张图谱。
+在 6 个开源仓库上，图谱给出的回答比读取整个代码库少用约 **63 倍** token（中位数；范围 35 倍到 358 倍，358 倍是最大的 fastapi）。与一个先 grep、再读取前 3 个文件的智能体相比，上一次采集的中位数是 **6.65 倍**。
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram5_benchmark_board.png" alt="6 个仓库的基准测试：每个问题的 token 减少中位数约 63 倍（最高 358 倍），对图谱生成的基准答案平均影响 F1 为 0.69" width="85%" /></p>
 
-| 仓库 | 快照 SHA | naive_corpus_tokens | avg graph_tokens | 减少倍数 |
+| 仓库 | 快照 SHA | 整个代码库（token） | 图谱回答（token） | 减少倍数 |
 |------|---|-----------------:|----------------:|----------:|
 | fastapi | `22381558` | 948,793 | 2,653 | **357.6x** |
 | flask | `a29f88ce` | 143,594 | 2,196 | **65.4x** |
@@ -164,9 +162,7 @@ jobs:
 | httpx | `b55d4635` | 142,356 | 2,661 | **53.5x** |
 | express | `b4ab7d65` | 136,052 | 3,936 | **34.6x** |
 
-每一行是 5 个样例问题的平均值，于 2026-08-02 在固定的 SHA 上用 crg 2.3.7 采集。减少倍数是 `naive_corpus_tokens / avg graph_tokens`。`code-review-graph` 这一行是旧快照；仓库现在大得多。
-
-图谱返回按问题裁剪的切片，而不是整个代码库：在那个快照中，208,821 个源码 token 变成每个问题约 3,190 个 token。
+每一行是 5 个样例问题的平均值，于 2026-08-02 在固定的 SHA 上用 crg 2.3.7 采集。`code-review-graph` 这一行是旧快照；仓库现在大得多。
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram6_monorepo_funnel.png" alt="code-review-graph 在 84bde354 快照：208,821 个源码 token 收敛为约 3,190 token 的图谱响应，每个问题的 token 约少 65 倍" width="80%" /></p>
 
@@ -212,7 +208,6 @@ pip install "code-review-graph[google-embeddings]"   # Google Gemini embeddings
 pip install "code-review-graph[communities]"         # Community detection (igraph)
 pip install "code-review-graph[enrichment]"          # Python call resolution with Jedi (then build --enrich)
 pip install "code-review-graph[eval]"                # Evaluation benchmarks and SVG export (matplotlib)
-pip install "code-review-graph[wiki]"                # ollama client (not used by the current wiki generator)
 pip install "code-review-graph[all]"                 # All optional dependencies
 ```
 

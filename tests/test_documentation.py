@@ -11,13 +11,14 @@ README_FILES = (
     "README.ko-KR.md",
     "README.zh-CN.md",
 )
+# The extras the README lists. ``wiki`` is left out: the wiki generator does
+# not use it, so only docs/TROUBLESHOOTING.md names it.
 OPTIONAL_GROUPS = (
     "embeddings",
     "google-embeddings",
     "communities",
     "enrichment",
     "eval",
-    "wiki",
     "all",
 )
 USER_DOC_FILES = README_FILES + (
@@ -133,13 +134,12 @@ def test_schema_version_is_current_everywhere_it_is_written_down():
         )
 
 def test_codex_install_docs_cover_global_skill_and_runtime_scope():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    usage = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-    for content in (readme, usage):
-        assert "$CODEX_HOME" in content
-        assert "skills/code-review-graph" in content
-        assert "WSL" in content or "Windows" in content
-        assert "read-only CLI" in content
+    """The user guide covers the Codex skill; the README links to it."""
+    content = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
+    assert "$CODEX_HOME" in content
+    assert "skills/code-review-graph" in content
+    assert "WSL" in content or "Windows" in content
+    assert "read-only CLI" in content
 
 
 def test_release_version_is_current_everywhere_it_is_written_down():

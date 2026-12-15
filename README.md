@@ -9,11 +9,11 @@
   <strong>A local code knowledge graph that gives AI coding tools precise review context over MCP.</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a> |
-  <a href="README.ja-JP.md">日本語</a> |
-  <a href="README.ko-KR.md">한국어</a> |
-  <a href="README.hi-IN.md">हिन्दी</a>
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.md">English</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">简体中文</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ja-JP.md">日本語</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ko-KR.md">한국어</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.hi-IN.md">हिन्दी</a>
 </p>
 
 <p align="center">
@@ -74,8 +74,6 @@ Review my changes
 ```
 
 `install` sets up only the AI tools it finds: an MCP entry for each, and hooks, skills and a note in the rules file where the tool supports them. `install --dry-run` shows each change and writes nothing. The MCP entry and the hooks run the copy of code-review-graph that ran `install`, so run `install` again after you upgrade. `code-review-graph uninstall` undoes it all ([options](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#uninstall)), and `code-review-graph doctor` checks the setup and changes nothing. Details are in the [user guide](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#installation).
-
-For Codex, `install` also adds a global skill under `$CODEX_HOME/skills/code-review-graph/` (default `~/.codex`). It uses the MCP tools first and a read-only CLI when MCP is not there. WSL and Windows each have their own `CODEX_HOME`, so install in the one that runs the task.
 
 Upgrading from an older release? Run `install` again and `build` once; see [Upgrading](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#upgrading).
 
@@ -151,11 +149,11 @@ Inputs, risk levels, caching and the setup for pull requests from forks are in t
 
 ## Benchmarks
 
-Across 6 open-source repositories, a graph answer uses about **63x** fewer tokens than reading the whole codebase (median; 35x to 358x, and 358x is fastapi, the largest). Against an agent that greps and reads the top 3 files, the median in the last capture was **6.65x**. Blast-radius analysis scores **0.69** average F1; its recall of 1.0 is an upper bound, because the ground truth comes from the same graph.
+Across 6 open-source repositories, a graph answer uses about **63x** fewer tokens than reading the whole codebase (median; 35x to 358x, and 358x is fastapi, the largest). Against an agent that greps and reads the top 3 files, the median in the last capture was **6.65x**.
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram5_benchmark_board.png" alt="Benchmarks across 6 repositories: ~63x median per-question token reduction (358x max), 0.69 average impact F1 against graph-derived ground truth" width="85%" /></p>
 
-| Repo | Snapshot SHA | naive_corpus_tokens | avg graph_tokens | Reduction |
+| Repo | Snapshot SHA | Whole codebase (tokens) | Graph answer (tokens) | Reduction |
 |------|---|-----------------:|----------------:|----------:|
 | fastapi | `22381558` | 948,793 | 2,653 | **357.6x** |
 | flask | `a29f88ce` | 143,594 | 2,196 | **65.4x** |
@@ -164,9 +162,7 @@ Across 6 open-source repositories, a graph answer uses about **63x** fewer token
 | httpx | `b55d4635` | 142,356 | 2,661 | **53.5x** |
 | express | `b4ab7d65` | 136,052 | 3,936 | **34.6x** |
 
-Each row averages 5 sample questions, captured on 2026-08-02 at the pinned SHAs with crg 2.3.7. Reduction is `naive_corpus_tokens / avg graph_tokens`. The `code-review-graph` row is an old snapshot; the repository is much larger now.
-
-The graph answers with a slice shaped to the question, not the whole codebase: at that snapshot, 208,821 source tokens became about 3,190 per question.
+Each row averages 5 sample questions, captured on 2026-08-02 at the pinned SHAs with crg 2.3.7. The `code-review-graph` row is an old snapshot; the repository is much larger now.
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram6_monorepo_funnel.png" alt="code-review-graph at the 84bde354 snapshot: 208,821 source tokens funnel down to ~3,190 token graph responses, about 65x fewer tokens per question" width="80%" /></p>
 
@@ -212,7 +208,6 @@ pip install "code-review-graph[google-embeddings]"   # Google Gemini embeddings
 pip install "code-review-graph[communities]"         # Community detection (igraph)
 pip install "code-review-graph[enrichment]"          # Python call resolution with Jedi (then build --enrich)
 pip install "code-review-graph[eval]"                # Evaluation benchmarks and SVG export (matplotlib)
-pip install "code-review-graph[wiki]"                # ollama client (not used by the current wiki generator)
 pip install "code-review-graph[all]"                 # All optional dependencies
 ```
 

@@ -33,7 +33,10 @@ _TARGET_RE = re.compile(
     r'|<img\b[^>]*?src="(?P<src>[^"]*)"',
     re.IGNORECASE,
 )
-_SWITCHER_ANCHOR = '<a href="README.zh-CN.md">'
+# The switcher links are absolute so they also work on PyPI.
+_SWITCHER_ANCHOR = (
+    '<a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">'
+)
 
 
 def _read(name: str) -> str:

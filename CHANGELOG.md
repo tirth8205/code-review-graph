@@ -255,9 +255,9 @@ builds use far less memory. The graph schema stays at 15. Read the
   version and its folder, and points at `doctor` to find the others.
 - `doctor` never runs a program the repository names. MCP configs and hook
   files live in the repository, so to learn a version it runs only a program
-  on PATH or at a full path outside the repository, never a project `.venv`,
-  and asks from outside the repository with `python -I`. For a `uv run` entry
-  it prints the command to run yourself.
+  on PATH, one at a full path outside the repository, or the copy that is
+  running `doctor`, and starts Python with `-I`. For a `uv run` entry it
+  prints the command to run yourself.
 - `build` ends with a next step, and warns on stderr when it found no source
   files ("Is this the project root?").
 - A first build logs one line, `Created graph database (schema v15).`,

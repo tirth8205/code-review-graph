@@ -9,11 +9,11 @@
   <strong>MCP 経由で AI コーディングツールに正確なレビュー文脈を渡す、ローカルのコード知識グラフ。</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a> |
-  <a href="README.ja-JP.md">日本語</a> |
-  <a href="README.ko-KR.md">한국어</a> |
-  <a href="README.hi-IN.md">हिन्दी</a>
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.md">English</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">简体中文</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ja-JP.md">日本語</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ko-KR.md">한국어</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.hi-IN.md">हिन्दी</a>
 </p>
 
 <p align="center">
@@ -74,8 +74,6 @@ Review my changes
 ```
 
 `install` は見つかった AI ツールだけを設定します。それぞれに MCP エントリを書き込み、ツールが対応していればフック、スキル、ルールファイルへの説明も加えます。`install --dry-run` は各変更を示すだけで、何も書き込みません。MCP エントリとフックは `install` を実行した code-review-graph を動かすので、アップグレードしたら `install` をもう一度実行してください。`code-review-graph uninstall` ですべて元に戻せます（[オプション](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#uninstall)）。`code-review-graph doctor` は設定を調べるだけで、何も変えません。詳しくは[ユーザーガイド](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#installation)にあります。
-
-Codex の場合、`install` はさらにグローバルなスキルを `$CODEX_HOME/skills/code-review-graph/`（既定は `~/.codex`）に置きます。このスキルは MCP ツールを優先し、MCP が使えないときは読み取り専用の CLI を使います。WSL と Windows はそれぞれ別の `CODEX_HOME` を持つので、タスクを実行する側でインストールしてください。
 
 古いリリースからアップグレードする場合は、`install` をもう一度実行し、`build` を 1 回実行してください。[アップグレード](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#upgrading)を参照してください。
 
@@ -151,11 +149,11 @@ jobs:
 
 ## ベンチマーク
 
-6 つのオープンソースリポジトリで、グラフの回答はコードベース全体を読む場合よりトークンが約 **63 倍**少なくなります（中央値。範囲は 35 倍から 358 倍で、358 倍は最大の fastapi）。grep して上位 3 ファイルを読むエージェントと比べると、最新の計測での中央値は **6.65 倍**でした。影響範囲の分析の平均 F1 は **0.69** です。再現率 1.0 は上限にすぎません。正解が同じグラフから作られているためです。
+6 つのオープンソースリポジトリで、グラフの回答はコードベース全体を読む場合よりトークンが約 **63 倍**少なくなります（中央値。範囲は 35 倍から 358 倍で、358 倍は最大の fastapi）。grep して上位 3 ファイルを読むエージェントと比べると、最新の計測での中央値は **6.65 倍**でした。
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram5_benchmark_board.png" alt="6 リポジトリのベンチマーク: 1 質問あたりのトークン削減の中央値は約 63 倍（最大 358 倍）、グラフ由来の正解に対する影響分析の平均 F1 は 0.69" width="85%" /></p>
 
-| リポジトリ | スナップショット SHA | naive_corpus_tokens | avg graph_tokens | 削減率 |
+| リポジトリ | スナップショット SHA | コードベース全体（トークン） | グラフの回答（トークン） | 削減率 |
 |------|---|-----------------:|----------------:|----------:|
 | fastapi | `22381558` | 948,793 | 2,653 | **357.6x** |
 | flask | `a29f88ce` | 143,594 | 2,196 | **65.4x** |
@@ -164,9 +162,7 @@ jobs:
 | httpx | `b55d4635` | 142,356 | 2,661 | **53.5x** |
 | express | `b4ab7d65` | 136,052 | 3,936 | **34.6x** |
 
-各行は 5 つのサンプル質問の平均で、2026-08-02 に固定した SHA で crg 2.3.7 を使って計測しました。削減率は `naive_corpus_tokens / avg graph_tokens` です。`code-review-graph` の行は古いスナップショットで、今のリポジトリはずっと大きくなっています。
-
-グラフはコードベース全体ではなく、質問に合わせて切り出した一部を返します。そのスナップショットでは、208,821 のソーストークンが 1 質問あたり約 3,190 トークンになりました。
+各行は 5 つのサンプル質問の平均で、2026-08-02 に固定した SHA で crg 2.3.7 を使って計測しました。`code-review-graph` の行は古いスナップショットで、今のリポジトリはずっと大きくなっています。
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram6_monorepo_funnel.png" alt="code-review-graph の 84bde354 スナップショット: 208,821 のソーストークンが約 3,190 トークンのグラフ応答に絞り込まれ、1 質問あたりのトークンが約 65 分の 1 になる" width="80%" /></p>
 
@@ -212,7 +208,6 @@ pip install "code-review-graph[google-embeddings]"   # Google Gemini embeddings
 pip install "code-review-graph[communities]"         # Community detection (igraph)
 pip install "code-review-graph[enrichment]"          # Python call resolution with Jedi (then build --enrich)
 pip install "code-review-graph[eval]"                # Evaluation benchmarks and SVG export (matplotlib)
-pip install "code-review-graph[wiki]"                # ollama client (not used by the current wiki generator)
 pip install "code-review-graph[all]"                 # All optional dependencies
 ```
 

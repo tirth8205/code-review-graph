@@ -14,7 +14,8 @@ causes at once:
 It never runs a program the repository names. MCP configs and hook files live
 in the repository, so to learn a version `doctor` runs only a program on `PATH`
 or at a full path outside the repository, never one inside it such as a project
-`.venv`. For a `uv run` entry it prints the command to run yourself:
+`.venv`, unless that is the copy running `doctor`. For a `uv run` entry it
+prints the command to run yourself:
 `uv run code-review-graph --version`.
 
 ```text

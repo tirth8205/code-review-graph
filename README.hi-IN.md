@@ -9,11 +9,11 @@
   <strong>एक स्थानीय कोड नॉलेज ग्राफ़, जो MCP के ज़रिए AI कोडिंग टूल्स को सटीक रिव्यू संदर्भ देता है।</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a> |
-  <a href="README.ja-JP.md">日本語</a> |
-  <a href="README.ko-KR.md">한국어</a> |
-  <a href="README.hi-IN.md">हिन्दी</a>
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.md">English</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">简体中文</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ja-JP.md">日本語</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ko-KR.md">한국어</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.hi-IN.md">हिन्दी</a>
 </p>
 
 <p align="center">
@@ -74,8 +74,6 @@ Review my changes
 ```
 
 `install` सिर्फ़ उन्हीं AI टूल को सेट करता है जो उसे मिलते हैं: हर एक के लिए एक MCP प्रविष्टि, और जहाँ टूल समर्थन करता है वहाँ हुक, स्किल और नियम फ़ाइल में एक नोट। `install --dry-run` हर बदलाव दिखाता है और कुछ नहीं लिखता। MCP प्रविष्टि और हुक code-review-graph की वही कॉपी चलाते हैं जिसने `install` चलाया, इसलिए अपग्रेड के बाद `install` फिर से चलाएँ। `code-review-graph uninstall` सब कुछ वापस कर देता है ([विकल्प](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#uninstall)), और `code-review-graph doctor` सेटअप जाँचता है और कुछ नहीं बदलता। पूरी जानकारी [उपयोग गाइड](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#installation) में है।
-
-Codex के लिए `install` एक वैश्विक स्किल भी `$CODEX_HOME/skills/code-review-graph/` में रखता है (डिफ़ॉल्ट `~/.codex`)। यह पहले MCP टूल इस्तेमाल करता है, और MCP न हो तो केवल-पढ़ने वाला (read-only) CLI। WSL और Windows की अपनी-अपनी `CODEX_HOME` होती है, इसलिए उसी में इंस्टॉल करें जो काम चलाता है।
 
 पुराने रिलीज़ से अपग्रेड कर रहे हैं? `install` फिर से चलाएँ और एक बार `build` चलाएँ; देखें [अपग्रेड करना](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#upgrading)।
 
@@ -151,11 +149,11 @@ jobs:
 
 ## बेंचमार्क
 
-6 ओपन-सोर्स रिपॉज़िटरी में ग्राफ़ का उत्तर पूरा कोडबेस पढ़ने से लगभग **63 गुना** कम टोकन लेता है (माध्यिका; 35 गुना से 358 गुना तक, और 358 गुना fastapi का है, जो सबसे बड़ी है)। उस एजेंट के मुकाबले जो grep करके शीर्ष 3 फ़ाइलें पढ़ता है, पिछले माप में माध्यिका **6.65 गुना** थी। प्रभाव क्षेत्र का विश्लेषण औसत F1 **0.69** पाता है; उसका रिकॉल 1.0 एक ऊपरी सीमा है, क्योंकि सही उत्तर उसी ग्राफ़ से आता है।
+6 ओपन-सोर्स रिपॉज़िटरी में ग्राफ़ का उत्तर पूरा कोडबेस पढ़ने से लगभग **63 गुना** कम टोकन लेता है (माध्यिका; 35 गुना से 358 गुना तक, और 358 गुना fastapi का है, जो सबसे बड़ी है)। उस एजेंट के मुकाबले जो grep करके शीर्ष 3 फ़ाइलें पढ़ता है, पिछले माप में माध्यिका **6.65 गुना** थी।
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram5_benchmark_board.png" alt="6 रिपॉज़िटरी पर बेंचमार्क: प्रति प्रश्न टोकन कमी का माध्यिका लगभग 63 गुना (अधिकतम 358 गुना), ग्राफ़ से निकाले गए सही उत्तर के मुकाबले औसत प्रभाव F1 0.69" width="85%" /></p>
 
-| रिपॉज़िटरी | स्नैपशॉट SHA | naive_corpus_tokens | avg graph_tokens | कमी |
+| रिपॉज़िटरी | स्नैपशॉट SHA | पूरा कोडबेस (टोकन) | ग्राफ़ उत्तर (टोकन) | कमी |
 |------|---|-----------------:|----------------:|----------:|
 | fastapi | `22381558` | 948,793 | 2,653 | **357.6x** |
 | flask | `a29f88ce` | 143,594 | 2,196 | **65.4x** |
@@ -164,9 +162,7 @@ jobs:
 | httpx | `b55d4635` | 142,356 | 2,661 | **53.5x** |
 | express | `b4ab7d65` | 136,052 | 3,936 | **34.6x** |
 
-हर पंक्ति 5 नमूना प्रश्नों का औसत है, जो 2026-08-02 को पिन किए गए SHA पर crg 2.3.7 से मापा गया। कमी `naive_corpus_tokens / avg graph_tokens` है। `code-review-graph` वाली पंक्ति एक पुराना स्नैपशॉट है; रिपॉज़िटरी अब कहीं बड़ी है।
-
-ग्राफ़ पूरे कोडबेस के बजाय प्रश्न के अनुसार काटा गया हिस्सा लौटाता है: उस स्नैपशॉट पर 208,821 स्रोत टोकन प्रति प्रश्न लगभग 3,190 टोकन बन गए।
+हर पंक्ति 5 नमूना प्रश्नों का औसत है, जो 2026-08-02 को पिन किए गए SHA पर crg 2.3.7 से मापा गया। `code-review-graph` वाली पंक्ति एक पुराना स्नैपशॉट है; रिपॉज़िटरी अब कहीं बड़ी है।
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram6_monorepo_funnel.png" alt="code-review-graph का 84bde354 स्नैपशॉट: 208,821 स्रोत टोकन सिमटकर लगभग 3,190 टोकन के ग्राफ़ उत्तर बनते हैं, प्रति प्रश्न टोकन लगभग 65 गुना कम" width="80%" /></p>
 
@@ -212,7 +208,6 @@ pip install "code-review-graph[google-embeddings]"   # Google Gemini embeddings
 pip install "code-review-graph[communities]"         # Community detection (igraph)
 pip install "code-review-graph[enrichment]"          # Python call resolution with Jedi (then build --enrich)
 pip install "code-review-graph[eval]"                # Evaluation benchmarks and SVG export (matplotlib)
-pip install "code-review-graph[wiki]"                # ollama client (not used by the current wiki generator)
 pip install "code-review-graph[all]"                 # All optional dependencies
 ```
 

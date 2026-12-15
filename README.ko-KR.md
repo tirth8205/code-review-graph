@@ -9,11 +9,11 @@
   <strong>MCP로 AI 코딩 도구에 정확한 리뷰 맥락을 전달하는 로컬 코드 지식 그래프.</strong>
 </p>
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a> |
-  <a href="README.ja-JP.md">日本語</a> |
-  <a href="README.ko-KR.md">한국어</a> |
-  <a href="README.hi-IN.md">हिन्दी</a>
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.md">English</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">简体中文</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ja-JP.md">日本語</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.ko-KR.md">한국어</a> |
+  <a href="https://github.com/tirth8205/code-review-graph/blob/main/README.hi-IN.md">हिन्दी</a>
 </p>
 
 <p align="center">
@@ -74,8 +74,6 @@ Review my changes
 ```
 
 `install`은 찾은 AI 도구만 설정합니다. 도구마다 MCP 항목을 쓰고, 도구가 지원하면 훅, 스킬, 규칙 파일의 안내도 추가합니다. `install --dry-run`은 바뀌는 내용을 하나하나 보여 주고 아무것도 쓰지 않습니다. MCP 항목과 훅은 `install`을 실행한 code-review-graph를 실행하므로, 업그레이드한 뒤에는 `install`을 다시 실행하세요. `code-review-graph uninstall`로 모두 되돌릴 수 있고([옵션](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#uninstall)), `code-review-graph doctor`는 설정을 확인만 하고 아무것도 바꾸지 않습니다. 자세한 내용은 [사용자 가이드](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#installation)에 있습니다.
-
-Codex의 경우 `install`은 `$CODEX_HOME/skills/code-review-graph/`(기본값 `~/.codex`)에 전역 스킬도 추가합니다. 이 스킬은 MCP 도구를 먼저 쓰고, MCP가 없을 때는 읽기 전용 CLI를 씁니다. WSL과 Windows는 `CODEX_HOME`이 서로 다르므로, 작업을 실행하는 쪽에 설치하세요.
 
 이전 릴리스에서 업그레이드하나요? `install`을 다시 실행하고 `build`를 한 번 실행하세요. [업그레이드](https://github.com/tirth8205/code-review-graph/blob/main/docs/USAGE.md#upgrading)를 보세요.
 
@@ -151,11 +149,11 @@ jobs:
 
 ## 벤치마크
 
-오픈소스 저장소 6곳에서 그래프 응답은 코드베이스 전체를 읽을 때보다 토큰을 약 **63배** 적게 씁니다(중앙값. 범위는 35배에서 358배이며, 358배는 가장 큰 저장소인 fastapi). grep으로 찾고 상위 파일 3개를 읽는 에이전트와 비교하면, 마지막 측정의 중앙값은 **6.65x**였습니다. 영향 범위 분석의 평균 F1은 **0.69**입니다. 재현율 1.0은 상한인데, 정답이 같은 그래프에서 나오기 때문입니다.
+오픈소스 저장소 6곳에서 그래프 응답은 코드베이스 전체를 읽을 때보다 토큰을 약 **63배** 적게 씁니다(중앙값. 범위는 35배에서 358배이며, 358배는 가장 큰 저장소인 fastapi). grep으로 찾고 상위 파일 3개를 읽는 에이전트와 비교하면, 마지막 측정의 중앙값은 **6.65x**였습니다.
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram5_benchmark_board.png" alt="저장소 6곳 벤치마크: 질문당 토큰 감소 중앙값 약 63배(최대 358배), 그래프에서 유도한 정답에 대한 영향 분석 평균 F1 0.69" width="85%" /></p>
 
-| 저장소 | 스냅샷 SHA | naive_corpus_tokens | avg graph_tokens | 감소 배수 |
+| 저장소 | 스냅샷 SHA | 코드베이스 전체(토큰) | 그래프 응답(토큰) | 감소 배수 |
 |------|---|-----------------:|----------------:|----------:|
 | fastapi | `22381558` | 948,793 | 2,653 | **357.6x** |
 | flask | `a29f88ce` | 143,594 | 2,196 | **65.4x** |
@@ -164,9 +162,7 @@ jobs:
 | httpx | `b55d4635` | 142,356 | 2,661 | **53.5x** |
 | express | `b4ab7d65` | 136,052 | 3,936 | **34.6x** |
 
-각 행은 샘플 질문 5개의 평균이며, 2026-08-02에 고정된 SHA에서 crg 2.3.7로 측정했습니다. 감소 배수는 `naive_corpus_tokens / avg graph_tokens`입니다. `code-review-graph` 행은 오래된 스냅샷이며, 지금 저장소는 훨씬 큽니다.
-
-그래프는 코드베이스 전체가 아니라 질문에 맞춘 조각으로 답합니다. 그 스냅샷에서는 208,821개의 소스 토큰이 질문당 약 3,190 토큰이 되었습니다.
+각 행은 샘플 질문 5개의 평균이며, 2026-08-02에 고정된 SHA에서 crg 2.3.7로 측정했습니다. `code-review-graph` 행은 오래된 스냅샷이며, 지금 저장소는 훨씬 큽니다.
 
 <p align="center"><img src="https://raw.githubusercontent.com/tirth8205/code-review-graph/main/diagrams/diagram6_monorepo_funnel.png" alt="code-review-graph의 84bde354 스냅샷: 208,821개의 소스 토큰이 약 3,190 토큰의 그래프 응답으로 좁혀져, 질문당 토큰이 약 65배 줄어든다" width="80%" /></p>
 
@@ -212,7 +208,6 @@ pip install "code-review-graph[google-embeddings]"   # Google Gemini embeddings
 pip install "code-review-graph[communities]"         # Community detection (igraph)
 pip install "code-review-graph[enrichment]"          # Python call resolution with Jedi (then build --enrich)
 pip install "code-review-graph[eval]"                # Evaluation benchmarks and SVG export (matplotlib)
-pip install "code-review-graph[wiki]"                # ollama client (not used by the current wiki generator)
 pip install "code-review-graph[all]"                 # All optional dependencies
 ```
 
