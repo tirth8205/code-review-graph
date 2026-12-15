@@ -5,6 +5,7 @@
   - [Notes](#notes)
 - [Standalone daemon CLI (`crg-daemon`)](#standalone-daemon-cli-crg-daemon)
 - [MCP tools](#mcp-tools)
+  - [All 30 tools](#all-30-tools)
 - [Result bounds](#result-bounds)
 - [MCP prompts](#mcp-prompts-5-workflow-templates)
 - [Skills and slash commands](#skills-and-slash-commands)
@@ -44,7 +45,8 @@ code-review-graph uninstall -y                 # Apply without asking
 # Build and update
 code-review-graph build                        # Full build
 code-review-graph build --data-dir /mnt/graphs/myrepo  # Keep graph.db outside the repo (or set CRG_DATA_DIR); also on update,
-                                                #   postprocess, embed, watch, status, context-history, forget, visualize, wiki, dead-code
+                                                #   postprocess, embed, watch, status, context-history, forget, visualize, wiki, dead-code,
+                                                #   and detect-changes (reads only; the registry is not changed)
 code-review-graph build --skip-flows           # Parse + signatures + FTS only
 code-review-graph build --skip-postprocess     # Raw parse only
 code-review-graph build -q                     # No output (-q/--quiet also on update and status)
@@ -164,7 +166,7 @@ code-review-graph daemon remove <path_or_alias>     # Remove a repo from the dae
 # Evaluation
 code-review-graph eval --all                   # Run every benchmark on every repo config (bare `eval` runs nothing)
 code-review-graph eval --benchmark token_efficiency --repo flask  # Pick benchmarks and repos (comma-separated); --repo takes config names, not paths
-code-review-graph eval --report                # Write evaluate/reports/summary.md from evaluate/results and print README tables
+code-review-graph eval --report                # Write evaluate/reports/summary.md from evaluate/results and print Markdown tables
                                                 #   (only each repo's newest run of each benchmark)
                                                 #   (--output-dir sets the results folder that runs write and --report reads)
 code-review-graph eval --benchmark search_quality --embed [--embed-provider local|openai|google|minimax|voyage] [--embed-model M]  # --embed builds vectors; agent_baseline,
@@ -207,7 +209,8 @@ current, run the daemon (`code-review-graph daemon`). Without `--multi-repo`,
 anyone who can reach the port can run every tool, with no login, and the server
 prints a warning saying so. Without `--multi-repo`, a call can also pass any
 project folder on the machine (one with `.git`, `.svn` or `.code-review-graph`)
-in `repo_root`, not only the served one; `--multi-repo` keeps calls to
+in `repo_root`, not only the served one, except the folders no tool call may
+name (see [MCP Tools](#mcp-tools)); `--multi-repo` keeps calls to
 registered repositories. The `Host` and `Origin` checks stay on: clients must
 connect by IP address, by `localhost` or by the `--host` name, and a browser
 `Origin` must match the address it connects to. To connect by another name,
@@ -342,7 +345,10 @@ A hook or CI job can tell these apart without reading the message. `75` is
   graph's schema, whether it was built at HEAD and whether the last build
   finished, and the git and editor hooks and the copy each one runs. An MCP
   entry or hook that starts the package with `-m` but no `-P`, as older
-  releases wrote, fails: `install` rewrites it. Each
+  releases wrote, fails: `install` rewrites it. To learn a version it runs
+  only a program on PATH or at a full path outside the repository, never one
+  the repository ships, such as a project `.venv`; for a `uv run` entry it
+  prints the command to run yourself. Each
   failed check has a `Fix:` line. It ends with `All good.` (exit 0) or a count
   such as `1 problem found.` (exit 1), so it also fails when there is no graph
   yet.
@@ -409,6 +415,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
 - `context-history` reads a log that is off by default. Set
   `CRG_CONTEXT_HISTORY=1` where the MCP server or the CLI runs to turn it on.
   See [USAGE.md](USAGE.md#context-history).
+- `visualize --format json` and the other exports are written inside the
+  graph's data folder, which Git ignores by default. They can hold absolute
+  paths and the shape of your code, so look at an export before you publish it.
 
 ## Standalone Daemon CLI (`crg-daemon`)
 
@@ -457,10 +466,73 @@ watchers. No tmux or screen is needed.
 
 ## MCP Tools
 
+### All 30 tools
+
+Your assistant uses these once the graph is built. Each is described in full below.
+
+| Tool | What it does |
+|------|-------------|
+| `build_or_update_graph_tool` | Build the graph, or update it with only what changed |
+| `run_postprocess_tool` | Run flow detection, community detection and FTS indexing again |
+| `get_minimal_context_tool` | Short context (about 100 tokens); call this first |
+| `get_impact_radius_tool` | Blast radius of changed files; `detail_level="compact"` gives ranked file paths |
+| `get_review_context_tool` | Review context with a summary of the structure and source snippets |
+| `query_graph_tool` | Callers, callees, tests, imports, inheritance, and `path_to` between two symbols |
+| `traverse_graph_tool` | Breadth-first or depth-first walk from any node, within a token budget |
+| `semantic_search_nodes_tool` | Search code by name or meaning, with source if you ask |
+| `embed_graph_tool` | Compute vector embeddings for semantic search |
+| `list_graph_stats_tool` | Graph size and health |
+| `get_docs_section_tool` | One section of the short reference for AI tools |
+| `find_large_functions_tool` | Functions, classes or files above a line count |
+| `list_flows_tool` | Execution flows, sorted by criticality |
+| `get_flow_tool` | One execution flow |
+| `get_affected_flows_tool` | Flows that changed files touch |
+| `list_communities_tool` | Detected code communities |
+| `get_community_tool` | One community |
+| `get_architecture_overview_tool` | Architecture map from community structure |
+| `detect_changes_tool` | Risk-scored change analysis; the main review tool |
+| `get_hub_nodes_tool` | Most-connected nodes |
+| `get_bridge_nodes_tool` | Chokepoints, by betweenness centrality |
+| `get_knowledge_gaps_tool` | Weak spots: untested hotspots, isolated nodes, import cycles |
+| `get_surprising_connections_tool` | Unexpected links across communities |
+| `get_suggested_questions_tool` | Review questions drawn from the analysis |
+| `refactor_tool` | Rename preview, dead code, suggestions |
+| `apply_refactor_tool` | Apply a rename you previewed |
+| `generate_wiki_tool` | Markdown wiki from communities |
+| `get_wiki_page_tool` | One wiki page |
+| `list_repos_tool` | Registered repositories |
+| `cross_repo_search_tool` | Search registered repositories; `repos` picks some of them |
+
+The server also offers 5 [prompts](#mcp-prompts-5-workflow-templates):
+`review_changes`, `architecture_map`, `debug_issue`, `onboard_developer` and
+`pre_merge_check`. To offer only some tools, see
+[Tool filtering](USAGE.md#tool-filtering).
+
+### Rules every tool follows
+
 Tools with a `repo_root` parameter usually detect the repository from the
 current directory when no default is configured. With `serve --multi-repo`
 on stdio or HTTP, those tools require the absolute path of a registered
 repository (see Server above).
+
+A tool call cannot use your home folder, a folder above it, the top of the
+file system or code-review-graph's own state folder (`~/.code-review-graph`, or
+`$CRG_HOME`) as `repo_root`, even when one of them holds `.git`. These are
+matched by what the folder is on disk, so a path in other letter case, a macOS
+firmlink or a share path to the same folder is refused too. The answer says
+`repo_root is your home folder` (or `holds your home folder`, `is the top of
+the file system`, `is code-review-graph's own state folder`). To serve such a
+folder on purpose, name it yourself: `serve --repo`, `CRG_REPO_ROOT` and the
+CLI's own `--repo` still can. A folder Git would read as a bare repository is
+refused too.
+
+Names of nodes, communities and flows come back with characters that draw
+nothing or change the order text is shown in (zero-width characters, direction
+overrides, tag characters and the like) written as visible `\u{...}` escapes,
+so a name reads the same to a person and to an AI tool. Pass such a name back
+as given: the escaped form still finds its node in `query_graph_tool` and in
+`refactor_tool` renames. Source snippets and file paths keep the text as
+stored.
 
 Every tool carries `readOnlyHint: true` except the five that write:
 `build_or_update_graph_tool`, `run_postprocess_tool`, `embed_graph_tool`,
@@ -485,6 +557,10 @@ recurse_submodules: bool | None      # None falls back to CRG_RECURSE_SUBMODULES
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
 embedding_model: str | None          # Exact model for embedding_provider
 ```
+With `embedding_provider="local"`, `embedding_model` must be the model
+`CRG_EMBEDDING_MODEL` sets (default `all-MiniLM-L6-v2`); another name is an
+error. The CLI's `--embedding-model` takes any model.
+
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
 
@@ -502,7 +578,7 @@ communities: bool = True
 fts: bool = True
 repo_root: str | None
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
-embedding_model: str | None
+embedding_model: str | None          # With "local", only the CRG_EMBEDDING_MODEL model; another is an error
 ```
 
 #### `get_minimal_context_tool`
@@ -612,8 +688,17 @@ call is written outside the source's own file.
 `tests_for` rows that are guesses carry `inferred_by`, in minimal mode too:
 `naming_convention` for a test found by its name, and `ambiguous_call` for a PHP
 test whose call could mean this method or a same-named one in another class the
-test imports, as with `app(Service::class)->run()`. The summary says how many
-rows are guesses. A guess is never counted as coverage.
+test imports, as with `$this->service->run()` on a service kept in a property.
+A call on `app(Service::class)`, or on a variable set from it or from
+`new Service()`, is pinned instead. The summary says how many rows are guesses.
+A guess is never counted as coverage.
+
+`inheritors_of` cannot yet bind a base written with type arguments or a
+qualifier, such as C# `: GenericBase<string>` or `: App.Plain`, Java
+`extends GenericBase<String>`, PHP `extends \App\Base` or Python
+`class C(pkg.Base)`. The `confidence` note counts those edges and names the
+spelling, and the edges are listed, so a zero is never read as a real absence
+(#935, #943).
 
 #### `get_review_context_tool`
 ```
@@ -641,6 +726,10 @@ Changed files the graph has no nodes for are listed in `unmatched_files`, and
 when none of the changed files is in the graph, `risk` is `"unknown"`.
 Responses may include estimated `context_savings` metadata.
 
+Source is shown only for files Git tracks, or files the graph holds that Git
+does not ignore, judged by the file each path really leads to. Other files
+get no snippet.
+
 #### `traverse_graph_tool`
 ```
 query: str
@@ -665,6 +754,10 @@ include_source: bool = False     # Attach each hit's source lines
 expand_neighbors: bool = False   # With include_source: also the top hits' callers and callees
 max_source_lines: int = 60       # Lines per snippet (1-60)
 ```
+With the local provider, a `model` other than the one `CRG_EMBEDDING_MODEL`
+sets is ignored with a warning, and the search uses the set model. No model is
+loaded when no stored vector was made by it.
+
 Search ranks three times what it shows. `total` and `result_count` count the
 matches it ranked, `results_omitted` those not shown, and `total_is_lower_bound`
 says there may be more.
@@ -690,7 +783,10 @@ provider: str | None # local, openai, google, minimax, voyage
 Local embeddings need `pip install "code-review-graph[embeddings]"`, and Google
 needs `pip install "code-review-graph[google-embeddings]"`. The OpenAI-compatible,
 MiniMax and Voyage providers use the standard library HTTP client. Every cloud
-provider reads its key from environment variables (see the README).
+provider reads its key from environment variables (see
+[USAGE.md](USAGE.md#environment-variables)). With the local provider, `model`
+must be the one `CRG_EMBEDDING_MODEL` sets; another name is an error. The
+CLI's `embed --model` takes any model.
 
 #### `list_graph_stats_tool`
 ```
@@ -856,7 +952,8 @@ full count) with up to three of the callers, subclasses, importers or tests that
 still use it (`used_by_total` has the full count). A removed symbol that is still
 used breaks its users, so it gets a `risk_score` on the same scale as a changed
 one (the flows it was part of, callers from other communities, test coverage,
-security names, caller count) and counts towards the overall `risk_score`; one
+names that suggest sensitive code such as `auth`, read only from the path inside
+the repository, caller count) and counts towards the overall `risk_score`; one
 that nothing uses scores 0. The summary names the ones still in use, and minimal
 mode reports `removed_symbol_count`. Up to 100 files
 are read per call (`CRG_MAX_DELETION_FILES`); the summary says when a file could
@@ -893,9 +990,11 @@ repo_root: str | None
 dry_run: bool = False        # Return a diff without writing files
 max_diff_files: int = 25     # Per-file diffs in a dry run (max 150)
 ```
-A rename is applied all or nothing: if a file cannot be written, the files
-already written are restored, the result is an error naming that file, and the
-`refactor_id` stays valid for a retry.
+A rename is applied all or nothing: if a file cannot be written (read-only,
+locked or a full disk), the files already written are put back, the result is
+an error naming that file, and the same `refactor_id` can be applied again once
+the file is writable. `files_not_restored` lists any file that could not be put
+back.
 
 ### Wiki Tools
 
@@ -1000,8 +1099,16 @@ Review a PR or branch diff.
 - Covers every commit in the PR
 - Output is a structured review with a risk assessment
 
-`install` also writes four workflow skills, `explore-codebase`, `review-changes`,
-`debug-issue` and `refactor-safely`, to `.claude/skills/` for Claude Code,
+`install` also writes four workflow skills. Ask for one by name:
+
+| Skill | What it does |
+|-------|-------------|
+| `explore-codebase` | Find your way around the code with the graph |
+| `review-changes` | A structured review from change detection and impact |
+| `debug-issue` | Debug step by step with graph-powered code navigation |
+| `refactor-safely` | Plan and make a refactor with the dependencies in view |
+
+They go to `.claude/skills/` for Claude Code,
 `.gemini/skills/` for Gemini CLI, `.codebuddy/skills/` for CodeBuddy and
 `~/.hermes/skills/code-review-graph/` (or `$HERMES_HOME/skills/code-review-graph/`)
 for Hermes Agent. Qoder gets all seven skills in `.qoder/skills/`, and Codex gets

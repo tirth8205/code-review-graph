@@ -93,6 +93,22 @@ def test_build_and_query_go_package_functions(tmp_path, monkeypatch, capsys):
     ] == ["TestCheck"]
 
 
+def test_go_package_call_and_declared_receiver_keep_distinct_targets(tmp_path):
+    _fixture(tmp_path, {
+        "caller.go": "package demo\nfunc Both(value *T) { Touch(); value.Touch() }\n",
+        "functions.go": "package demo\nfunc Touch() {}\n",
+        "types.go": "package demo\ntype T struct{}\ntype Other struct{}\n",
+        "methods.go": "package demo\nfunc (*T) Touch() {}\nfunc (*Other) Touch() {}\n",
+    })
+
+    _build(tmp_path)
+
+    assert set(_call_targets(tmp_path, "Both")) == {
+        _qualified(tmp_path, "functions.go", "Touch"),
+        _qualified(tmp_path, "methods.go", "T.Touch"),
+    }
+
+
 @pytest.mark.parametrize(
     ("filename", "source", "definition"),
     [

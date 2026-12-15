@@ -7,12 +7,15 @@ sibling scopes, else-branch sharing of an if-init binding, assignment (as
 opposed to declaration) forms, unicode identifiers with multibyte byte
 offsets, labels, method values, cross-package selectors, and deep nesting.
 ``TestGoGenericReceiverEdges`` covers the generic-receiver unwrapping that
-gives generic methods the right parent name.
+gives generic methods the right parent name. ``TestDeclaredReceiverTypes``
+covers the declared type a call on any other value records (issue #1262).
 """
 
 from pathlib import Path
 
-from code_review_graph.parser import CodeParser
+import pytest
+
+from code_review_graph.parser import CodeParser, normalize_file_path
 
 
 def _parse(source: str):
@@ -432,3 +435,268 @@ class TestGoGenericReceiverEdges:
         parents = _parents(nodes)
         assert len(parents) == 200
         assert set(parents.values()) == {"Big"}
+
+
+_GO_REPO_FILES = {
+    "go.mod": "module example.com/demo\n\ngo 1.22\n",
+    "web/web.go": (
+        "package web\n"
+        "type Context struct{}\n"
+        "func (c *Context) String() string { return \"\" }\n"
+        "type Echo struct{}\n"
+        "func New() *Echo { return &Echo{} }\n"
+        "func (e *Echo) NewContext() *Context { return nil }\n"
+    ),
+}
+
+
+class TestDeclaredReceiverTypes:
+    """The type a Go call's receiver is declared with, stamped on the edge (#1262)."""
+
+    @pytest.fixture()
+    def repo(self, tmp_path: Path) -> Path:
+        for name, text in _GO_REPO_FILES.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return tmp_path
+
+    @staticmethod
+    def _calls(repo: Path, body: str, header: str = "") -> list:
+        path = repo / "mw" / "mw.go"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "package mw\n"
+            + (header or 'import "example.com/demo/web"\n')
+            + body,
+            encoding="utf-8",
+        )
+        _, edges = CodeParser(repo_root=str(repo)).parse_file(path)
+        return [edge for edge in edges if edge.kind == "CALLS"]
+
+    @staticmethod
+    def _web(repo: Path) -> str:
+        return normalize_file_path((repo / "web").resolve())
+
+    def test_qualified_parameter_records_type_and_package(self, repo):
+        (edge,) = self._calls(repo, "func H(c *web.Context) { c.String() }\n")
+        assert edge.extra["receiver_type"] == "Context"
+        assert edge.extra["receiver_resolution"] == "go_declared_type"
+        assert edge.extra["receiver_package_dir"] == self._web(repo)
+
+    @pytest.mark.parametrize("declaration", [
+        "var c web.Context",
+        "var c *web.Context",
+        "c := &web.Context{}",
+        "c := web.Context{}",
+        "c := new(web.Context)",
+        "var c = &web.Context{}",
+        "c, _ := x.(*web.Context)",
+    ])
+    def test_local_declarations_record_the_type(self, repo, declaration):
+        calls = self._calls(
+            repo, f"func H(x any) {{\n\t{declaration}\n\tc.String()\n}}\n",
+        )
+        (edge,) = [edge for edge in calls if edge.target == "String"]
+        assert edge.extra["receiver_type"] == "Context"
+        assert edge.extra["receiver_package_dir"] == self._web(repo)
+
+    def test_aliased_import_resolves_through_its_alias(self, repo):
+        (edge,) = self._calls(
+            repo,
+            "func H(c *w.Context) { c.String() }\n",
+            header='import w "example.com/demo/web"\n',
+        )
+        assert edge.extra["receiver_package_dir"] == self._web(repo)
+
+    def test_unqualified_type_names_the_callers_own_directory(self, repo):
+        path = repo / "web" / "handler.go"
+        path.write_text(
+            "package web\nfunc H(c Context) { c.String() }\n", encoding="utf-8",
+        )
+        _, edges = CodeParser(repo_root=str(repo)).parse_file(path)
+        (edge,) = [edge for edge in edges if edge.kind == "CALLS"]
+        assert edge.extra["receiver_type"] == "Context"
+        assert edge.extra["receiver_package_dir"] == normalize_file_path(
+            path,
+        ).rpartition("/")[0]
+
+    def test_package_function_result_records_the_function(self, repo):
+        calls = self._calls(repo, "func H() {\n\te := web.New()\n\te.NewContext()\n}\n")
+        (edge,) = [edge for edge in calls if edge.target == "NewContext"]
+        assert edge.extra["receiver_call"] == "New"
+        assert edge.extra["receiver_call_package_dir"] == self._web(repo)
+        assert "receiver_type" not in edge.extra
+
+    def test_standard_library_type_records_nothing(self, repo):
+        (edge,) = self._calls(
+            repo,
+            "func H(r *http.Request) { r.Context() }\n",
+            header='import "net/http"\n',
+        )
+        assert edge.extra == {"receiver": "r"}
+
+    def test_inner_rebinding_drops_the_type_in_its_scope_only(self, repo):
+        calls = self._calls(
+            repo,
+            "func H(c *web.Context, items []any) {\n"
+            "\tfor _, c := range items {\n"
+            "\t\tc.String()\n"
+            "\t}\n"
+            "\tif c := other(); true {\n"
+            "\t\tc.String()\n"
+            "\t}\n"
+            "\tc.String()\n"
+            "}\n",
+        )
+        stamped = [
+            edge.extra.get("receiver_type") for edge in calls if edge.target == "String"
+        ]
+        assert stamped == [None, None, "Context"]
+
+    def test_type_parameter_is_not_a_package_type(self, repo):
+        path = repo / "web" / "generic.go"
+        path.write_text(
+            "package web\n"
+            "type Set[T any] struct{}\n"
+            "func Each[Context any](c Context) { c.String() }\n"
+            "func (s *Set[Context]) Add(c Context) { c.String() }\n",
+            encoding="utf-8",
+        )
+        _, edges = CodeParser(repo_root=str(repo)).parse_file(path)
+        calls = [edge for edge in edges if edge.kind == "CALLS"]
+        assert len(calls) == 2
+        assert all("receiver_type" not in edge.extra for edge in calls)
+
+    def test_dot_import_leaves_unqualified_names_alone(self, repo):
+        (edge,) = self._calls(
+            repo,
+            "func H(c Context) { c.String() }\n",
+            header='import . "example.com/demo/web"\n',
+        )
+        assert "receiver_type" not in edge.extra
+
+    def test_call_on_the_methods_own_receiver_is_not_restamped(self, repo):
+        path = repo / "web" / "self.go"
+        path.write_text(
+            "package web\nfunc (c *Context) Twice() { c.String() }\n",
+            encoding="utf-8",
+        )
+        _, edges = CodeParser(repo_root=str(repo)).parse_file(path)
+        (edge,) = [edge for edge in edges if edge.kind == "CALLS"]
+        assert edge.extra.get("go_method_receiver") is True
+        assert "receiver_type" not in edge.extra
+
+    def test_function_nodes_record_their_single_result(self, repo):
+        nodes, _ = CodeParser(repo_root=str(repo)).parse_file(repo / "web" / "web.go")
+        functions = {node.name: node for node in nodes if node.kind == "Function"}
+        assert functions["New"].return_type == "*Echo"
+        assert functions["String"].return_type == "string"
+        assert functions["NewContext"].return_type == "*Context"
+
+    def test_method_params_keep_the_receiver(self, repo):
+        # Dead-code search reads a method's params for the types in use, and a
+        # Go type with methods is in use through its receiver.
+        nodes, _ = CodeParser(repo_root=str(repo)).parse_file(repo / "web" / "web.go")
+        functions = {node.name: node for node in nodes if node.kind == "Function"}
+        assert functions["String"].params == "(c *Context)"
+
+    def test_type_parameter_result_is_not_recorded(self):
+        # ``V`` is whatever the caller passes, not the package's own ``V``.
+        nodes, _ = _parse(
+            "package edge\n"
+            "type V struct{}\n"
+            "type Set[T any] struct{}\n"
+            "func Must[V any](v V, err error) V { return v }\n"
+            "func Make[T any]() T { var zero T; return zero }\n"
+            "func Ptr[T any]() *T { return nil }\n"
+            "func (s *Set[T]) Get() T { var zero T; return zero }\n"
+            "func Of[T any](v T) *Set[T] { return nil }\n"
+            "func Plain() V { return V{} }\n"
+        )
+        functions = {node.name: node for node in nodes if node.kind == "Function"}
+        assert functions["Must"].return_type is None
+        assert functions["Make"].return_type is None
+        assert functions["Ptr"].return_type is None
+        assert functions["Get"].return_type is None
+        assert functions["Of"].return_type == "*Set[T]"
+        assert functions["Plain"].return_type == "V"
+
+    def test_several_results_record_no_return_type(self):
+        nodes, _ = _parse(
+            "package edge\n"
+            "type A struct{}\n"
+            "func Make() (*A, error) { return nil, nil }\n"
+            "func Named() (a *A) { return nil }\n"
+            "func Pair() (a, b *A) { return nil, nil }\n"
+        )
+        functions = {node.name: node for node in nodes if node.kind == "Function"}
+        assert functions["Make"].return_type is None
+        assert functions["Named"].return_type == "*A"
+        assert functions["Pair"].return_type is None
+
+
+class TestGoTypeShapes:
+    """What a Go type is, and which package an embedding names (#1262).
+
+    The resolver trusts a struct's method set to be complete in the graph,
+    but not an interface's, and follows ``struct { web.Context }`` only to
+    the package the file imports as ``web``.
+    """
+
+    def test_type_nodes_record_their_kind(self):
+        nodes, _ = _parse(
+            "package edge\n"
+            "import \"io\"\n"
+            "type S struct{}\n"
+            "type I interface{ M() }\n"
+            "type R io.Reader\n"
+            "type L []string\n"
+            "type F func() []string\n"
+            "type A = S\n"
+            "type (\n"
+            "\tG struct{}\n"
+            "\tH interface{}\n"
+            ")\n"
+        )
+        kinds = {
+            node.name: node.extra.get("go_kind")
+            for node in nodes if node.kind == "Class"
+        }
+        assert kinds == {
+            "S": "struct", "I": "interface", "R": "named", "L": "other",
+            "F": "other", "G": "struct", "H": "interface",
+        }
+
+    def test_qualified_embedding_records_the_imported_package(self, tmp_path):
+        (tmp_path / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n")
+        (tmp_path / "web").mkdir()
+        (tmp_path / "web" / "web.go").write_text("package web\ntype Context struct{}\n")
+        path = tmp_path / "mw" / "mw.go"
+        path.parent.mkdir()
+        path.write_text(
+            "package mw\n"
+            "import (\n"
+            "\t\"sync\"\n"
+            "\tw \"example.com/demo/web\"\n"
+            ")\n"
+            "type Base struct{}\n"
+            "type Context struct {\n"
+            "\t*w.Context\n"
+            "\tsync.Mutex\n"
+            "\tBase\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _, edges = CodeParser(repo_root=str(tmp_path)).parse_file(path)
+        embeds = {
+            edge.target: edge.extra.get("go_package_dir")
+            for edge in edges if edge.kind == "INHERITS"
+        }
+        assert embeds == {
+            "w.Context": normalize_file_path((tmp_path / "web").resolve()),
+            # The standard library is outside the graph: no stamp.
+            "sync.Mutex": None,
+            # The file's own package needs none.
+            "Base": None,
+        }

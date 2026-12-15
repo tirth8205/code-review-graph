@@ -78,13 +78,13 @@ graph's schema. Use the extension that goes with your CLI
 
 | Extension | CLI | Schema |
 |---|---|---|
-| 0.4.0 | 2.4.0 | 15 |
+| 0.4.0 | 2.4.0, 2.4.0.1 | 15 |
 | 0.3.0 | 2.3.9 | 13 |
 
 When the graph is newer than the extension, 0.2.x, 0.3.0 and later show
 "Database was created with a newer version (schema vN). Update the
 extension." 0.1.x makes no check, so it gives no warning: update it before you
-use it with CLI 2.4.0.
+use it with CLI 2.4.0 or later.
 
 ## Requirements
 
