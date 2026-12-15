@@ -225,6 +225,18 @@ def _compatible_edge_languages(language: str) -> tuple[str, ...]:
 _OPENING_BRACKETS = "<([{"
 _CLOSING_BRACKETS = ">)]}"
 
+# What may stand before a base's name when it is written qualified: ``.`` in
+# ``App.Plain``, ``::`` in C# ``global::Plain`` and ``\`` in PHP ``\App\Plain``.
+BASE_QUALIFIERS = (".", "::", "\\")
+
+
+def base_qualifier(spelling: str, name: str) -> str | None:
+    """The qualifier just before *name* when *spelling* ends in it, else ``None``."""
+    for qualifier in BASE_QUALIFIERS:
+        if spelling.endswith(f"{qualifier}{name}"):
+            return qualifier
+    return None
+
 
 def _spelled_arity(target: str, name: str) -> int | None:
     """Count the type arguments *target* gives *name*, when it names *name*.
@@ -232,12 +244,13 @@ def _spelled_arity(target: str, name: str) -> int | None:
     ``GenericBase<string>`` and ``Lib.GenericBase<string>`` construct
     ``GenericBase`` with one argument; ``Map<string, List<int>>`` has two,
     since commas inside nested brackets belong to an inner type. A qualified
-    name with no list, such as ``App.Plain`` or ``Outer<int>.Inner``, gives
-    its last part none. ``None`` when *target* does not end in *name*, as
-    ``GenericBase<int>.Inner`` does not end in ``GenericBase``.
+    name with no list, such as ``App.Plain``, ``global::Plain`` or
+    ``Outer<int>.Inner``, gives its last part none. ``None`` when *target*
+    does not end in *name*, as ``GenericBase<int>.Inner`` does not end in
+    ``GenericBase``.
     """
     if not target.endswith(">"):
-        return 0 if target.endswith(f".{name}") else None
+        return 0 if base_qualifier(target, name) is not None else None
     depth = 0
     opening = -1
     for index in range(len(target) - 1, -1, -1):
@@ -252,7 +265,7 @@ def _spelled_arity(target: str, name: str) -> int | None:
     if opening < 0:
         return None
     head = target[:opening]
-    if head != name and not head.endswith(f".{name}"):
+    if head != name and base_qualifier(head, name) is None:
         return None
     arguments = 1
     depth = 0
@@ -2404,13 +2417,18 @@ class GraphStore:
             yield self._row_to_edge(row)
 
     def iter_unbound_inheritance_edges(
-        self, name: str, language: str | None = None, arity: int | None = None,
+        self,
+        name: str,
+        language: str | None = None,
+        arity: int | None = None,
+        exclude_source: str | None = None,
     ) -> Iterator[GraphEdge]:
         """Yield inheritance edges that spell *name* constructed or qualified, bound to no node.
 
         The parser stores a base as written, so ``class A : GenericBase<string>``
         targets ``GenericBase<string>``, ``class B : Outer<int>.Inner`` targets
-        ``Outer<int>.Inner`` and ``class C : App.Plain`` targets ``App.Plain``.
+        ``Outer<int>.Inner`` and ``class C : App.Plain`` targets ``App.Plain``;
+        PHP ``\\App\\Plain`` and C# ``global::Plain`` are qualified too.
         ``inheritors_of`` finds the bare name only, so it cannot see these.
         Binding them is #943; these edges are what stops a zero there being
         called a real absence (#935).
@@ -2421,21 +2439,29 @@ class GraphStore:
         is a base named ``Inner``, not ``Base``. With *arity*, only spellings
         with that many top-level arguments count, so ``I<int>`` is not read as
         a base of a plain ``I`` and ``Lib.Box`` not as one of ``Box<T>``. With
-        *language*, only edges from compatible source languages count.
+        *language*, only edges from compatible source languages count. Edges
+        from *exclude_source* are left out: in ``class TestCase(unittest.TestCase)``
+        the edge is the type's own base, not one of its inheritors.
         """
         if not name:
             return
         head = f"{name}<"
-        tail = f".{name}"
+        spellings = ["substr(edges.target_qualified, 1, ?) = ?"]
+        params: list[Any] = [len(head), head]
+        for qualifier in BASE_QUALIFIERS:
+            tail = f"{qualifier}{name}"
+            spellings.append("instr(edges.target_qualified, ?) > 0")
+            spellings.append("substr(edges.target_qualified, ?) = ?")
+            params.extend([f"{tail}<", -len(tail), tail])
         conditions = [
             "edges.kind IN ('INHERITS', 'IMPLEMENTS')",
-            "(substr(edges.target_qualified, 1, ?) = ? "
-            "OR instr(edges.target_qualified, ?) > 0 "
-            "OR substr(edges.target_qualified, ?) = ?)",
+            f"({' OR '.join(spellings)})",
             "NOT EXISTS (SELECT 1 FROM nodes AS bound "
             "WHERE bound.qualified_name = edges.target_qualified)",
         ]
-        params: list[Any] = [len(head), head, f".{head}", -len(tail), tail]
+        if exclude_source:
+            conditions.append("edges.source_qualified != ?")
+            params.append(exclude_source)
         join = ""
         if language:
             languages = _compatible_edge_languages(language)

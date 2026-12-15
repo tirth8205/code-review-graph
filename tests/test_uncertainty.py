@@ -1146,6 +1146,23 @@ def test_unbound_note_names_both_spellings_when_both_occur():
 
 
 @pytest.mark.parametrize(
+    ("targets", "spelling"),
+    [
+        (["\\App\\Base"], "'*\\Base'"),
+        (["global::Base"], "'*::Base'"),
+        (["Base<int>", "global::Base"], "'Base<...>' or '*::Base'"),
+    ],
+    ids=["backslash", "double-colon", "both"],
+)
+def test_unbound_note_uses_the_qualifier_the_edges_use(targets, spelling):
+    note = uncertainty.unbound_inheritors_note("Base", targets)
+
+    assert note.startswith(f"{len(targets)} inheritance edge(s) name {spelling} and")
+    assert note.endswith("so inheritors can be missing here")
+    assert len(note) <= MAX_CONFIDENCE_CHARS
+
+
+@pytest.mark.parametrize(
     ("targets", "marker"),
     [(["G<int>", "G<long>"], "~<...>'"), (["a.G", "b.G"], "'*.G"), (["G<int>", "a.G"], "~<...>'")],
 )
@@ -1164,7 +1181,31 @@ def test_failed_unbound_lookup_withdraws_the_real_absence_claim(repo, monkeypatc
     def locked(*_args, **_kwargs):
         raise sqlite3.OperationalError("database is locked")
 
+    auth = (repo / "auth.py").as_posix()
+    # The lookup runs for types only, so the target is a class.
+    with _store(repo) as store:
+        store.upsert_node(NodeInfo(
+            kind="Class", name="Session", file_path=auth,
+            line_start=1, line_end=2, language="python",
+        ))
+        store.commit()
     monkeypatch.setattr(GraphStore, "iter_unbound_inheritance_edges", locked)
+
+    result = query_graph(
+        pattern="inheritors_of", target=f"{auth}::Session", repo_root=str(repo),
+    )
+
+    assert result["status"] == "ok"
+    assert result["result_count"] == 0
+    assert "confidence" not in result
+
+
+def test_function_target_skips_the_unbound_lookup(repo, monkeypatch):
+    """Nothing inherits from a function, so its zero keeps its usual note."""
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("looked up unbound bases of a function")
+
+    monkeypatch.setattr(GraphStore, "iter_unbound_inheritance_edges", unexpected)
     auth = (repo / "auth.py").as_posix()
 
     result = query_graph(
@@ -1173,4 +1214,4 @@ def test_failed_unbound_lookup_withdraws_the_real_absence_claim(repo, monkeypatc
 
     assert result["status"] == "ok"
     assert result["result_count"] == 0
-    assert "confidence" not in result
+    assert "currency unverified" in result["confidence"]

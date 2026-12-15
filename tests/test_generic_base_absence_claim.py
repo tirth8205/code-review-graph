@@ -9,7 +9,17 @@ real absence" -- the strongest claim the tool makes, and a wrong one.
 
 A qualified base has the same gap: ``Outer<int>.Inner`` and ``App.CsPlain``
 are stored as written too, so ``inheritors_of Inner`` and ``inheritors_of
-CsPlain`` found nothing and said so just as firmly.
+CsPlain`` found nothing and said so just as firmly. PHP ``\\App\\PBase`` and
+C# ``global::Plain`` qualify a base with ``\\`` and ``::``.
+
+A type's own base is never its inheritor, even when it has the same name:
+``class TestCase(unittest.TestCase)`` and ``class ArrayList<E> extends
+java.util.ArrayList<E>`` keep the answer they had before.
+
+Imports are not read, so a library base that only shares the name, such as
+``unittest.TestCase`` beside a local ``TestCase``, counts too. That errs on the
+side of caution: the note says inheritors can be missing, and no row claims
+one. Reading imports is #943's work.
 
 This module pins only the claim: when such edges exist the note names the
 spelling they use and withdraws "real absence". The stored edge target is
@@ -370,3 +380,156 @@ def test_edges_stay_within_the_result_limit(tmp_path):
     assert result["result_count"] == 2
     assert len(result["edges"]) <= 2
     assert result["confidence"].startswith("2 inheritance edge(s) name 'GenericBase<...>'")
+
+
+def test_own_base_of_the_same_name_is_not_an_unbound_inheritor(tmp_path):
+    # ``TestCase -> unittest.TestCase`` starts at the queried type: it is the
+    # type's base, never one of its inheritors. The answer is complete.
+    repo = _built_repo(tmp_path / "wrapper", {
+        "tests/base.py": "import unittest\n\n\nclass TestCase(unittest.TestCase):\n    pass\n",
+        "tests/test_a.py": (
+            "from tests.base import TestCase\n\n\nclass TestA(TestCase):\n    pass\n"
+        ),
+    })
+
+    result = _inheritors(repo, "TestCase")
+
+    assert [row["name"] for row in result["results"]] == ["TestA"]
+    assert "confidence" not in result
+    assert "unittest.TestCase" not in [edge["target"] for edge in result["edges"]]
+
+
+@pytest.mark.parametrize(
+    ("files", "target"),
+    [
+        (
+            {"app/ArrayList.java": (
+                "package app;\n"
+                "public class ArrayList<E> extends java.util.ArrayList<E> { }\n"
+            )},
+            "ArrayList",
+        ),
+        ({"Model.cs": "namespace App;\npublic class Model<T> : Lib.Model<T> { }\n"}, "Model"),
+        (
+            {"app/models.py": (
+                "from django.db import models\n\n\nclass Model(models.Model):\n    pass\n"
+            )},
+            "Model",
+        ),
+        ({"src/Base.php": "<?php\nnamespace App;\nclass Base extends \\Lib\\Base {}\n"}, "Base"),
+    ],
+    ids=["java", "csharp", "python", "php"],
+)
+def test_wrapper_with_no_inheritors_is_still_a_real_absence(tmp_path, files, target):
+    repo = _built_repo(tmp_path / "wrapper", files)
+
+    result = _inheritors(repo, target)
+
+    assert result["result_count"] == 0
+    assert result.get("edges", []) == []
+    assert "real absence" in result["confidence"]
+
+
+@pytest.mark.parametrize(
+    ("files", "target", "spelling", "edge_target"),
+    [
+        (
+            {
+                "src/PBase.php": "<?php\nnamespace App;\nclass PBase {}\n",
+                "src/PSub.php": "<?php\nnamespace Other;\nclass PSub extends \\App\\PBase {}\n",
+            },
+            "PBase",
+            "'*\\PBase'",
+            "\\App\\PBase",
+        ),
+        (
+            {"Types.cs": "public class Plain { }\npublic class P : global::Plain { }\n"},
+            "Plain",
+            "'*::Plain'",
+            "global::Plain",
+        ),
+        (
+            {"Types.cs": (
+                "namespace App;\n"
+                "public class GenericBase<T> { }\n"
+                "public class G : global::GenericBase<int> { }\n"
+            )},
+            "GenericBase",
+            "'GenericBase<...>'",
+            "global::GenericBase<int>",
+        ),
+    ],
+    ids=["php-backslash", "csharp-global-plain", "csharp-global-generic"],
+)
+def test_backslash_and_double_colon_qualify_a_base_too(
+    tmp_path, files, target, spelling, edge_target,
+):
+    repo = _built_repo(tmp_path / "separator", files)
+
+    result = _inheritors(repo, target)
+
+    assert result["result_count"] == 0
+    confidence = result["confidence"]
+    assert "real absence" not in confidence
+    assert confidence.startswith(f"1 inheritance edge(s) name {spelling}")
+    assert len(confidence) <= MAX_CONFIDENCE_CHARS
+    assert [edge["target"] for edge in result["edges"]] == [edge_target]
+
+
+def test_library_base_of_the_same_name_counts_until_imports_are_read(tmp_path):
+    # ``unittest.TestCase`` is not the local ``TestCase``, but imports are not
+    # read yet (#943), so the note says inheritors can be missing. No row
+    # claims ``MyTest`` as an inheritor.
+    repo = _built_repo(tmp_path / "library", {
+        "tests/base.py": "class TestCase:\n    pass\n",
+        "tests/test_b.py": "import unittest\n\n\nclass MyTest(unittest.TestCase):\n    pass\n",
+    })
+
+    result = _inheritors(repo, "TestCase")
+
+    assert result["results"] == []
+    assert result["confidence"].startswith("1 inheritance edge(s) name '*.TestCase'")
+    assert [edge["target"] for edge in result["edges"]] == ["unittest.TestCase"]
+
+
+def test_library_edges_fill_only_the_room_the_rows_leave(tmp_path):
+    # A repo with its own ``Module`` beside ``nn.Module`` subclasses: the
+    # library edges are listed after the real row, within the result limit.
+    files = {
+        "app/base.py": "class Module:\n    pass\n",
+        "app/mine.py": "from app.base import Module\n\n\nclass Mine(Module):\n    pass\n",
+    }
+    for index in range(4):
+        files[f"app/layer{index}.py"] = (
+            f"from torch import nn\n\n\nclass Layer{index}(nn.Module):\n    pass\n"
+        )
+    repo = _built_repo(tmp_path / "module", files)
+
+    result = query_graph("inheritors_of", "Module", repo_root=str(repo), max_results=3)
+
+    assert result["status"] == "ok"
+    assert [row["name"] for row in result["results"]] == ["Mine"]
+    targets = [edge["target"] for edge in result["edges"]]
+    assert len(targets) == 3
+    assert targets.count("nn.Module") == 2
+    assert result["confidence"].startswith("4 inheritance edge(s) name '*.Module'")
+
+
+def test_lookup_runs_only_for_types(tmp_path, monkeypatch):
+    # Nothing inherits from a function, so its zero needs no scan of the
+    # inheritance edges and stays a real absence.
+    calls: list[str] = []
+    original = GraphStore.iter_unbound_inheritance_edges
+
+    def counted(self, name, *args, **kwargs):
+        calls.append(name)
+        return original(self, name, *args, **kwargs)
+
+    repo = _built_repo(tmp_path / "function", {"app/util.py": "def helper():\n    pass\n"})
+    monkeypatch.setattr(GraphStore, "iter_unbound_inheritance_edges", counted)
+
+    result = _inheritors(repo, "helper")
+
+    assert result["result_count"] == 0
+    assert "real absence" in result["confidence"]
+    assert calls == []

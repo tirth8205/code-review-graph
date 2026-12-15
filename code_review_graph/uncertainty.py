@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from .constants import GIT_TIMEOUT
 from .git_runner import run_git
-from .graph import _sanitize_name
+from .graph import _sanitize_name, base_qualifier
 from .incremental import _load_ignore_patterns, _should_ignore
 from .parser import normalize_file_path
 
@@ -312,8 +312,9 @@ def unbound_inheritors_note(name: str, targets: Sequence[str]) -> str:
     ``GenericBase<string>``, and ``class B : App.Plain`` against ``App.Plain``;
     ``inheritors_of`` cannot see either until #943 binds them. The spelling
     is named, ``GenericBase<...>`` or ``*.Plain``, so the reader can search for
-    it. Bounded here because ``query_graph`` also attaches it to non-empty
-    answers.
+    it; a qualified one takes the qualifier the first such edge uses, so PHP
+    ``\\App\\Plain`` reads ``*\\Plain``. Bounded here because ``query_graph``
+    also attaches it to non-empty answers.
     """
     # (text before, text after) the name for each spelling present. With no
     # targets the qualified form stands alone, so the budget below never
@@ -321,8 +322,12 @@ def unbound_inheritors_note(name: str, targets: Sequence[str]) -> str:
     forms: list[tuple[str, str]] = []
     if any(target.endswith(">") for target in targets):
         forms.append(("", "<...>"))
-    if not forms or any(not target.endswith(">") for target in targets):
-        forms.append(("*.", ""))
+    qualified = [target for target in targets if not target.endswith(">")]
+    if not forms or qualified:
+        qualifier = next(
+            (q for q in (base_qualifier(t, name) for t in qualified) if q is not None), ".",
+        )
+        forms.append((f"*{qualifier}", ""))
     prefix = f"{len(targets)} inheritance edge(s) name '"
     joiner = "' or '"
     suffix = "' and are not bound to this type (#943), so inheritors can be missing here"
@@ -358,15 +363,26 @@ def _known_csharp_arity(store: GraphStore, node: Any) -> int | None:
     return arity
 
 
+# The node kinds a type is stored as. Nothing inherits from a function or a
+# file, so the lookup below is skipped for them.
+_TYPE_KINDS = frozenset({"Class", "Type"})
+
+
 def unbound_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
     """Inheritance edges naming *node*'s type constructed or qualified, bound to no node.
 
     Each one may be an inheritor ``inheritors_of`` cannot report yet (#935).
     C# types are matched by arity where the graph records it, so ``I<int>``
-    does not caveat a plain ``I``. Returns ``None`` when the lookup fails,
-    which proves nothing either way, and never raises: this only withdraws a
-    claim, so it must not break the query.
+    does not caveat a plain ``I``. The type's own base edges are left out:
+    ``class TestCase(unittest.TestCase)`` names its base, not an inheritor.
+    Imports are not read, so a library base that only shares the name still
+    counts until #943. Returns ``[]`` for a node that is not a type, and
+    ``None`` when the database lookup fails (``sqlite3.Error``), which proves
+    nothing either way; that error is caught here because this only withdraws
+    a claim and must not break the query.
     """
+    if getattr(node, "kind", None) not in _TYPE_KINDS:
+        return []
     name = getattr(node, "name", None)
     if not isinstance(name, str) or not name:
         return []
@@ -375,6 +391,7 @@ def unbound_inheritance_edges(store: GraphStore, node: Any) -> list[Any] | None:
             name,
             language=getattr(node, "language", None) or None,
             arity=_known_csharp_arity(store, node),
+            exclude_source=getattr(node, "qualified_name", None) or None,
         ))
     except sqlite3.Error:
         logger.warning("Could not look up unbound bases of %s", name, exc_info=True)
