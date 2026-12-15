@@ -71,8 +71,8 @@
   `items.map(r => ...)` or `onClick={e => ...}`) are no longer indexed as
   standalone `Function` nodes named after their parameter or body identifier or
   reported as dead code; calls inside them stay attributed to their enclosing
-  function (#1236). Code a test calls from `it("...", done => ...)` now counts
-  as tested. JavaScript class fields such as `handleClick = (e) => ...` become
+  function (#1236). Code that a test calls from `it("...", done => ...)` now
+  counts as tested. JavaScript class fields such as `handleClick = (e) => ...` become
   `Function` nodes, as they already did in TypeScript. Run `build` to clear
   the old nodes from a graph you already have; `update` only re-reads files
   that changed.
