@@ -91,6 +91,8 @@ def test_a_locked_importer_leaves_every_file_as_it_was(tmp_path, monkeypatch):
 
     assert result["status"] == "error", result
     assert "zz.py" in result["error"]
+    # zz.py sorts last, so the other two files were written and then put back.
+    assert "the 2 file(s) already written were restored" in result["error"]
     assert result["edits_applied"] == 0
     assert result["files_not_restored"] == []
     for name, data in files.items():
