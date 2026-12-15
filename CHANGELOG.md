@@ -73,6 +73,8 @@
 - Go call queries find bare calls to package-level functions in sibling files
   of the same package when the name has one eligible declaration and is not
   shadowed.
+- Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
+  aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
