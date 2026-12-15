@@ -590,8 +590,10 @@ _TYPED_RECEIVER_LANGUAGES = frozenset({
     "csharp", "java", "kotlin", "tsx", "typescript",
 })
 #: Languages whose parser records a receiver's name but never its type, so
-#: ``v.map()`` says nothing about which ``map`` it calls.
-_UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust"})
+#: ``v.map()`` says nothing about which ``map`` it calls. In Go the one typed
+#: receiver is the method's own, and the parser binds that call itself; one
+#: left bare names a value of some other type (#1260).
+_UNTYPED_RECEIVER_LANGUAGES = frozenset({"rust", "go"})
 
 #: The edges whose endpoint is meant to name a node: (kind, column holding that
 #: endpoint, key ``_resolve_bare_endpoints`` manages it through).
@@ -3147,8 +3149,10 @@ class GraphStore:
         """Is this a call on another object whose type nothing records?
 
         Only for languages whose parser records the receiver's name and never
-        its type (Rust). In the typed languages a missing type means the
-        receiver is truly unknown, and ``_own_method_excluded`` covers that.
+        its type (Rust, Go). Go's parser binds a call on the method's own
+        receiver itself, so one still bare here is on a value of another
+        type. In the typed languages a missing type means the receiver is
+        truly unknown, and ``_own_method_excluded`` covers that.
         """
         receiver = edge_extra.get("receiver")
         return (
