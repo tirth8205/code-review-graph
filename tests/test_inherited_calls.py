@@ -550,6 +550,77 @@ def test_python_parent_outside_the_graph_stops_the_walk(tmp_path):
     assert row["target"] == "other"
 
 
+def test_python_instance_of_a_subclass_reaches_the_inherited_method(tmp_path):
+    """``manager.request()`` on a ``PoolManager()`` runs the base class's
+    ``request``; the receiver's own methods still bind to themselves. See: #1261"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n"
+            "    def urlopen(self, url):\n        return url\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n\n"
+            "def run():\n"
+            "    manager = PoolManager()\n"
+            "    manager.urlopen('/')\n"
+            "    return manager.request('/')\n\n\n"
+            "def typed(manager: PoolManager):\n"
+            "    return manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        inherited = _call_from(store, "use.py::run", "request")
+        own = _call_from(store, "use.py::run", "urlopen")
+        typed = _call_from(store, "use.py::typed", "request")
+    finally:
+        store.close()
+
+    assert inherited["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert inherited["tier"] == "INFERRED"
+    assert inherited["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+    assert own["target"] == f"{root}/net/pool.py::PoolManager.urlopen"
+    assert typed["target"] == inherited["target"]
+
+
+def test_python_instance_with_two_declaring_parents_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class A:\n    def m(self):\n        return 0\n\n\n"
+            "class B:\n    def m(self):\n        return 1\n\n\n"
+            "class C(A, B):\n    pass\n\n\n"
+            "def run():\n    c = C()\n    return c.m()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "tree.py::run", "m")
+    finally:
+        store.close()
+
+    assert row["target"] == "m"
+    assert row["tier"] == "UNRESOLVED"
+
+
+def test_python_instance_whose_base_is_outside_the_graph_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "base.py": "class Base:\n    def other(self):\n        return 1\n",
+        "child.py": (
+            "from base import Base\n"
+            "from somewhere import Mixin\n\n\n"
+            "class Child(Base, Mixin):\n    pass\n\n\n"
+            "def run():\n    child = Child()\n    return child.other()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "child.py::run", "other")
+    finally:
+        store.close()
+
+    # Mixin may declare ``other`` too, and Python would look there first.
+    assert row["target"] == "other"
+
+
 # -- Updates, cost and other readers -------------------------------------------
 
 
