@@ -84,6 +84,8 @@
   an `if` or a `foreach` keeps its first class; and `$this->service =
   app(X::class)` in `setUp` does not count as testing `X`. Run `build` to pick
   this up (#850).
+- Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
+  aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,
   `http` and `sign` only inside the repository, not in the folders above it.
   A repository cloned into `design-system/`, or checked out by the Action at
@@ -353,9 +355,14 @@
   `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
   component that passes it, so `dead-code` no longer reports it and
   `references_to` finds the component. This covers functions declared at the
-  top of the file, exported functions and imported names; a handler defined
-  inside the component, or a top-level arrow function that is not exported, is
-  not covered yet. Run `build` to pick it up (#1235, PR #1237).
+  top of the file, exported functions and imported names. Run `build` to pick
+  it up (#1235, PR #1237).
+- A function defined inside another function and passed by name, such as
+  `retry(_post_batch)` or `<List onSelect={onSelectOwner} />` inside the
+  function that defines it, now gets a `REFERENCES` edge too, so `dead-code` no
+  longer reports it. So does a top-level arrow function that is not exported,
+  such as `const handleSave = () => {}`. Only a definition the value can see
+  counts. Run `build` to pick it up (#1235).
 - A Jupyter notebook with `null` where the format expects an object, such as
   `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
   text, is parsed instead of failing. `build` used to leave the notebook out
