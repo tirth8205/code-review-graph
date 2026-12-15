@@ -8926,7 +8926,17 @@ class CodeParser:
                             scoped[_csharp_name(child.child_by_field_name("name"))] = ""
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
+                if language == "php":
+                    # PHP has no block scope: a variable set again inside the
+                    # block may hold either value after it.
+                    for name in [n for n in bindings if scoped.get(n) != bindings[n]]:
+                        bindings.pop(name)
                 return
+
+            if language == "php" and node.type == "foreach_statement":
+                # ``foreach ($xs as $k => $v)`` sets ``$k`` and ``$v`` again.
+                for name in self._php_foreach_variables(node):
+                    bindings.pop(name, None)
 
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
@@ -9322,6 +9332,26 @@ class CodeParser:
             return set()
         name = name_node.text.decode("utf-8", errors="replace")
         return {name} if name else set()
+
+    @staticmethod
+    def _php_foreach_variables(node) -> set[str]:
+        """Variables a PHP ``foreach (... as $k => $v)`` header sets."""
+        names: set[str] = set()
+        after_as = False
+        for child in node.children:
+            if child.type == "as":
+                after_as = True
+            elif child.type == ")" or child == node.child_by_field_name("body"):
+                break
+            elif after_as:
+                stack = [child]
+                while stack:
+                    current = stack.pop()
+                    if current.type == "variable_name":
+                        names.add(current.text.decode("utf-8", errors="replace"))
+                    else:
+                        stack.extend(current.named_children)
+        return names
 
     @classmethod
     def _store_typed_binding(

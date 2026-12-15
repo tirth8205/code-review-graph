@@ -77,13 +77,13 @@
   method, so the test is no longer a guess. A framework class such as
   `Illuminate\Contracts\Config\Repository`, from `app()` or `new`, is no
   longer taken for a class with the same short name in another namespace,
-  which made a test look like it covered code it never runs. Some cases,
-  shared with `new`, are still missed: `X::class` written in full or through
-  an alias does not count as a call to `X`; a method `X` inherits can be
-  pinned to a same-named method in another class; a variable set again inside
-  an `if` or a `foreach` keeps its first class; and `$this->service =
-  app(X::class)` in `setUp` does not count as testing `X`. Run `build` to pick
-  this up (#850).
+  which made a test look like it covered code it never runs. A variable set
+  again inside an `if`, a loop or a `foreach` header is no longer taken to
+  keep its first class. Some cases, shared with `new`, are still missed:
+  `X::class` written in full or through an alias does not count as a call to
+  `X`; a method `X` inherits can be pinned to a same-named method in another
+  class; and `$this->service = app(X::class)` in `setUp` does not count as
+  testing `X`. Run `build` to pick this up (#850).
 - Full builds now skip tracked symlinks whose targets cannot be read with a warning instead of
   aborting with a permission error.
 - Risk scores and flow criticality match security keywords such as `auth`,

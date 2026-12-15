@@ -210,6 +210,55 @@ def test_a_variable_assigned_again_is_not_pinned(tmp_path: Path) -> None:
     assert b_rows == {}
 
 
+@pytest.mark.parametrize("body", [
+    "        $service = app(A::class);\n"
+    "        if ($this->flag) {\n"
+    "            $service = app(B::class);\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        while ($this->flag) {\n"
+    "            if ($this->other) {\n"
+    "                $service = $this->other;\n"
+    "            }\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        foreach ($this->services as $service) {\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        foreach ($this->services as $name => $service) {\n"
+    "            $service->execute(1);\n"
+    "        }\n",
+], ids=["if", "nested-blocks", "foreach", "foreach-body"])
+def test_a_variable_set_again_in_a_block_is_not_pinned(
+    tmp_path: Path, body: str,
+) -> None:
+    a_rows, b_rows = _pinned_to(tmp_path, body)
+
+    # PHP has no block scope, so after the block ``$service`` may hold either
+    # value. The call stays a guess rather than a confident link to ``A``.
+    assert a_rows == {"test_it_runs": "ambiguous_call"}
+    if "app(B::class)" in body:
+        assert b_rows == {"test_it_runs": "ambiguous_call"}
+    else:
+        assert b_rows == {}
+
+
+def test_a_variable_used_in_a_block_keeps_its_class(tmp_path: Path) -> None:
+    a_rows, b_rows = _pinned_to(
+        tmp_path,
+        "        $service = app(A::class);\n"
+        "        if ($this->flag) {\n"
+        "            $service->execute(1);\n"
+        "        }\n",
+    )
+
+    assert a_rows == {"test_it_runs": None}
+    assert b_rows == {}
+
+
 def test_two_lookups_on_one_line_pin_nothing(tmp_path: Path) -> None:
     a_rows, b_rows = _pinned_to(
         tmp_path,
