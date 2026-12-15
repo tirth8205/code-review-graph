@@ -2063,6 +2063,7 @@ _SPRING_SCHEDULED_ANNOTATIONS = frozenset({"Scheduled", "Schedules"})
 _SPRING_EVENT_LISTENER_ANNOTATIONS = frozenset({"EventListener"})
 _SPRING_EVENT_PUBLISH_METHODS = frozenset({"publishEvent"})
 _GO_PACKAGE_CALL_PREFIX = "__crg_go_package_call__:"
+_GO_LOCAL_TYPE_PREFIX = "__crg_go_local_type__:"
 _GO_PACKAGE_CALL_CONTEXT = "__crg_go_package_call_context__"
 _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
@@ -4442,8 +4443,11 @@ class CodeParser:
         test_file = self._is_test_path(file_path_str)
         file_extra: dict = {}
         go_call_ids: set[int] = set()
+        go_local_types: dict[int, int] = {}
         if language == "go":
-            file_extra, go_call_ids = go_package_evidence(tree.root_node, Path(file_path_str))
+            file_extra, go_call_ids, go_local_types = go_package_evidence(
+                tree.root_node, Path(file_path_str),
+            )
             if dot_imports := file_extra.pop("go_dot_imports", []):
                 directories = (
                     self._resolve_go_package_dir(module, file_path_str) for module in dot_imports
@@ -4484,6 +4488,10 @@ class CodeParser:
             import_map[_GO_PACKAGE_CALL_CONTEXT] = ""
             import_map.update(
                 (f"{_GO_PACKAGE_CALL_PREFIX}{node_id}", "") for node_id in go_call_ids
+            )
+            import_map.update(
+                (f"{_GO_LOCAL_TYPE_PREFIX}{node_id}", str(offset))
+                for node_id, offset in go_local_types.items()
             )
         self._index_ambiguous_method_scopes(tree.root_node, language, import_map)
         if language == "python":
@@ -8292,6 +8300,17 @@ class CodeParser:
                     callable_symbols[bare].append(entry)
                 source_scopes[qualified] = node.parent_name
 
+        go_type_nodes: dict[int, str] = {}
+        go_symbol_counts: dict[str, int] = {}
+        if is_go:
+            for node in nodes:
+                if node.kind not in ("Function", "Class", "Type", "Test"):
+                    continue
+                qualified = self._node_qualified(node)
+                go_symbol_counts[qualified] = go_symbol_counts.get(qualified, 0) + 1
+                if "go_type_offset" in node.extra:
+                    go_type_nodes[node.extra.pop("go_type_offset")] = qualified
+
         go_receivers = {
             self._node_qualified(node): node.extra["go_receiver"]
             for node in nodes
@@ -8339,7 +8358,11 @@ class CodeParser:
         resolved: list[EdgeInfo] = []
         for edge in edges:
             if edge.kind == "CALLS" and GO_BARE_CALL_KEY in edge.extra:
-                if edge.extra[GO_BARE_CALL_KEY] and go_package_names.get(edge.target) is True:
+                if (offset := edge.extra.pop("go_local_type_offset", None)) is not None:
+                    qualified = go_type_nodes.get(offset)
+                    if qualified is not None and go_symbol_counts[qualified] == 1:
+                        edge.target = qualified
+                elif edge.extra[GO_BARE_CALL_KEY] and go_package_names.get(edge.target) is True:
                     # Preserve exact same-file calls in the parser. The graph
                     # rechecks them when sibling files define the same name.
                     edge.target = self._qualify(edge.target, file_path, None)
@@ -16860,6 +16883,12 @@ class CodeParser:
         # Tree-sitter maps struct/enum/actor/extension all to class_declaration;
         # protocol uses its own protocol_declaration node type.
         extra: dict = {}
+        if language == "go":
+            spec = child if child.type == "type_spec" else next(
+                (part for part in child.named_children if part.type == "type_spec"), None,
+            )
+            if spec is not None:
+                extra["go_type_offset"] = spec.start_byte
         if language == "csharp":
             extra["csharp_namespace"] = csharp_namespace
             parameters = next(
@@ -17685,6 +17714,9 @@ class CodeParser:
                 if callee is not None and callee.type == "identifier":
                     # Same-name calls on one line can have distinct bindings.
                     call_extra["source_offset"] = child.start_byte
+                    local_type = (import_map or {}).get(f"{_GO_LOCAL_TYPE_PREFIX}{child.id}")
+                    if local_type is not None:
+                        call_extra["go_local_type_offset"] = int(local_type)
                     call_extra[GO_BARE_CALL_KEY] = (
                         call_name
                         if f"{_GO_PACKAGE_CALL_PREFIX}{child.id}" in (import_map or {})
@@ -22209,17 +22241,11 @@ class CodeParser:
         """
         if not module or module.startswith("."):
             return None
-        if "." not in module.split("/", 1)[0]:
-            # No dot in the first segment is the standard library, by
-            # definition (``fmt``, ``net/http``, ``path/filepath``). Searching
-            # the filesystem for these instead would bind 149 of cli/cli's
-            # 3575 standard-library imports to same-named repository
-            # directories (context 133, embed 11, io 5).
-            return None
         # Memoised on the same cache, with the same key shape and eviction
         # cap, as :meth:`_resolve_module_to_file`; the ``go-pkg`` prefix keeps
         # a package directory from colliding with a file resolution.
-        cache_key = f"go-pkg:{Path(file_path).parent}:{module}"
+        is_test = file_path.endswith("_test.go")
+        cache_key = f"go-pkg:{Path(file_path).parent}:{is_test}:{module}"
         if cache_key in self._module_file_cache:
             cached = self._module_file_cache[cache_key]
             return Path(cached) if cached else None
@@ -22246,6 +22272,25 @@ class CodeParser:
             package_dir = self._go_package_dir(record, module, boundary)
             if package_dir is not None:
                 candidates.append(package_dir)
+        # In the Go source tree, an external test imports its own package
+        # by its standard-library path, without the src/go.mod's std prefix.
+        # Require that explicit module and an exact same-directory match.
+        if file_path.endswith("_test.go"):
+            for record in chain:
+                if (
+                    record.path == "std"
+                    and record.root.name == "src"
+                    and caller_dir.relative_to(record.root).as_posix() == module
+                ):
+                    candidates.append(caller_dir)
+        # Undotted paths need an explicit module/replace match. Do not probe
+        # vendor or a relative directory for a normal standard-library import.
+        if "." not in module.split("/", 1)[0]:
+            return next(
+                (directory for directory in candidates
+                 if self._go_package_holds_source(directory, boundary)),
+                None,
+            )
         # ``vendor/<import path>`` holds a dependency's own source in-tree.
         # It is only a target when the build actually indexes it: the default
         # ignore patterns exclude ``**/vendor/**``, and 73,507 of kubernetes'

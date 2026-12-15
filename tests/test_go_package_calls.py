@@ -124,7 +124,6 @@ def test_go_bare_name_is_not_a_match(filename, source, definition, tmp_path):
         ("type T func()\nfunc (Helper T) Check() { Helper() }", "T.Check"),
         ("func Check() { _ = func(Helper func()) { Helper() } }", "Check"),
         ("func Check() { var (\nHelper = func() {}\n); Helper() }", "Check"),
-        ("func Check() { type Helper string; _ = Helper(\"abc\") }", "Check"),
         ("func Check() { for _, Helper := range []func(){func(){}} { Helper() } }", "Check"),
         ("func Check() { if Helper := func() {}; true { Helper() } }", "Check"),
         ("func Check(ch chan func()) { select { case Helper := <-ch: Helper() } }", "Check"),
@@ -385,3 +384,148 @@ def test_go_reviewer_deduplicates_same_binding_on_one_line(tmp_path):
     helper = _qualified(tmp_path, "helper.go", "helper")
     assert _call_targets(tmp_path, "Check") == [helper]
     assert [r["name"] for r in _query(tmp_path, "callers_of", helper)["results"]] == ["Check"]
+
+
+def test_go_helper_budget_counts_distinct_callers(tmp_path):
+    tests = "\n".join(
+        f"func TestCase{index}(t *testing.T) {{ helper(); helper() }}"
+        for index in range(30)
+    )
+    _fixture(tmp_path, {
+        "widget.go": "package demo\nfunc Widget() {}\n",
+        "widget_test.go": (
+            'package demo\nimport "testing"\nfunc helper() { Widget() }\n'
+            + tests + "\n"
+        ),
+    })
+    _build(tmp_path)
+
+    names = {row["name"] for row in _query(tmp_path, "tests_for", "Widget")["results"]}
+    assert names == {f"TestCase{index}" for index in range(30)}
+
+
+def test_go_dot_import_resolves_a_local_module_without_a_dot(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": 'package demo\nimport . "demo/util"\nfunc Run() { Shared() }\n',
+        "util/util.go": "package util\nfunc Shared() {}\n",
+    })
+    _write(tmp_path, "go.mod", "module demo\n\ngo 1.23\n")
+    _build(tmp_path)
+
+    target = _qualified(tmp_path, "util/util.go", "Shared")
+    assert {row["name"] for row in _query(tmp_path, "callers_of", target)["results"]} == {
+        "Run",
+    }
+
+
+@pytest.mark.parametrize(("body", "linux", "windows", "target_name"), [
+    ("platformInit()", "func platformInit() {}", "var platformInit = func() {}", "platformInit"),
+    ("_ = RawMessage(nil)", "type RawMessage []byte", "type RawMessage = []byte", "RawMessage"),
+])
+def test_go_platform_alternative_keeps_the_only_indexed_callable(
+    body, linux, windows, target_name, tmp_path,
+):
+    _fixture(tmp_path, {
+        "run.go": f"package demo\nfunc Run() {{ {body} }}\n",
+        "init_linux.go": f"package demo\n{linux}\n",
+        "init_windows.go": f"package demo\n{windows}\n",
+    })
+    _build(tmp_path)
+
+    target = _qualified(tmp_path, "init_linux.go", target_name)
+    assert _query(tmp_path, "callees_of", "Run")["results"][0]["resolution"] == "ambiguous"
+    assert {row["name"] for row in _query(tmp_path, "callers_of", target)["results"]} == {
+        "Run",
+    }
+
+
+@pytest.mark.parametrize(("file", "prefix"), [
+    ("_old.go", ""),
+    (".old.go", ""),
+    ("gen.go", "//go:build ignore\n\n"),
+    ("legacy.go", "// +build ignore\n\n"),
+])
+def test_go_ignored_file_does_not_create_a_package_binding(file, prefix, tmp_path):
+    _fixture(tmp_path, {
+        "run.go": "package demo\nfunc Run() { Helper() }\n",
+        "helper.go": "package demo\nfunc Helper() {}\n",
+        file: prefix + "package demo\nfunc Helper() {}\n",
+    })
+    _build(tmp_path)
+
+    assert _call_targets(tmp_path, "Run") == [_qualified(tmp_path, "helper.go", "Helper")]
+
+
+def test_go_ignore_in_a_compound_build_tag_keeps_the_variant(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": "package demo\nfunc Run() { Helper() }\n",
+        "helper.go": "//go:build ignore || linux\n\npackage demo\nfunc Helper() {}\n",
+    })
+    _build(tmp_path)
+
+    assert _call_targets(tmp_path, "Run") == [_qualified(tmp_path, "helper.go", "Helper")]
+
+
+def test_go_conversion_to_a_local_type_keeps_the_same_file_edge(tmp_path):
+    _fixture(tmp_path, {
+        "kind_test.go": (
+            'package demo\nimport "testing"\n'
+            'func TestByteKind(t *testing.T) { type byteKind []byte; _ = byteKind("hi") }\n'
+        ),
+        "shadow.go": "package demo\nfunc byteKind(string) {}\n",
+    })
+    _build(tmp_path)
+
+    targets = _call_targets(tmp_path, "TestByteKind")
+    assert _qualified(tmp_path, "kind_test.go", "byteKind") in targets
+    assert _qualified(tmp_path, "shadow.go", "byteKind") not in targets
+
+
+def test_go_std_module_dot_import_from_its_external_test(tmp_path):
+    _fixture(tmp_path, {
+        "src/math/math.go": "package math\nfunc Shared() {}\n",
+        "src/math/math_test.go": (
+            'package math_test\nimport . "math"\nfunc Check() { Shared() }\n'
+        ),
+        "src/other/other.go": (
+            'package other\nimport . "math"\nfunc Unrelated() { Shared() }\n'
+        ),
+    })
+    _write(tmp_path, "src/go.mod", "module std\n\ngo 1.23\n")
+    _build(tmp_path)
+
+    target = _qualified(tmp_path, "src/math/math.go", "Shared")
+    assert {row["name"] for row in _query(tmp_path, "callers_of", target)["results"]} == {
+        "Check",
+    }
+
+
+def test_go_stdlib_dot_import_does_not_infer_a_local_directory(tmp_path):
+    _fixture(tmp_path, {
+        "math/math.go": "package math\nfunc Shared() {}\n",
+        "math/math_test.go": (
+            'package math_test\nimport . "math"\nfunc Check() { Shared() }\n'
+        ),
+    })
+    _build(tmp_path)
+
+    assert _call_targets(tmp_path, "Check") == ["Shared"]
+
+
+def test_go_local_type_does_not_bind_when_shadowed_by_a_variable(tmp_path):
+    _fixture(tmp_path, {
+        "kind.go": (
+            "package demo\n"
+            "func Check() {\n"
+            "    type Kind string\n"
+            '    _ = Kind("a")\n'
+            "    { Kind := func() {}; Kind() }\n"
+            "}\n"
+        ),
+        "shadow.go": "package demo\nfunc Kind() {}\n",
+    })
+    _build(tmp_path)
+
+    assert set(_call_targets(tmp_path, "Check")) == {
+        "Kind", _qualified(tmp_path, "kind.go", "Kind"),
+    }

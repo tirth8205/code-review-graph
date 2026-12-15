@@ -2741,7 +2741,7 @@ class GraphStore:
                 batch = keys[start:start + 450]
                 placeholders = ",".join("?" for _ in batch)
                 for row in self._conn.execute(  # nosec B608
-                    "SELECT target_qualified, COUNT(*) AS n FROM edges "
+                    "SELECT target_qualified, COUNT(DISTINCT source_qualified) AS n FROM edges "
                     f"WHERE kind = 'CALLS' AND target_qualified IN ({placeholders}) "
                     "GROUP BY target_qualified", batch,
                 ).fetchall():
@@ -4052,6 +4052,8 @@ class GraphStore:
             "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'go'",
         ):
             extra = _load_edge_extra(row["extra"])
+            if extra.get("go_build_ignored"):
+                continue
             package = extra.get("go_package")
             names = extra.get("go_package_names")
             if not isinstance(package, str) or not isinstance(names, dict):
@@ -4253,7 +4255,7 @@ class GraphStore:
                 go_platform_alternatives = (
                     local_declarations
                     and not supported
-                    and len(ambiguity_supported) > 1
+                    and bool(ambiguity_supported)
                     and all(path in constrained_go_files for path, _ in declarations)
                 )
             elif class_backed is not None:
@@ -4365,7 +4367,7 @@ class GraphStore:
                 elif ambiguity_supported:
                     resolution = (
                         "ambiguous"
-                        if len(ambiguity_supported) > 1
+                        if len(ambiguity_supported) > 1 or go_platform_alternatives
                         else "unresolved"
                     )
                     resolution_candidates = ambiguity_supported

@@ -342,7 +342,7 @@ _CPP_IDENTITY_METADATA_KEY = "cpp_identity_version"
 CSHARP_IDENTITY_VERSION = "6"
 _CSHARP_IDENTITY_METADATA_KEY = "csharp_identity_version"
 _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
-GO_IDENTITY_VERSION = "1"
+GO_IDENTITY_VERSION = "2"
 _GO_IDENTITY_METADATA_KEY = "go_identity_version"
 _GO_PENDING_METADATA_KEY = "go_identity_pending_files"
 # Nested class members take the full scope chain (#934). A graph built before
