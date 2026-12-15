@@ -1,0 +1,428 @@
+"""A method's return annotation types the name its call is bound to.
+
+Issue #1261. ``conn = self.connection_from_host(host)`` on a method written
+``-> Pool`` left ``conn`` with no type, so ``conn.urlopen(url)`` stayed a
+bare ``urlopen`` even though the file says plainly which class it is. Only
+module-level ``def`` annotations and ``@property`` getters were read.
+
+The method's own annotation is the only thing read: no method body is
+inspected for a return type. Everything else keeps the honest default: a
+method with no annotation, two answers for one method, a builtin return, a
+decorator that may wrap the method, and an ``async def`` all leave the call
+unresolved.
+
+Assertions go through ``query_graph``, the entry point the MCP tool calls,
+and name exact targets, as ``tests/test_python_receiver_shapes.py`` does.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import full_build
+from code_review_graph.parser import CodeParser
+from code_review_graph.postprocessing import run_post_processing
+from code_review_graph.tools import query_graph
+
+# The issue's own sample: three classes share ``urlopen``.
+_POOL = '''\
+from functools import wraps
+
+
+def wrap(function):
+    @wraps(function)
+    def inner(*args, **kwargs):
+        return function(*args, **kwargs)
+    return inner
+
+
+class Pool:
+    def urlopen(self, url):
+        return url
+
+
+class ProxyManager:
+    def urlopen(self, url):
+        return None
+
+
+class Registry:
+    def get(self, key):
+        return key
+
+
+class PoolManager:
+    def __init__(self):
+        self.conn = self.connection_from_host("example.com")
+
+    def urlopen(self, url):
+        return url
+
+    def connection_from_host(self, host) -> Pool:
+        return Pool()
+
+    def through_annotated_return(self, url):
+        conn = self.connection_from_host("example.com")
+        return conn.urlopen(url)
+
+    def through_field(self, url):
+        return self.conn.urlopen(url)
+
+    def unannotated(self, host):
+        return Pool()
+
+    def through_unannotated_return(self, url):
+        conn = self.unannotated("example.com")
+        return conn.urlopen(url)
+
+    def headers(self) -> dict[str, str]:
+        return {}
+
+    def through_builtin_return(self):
+        found = self.headers()
+        return found.get("host")
+
+    def pair(self) -> tuple[Pool, ProxyManager]:
+        return Pool(), ProxyManager()
+
+    def through_tuple_first(self, url):
+        conn, proxy = self.pair()
+        return conn.urlopen(url)
+
+    def through_tuple_second(self, url):
+        conn, proxy = self.pair()
+        return proxy.urlopen(url)
+
+    @staticmethod
+    def build() -> Pool:
+        return Pool()
+
+    def through_static_method(self, url):
+        conn = self.build()
+        return conn.urlopen(url)
+
+    @wrap
+    def wrapped(self) -> Pool:
+        return Pool()
+
+    def through_wrapped_method(self, url):
+        conn = self.wrapped()
+        return conn.urlopen(url)
+
+    async def connect(self) -> Pool:
+        return Pool()
+
+    def through_async_without_await(self, url):
+        conn = self.connect()
+        return conn.urlopen(url)
+
+    def reads_without_calling(self):
+        handler = self.connection_from_host
+        return handler
+
+
+class Twice:
+    def make(self) -> Pool:
+        return Pool()
+
+    def make(self) -> ProxyManager:  # noqa: F811
+        return ProxyManager()
+
+    def through_disagreeing_return(self, url):
+        conn = self.make()
+        return conn.urlopen(url)
+'''
+
+_CONNECTIONPOOL = '''\
+class HTTPConnectionPool:
+    def urlopen(self, url):
+        return url
+'''
+
+# Same class name, never imported by ``poolmanager``: the edge must not land
+# here.
+_DECOY = '''\
+class HTTPConnectionPool:
+    def urlopen(self, url):
+        return None
+'''
+
+_POOLMANAGER = '''\
+from .connectionpool import HTTPConnectionPool
+
+
+class HostManager:
+    def connection_from_host(self, host) -> HTTPConnectionPool:
+        return HTTPConnectionPool()
+
+    def through_imported_return(self, url):
+        conn = self.connection_from_host("example.com")
+        return conn.urlopen(url)
+'''
+
+_USE = '''\
+from .pool import PoolManager
+from .poolmanager import HostManager
+
+
+def outside_local_return(url):
+    manager = PoolManager()
+    conn = manager.connection_from_host("example.com")
+    return conn.urlopen(url)
+
+
+def outside_typed_parameter(manager: PoolManager, url):
+    conn = manager.connection_from_host("example.com")
+    return conn.urlopen(url)
+
+
+def outside_imported_return(url):
+    manager = HostManager()
+    conn = manager.connection_from_host("example.com")
+    return conn.urlopen(url)
+
+
+def outside_reads_without_calling():
+    manager = PoolManager()
+    handler = manager.connection_from_host
+    return handler
+'''
+
+
+@pytest.fixture(scope="module")
+def repo(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("method_returns")
+    package = root / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "pool.py").write_text(_POOL, encoding="utf-8")
+    (package / "connectionpool.py").write_text(_CONNECTIONPOOL, encoding="utf-8")
+    (package / "decoy.py").write_text(_DECOY, encoding="utf-8")
+    (package / "poolmanager.py").write_text(_POOLMANAGER, encoding="utf-8")
+    (package / "use.py").write_text(_USE, encoding="utf-8")
+    db_path = root / ".code-review-graph" / "graph.db"
+    store = GraphStore(db_path)
+    try:
+        full_build(root, store)
+        run_post_processing(store)
+    finally:
+        store.close()
+    return root
+
+
+def _qn(repo_root: Path, relative: str, symbol: str) -> str:
+    return f"{(repo_root / relative).resolve().as_posix()}::{symbol}"
+
+
+def _callers(repo_root: Path, qualified_name: str) -> set[str]:
+    """``callers_of`` through the tool, as the set of caller names."""
+    found = query_graph(
+        pattern="callers_of", target=qualified_name,
+        repo_root=str(repo_root), detail_level="standard", max_results=500,
+    )
+    assert found["status"] == "ok", found
+    return {result["name"] for result in found["results"]}
+
+
+def _bindings(repo_root: Path, relative: str, receiver: str) -> dict[int, str]:
+    """``receiver_binding`` of each call on *receiver*, by line."""
+    _nodes, edges = CodeParser(repo_root=repo_root).parse_file(
+        repo_root / relative,
+    )
+    return {
+        edge.line: edge.extra.get("receiver_binding")
+        for edge in edges
+        if edge.kind == "CALLS" and edge.extra.get("receiver") == receiver
+    }
+
+
+@pytest.fixture(scope="module")
+def pool_urlopen_callers(repo) -> set[str]:
+    return _callers(repo, _qn(repo, "pkg/pool.py", "Pool.urlopen"))
+
+
+# ---------------------------------------------------------------------------
+# (a) the issue's sample
+# ---------------------------------------------------------------------------
+
+
+def test_a_method_return_annotation_types_the_bound_name(pool_urlopen_callers):
+    """``conn = self.connection_from_host()`` with ``-> Pool``."""
+    assert "through_annotated_return" in pool_urlopen_callers
+
+
+def test_the_same_named_methods_on_other_classes_get_nothing(repo):
+    for decoy in ("ProxyManager.urlopen", "PoolManager.urlopen"):
+        assert "through_annotated_return" not in _callers(
+            repo, _qn(repo, "pkg/pool.py", decoy),
+        )
+
+
+def test_a_field_bound_from_a_method_call_is_typed(pool_urlopen_callers):
+    """``self.conn = self.connection_from_host()`` in ``__init__``."""
+    assert "through_field" in pool_urlopen_callers
+
+
+def test_a_static_method_called_on_the_instance_is_typed(pool_urlopen_callers):
+    assert "through_static_method" in pool_urlopen_callers
+
+
+# ---------------------------------------------------------------------------
+# (b) the returned class is imported from another module
+# ---------------------------------------------------------------------------
+
+
+def test_an_imported_return_class_links_to_its_own_module(repo):
+    assert "through_imported_return" in _callers(
+        repo, _qn(repo, "pkg/connectionpool.py", "HTTPConnectionPool.urlopen"),
+    )
+
+
+def test_an_imported_return_class_is_not_a_same_named_class_elsewhere(repo):
+    decoy = _callers(repo, _qn(repo, "pkg/decoy.py", "HTTPConnectionPool.urlopen"))
+    assert "through_imported_return" not in decoy
+    assert "outside_imported_return" not in decoy
+
+
+# ---------------------------------------------------------------------------
+# (c) the method is called from another file
+# ---------------------------------------------------------------------------
+
+
+def test_a_method_on_an_instance_from_another_file_is_typed(pool_urlopen_callers):
+    """``manager = PoolManager(); conn = manager.connection_from_host()``."""
+    assert "outside_local_return" in pool_urlopen_callers
+
+
+def test_a_typed_parameter_from_another_file_is_typed(pool_urlopen_callers):
+    assert "outside_typed_parameter" in pool_urlopen_callers
+
+
+def test_an_imported_return_class_from_another_file_is_typed(repo):
+    """The class the method returns is itself imported by the method's module."""
+    assert "outside_imported_return" in _callers(
+        repo, _qn(repo, "pkg/connectionpool.py", "HTTPConnectionPool.urlopen"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# (d)-(f) no answer, two answers, or a builtin answer: the call stays bare
+# ---------------------------------------------------------------------------
+
+
+def test_an_unannotated_method_types_nothing(pool_urlopen_callers):
+    assert "through_unannotated_return" not in pool_urlopen_callers
+
+
+def test_two_definitions_that_disagree_type_nothing(repo, pool_urlopen_callers):
+    assert "through_disagreeing_return" not in pool_urlopen_callers
+    assert "through_disagreeing_return" not in _callers(
+        repo, _qn(repo, "pkg/pool.py", "ProxyManager.urlopen"),
+    )
+
+
+def test_two_same_named_classes_type_nothing(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "    def use(self, url):\n"
+        "        conn = self.make()\n"
+        "        return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    assert set(_bindings(tmp_path, "models.py", "conn").values()) == {"unknown"}
+
+
+def test_disagreeing_classes_in_another_module_type_nothing(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Other:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Other:\n        return Other()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(
+        "from models import Maker\n\n"
+        "def use(maker: Maker, url):\n"
+        "    conn = maker.make()\n"
+        "    return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+
+
+def test_a_builtin_return_stays_bare(repo):
+    assert "through_builtin_return" not in _callers(
+        repo, _qn(repo, "pkg/pool.py", "Registry.get"),
+    )
+    assert set(_bindings(repo, "pkg/pool.py", "found").values()) == {"builtin"}
+
+
+def test_a_decorator_that_may_wrap_the_method_types_nothing(pool_urlopen_callers):
+    assert "through_wrapped_method" not in pool_urlopen_callers
+
+
+def test_an_async_method_called_without_await_types_nothing(pool_urlopen_callers):
+    """The call gives back a coroutine, not the annotated class."""
+    assert "through_async_without_await" not in pool_urlopen_callers
+
+
+# ---------------------------------------------------------------------------
+# (g) a tuple return annotation
+# ---------------------------------------------------------------------------
+
+
+def test_a_tuple_return_types_each_position(repo, pool_urlopen_callers):
+    assert "through_tuple_first" in pool_urlopen_callers
+    assert "through_tuple_second" not in pool_urlopen_callers
+    assert "through_tuple_second" in _callers(
+        repo, _qn(repo, "pkg/pool.py", "ProxyManager.urlopen"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# (h) reading a method without calling it is not a property read
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("relative", "caller"),
+    [
+        ("pkg/pool.py", "reads_without_calling"),
+        ("pkg/use.py", "outside_reads_without_calling"),
+    ],
+)
+def test_reading_a_method_without_calling_it_adds_no_edge(repo, relative, caller):
+    _nodes, edges = CodeParser(repo_root=repo).parse_file(repo / relative)
+    assert not [
+        edge for edge in edges
+        if edge.kind == "CALLS" and edge.extra.get("python_property_read")
+    ]
+    assert caller not in _callers(
+        repo, _qn(repo, "pkg/pool.py", "PoolManager.connection_from_host"),
+    )
+
+
+def test_the_whole_answer_is_exactly_the_shapes_the_files_state(
+    pool_urlopen_callers,
+):
+    """The full set, so a future widening cannot slip past unnoticed."""
+    assert pool_urlopen_callers == {
+        "through_annotated_return",
+        "through_field",
+        "through_static_method",
+        "through_tuple_first",
+        "outside_local_return",
+        "outside_typed_parameter",
+    }

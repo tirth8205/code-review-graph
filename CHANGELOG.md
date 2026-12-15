@@ -357,6 +357,13 @@
   it was lost: those imports stayed bare names, and `importers_of` and the
   impact radius of a shared library missed the apps that use it. As in tsc,
   the path as written is tried first, then with `.json` added (#1199).
+- Python: a method's return annotation now types the name its call is bound
+  to, so `conn = self.connection_from_host(host)` on a method written
+  `-> Pool` links `conn.urlopen(url)` to `Pool.urlopen`, from the same file or
+  another one. Before, only a top-level `def` or a `@property` was read and
+  the call stayed a bare `urlopen`. A method with no annotation, two that
+  disagree, an `async def`, or one wrapped by an unknown decorator still
+  types nothing (#1261).
 
 ## [2.4.0] - 2026-11-10
 
