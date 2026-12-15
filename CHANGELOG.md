@@ -98,6 +98,10 @@
   that changed.
 - On Windows, two processes writing the context-history log at once no longer
   lose the older log.
+- C# caller queries, flows and architecture reports flag missing handler
+  links when the graph sees MediatR or Mediator dispatch, also through a
+  `global using` in another file or a full type name such as
+  `MediatR.IMediator` (#936).
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
