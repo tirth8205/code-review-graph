@@ -1288,7 +1288,8 @@ def compute_risk_score(
       - Community crossing: 0.05 per caller from a different community, capped at 0.15
       - Test coverage: 0.30 (untested) scaling down to 0.05 (5+ TESTED_BY edges);
         none for a lifecycle method in test code, which has no coverage to lack
-      - Security sensitivity: 0.20 if name matches security keywords
+      - Security sensitivity: 0.20 if the name, or the path inside the
+        repository, matches security keywords
       - Caller count: callers / 20, capped at 0.10
       - Change frequency (opt-in): commits touching the file / 10, capped
         at 0.15
