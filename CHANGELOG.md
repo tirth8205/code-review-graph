@@ -87,6 +87,15 @@
   MSTest project `tests_for` found nothing and a change review listed covered
   code as untested. The next `update` reads every C# file again to pick this
   up (#1223).
+- Inline JavaScript, TypeScript and TSX arrow callbacks (such as
+  `items.map(r => ...)` or `onClick={e => ...}`) are no longer indexed as
+  standalone `Function` nodes named after their parameter or body identifier or
+  reported as dead code; calls inside them stay attributed to their enclosing
+  function (#1236). Code that a test calls from `it("...", done => ...)` now
+  counts as tested. JavaScript class fields such as `handleClick = (e) => ...` become
+  `Function` nodes, as they already did in TypeScript. Run `build` to clear
+  the old nodes from a graph you already have; `update` only re-reads files
+  that changed.
 - A build no longer imports Python modules from the repository it parses. The
   grammar check and the parse workers started a new Python in the repository
   folder, which looks there first, so a file such as
