@@ -256,9 +256,16 @@ def _receiver_call(calls: list[dict], source: str, receiver: str) -> dict:
 
 
 def test_calls_on_values_of_other_types_stay_unbound(tmp_path):
-    calls = _calls(_build(tmp_path))
+    root = _build(tmp_path)
+    calls = _calls(root)
 
-    for receiver, name in (("c", "Close"), ("out", "String"), ("ts", "Close")):
+    # ``c`` has a declared type in the repo, so the call binds to that type's
+    # method (#1262), never to the same-file ``lzwReader.Close``.
+    row = _receiver_call(calls, "Run", "c")
+    assert row["target"] == _node(root, "client.go", "Client.Close"), row
+    assert row["tier"] == "INFERRED", row
+
+    for receiver, name in (("out", "String"), ("ts", "Close")):
         row = _receiver_call(calls, "Run", receiver)
         assert row["target"] == name, row
         assert row["tier"] == "UNRESOLVED", row
@@ -268,8 +275,8 @@ def test_package_level_call_on_a_value_stays_unbound(tmp_path):
     root = _build(tmp_path)
     row = _receiver_call(_calls(root), (root / "vars.go").as_posix(), "c")
 
-    assert row["target"] == "Close", row
-    assert row["tier"] == "UNRESOLVED", row
+    assert row["target"] == _node(root, "client.go", "Client.Close"), row
+    assert row["target"] != _node(root, "vars.go", "gzipReader.Close"), row
 
 
 def test_call_on_own_receiver_still_binds(tmp_path):
@@ -303,23 +310,27 @@ def test_method_promoted_from_embedded_struct_still_binds(tmp_path):
 
 
 def test_function_does_not_bind_a_call_on_a_value_to_itself(tmp_path):
-    row = _receiver_call(_calls(_build(tmp_path)), "Info", "std")
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Info", "std")
 
-    assert row["target"] == "Info", row
+    assert row["target"] == _node(root, "logx/log.go", "Logger.Info"), row
+    assert row["target"] != _node(root, "logx/log.go", "Info"), row
 
 
 def test_value_call_does_not_bind_to_same_named_package_function(tmp_path):
-    row = _receiver_call(_calls(_build(tmp_path)), "Main", "l")
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Main", "l")
 
-    assert row["target"] == "Info", row
-    assert row["tier"] != "INFERRED", row
+    assert row["target"] == _node(root, "logx/log.go", "Logger.Info"), row
+    assert row["target"] != _node(root, "logx/log.go", "Info"), row
 
 
 def test_value_call_does_not_bind_to_same_named_type(tmp_path):
-    row = _receiver_call(_calls(_build(tmp_path)), "Handle", "c")
+    root = _build(tmp_path)
+    row = _receiver_call(_calls(root), "Handle", "c")
 
-    assert row["target"] == "Response", row
-    assert row["tier"] != "INFERRED", row
+    assert row["target"] == _node(root, "web/web.go", "Ctx.Response"), row
+    assert row["target"] != _node(root, "web/web.go", "Response"), row
 
 
 def test_package_call_does_not_bind_to_same_file_function(tmp_path):
