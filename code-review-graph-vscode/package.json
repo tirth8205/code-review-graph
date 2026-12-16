@@ -244,6 +244,11 @@
     "esbuild": "^0.20.0",
     "typescript": "^5.3.3"
   },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.8"
+    }
+  },
   "dependencies": {
     "better-sqlite3": "^12.4.1",
     "d3": "^7.9.0"
