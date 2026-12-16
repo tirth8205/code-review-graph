@@ -7698,6 +7698,63 @@ class CodeParser:
             i += 1
         return " ".join(text[sig_start:].split())
 
+    @staticmethod
+    def _sql_dollar_statement_ends(
+        root: Any, source: bytes,
+    ) -> dict[tuple[int, int], tuple[int, int]]:
+        """Map CREATE positions to the last statement line and body end relative to CREATE.
+
+        The SQL grammar exposes the tokens even when CREATE PROCEDURE is
+        recovered as an ERROR. Ignore the body up to the same delimiter:
+        semicolons and CREATE tokens inside it do not end the outer statement.
+        """
+        ends: dict[tuple[int, int], tuple[int, int]] = {}
+        stack = [root]
+        start: tuple[int, int] | None = None
+        create_byte = 0
+        close_offset = 0
+        body_line = 0
+        body_end = 0
+        as_end = 0
+        while stack:
+            node = stack.pop()
+            if node.end_byte <= body_end:
+                continue
+            if node.child_count:
+                stack.extend(reversed(node.children))
+                continue
+            if node.is_missing or node.start_byte < body_end:
+                continue
+            if node.type in ("keyword_create", ";"):
+                if start is not None and body_line:
+                    last_line = node.end_point[0] + 1 if node.type == ";" else body_line
+                    ends[start] = (last_line, close_offset)
+                # Index Point tuples directly. Attribute access can crash tree-sitter 0.26.
+                start = (
+                    (node.start_point[0], node.start_point[1])
+                    if node.type == "keyword_create" else None
+                )
+                create_byte = node.start_byte
+                body_line = as_end = 0
+            elif node.type == "keyword_as":
+                as_end = node.end_byte
+            elif (
+                node.type == "dollar_quote" and start is not None and as_end
+                and not source[as_end:node.start_byte].strip()
+            ):
+                delimiter = source[node.start_byte:node.end_byte]
+                close = source.find(delimiter, node.end_byte)
+                if close != -1:
+                    body_end = close + len(delimiter)
+                    # Regex offsets count characters, while tree-sitter counts bytes.
+                    close_offset = len(source[create_byte:close].decode("utf-8", errors="replace"))
+                    body_line = node.end_point[0] + 1 + source.count(
+                        b"\n", node.end_byte, body_end,
+                    )
+        if start is not None and body_line:
+            ends[start] = (body_line, close_offset)
+        return ends
+
     def _parse_sql(
         self, path: Path, source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -7773,11 +7830,14 @@ class CodeParser:
 
         # --- tree-sitter pass ---
         parser = self._get_parser("sql")
+        dollar_statement_ends: dict[tuple[int, int], tuple[int, int]] = {}
         if parser:
             tree = parser.parse(source)
             self._walk_sql_tree(
                 tree.root_node, source, file_path_str, nodes, edges,
             )
+            if b"$" in source and self._SQL_PROC_RE.search(text):
+                dollar_statement_ends = self._sql_dollar_statement_ends(tree.root_node, source)
 
         # Whether the PL/SQL-specific passes below (body-span computation
         # and CALLS extraction) should run at all. Plain ANSI/T-SQL/MySQL
@@ -7810,17 +7870,23 @@ class CodeParser:
         }
 
         # --- regex fallback for CREATE PROCEDURE ---
-        # Body-span computation and CALLS extraction only run for confirmed
-        # Oracle PL/SQL; a plain ANSI/T-SQL/MySQL procedure still gets a
-        # Function node (as before this file supported PL/SQL at all), just
-        # without a computed body span.
+        # Use dollar-quoted statement spans when the grammar exposes them.
+        # Other body spans and CALLS extraction still require Oracle evidence.
         for m in self._SQL_PROC_RE.finditer(clean_text):
             raw_name = m.group(1)
             name = raw_name.split(".")[-1]  # strip schema prefix
             line = clean_text[: m.start()].count("\n") + 1
             qualified = f"{file_path_str}::{name}"
+            line_start = clean_text.rfind("\n", 0, m.start()) + 1
+            column = len(text[line_start:m.start()].encode("utf-8"))
+            dollar_end = dollar_statement_ends.get((line - 1, column))
             line_end = line
-            if is_plsql:
+            body_end = None
+            if dollar_end is not None:
+                line_end, close_offset = dollar_end
+                if is_plsql:
+                    body_end = m.start() + close_offset
+            elif is_plsql:
                 body_end = self._plsql_block_end(clean_text, m.end(), name)
                 line_end = clean_text[:body_end].count("\n") + 1
             nodes.append(NodeInfo(
@@ -7839,7 +7905,7 @@ class CodeParser:
                 file_path=file_path_str,
                 line=line,
             ))
-            if is_plsql:
+            if body_end is not None:
                 self._extract_plsql_calls(
                     clean_text, m.end(), body_end, qualified, file_path_str, edges,
                 )
