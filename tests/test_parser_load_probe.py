@@ -270,15 +270,8 @@ def test_probe_starts_outside_the_working_folder(tmp_path, monkeypatch):
     assert Path(cwd).resolve() != tmp_path.resolve()
     command = captured["command"]
     assert isinstance(command, list) and command[-1] == "python"
-    flags = command[1 : command.index("-c")]
-    assert flags == (["-P"] if sys.version_info >= (3, 11) else [])
-    code = command[command.index("-c") + 1]
-    # ``sys`` is built in; the folder ``-c`` adds is gone before anything else loads.
-    assert code.splitlines()[:3] == [
-        "import sys",
-        "if sys.path and sys.path[0] == '':",
-        "    del sys.path[0]",
-    ]
+    # ``-P`` keeps the folder ``-c`` would add off ``sys.path``.
+    assert command[1 : command.index("-c")] == ["-P"]
 
 
 def test_expected_parent_load_failure_is_cached(monkeypatch):

@@ -211,7 +211,7 @@ class TestPoolWorkersStartOutsideRepo:
     def test_children_that_read_pythonsafepath_need_no_folder_change(
         self, tmp_path, monkeypatch
     ):
-        """Python 3.11+ reads PYTHONSAFEPATH, so the working folder can stay."""
+        """Children read PYTHONSAFEPATH, so the working folder can stay."""
         monkeypatch.setattr(
             incremental_module, "_new_interpreters_read_safe_path", lambda: True,
         )
@@ -223,16 +223,14 @@ class TestPoolWorkersStartOutsideRepo:
             assert os.environ["PYTHONSAFEPATH"] == "1"
         assert "PYTHONSAFEPATH" not in os.environ
 
-    def test_new_interpreters_read_safe_path_from_311(self):
-        expected = sys.version_info >= (3, 11) and (
-            bool(sys.flags.safe_path) or not sys.flags.ignore_environment
-        )
+    def test_new_interpreters_read_safe_path_unless_environment_is_ignored(self):
+        expected = bool(sys.flags.safe_path) or not sys.flags.ignore_environment
         assert incremental_module._new_interpreters_read_safe_path() is expected
 
     def test_spawn_works_from_a_private_empty_folder_then_returns(
         self, tmp_path, monkeypatch
     ):
-        """Python 3.10 has no PYTHONSAFEPATH, so the working folder must move."""
+        """Under ``-E`` children ignore PYTHONSAFEPATH, so the working folder must move."""
         monkeypatch.setattr(
             incremental_module, "_new_interpreters_read_safe_path", lambda: False,
         )
