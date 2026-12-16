@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Search keeps production matches available for ranking when tests fill its
+  initial full-text results. Test-focused searches still rank tests normally (#419).
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
