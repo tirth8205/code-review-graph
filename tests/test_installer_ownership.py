@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import skills, uninstall
+from code_review_graph.constants import PY310_CLI_ARGS, SAFE_PATH_CLI_ARGS
 
 # The two losses that motivated this file, quoted from the reports.
 TEAM_HOOK_COMMAND = "code-review-graph build --repo /srv/mono && notify-team"
@@ -124,13 +125,23 @@ def test_generated_hook_commands_are_claimed(command: str) -> None:
 
 
 # Hooks name the copy that ran install. A reinstall from another copy, or an
-# uninstall, must still know them as ours.
+# uninstall, must still know them as ours, whichever way that copy's Python
+# ran the package: a plain ``-m`` before the start folder was kept off
+# ``sys.path``, ``-P -m``, or the bootstrap 2.4.0.1 wrote on Python 3.10.
+_OTHER_PYTHON = "'/other venv/it'\"'\"'s/python3'"
 _OTHER_COPY = skills._HookProgram(
-    "[ -x '/other venv/it'\"'\"'s/python3' ]",
-    "'/other venv/it'\"'\"'s/python3' -m code_review_graph",
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} -m code_review_graph"
+)
+_OTHER_COPY_SAFE_PATH = skills._HookProgram(
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} {skills._sh_words(SAFE_PATH_CLI_ARGS)}"
+)
+_OTHER_COPY_PY310 = skills._HookProgram(
+    f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} {skills._sh_words(PY310_CLI_ARGS)}"
 )
 _PINNED_PROGRAMS = pytest.mark.parametrize(
-    "program", [_OTHER_COPY, skills._UVX_HOOK_PROGRAM], ids=["interpreter", "uvx"]
+    "program",
+    [_OTHER_COPY, _OTHER_COPY_SAFE_PATH, _OTHER_COPY_PY310, skills._UVX_HOOK_PROGRAM],
+    ids=["interpreter-m", "interpreter-safe-path", "interpreter-py310", "uvx"],
 )
 
 
@@ -170,6 +181,13 @@ def test_hooks_that_name_any_copy_are_claimed(program: skills._HookProgram) -> N
         " then code-review-graph build; fi; cat >/dev/null || true",
         # An unquoted path is not a shape install writes.
         "if [ -x /a/python ]; then /a/python -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+        # Nor is any other interpreter option.
+        "if [ -x '/a/python' ]; then '/a/python' -X dev -m code_review_graph hook-update;"
+        " elif command -v code-review-graph >/dev/null 2>&1;"
+        " then code-review-graph hook-update; fi; cat >/dev/null || true",
+        "if [ -x '/a/python' ]; then '/b/python' -P -m code_review_graph hook-update;"
         " elif command -v code-review-graph >/dev/null 2>&1;"
         " then code-review-graph hook-update; fi; cat >/dev/null || true",
     ],
@@ -403,6 +421,16 @@ def test_hand_written_server_entries_are_not_claimed(entry: dict) -> None:
             "command": "/opt/previous-release/bin/python3.9",
             "args": ["-m", "code_review_graph", "serve"],
             "cwd": "/previous/checkout",
+        },
+        {
+            "command": "/venv/bin/python3.12",
+            "args": [*SAFE_PATH_CLI_ARGS, "serve"],
+            "cwd": "/checkout",
+        },
+        {"command": "/venv/bin/python3.10", "args": [*PY310_CLI_ARGS, "serve"]},
+        {
+            "type": "local",
+            "command": ["/venv/bin/python3", *SAFE_PATH_CLI_ARGS, "serve", "--repo", "/r"],
         },
         {"type": "local", "command": ["uvx", "code-review-graph", "serve", "--repo", "/r"]},
         {"command": "uvx", "args": ["code-review-graph", "serve"], "env": []},

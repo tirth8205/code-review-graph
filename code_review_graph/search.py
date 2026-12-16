@@ -111,6 +111,11 @@ _FTS_DELTA_MIN_ROWS = 500
 _FTS_SQL_BATCH = 450
 
 
+def _shown_text(text: str | None) -> str | None:
+    """Escape hidden characters in text taken from the source, with no cap."""
+    return _sanitize_name(text, max_len=None) if text else text
+
+
 def _ensure_fts_state_table(conn: sqlite3.Connection) -> None:
     """Create the index-state mirror, or widen one that predates a column."""
     ensure_nodes_fts_state(conn)
@@ -744,14 +749,14 @@ def _fts_column_weights(conn: sqlite3.Connection) -> str:
     return ", ".join(f"{weight:.1f}" for weight in weights)
 
 
-def _fts_search(
+def _fts_window(
     conn: sqlite3.Connection,
-    query: str,
+    expressions: list[str],
     limit: int = 50,
     kind: str | None = None,
     skip_json: bool = False,
     skip_tests: bool = False,
-) -> list[tuple[int, float]]:
+) -> tuple[list[tuple[int, float]], str]:
     """Run an FTS5 BM25 search against the nodes_fts table.
 
     Tries each expression from :func:`build_fts_queries` in turn and returns
@@ -763,18 +768,17 @@ def _fts_search(
     only JSON falls through as it did before JSON was indexed.
     With *skip_tests*, nodes marked as tests are left out.
 
-    Returns list of ``(node_id, bm25_score)`` tuples. The BM25 score is
+    Returns the rows and the expression that matched. The BM25 score is
     negated so higher = better (FTS5 returns negative BM25).
     """
-    expressions = build_fts_queries(query)
     if not expressions:
-        return []
+        return [], ""
 
     try:
         weights = _fts_column_weights(conn)
     except sqlite3.OperationalError as exc:
         logger.warning("FTS5 index unavailable: %s", exc)
-        return []
+        return [], ""
 
     # The weights are floats formatted from a module constant, never from the
     # query, so there is no user-controlled text in this statement. The MATCH
@@ -813,11 +817,11 @@ def _fts_search(
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
             logger.warning("FTS5 search failed for %r: %s", expression, e)
-            return []
+            return [], ""
         if rows:
             # bm25() is negative (lower = better); negate for consistency.
-            return [(row[0], -row[1]) for row in rows]
-    return []
+            return [(row[0], -row[1]) for row in rows], expression
+    return [], ""
 
 
 # ---------------------------------------------------------------------------
@@ -959,53 +963,55 @@ def _has_json_intent(query: str, kind: Optional[str]) -> bool:
     )
 
 
-def _fts_search_past_demoted_rows(
-    conn: sqlite3.Connection,
-    query: str,
-    results: list[tuple[int, float]],
-    limit: int,
-    kind: Optional[str] = None,
-    *,
-    skip_json: bool,
-    skip_tests: bool,
-) -> list[tuple[int, float]]:
-    """Preserve candidates for reranking when demoted rows fill a result window.
-
-    The rank penalties only apply after the initial FTS limit, so tests or
-    JSON keys can keep a relevant implementation out of the candidate set.
-    Fetch up to *limit* ordinary rows if the initial window contains any
-    demoted rows, and merge them by BM25 without losing the original hits.
-    """
-    if len(results) < limit or not (skip_json or skip_tests):
-        return results
-    ids = [node_id for node_id, _ in results]
-    demoted = []
-    if skip_json:
-        demoted.append("nodes.language = 'json'")
-    if skip_tests:
-        demoted.append(_TEST_NODE_SQL)
-    demoted_sql = " OR ".join(demoted)
+def _window_contains(
+    conn: sqlite3.Connection, rows: list[tuple[int, float]], condition: str,
+) -> bool:
+    """Check a fixed node predicate in batches below SQLite's parameter limit."""
+    ids = [node_id for node_id, _ in rows]
     for start in range(0, len(ids), 450):
         batch = ids[start:start + 450]
         placeholders = ",".join("?" for _ in batch)
         if conn.execute(
-            f"SELECT 1 FROM nodes WHERE ({demoted_sql}) "  # nosec B608
+            f"SELECT 1 FROM nodes WHERE ({condition}) "  # nosec B608
             f"AND id IN ({placeholders}) LIMIT 1",
             batch,
         ).fetchone():
-            break
-    else:
-        return results
-    seen = set(ids)
-    others = [
-        row for row in _fts_search(
-            conn, query, limit=limit, kind=kind, skip_json=skip_json, skip_tests=skip_tests,
+            return True
+    return False
+
+
+def _fts_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = 50,
+    kind: str | None = None,
+    skip_json: bool = False,
+    *,
+    expand_json: bool = False,
+    expand_tests: bool = False,
+) -> list[tuple[int, float]]:
+    """Keep demoted JSON and test hits alongside candidates they crowded out."""
+    expressions = build_fts_queries(query)
+    rows, matched = _fts_window(conn, expressions, limit, kind, skip_json)
+    if not rows or len(rows) < limit:
+        return rows
+
+    window = rows
+    if expand_json and _window_contains(conn, window, "nodes.language = 'json'"):
+        # The non-JSON lookup retains tests and can still widen from AND to OR.
+        window, matched = _fts_window(conn, expressions, limit, kind, skip_json=True)
+
+    candidates = dict(rows)
+    candidates.update(window)
+    if expand_tests and len(window) == limit and _window_contains(conn, window, _TEST_NODE_SQL):
+        # A partial source match must never displace a test matching all terms.
+        sources, _ = _fts_window(
+            conn, [matched], limit, kind, skip_json=skip_json or expand_json, skip_tests=True,
         )
-        if row[0] not in seen
-    ]
-    if not others:
-        return results
-    return sorted(results + others, key=lambda row: row[1], reverse=True)
+        candidates.update(sources)
+    if len(candidates) == len(rows):
+        return rows
+    return sorted(candidates.items(), key=lambda row: row[1], reverse=True)
 
 
 def hybrid_search(
@@ -1059,26 +1065,21 @@ def hybrid_search(
     fts_results: list[tuple[int, float]] = []
     emb_results: list[tuple[int, float]] = []
 
-    # Try FTS5 search
-    try:
-        fts_results = _fts_search(conn, query, limit=fetch_limit, kind=kind)
-    except Exception as e:
-        logger.warning("FTS5 unavailable, will use fallback: %s", e)
-
-    # Try embedding search
-    emb_results = _embedding_search(
-        store, query, limit=fetch_limit, model=model, provider=provider, kind=kind,
-    )
-
     query_words = identifier_words(query)
-    # A kind or a word like "spec" or "fixture" can explicitly ask for tests.
     test_intent = kind == "Test" or bool(
         {word.lower() for word in query_words} & _TEST_INTENT_WORDS
     )
     json_intent = _has_json_intent(query, kind)
-    fts_results = _fts_search_past_demoted_rows(
-        conn, query, fts_results, fetch_limit, kind,
-        skip_json=not json_intent, skip_tests=not test_intent,
+    try:
+        fts_results = _fts_search(
+            conn, query, limit=fetch_limit, kind=kind,
+            expand_json=not json_intent, expand_tests=not test_intent,
+        )
+    except Exception as e:
+        logger.warning("FTS5 unavailable, will use fallback: %s", e)
+
+    emb_results = _embedding_search(
+        store, query, limit=fetch_limit, model=model, provider=provider, kind=kind,
     )
 
     # ------ Phase 2: Merge via RRF or fallback ------
@@ -1208,9 +1209,13 @@ def hybrid_search(
             "line_start": row["line_start"],
             "line_end": row["line_end"],
             "language": row["language"] or "",
-            "params": row["params"],
-            "return_type": row["return_type"],
-            "signature": row["signature"] if "signature" in row.keys() else None,
+            # These hold the name and text from the source, so they are
+            # escaped the same way, without the cap on names.
+            "params": _shown_text(row["params"]),
+            "return_type": _shown_text(row["return_type"]),
+            "signature": _shown_text(
+                row["signature"] if "signature" in row.keys() else None
+            ),
             "score": round(final_score, 6),
         })
         if _out_ids is not None:

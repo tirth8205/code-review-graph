@@ -80,12 +80,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The floor test installs the wheel on the oldest supported interpreter.
-      # Putting 3.10 on PATH first means it is there as `python3.10` while the
+      # Putting 3.11 on PATH first means it is there as `python3.11` while the
       # job itself runs on 3.12; without it that one test skips.
       - name: Set up the Python floor
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: "pip"
           cache-dependency-path: pyproject.toml
       - name: Set up Python
@@ -145,7 +145,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python ${{ matrix.python-version }}
