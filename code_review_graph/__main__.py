@@ -7,7 +7,7 @@ import sys
 # being worked on, so a module there could be imported in place of an
 # installed one. Drop that entry before the CLI and what it loads are
 # imported. ``install`` now writes ``-P`` (see ``constants.python_cli_args``).
-if not getattr(sys.flags, "safe_path", False) and sys.path:
+if not sys.flags.safe_path and sys.path:
     try:
         _start_folder = os.path.realpath(os.getcwd())
     except OSError:

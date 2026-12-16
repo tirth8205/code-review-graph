@@ -65,7 +65,7 @@ The sample list and raw counts behind this table are not stored in the repositor
 
 ## Prerequisites
 
-- Python 3.10 or newer
+- Python 3.11 or newer
 - `git` on PATH
 - Network access to clone the six upstream repositories
 - For embeddings, `torch` and `sentence-transformers`, installed by the `embeddings` extra

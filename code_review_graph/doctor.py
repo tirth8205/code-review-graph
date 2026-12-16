@@ -52,7 +52,7 @@ _PINNED_SPEC_RE = re.compile(r"^code-review-graph(?:\[[^\]]*\])?(?:==|@)(\d[^\s,
 _PYTHON_RE = re.compile(r"\Apythonw?[0-9]*(?:\.[0-9]+)*\Z")
 # A hook written by a later release may name the program by its full path, or
 # a Python that runs it, instead of looking it up on PATH. That Python runs it
-# with ``-m``, ``-P -m`` (3.11+) or the bootstrap 3.10 runs with ``-c``.
+# with ``-m``, ``-P -m`` or the ``-c`` bootstrap 2.4.0.1 wrote on Python 3.10.
 _ABSOLUTE_PROGRAM_RE = re.compile(
     r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*code-review-graph(?:\.exe)?)(?=["'\s]|$)""",
     re.MULTILINE,

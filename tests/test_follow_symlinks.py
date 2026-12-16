@@ -133,8 +133,8 @@ def _build(root: Path, db: Path, **kwargs) -> tuple[dict, set[str]]:
 def test_walk_keeps_sibling_folders_after_unreadable_links(
     tmp_path: Path, locked_target: Path, caplog,
 ) -> None:
-    # On Python 3.10 ``rglob`` stopped at the first such link and left out
-    # every folder listed after it. The disk decides that order, so use
+    # A walk that stops at the first such link (as ``rglob`` once did) leaves
+    # out every folder listed after it. The disk decides that order, so use
     # enough folders and links that some folder is listed after a link
     # whatever the order (the chance it is not is 1 in 12,870).
     root = tmp_path / "plain"

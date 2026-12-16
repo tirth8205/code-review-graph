@@ -1,6 +1,7 @@
 """Regression checks for optional dependency metadata and failure modes."""
 
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -8,12 +9,6 @@ import pytest
 
 from code_review_graph import cli
 from code_review_graph.exports import MissingOptionalDependencyError, export_svg
-
-try:
-    import tomllib
-except ImportError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib
-
 
 ROOT = Path(__file__).parents[1]
 
