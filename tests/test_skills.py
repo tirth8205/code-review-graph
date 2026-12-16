@@ -6,18 +6,15 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - Python 3.10 backport
-    import tomli as tomllib
-
 from code_review_graph import skills as skills_module
 from code_review_graph.codex_skill import install_codex_skill
+from code_review_graph.constants import python_cli_args
 from code_review_graph.skills import (
     _CLAUDE_MD_SECTION_MARKER,
     PLATFORMS,
@@ -44,10 +41,6 @@ from code_review_graph.skills import (
     install_hooks,
     install_opencode_plugin,
     install_platform_configs,
-)
-
-_needs_tomllib = pytest.mark.skipif(
-    tomllib is None, reason="tomllib requires Python 3.11+",
 )
 
 
@@ -876,18 +869,19 @@ class TestGenerateCodexHooksConfig:
         )
         monkeypatch.setattr(
             "code_review_graph.skills._detect_cli_launcher",
-            lambda: ["/opt/crg venv/bin/python3", "-m", "code_review_graph"],
+            lambda: ["/opt/crg venv/bin/python3", *python_cli_args()],
         )
         config = generate_codex_hooks_config(tmp_path / "repo with spaces")
         post_cmd = config["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         session_cmd = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         exe = "'/opt/crg venv/bin/python3'"
+        cli = f"{exe} {skills_module._sh_words(python_cli_args())}"
         for command, subcommand in (
             (post_cmd, "hook-update --existing-only"),
             (session_cmd, "hook-status"),
         ):
             assert command == (
-                f"cat | {{ if [ -x {exe} ]; then {exe} -m code_review_graph {subcommand}; "
+                f"cat | {{ if [ -x {exe} ]; then {cli} {subcommand}; "
                 "elif command -v code-review-graph >/dev/null 2>&1; "
                 f"then code-review-graph {subcommand}; else cat >/dev/null; fi; }}"
             )
@@ -1645,7 +1639,6 @@ class TestCodeBuddyPlatform:
 
 
 class TestInstallPlatformConfigs:
-    @_needs_tomllib
     def test_install_codex_config(self, tmp_path):
         codex_config = tmp_path / ".codex" / "config.toml"
         with patch.dict(
@@ -1665,7 +1658,6 @@ class TestInstallPlatformConfigs:
         assert entry["type"] == "stdio"
         assert "serve" in entry["args"]
 
-    @_needs_tomllib
     def test_install_codex_preserves_existing_toml(self, tmp_path):
         codex_config = tmp_path / ".codex" / "config.toml"
         codex_config.parent.mkdir(parents=True)
@@ -2259,13 +2251,14 @@ class TestCursorHookScripts:
         """Cursor's hooks are user-wide, so PATH may find another copy."""
         monkeypatch.setattr(
             "code_review_graph.skills._detect_cli_launcher",
-            lambda: ["/venvs/crg/bin/python", "-m", "code_review_graph"],
+            lambda: ["/venvs/crg/bin/python", *python_cli_args()],
         )
         monkeypatch.setattr("code_review_graph.skills.sys.executable", "/venvs/crg/bin/python")
+        cli = skills_module._sh_words(python_cli_args())
         for name, content in _cursor_hook_scripts().items():
             assert (
                 "    if [ -x '/venvs/crg/bin/python' ]; then "
-                "'/venvs/crg/bin/python' -m code_review_graph \"$@\"\n"
+                f"'/venvs/crg/bin/python' {cli} \"$@\"\n"
                 "    elif command -v code-review-graph >/dev/null 2>&1; "
                 "then code-review-graph \"$@\"\n"
             ) in content, name
@@ -2947,7 +2940,7 @@ class TestDetectServeCommand:
         )
         cmd, args = _detect_serve_command()
         assert cmd == sys.executable
-        assert args == ["-m", "code_review_graph", "serve"]
+        assert args == [*python_cli_args(), "serve"]
 
     def test_running_from_uv_tool_reads_the_receipt(self, monkeypatch, tmp_path):
         tool = tmp_path / "tools" / "code-review-graph"
@@ -2977,11 +2970,13 @@ class TestDetectServeCommand:
         )
         monkeypatch.setattr("code_review_graph.skills.sys.executable", "/proj/.venv/bin/python")
         assert skills_module._hook_launcher() == [
-            "/proj/.venv/bin/python", "-m", "code_review_graph",
+            "/proj/.venv/bin/python", *python_cli_args(),
         ]
         program = skills_module._hook_program()
         assert program.guard == "[ -x '/proj/.venv/bin/python' ]"
-        assert program.command == "'/proj/.venv/bin/python' -m code_review_graph"
+        assert program.command == (
+            f"'/proj/.venv/bin/python' {skills_module._sh_words(python_cli_args())}"
+        )
 
     def test_hooks_run_uvx_when_the_entry_does(self, monkeypatch):
         monkeypatch.setattr(
@@ -2992,7 +2987,7 @@ class TestDetectServeCommand:
         assert skills_module._hook_program() == skills_module._UVX_HOOK_PROGRAM
 
     def test_sys_executable_fallback(self, monkeypatch):
-        """Nothing else available → fall back to sys.executable -m."""
+        """Nothing else available → fall back to sys.executable, start folder off sys.path."""
         monkeypatch.delenv("POETRY_ACTIVE", raising=False)
         monkeypatch.delenv("VIRTUAL_ENV", raising=False)
         monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
@@ -3000,7 +2995,7 @@ class TestDetectServeCommand:
         monkeypatch.setattr("code_review_graph.skills.shutil.which", lambda _: None)
         cmd, args = _detect_serve_command()
         assert cmd == sys.executable
-        assert args == ["-m", "code_review_graph", "serve"]
+        assert args == [*python_cli_args(), "serve"]
 
     def test_poetry_takes_priority_over_uv(self, monkeypatch):
         """Poetry detection wins even when UV_PROJECT_ENVIRONMENT is also set."""

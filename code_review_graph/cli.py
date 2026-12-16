@@ -10,10 +10,11 @@ Usage:
     code-review-graph watch
     code-review-graph status
     code-review-graph serve [--auto-watch] [--http] [--host ADDR] [--port PORT] [--multi-repo]
+                            [--allow-remote] [--allow-host NAME]
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
-    code-review-graph detect-changes [--base BASE] [--brief]
+    code-review-graph detect-changes [--base BASE] [--brief] [--data-dir PATH]
     code-review-graph register <path> [--alias name]
     code-review-graph unregister <path_or_alias>
     code-review-graph repos
@@ -31,11 +32,11 @@ from __future__ import annotations
 import sys
 
 # Python version check — must come before any other imports
-if sys.version_info < (3, 10):
-    print("code-review-graph requires Python 3.10 or higher.")
+if sys.version_info < (3, 11):
+    print("code-review-graph requires Python 3.11 or higher.")
     print(f"  You are running Python {sys.version}")
     print()
-    print("Install Python 3.10+: https://www.python.org/downloads/")
+    print("Install Python 3.11+: https://www.python.org/downloads/")
     sys.exit(1)
 
 import argparse
@@ -961,6 +962,16 @@ def _positive_int(value: str) -> int:
     if parsed == 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return parsed
+
+
+def _allowed_host_arg(value: str) -> str:
+    """Parse ``serve --allow-host``; a port, wildcard or path is a usage error."""
+    from .http_origin_guard import normalize_allowed_host
+
+    try:
+        return normalize_allowed_host(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _detail_sections_arg(value: str) -> tuple[str, ...]:
@@ -2035,7 +2046,8 @@ def build_parser() -> argparse.ArgumentParser:
     embed_cmd.add_argument(
         "--model",
         default=None,
-        help="Embedding model. For local: HuggingFace ID (default all-MiniLM-L6-v2); "
+        help="Embedding model. For local: a Hugging Face ID or a folder written "
+             "as ./path (default: CRG_EMBEDDING_MODEL, else all-MiniLM-L6-v2); "
              "for openai/google/minimax/voyage: provider-specific model ID.",
     )
     embed_cmd.add_argument(
@@ -2154,7 +2166,10 @@ def build_parser() -> argparse.ArgumentParser:
     vis_cmd.add_argument(
         "--serve",
         action="store_true",
-        help="Start a local HTTP server to view the visualisation (localhost:8765)",
+        help=(
+            "Serve the visualisation on localhost:8765 (only the page, its D3 "
+            "copy and its --sidecar file)"
+        ),
     )
     vis_group = vis_cmd.add_argument_group(
         "neighbourhood view",
@@ -2336,6 +2351,10 @@ def build_parser() -> argparse.ArgumentParser:
              "full JSON. Read-only against the existing graph.",
     )
     detect_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    detect_cmd.add_argument(
+        "--data-dir",
+        help="Directory containing an existing graph.db for this invocation",
+    )
     detect_cmd.add_argument(
         "--churn",
         action="store_true",
@@ -2572,7 +2591,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--host",
         default=None,
         metavar="ADDR",
-        help="Bind address for --http (default: 127.0.0.1)",
+        help=(
+            "Bind address for --http (default: 127.0.0.1); an address that is not "
+            "localhost needs --allow-remote"
+        ),
     )
     serve_cmd.add_argument(
         "--port",
@@ -2585,8 +2607,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--multi-repo",
         action="store_true",
         help=(
-            "With --http, serve every registered repository from one server; "
+            "Serve every registered repository from one server; "
             "each tool call must name one in repo_root"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=(
+            "With --http, allow a --host that is not localhost. Anyone who can "
+            "reach the server can then run every tool; there is no login"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-host",
+        action="append",
+        type=_allowed_host_arg,
+        default=None,
+        metavar="NAME",
+        help=(
+            "With --allow-remote, also accept NAME in the Host header, such as a "
+            "container service name (repeatable). IP addresses, localhost and the "
+            "--host name are always accepted"
         ),
     )
 
@@ -2804,10 +2846,12 @@ def _dispatch() -> None:
             )
             raise SystemExit(1)
         from .context_history import recorded_as
+        from .tools._common import trusted_repo_root
 
         # ``impact`` and ``architecture`` run the MCP tool bodies; the
         # context history log names the command that was typed instead.
-        with recorded_as(args.command):
+        # The root came from the command line, so it may be any folder.
+        with recorded_as(args.command), trusted_repo_root(repo_root):
             _run_graph_tool_command(args, repo_root)
         return
 
@@ -2829,11 +2873,22 @@ def _dispatch() -> None:
                 _SUBCOMMANDS["serve"].error("--port requires --http")
             if args.host is not None and not args.http:
                 _SUBCOMMANDS["serve"].error("--host requires --http")
+            if args.allow_remote and not args.http:
+                _SUBCOMMANDS["serve"].error("--allow-remote requires --http")
+            if args.allow_host and not args.allow_remote:
+                _SUBCOMMANDS["serve"].error("--allow-host requires --allow-remote")
+            if args.http and args.host is not None and not args.allow_remote:
+                from .http_origin_guard import is_loopback_bind
+
+                if not is_loopback_bind(args.host):
+                    _SUBCOMMANDS["serve"].error(
+                        f"--host {args.host!r} is not localhost, so anyone who can "
+                        "reach it could run every tool; add --allow-remote to do "
+                        "this on purpose"
+                    )
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
-            if not args.http:
-                serve_parser.error("--multi-repo requires --http")
             if multi_worktree:
                 serve_parser.error("--multi-repo cannot be combined with --multi-worktree")
             if args.repo:
@@ -2888,7 +2943,11 @@ def _dispatch() -> None:
                     port=port,
                     tools=args.tools,
                     multi_repo=multi_repo,
+                    allow_remote=args.allow_remote,
+                    allowed_hosts=tuple(args.allow_host or ()),
                 )
+            elif multi_repo:
+                serve_main(tools=args.tools, multi_repo=True)
             else:
                 serve_main(repo_root=args.repo, auto_watch=auto_watch, tools=args.tools)
         else:
@@ -3090,16 +3149,18 @@ def _dispatch() -> None:
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
         _ensure_project_marker(repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.build import run_postprocess
 
-        result = run_postprocess(
-            flows=not getattr(args, "no_flows", False),
-            communities=not getattr(args, "no_communities", False),
-            fts=not getattr(args, "no_fts", False),
-            repo_root=str(repo_root),
-            wait_for_lock=getattr(args, "wait", False),
-            **embedding_refresh_kwargs,
-        )
+        with trusted_repo_root(repo_root):
+            result = run_postprocess(
+                flows=not getattr(args, "no_flows", False),
+                communities=not getattr(args, "no_communities", False),
+                fts=not getattr(args, "no_fts", False),
+                repo_root=str(repo_root),
+                wait_for_lock=getattr(args, "wait", False),
+                **embedding_refresh_kwargs,
+            )
         _exit_if_contended(result)
         parts = []
         if result.get("flows_detected"):
@@ -3124,14 +3185,16 @@ def _dispatch() -> None:
     if args.command == "embed":
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.docs import embed_graph
 
-        result = embed_graph(
-            repo_root=str(repo_root),
-            model=args.model,
-            provider=args.provider,
-            wait_for_lock=args.wait,
-        )
+        with trusted_repo_root(repo_root):
+            result = embed_graph(
+                repo_root=str(repo_root),
+                model=args.model,
+                provider=args.provider,
+                wait_for_lock=args.wait,
+            )
         _exit_if_contended(result)
         if result.get("status") == "error":
             logging.error(result.get("error", "embed_graph failed"))
@@ -3190,7 +3253,11 @@ def _dispatch() -> None:
         _handle_data_dir_option(args, repo_root)
 
     if args.command in ("build", "update"):
-        _handle_build_update(args, repo_root, embedding_refresh_kwargs)
+        from .tools._common import trusted_repo_root
+
+        # The root came from the command line, so it may be any folder.
+        with trusted_repo_root(repo_root):
+            _handle_build_update(args, repo_root, embedding_refresh_kwargs)
         return
 
     legacy_pending = False
@@ -3455,35 +3522,24 @@ def _dispatch() -> None:
                 if getattr(args, "sidecar", False):
                     print(f"Payload sidecar: {html_path.parent / 'graph.data.js'}")
                 if getattr(args, "serve", False):
-                    import functools
-                    import http.server
+                    from .visualize_server import serve_page
 
-                    serve_dir = html_path.parent
-                    port = 8765
-                    http_handler = functools.partial(
-                        http.server.SimpleHTTPRequestHandler,
-                        directory=str(serve_dir),
-                    )
-                    print(f"Serving at http://localhost:{port}/graph.html")
-                    print("Press Ctrl+C to stop.")
-                    with http.server.HTTPServer(("localhost", port), http_handler) as httpd:
-                        try:
-                            httpd.serve_forever()
-                        except KeyboardInterrupt:
-                            print("\nServer stopped.")
+                    # Serves only the page, its D3 copy and this run's
+                    # sidecar, never the rest of the data folder.
+                    serve_page(html_path, sidecar=getattr(args, "sidecar", False))
                 else:
                     print("Open in browser to explore.")
 
         elif args.command == "wiki":
             from .incremental import get_data_dir
-            from .wiki import generate_wiki
+            from .wiki import generate_wiki, wiki_dir_for
 
             if getattr(args, "data_dir", None):
                 data_dir = Path(args.data_dir).expanduser().resolve()
                 data_dir.mkdir(parents=True, exist_ok=True)
             else:
                 data_dir = get_data_dir(repo_root)
-            wiki_dir = data_dir / "wiki"
+            wiki_dir = wiki_dir_for(data_dir)
             result = generate_wiki(store, wiki_dir, force=args.force)
             total = result["pages_generated"] + result["pages_updated"] + result["pages_unchanged"]
             print(

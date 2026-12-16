@@ -18,7 +18,7 @@ All registered tool names end in `_tool`. The 30 tools are defined in `main.py`.
 
 ## Architecture
 
-Core package `code_review_graph/` (Python 3.10+):
+Core package `code_review_graph/` (Python 3.11+):
 
 - `main.py`: FastMCP server entry point. Registers 30 tools and 5 prompts.
 - `tools/`: tool implementations by domain: `build.py`, `query.py`, `review.py`, `context.py`, `flows_tools.py`, `community_tools.py`, `refactor_tools.py`, `docs.py`, `registry_tools.py`, `analysis_tools.py`; shared helpers in `_common.py`.
@@ -26,12 +26,12 @@ Core package `code_review_graph/` (Python 3.10+):
 - `cli.py`: the `code-review-graph` command. `doctor.py`: the read-only `doctor` command (every copy on PATH and its version, the version each MCP entry runs, the graph's schema and freshness, the hooks). `stdio.py`: UTF-8 output on consoles with an older encoding. `errors.py`: errors the CLI prints as one `Error:` line and MCP tools return as `status: error`. `daemon.py` and `daemon_cli.py`: the `crg-daemon` multi-repo watch daemon. `multi_worktree.py`: `serve --multi-worktree`, one child server per linked Git worktree. `hook_update.py`: the `hook-update` and `hook-status` commands, which act on the repository that holds the edited file.
 - `parser.py`: Tree-sitter multi-language parser with fallbacks for notebooks and other formats. `custom_languages.py`: languages defined in `.code-review-graph/languages.toml` (see docs/CUSTOM_LANGUAGES.md).
 - `graph.py`: SQLite graph store (nodes, edges, impact analysis). `migrations.py`: schema migrations; the current schema version is 15 and must equal `SUPPORTED_SCHEMA_VERSION` in the VS Code extension (CI checks this).
-- `incremental.py`: full build, Git/SVN change detection, incremental update, stale-file reconciliation, watch mode. `locking.py`: the cross-process lock that lets one graph write run at a time. `build_state.py`: records whether the last build finished, so the next `update` can repair a half-built graph. `postprocessing.py`: shared post-build pipeline (signatures, flows, communities, FTS).
-- Post-build resolvers: `python_resolver.py`, `jedi_resolver.py` (optional `enrichment` extra), `spring_resolver.py`, `event_resolver.py`, `aop_resolver.py` (Spring AOP advice), `temporal_resolver.py`, `config_keys.py`, `scoped_resolver.py` (PHP, Rust; it runs `csharp_resolver.py` for C# namespaces), `inheritance.py` (which ancestor declares an inherited method), `rescript_resolver.py`, `hcl_resolver.py`, `tsconfig_resolver.py` (tsconfig and jsconfig path aliases), `workspace_resolver.py` (npm, yarn and pnpm workspace package names), `npm_alias_resolver.py` (npm aliases that point at a workspace package).
+- `incremental.py`: full build, Git/SVN change detection, incremental update, stale-file reconciliation, watch mode. `locking.py`: the cross-process lock that lets one graph write run at a time. `build_state.py`: records whether the last build finished, so the next `update` can repair a half-built graph. `postprocessing.py`: shared post-build pipeline (signatures, flows, communities, FTS). `git_runner.py`: runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off.
+- Post-build resolvers: `python_resolver.py`, `jedi_resolver.py` (optional `enrichment` extra), `spring_resolver.py`, `event_resolver.py`, `aop_resolver.py` (Spring AOP advice), `temporal_resolver.py`, `config_keys.py`, `scoped_resolver.py` (PHP, Rust; it runs `csharp_resolver.py` for C# namespaces), `inheritance.py` (which ancestor declares an inherited method), `rescript_resolver.py`, `hcl_resolver.py`, `tsconfig_resolver.py` (tsconfig and jsconfig path aliases), `workspace_resolver.py` (npm, yarn and pnpm workspace package names), `npm_alias_resolver.py` (npm aliases that point at a workspace package), `helm.py` (Helm templates that read `.Values` import their chart's `values.yaml`).
 - `flows.py`: execution flows and criticality. `communities.py`: Leiden via igraph (optional) or file-based grouping, plus the architecture overview. `analysis.py`: hub and bridge nodes, knowledge gaps, surprise scoring, suggested questions.
 - `search.py`: FTS5 keyword search combined with optional vector search. `embeddings.py`: providers for local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax and Voyage AI.
 - `changes.py`: risk-scored change analysis. `change_details.py`: the bounded `--details` sections of `detect-changes` (risk, communities, hubs, coupling, impact, gaps, graph, or all) for the GitHub Action comment. `refactor.py`: rename preview, dead code, suggestions. `hints.py`: `next_tool_suggestions`. `uncertainty.py`: `confidence` notes on empty results and on answers that are part guesses. `context_savings.py`: estimated context-savings metadata. `context_history.py`: the opt-in local log of those estimates (`CRG_CONTEXT_HISTORY=1`) and the `context-history` command's reader.
-- `visualization.py`: D3.js HTML graph (D3 is bundled in `assets/`). `neighbourhood.py`: seeded k-hop views and the path between two symbols. `exports.py`: JSON, GraphML, Neo4j Cypher, Obsidian, SVG. `wiki.py`: Markdown wiki. `graph_diff.py`: snapshot diffing. `memory.py`: stored Q&A feedback.
+- `visualization.py`: D3.js HTML graph (D3 is bundled in `assets/`). `visualize_server.py`: the `visualize --serve` server, which answers only the page, its D3 copy and its `--sidecar` file, behind the loopback Host/Origin checks. `neighbourhood.py`: seeded k-hop views and the path between two symbols. `exports.py`: JSON, GraphML, Neo4j Cypher, Obsidian, SVG. `wiki.py`: Markdown wiki. `graph_diff.py`: snapshot diffing. `memory.py`: stored Q&A feedback.
 - `skills.py`: `install` (platform MCP configs, hooks, skills, instruction blocks). `install_plan.py`: every install read and write goes through it, so `install --dry-run` can show each change as a diff and a real install writes nothing before its question is answered. `codex_skill.py`: the global Codex skill under `$CODEX_HOME/skills/`. `dsh.py`: adds and removes the server row in the DeepSeek Harness patch file `$DSH_HOME/cordis.patch.yml` (default `~/.dsh/cordis.patch.yml`). `_legacy_instructions.py`: instruction blocks shipped by earlier releases. `jsonc.py`: comment-preserving JSONC tokenising and splices, shared by install and uninstall so neither flattens a commented config. `install_manifest.py`: the record of the files install wrote in the repository (`.code-review-graph/install-manifest.json`, even with `--data-dir`), which build and change discovery leave out until Git tracks them. `install_gitignore.py`: the opt-in `install --gitignore` block listing the files a run created. `uninstall.py`: reverses `install`. `enrich.py`: PreToolUse hook enrichment. `forget.py`: drops files from the graph. `registry.py`: multi-repo registry. `http_origin_guard.py`: Host/Origin checks for `serve --http`. `token_benchmark.py` and `eval/`: benchmarks. `constants.py`: shared constants.
 - `docs/LLM-OPTIMIZED-REFERENCE.md`: the reference served by `get_docs_section_tool`.
 
@@ -63,7 +63,7 @@ uv run code-review-graph --help             # full command list
 
 ## Code Conventions
 
-- Line length 100 (ruff). Python 3.10+.
+- Line length 100 (ruff). Python 3.11+.
 - SQL: parameterised queries with `?` placeholders. Never format values into SQL strings.
 - Errors: catch specific exceptions and log with `logger.warning` or `logger.error`.
 - Threads: `threading.Lock` around shared caches; SQLite opened with `check_same_thread=False`.
@@ -74,11 +74,12 @@ uv run code-review-graph --help             # full command list
 
 - No `eval()`, `exec()`, `pickle` or `yaml.unsafe_load()`.
 - No `shell=True` in subprocess calls.
-- `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph`, which blocks path traversal through `repo_root`.
-- `_sanitize_name()` strips control characters and caps names at 256 characters.
+- `_validate_repo_root()` requires an existing directory containing `.git`, `.svn` or `.code-review-graph`, which blocks path traversal through `repo_root`. A root from a tool call may also not be the home folder (`HOME` or the account's own home), a folder above it or crg's state folder (`crg_home()`), and that state folder is not a project marker. These are matched by file identity, not spelling, so a case-changed path, a firmlink or a share path to the same folder is refused too. Only `serve --repo`, `CRG_REPO_ROOT`, the CLI's own root and the hook update may name such a folder; `serve --multi-worktree` passes that trust to its children only when it had one of those.
+- `get_review_context` reads source only for files Git tracks, or files the graph holds that Git does not ignore, judged by the file each path really leads to.
+- `_sanitize_name()` removes ASCII control characters, writes characters that draw nothing or change the order text is shown in (zero-width characters, direction overrides, tag characters, C1 controls) as visible `\u{...}` escapes, and caps names at 256 characters. `query_graph_tool` and `refactor_tool` read the escapes back.
 - `escH()` in `visualization.py` escapes HTML entities including quotes and backticks; `</script>` is escaped inside embedded JSON.
 - D3.js is bundled and loaded with an SRI hash; the CDN fallback carries the same hash.
-- `http_origin_guard.py` validates Host and Origin for `serve --http`.
+- `http_origin_guard.py` validates Host and Origin for `serve --http`; `visualize --serve` uses the same checks and answers only a fixed list of paths.
 - API keys come from environment variables only.
 
 ## Test Structure
@@ -100,15 +101,15 @@ uv run code-review-graph --help             # full command list
 
 `.github/workflows/ci.yml`:
 
-- lint: ruff on Python 3.10.
+- lint: ruff on Python 3.11.
 - type-check: mypy.
 - security: bandit with the exemptions in `pyproject.toml`.
 - schema-sync: `LATEST_VERSION` in `migrations.py` must equal `SUPPORTED_SCHEMA_VERSION` in the VS Code extension.
-- test: pytest on Python 3.10, 3.11, 3.12 and 3.13; coverage must be at least 65%.
+- test: pytest on Python 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite and must be at least 65%.
 - viz-browser: the browser tests (`-m browser`, needs the `browser-test` extra).
 - e2e: the real MCP client tests (`-m e2e`) on Linux, macOS and Windows. Not a required check.
 - upgrade-path: manual run only. Upgrades graphs built by released versions with this code (`-m upgrade`).
-- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt` on the same four Pythons. Raise a floor in `pyproject.toml` and that file together; `tests/test_dependency_floors.py` checks they match.
+- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt` on the same three Pythons. Raise a floor in `pyproject.toml` and that file together; `tests/test_dependency_floors.py` checks they match.
 - google-embeddings: constructs the Google provider with the `google-embeddings` and `all` extras.
 - windows-native: a subset of the suite on windows-latest.
 

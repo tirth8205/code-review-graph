@@ -16,7 +16,7 @@ def main() -> None:
         try:
             print(f"{package}=={version(package)}")
         except PackageNotFoundError:
-            # A pin with a marker, such as tomli on Python 3.11 and newer.
+            # A pin whose marker leaves it out on this Python.
             print(f"{package}: not installed")
 
 

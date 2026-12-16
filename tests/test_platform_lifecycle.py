@@ -1387,5 +1387,4 @@ def test_zz_canary_git_and_yaml_are_actually_available() -> None:
     """The sandbox depends on real tools; a missing one must fail, not skip."""
     assert shutil.which("git"), "git is required to drive the real installer"
 
-    import tomllib  # noqa: F401
     import yaml  # noqa: F401

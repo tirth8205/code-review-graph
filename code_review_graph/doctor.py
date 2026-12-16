@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .constants import PY310_CLI_ARGS, PY310_CLI_BOOTSTRAP, SAFE_PATH_CLI_ARGS
+from .git_runner import run_git
 
 OK = "ok"
 INFO = "info"
@@ -49,19 +51,40 @@ _UV_TOOL_LINE_RE = re.compile(r"^code-review-graph v(\S+)", re.MULTILINE)
 _PINNED_SPEC_RE = re.compile(r"^code-review-graph(?:\[[^\]]*\])?(?:==|@)(\d[^\s,;]*)$")
 _PYTHON_RE = re.compile(r"\Apythonw?[0-9]*(?:\.[0-9]+)*\Z")
 # A hook written by a later release may name the program by its full path, or
-# a Python that runs it with -m, instead of looking it up on PATH.
+# a Python that runs it, instead of looking it up on PATH. That Python runs it
+# with ``-m``, ``-P -m`` or the ``-c`` bootstrap 2.4.0.1 wrote on Python 3.10.
 _ABSOLUTE_PROGRAM_RE = re.compile(
     r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*code-review-graph(?:\.exe)?)(?=["'\s]|$)""",
     re.MULTILINE,
 )
+_RUNS_PACKAGE_RE = (
+    r"""\s+(?:(?:-P\s+)?-m\s+code_review_graph\b|-c\s+["']?"""
+    + re.escape(PY310_CLI_BOOTSTRAP)
+    + ")"
+)
 _ABSOLUTE_PYTHON_RE = re.compile(
-    r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*pythonw?[0-9.]*(?:\.exe)?)"""
-    r"""["']?\s+-m\s+code_review_graph\b""",
+    r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*pythonw?[0-9.]*(?:\.exe)?)["']?"""
+    + _RUNS_PACKAGE_RE,
     re.MULTILINE,
 )
 # ``install`` puts that Python in single quotes, so a folder name may hold spaces.
 _QUOTED_PYTHON_RE = re.compile(
-    r"""'((?:/|[A-Za-z]:[\\/])[^']*pythonw?[0-9.]*(?:\.exe)?)'\s+-m\s+code_review_graph\b""",
+    r"""'((?:/|[A-Za-z]:[\\/])[^']*pythonw?[0-9.]*(?:\.exe)?)'""" + _RUNS_PACKAGE_RE,
+)
+# What an MCP entry puts after its Python to run this package, by release.
+_PLAIN_MODULE_ARGS = ["-m", "code_review_graph"]
+_PYTHON_RUNS_PACKAGE_ARGS = (
+    _PLAIN_MODULE_ARGS,
+    list(SAFE_PATH_CLI_ARGS),
+    list(PY310_CLI_ARGS),
+)
+# A Python started with a plain ``-m`` (no ``-P``) looks in the folder it starts
+# in, the project, before the installed modules. MCP entries and hooks written
+# before ``-P`` start this way; ``install`` rewrites them.
+_PLAIN_MODULE_RUN_RE = re.compile(r"""pythonw?[0-9.]*(?:\.exe)?["']?\s+-m\s+code_review_graph\b""")
+_PLAIN_MODULE_RUN = (
+    "with -m and no -P, so Python loads modules from the project folder before "
+    "the installed ones"
 )
 # A hook ``install`` wrote from a ``uvx`` or ``uv tool`` copy runs ``uvx``.
 _UVX_HOOK_RE = re.compile(r"(?:^|[\s;&|({])uvx\s+code-review-graph\b", re.MULTILINE)
@@ -73,6 +96,19 @@ _UPGRADE_ANY = (
     "pip install -U code-review-graph, pipx upgrade code-review-graph or "
     "uv tool upgrade code-review-graph, whichever installed it"
 )
+
+
+def _py310_fix(what: str) -> str:
+    """The fix for an entry or hooks still on the ``-c`` start-up 2.4.0.1 wrote on 3.10.
+
+    pip on Python 3.10 stops at 2.4.0.1, so upgrading in place cannot help.
+    """
+    runs = "This entry runs" if what == "entry" else "These hooks run"
+    return (
+        f"{runs} Python 3.10, which code-review-graph no longer supports. Run "
+        f"code-review-graph install again from Python 3.11 or newer to rewrite the {what}."
+    )
+
 
 
 @dataclass
@@ -164,6 +200,27 @@ def _run_quietly(argv: list[str], cwd: Path | None) -> str | None:
     return (result.stdout or "") + (result.stderr or "")
 
 
+def _git_quietly(args: list[str], root: Path) -> str | None:
+    """Run ``git <args>`` in ``root`` and return its output, or None when it failed."""
+    try:
+        result = run_git(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(root),
+            env={**os.environ, "NO_COLOR": "1"},
+            timeout=_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "") + (result.stderr or "")
+
+
 class _Prober:
     """Ask each copy for its version once per run."""
 
@@ -230,8 +287,19 @@ def copies_on_path(path_env: str | None = None) -> list[Path]:
 
 
 def _version_key(version: str) -> tuple[int, ...] | None:
-    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-    return tuple(int(part) for part in match.groups()) if match else None
+    """The release numbers of ``version``, as many as it has, for ordering.
+
+    A release can have four numbers, as 2.4.0.1 does, which comes after 2.4.0
+    and before 2.4.1. Trailing zeros are dropped so 2.4.0 and 2.4.0.0 are equal.
+    Anything after the numbers, such as ``rc1``, is ignored.
+    """
+    match = re.match(r"\d+(?:\.\d+)+", version)
+    if match is None:
+        return None
+    parts = [int(part) for part in match.group(0).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _older_than_this(version: str) -> bool | None:
@@ -422,7 +490,9 @@ def resolve_mcp_entry(tokens: list[str], root: Path, prober: _Prober) -> _Resolv
             "poetry run code-review-graph --version"
         ))
 
-    if _PYTHON_RE.match(launcher) and rest[:2] == ["-m", "code_review_graph"]:
+    if _PYTHON_RE.match(launcher) and any(
+        rest[: len(args)] == args for args in _PYTHON_RUNS_PACKAGE_ARGS
+    ):
         python = tokens[0]
         if _program_doctor_may_run(python, root) is None:
             return _Resolved(None, _NOT_RUN)
@@ -483,10 +553,20 @@ def check_mcp_entries(
         elif found.version == __version__:
             findings.append(Finding(OK, f"{label} runs {found.version} ({found.source})."))
         else:
+            runs_py310 = (
+                _PYTHON_RE.match(_launcher(tokens[0])) is not None
+                and tokens[1:3] == list(PY310_CLI_ARGS)
+            )
             findings.append(Finding(
                 FAIL,
                 f"{label} runs {found.version}, not {__version__} ({found.source}).",
+                _py310_fix("entry") if runs_py310 else
                 _mismatch_fix(found.version, "the copy the MCP entry runs", found.upgrade),
+            ))
+        if _PYTHON_RE.match(_launcher(tokens[0])) and tokens[1:3] == _PLAIN_MODULE_ARGS:
+            findings.append(Finding(
+                FAIL, f"{label} starts code-review-graph {_PLAIN_MODULE_RUN}.",
+                "Run code-review-graph install again to rewrite the entry.",
             ))
     return entries, findings
 
@@ -507,7 +587,7 @@ def _live_head(root: Path) -> str | None:
     """The checked-out commit, or None outside git or before the first commit."""
     if not (root / ".git").exists():
         return None
-    output = _run_quietly(["git", "rev-parse", "--verify", "HEAD"], root)
+    output = _git_quietly(["rev-parse", "--verify", "HEAD"], root)
     return output.strip().splitlines()[0] if output and output.strip() else None
 
 
@@ -633,7 +713,7 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
 
 
 def _git_hooks_dir(root: Path) -> Path | None:
-    output = _run_quietly(["git", "rev-parse", "--git-path", "hooks"], root)
+    output = _git_quietly(["rev-parse", "--git-path", "hooks"], root)
     if output and output.strip():
         return root / output.strip().splitlines()[0]
     fallback = root / ".git" / "hooks"
@@ -726,6 +806,8 @@ def check_hooks(
 ) -> tuple[list[dict[str, Any]], list[Finding]]:
     hooks: list[dict[str, Any]] = []
     runners: set[str] = set()
+    plain_module_run = False
+    py310_bootstrap = False
 
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is not None:
@@ -739,6 +821,8 @@ def check_hooks(
             if _ours(text):
                 names.append(name)
                 runners.update(_runners(text))
+                plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+                py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -750,6 +834,8 @@ def check_hooks(
             hooks.append({"where": label, "file": str(path), "events": events})
             text = path.read_text(encoding="utf-8", errors="replace")
             runners.update(_runners(text))
+            plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+            py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
 
     findings: list[Finding] = []
     if not hooks:
@@ -762,6 +848,11 @@ def check_hooks(
 
     listed = "; ".join(f"{h['where']} {', '.join(h['events'])}" for h in hooks)
     findings.append(Finding(OK, f"Hooks: {listed}."))
+    if plain_module_run:
+        findings.append(Finding(
+            FAIL, f"The hooks start code-review-graph {_PLAIN_MODULE_RUN}.",
+            "Run code-review-graph install again to rewrite the hooks.",
+        ))
     if "PATH" in runners and not path_copies:
         findings.append(Finding(
             WARN,
@@ -779,9 +870,10 @@ def check_hooks(
                 "Run code-review-graph install again to rewrite the hooks.",
             ))
             continue
+        is_python = _PYTHON_RE.match(_launcher(runner)) is not None
         argv = (
             [runner, "-I", "-m", "code_review_graph", "--version"]
-            if _PYTHON_RE.match(_launcher(runner)) else [runner, "--version"]
+            if is_python else [runner, "--version"]
         )
         version = prober.version(argv)
         if version is None:
@@ -792,6 +884,7 @@ def check_hooks(
         elif version != __version__:
             findings.append(Finding(
                 FAIL, f"The hooks run {runner}, which is {version}, not {__version__}.",
+                _py310_fix("hooks") if is_python and py310_bootstrap else
                 _mismatch_fix(version, f"the copy at {runner}", _upgrade_for(runner)),
             ))
     return hooks, findings

@@ -24,7 +24,7 @@ One row per parsed file.
 | file_hash | SHA-256 of the file bytes, used for change detection |
 
 ### Class
-A class, struct, interface, enum or module definition.
+A class, struct, interface, enum, Java record or module definition.
 
 | Column | Value |
 |---|---|
@@ -46,7 +46,7 @@ A function, method or constructor.
 | language | Source language |
 | parent_name | Enclosing class, for methods |
 | params | Parameter list as source text |
-| return_type | Return type annotation |
+| return_type | Return type annotation; for Go, the single result type |
 | signature | Signature text computed by post-processing and indexed by `nodes_fts` (added in v2) |
 | is_test | 1 for test functions |
 
@@ -66,6 +66,9 @@ any of these hold (`_is_test_function` in `parser.py`):
 - It carries a test annotation: JUnit `@Test`, `@ParameterizedTest`, `@RepeatedTest`,
   `@TestFactory`, or Rust `#[test]`, `#[tokio::test]`, `#[async_std::test]`, `#[rstest]`,
   `#[proptest]`.
+- It is a C# method with a test attribute: NUnit or TUnit `[Test]`, NUnit `[TestCase]` or
+  `[TestCaseSource]`, xUnit `[Fact]` or `[Theory]`, or MSTest `[TestMethod]` or
+  `[DataTestMethod]`.
 - It is a Ruby block in a test file, such as `it "adds" do`, `describe`, `test "..." do`,
   `before` or `let`.
 
@@ -167,13 +170,13 @@ names the class the call went through. Both are `INFERRED`.
 
 | Kind | Source -> target | Notes |
 |---|---|---|
-| CALLS | caller -> called function | Target may be a bare name until a resolver qualifies it; `target_resolution` records which. Spring AOP advice gets a call to each method its pointcut matches, with `extra.pointcut_kind` and `extra.advice_kind` (`aop_resolver.py`) |
+| CALLS | caller -> called function | Target may be a bare name until a resolver qualifies it; `target_resolution` records which. Spring AOP advice gets a call to each method its pointcut matches, with `extra.pointcut_kind` and `extra.advice_kind` (`aop_resolver.py`). `new X()` in C#, JavaScript and TypeScript, and a PHP class taken from the Laravel container (`app(X::class)` and the like), is a call to the class `X` |
 | IMPORTS_FROM | importing file -> imported module, file or package directory | `file_path` equals the source. `extra.import_scope` marks a DIRECTORY target: `package` (a Go import names a directory of files) or `tree` (a Ruby `require_all` names everything below one). The read path expands a directory to its members; see `import_scope_ancestors` in `graph.py`. `extra.import_context` marks an import that does not run as the file loads: `type_only` (never runs), `deferred` (runs late, inside a function) or `parent_package` (Python `from . import sibling`: the edge to the file's own package). An HTML `<script src>`, a Liquid `render` or `include` and an XSLT `xsl:import` or `xsl:include` are imports too |
 | INHERITS | child class -> parent class | |
 | IMPLEMENTS | implementing class -> interface | |
 | CONTAINS | file -> class or function; class -> method | Structural containment |
 | TESTED_BY | function -> test function | |
-| REFERENCES | node -> symbol used as a value | Callback maps, arrays, assignment |
+| REFERENCES | node -> symbol used as a value | Callback maps, arrays, assignment, and a function passed by name as a JSX prop value or an argument, such as `onClick={handleSave}` or `retry(_post_batch)` |
 | DEPENDS_ON | general dependency | Ansible role `meta` dependencies, Solidity `using` directives |
 | INJECTS | Spring bean -> injected field or constructor parameter type | Spring enrichment |
 | CONSUMES | `@KafkaListener` / `@KafkaHandler` method -> `kafka:<topic>` | Spring Kafka enrichment |
@@ -371,7 +374,7 @@ CREATE TABLE embeddings (
 | `intentionally_incomplete` | `forget` sets `1`; a full build sets `0` |
 | `symlink_followed_files`, `symlink_followed_dirs` | Builds that follow symlinked folders (`--follow-symlinks` or `CRG_FOLLOW_SYMLINKS`): files and outside folders reached through a link |
 | `dependents_reparse_pending` | Incremental updates; importers whose re-parse failed, to retry. A full build clears it |
-| `cpp_identity_version`, `cpp_identity_pending`, `csharp_identity_version`, `csharp_identity_pending_files`, `nested_scope_identity_version`, `nested_scope_identity_pending_files` | Builds and updates; force one re-parse when node names change shape |
+| `cpp_identity_version`, `cpp_identity_pending`, `csharp_identity_version`, `csharp_identity_pending_files`, `nested_scope_identity_version`, `nested_scope_identity_pending_files`, `java_record_identity_version` | Builds and updates; force one re-parse when node names change shape |
 | `csharp_flows_dirty` | C# call resolution sets `1`; rebuilding flows clears it |
 
 ### Indexes
