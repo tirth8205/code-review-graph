@@ -452,11 +452,11 @@ def test_wrapper_with_no_inheritors_is_still_a_real_absence(tmp_path, files, tar
             {"Types.cs": (
                 "namespace App;\n"
                 "public class GenericBase<T> { }\n"
-                "public class G : global::GenericBase<int> { }\n"
+                "public class G : global::App.GenericBase<int> { }\n"
             )},
             "GenericBase",
             "'GenericBase<...>'",
-            "global::GenericBase<int>",
+            "global::App.GenericBase<int>",
         ),
     ],
     ids=["php-backslash", "csharp-global-plain", "csharp-global-generic"],
