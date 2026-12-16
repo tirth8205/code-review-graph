@@ -10,6 +10,11 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Dollar-quoted PostgreSQL procedures include their body lines in the
+  graph, so edits inside the body can be attributed to the procedure.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
@@ -185,8 +190,6 @@ builds use far less memory. The graph schema stays at 15. Read the
   service container and HTTP routes can hide coverage.
 - JavaScript and TypeScript flows stay visible when a test is the only indexed
   caller of their entry point, including React component calls from TSX tests.
-- Dollar-quoted PostgreSQL procedures include their body lines in the
-  graph, so edits inside the body can be attributed to the procedure.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
