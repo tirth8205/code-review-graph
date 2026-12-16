@@ -264,7 +264,7 @@ def test_a_failing_blocking_check_blocks():
 
 
 def test_one_dead_matrix_leg_does_not_hide_behind_its_siblings():
-    # suite/3.11 never reports; the other three pass. Without the per-variant
+    # suite/3.11 never reports; the other two pass. Without the per-variant
     # expectation this reads as a clean gate.
     results = [entry for entry in all_green() if entry.get("variant") != "3.11"]
     merged = gate.add_missing(results, {"suite": {"result": "cancelled"}})

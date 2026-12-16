@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import sys
 from pathlib import Path, PurePath
 
 logger = logging.getLogger(__name__)
@@ -324,32 +323,29 @@ def crg_home() -> Path:
 # ``python -m`` puts the folder it starts in first on ``sys.path``. Hooks, MCP
 # servers and the daemon start in the repository being worked on, so a module
 # file there (``code_review_graph/``, ``json.py``) would be imported in place
-# of the installed one. ``-P`` (Python 3.11+) leaves that folder out. Python
-# 3.10 has no ``-P``, so there a one-line bootstrap drops the empty entry that
-# ``-c`` puts first, before anything else is imported. It holds no quotes, so
-# it fits in a single-quoted shell word as it is.
+# of the installed one. ``-P`` leaves that folder out.
 
-#: ``<python> -P -m code_review_graph``, for Python 3.11 and later.
+#: ``<python> -P -m code_review_graph``.
 SAFE_PATH_CLI_ARGS: tuple[str, ...] = ("-P", "-m", "code_review_graph")
 
-#: The bootstrap Python 3.10 runs with ``-c``.
+#: The one-line start-up 2.4.0.1 wrote for Python 3.10, which has no ``-P``. It
+#: drops the empty entry ``-c`` puts first on ``sys.path``. Nothing writes it
+#: now, but ``install``, ``uninstall`` and ``doctor`` still know it as ours.
 PY310_CLI_BOOTSTRAP = (
     "import sys; sys.path[0] or sys.path.pop(0); "
     "from code_review_graph.cli import main; main()"
 )
 
-#: ``<python> -c <bootstrap>``, for Python 3.10.
+#: ``<python> -c <bootstrap>``, as 2.4.0.1 wrote it on Python 3.10.
 PY310_CLI_ARGS: tuple[str, ...] = ("-c", PY310_CLI_BOOTSTRAP)
 
 
 def python_cli_args() -> tuple[str, ...]:
     """Return the words after ``sys.executable`` that start this package's CLI.
 
-    Neither form puts the working folder on ``sys.path``.
+    They do not put the working folder on ``sys.path``.
     """
-    if sys.version_info >= (3, 11):
-        return SAFE_PATH_CLI_ARGS
-    return PY310_CLI_ARGS
+    return SAFE_PATH_CLI_ARGS
 
 
 # ---------------------------------------------------------------------------

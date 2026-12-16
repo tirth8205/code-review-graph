@@ -669,6 +669,24 @@ def test_return_type_imported_from_the_getters_module_is_kept(tmp_path):
     assert "a.py::Engine.token" in _targets(root, tmp_path, "f")
 
 
+def test_return_type_imported_by_the_reading_module_is_kept(tmp_path):
+    """The getter is read in its own module, which imports the class (#1261)."""
+    root = _repo(
+        tmp_path,
+        a="class Engine:\n    def start(self):\n        return 1\n",
+        b="class Engine:\n    def start(self):\n        return 2\n",
+        models=(
+            "from a import Engine\n\n"
+            "class Orch:\n    @property\n    def engine(self) -> Engine:\n"
+            "        return Engine()\n\n"
+            "    def run(self):\n        e = self.engine\n        return e.start()\n"
+        ),
+    )
+    targets = _targets(root, tmp_path, "Orch.run")
+    assert "a.py::Engine.start" in targets
+    assert "b.py::Engine.start" not in targets
+
+
 def test_imported_module_too_deep_to_walk_keeps_the_callers_edges(tmp_path):
     root = _repo(
         tmp_path,

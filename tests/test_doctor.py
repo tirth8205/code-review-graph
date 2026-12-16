@@ -159,6 +159,56 @@ def test_the_same_file_twice_on_path_is_listed_once(repo, env, tmp_path, monkeyp
 
 
 # ---------------------------------------------------------------------------
+# Four-number versions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        ("2.4.0", "2.4.0.1"),
+        ("2.4.0.1", "2.4.0.2"),
+        ("2.4.0.1", "2.4.1"),
+        ("2.3.9", "2.4.0.1"),
+        ("2.4.0.9", "2.4.0.10"),
+        ("2.4.0.1", "2.10.0"),
+    ],
+)
+def test_versions_are_ordered_by_every_number(older, newer):
+    """2.4.0.1 comes after 2.4.0 and before 2.4.1, as pip orders them.
+
+    The key read only the first three numbers, so 2.4.0 and 2.4.0.1 were equal.
+    """
+    assert doctor._version_key(older) < doctor._version_key(newer)
+
+
+def test_a_trailing_zero_does_not_make_a_version_newer():
+    assert doctor._version_key("2.4.0.0") == doctor._version_key("2.4.0")
+
+
+@pytest.mark.parametrize(
+    ("theirs", "upgrade_them"),
+    [("2.4.0", True), ("2.4.0.0", True), ("2.4.0.2", False), ("2.4.1", False)],
+)
+def test_a_four_number_copy_names_the_older_side(
+    theirs, upgrade_them, repo, env, tmp_path, monkeypatch,
+):
+    """With 2.4.0.1 running, a 2.4.0 copy is the one to upgrade, not this one."""
+    monkeypatch.setattr(doctor, "__version__", "2.4.0.1")
+    other = _copy(tmp_path / "other", theirs)
+    _set_path(monkeypatch, env, other.parent)
+
+    report = doctor.diagnose(repo)
+
+    assert [c.version for c in report.path_copies] == [theirs]
+    [failed] = _with(report, doctor.FAIL, f"On PATH: {other} {theirs}")
+    if upgrade_them:
+        assert f"Upgrade the copy at {other}" in failed.fix
+    else:
+        assert "This copy (2.4.0.1) is the older one" in failed.fix
+
+
+# ---------------------------------------------------------------------------
 # MCP entries
 # ---------------------------------------------------------------------------
 
@@ -273,6 +323,21 @@ def test_absolute_program_entry_asks_that_program(repo, env, tmp_path, monkeypat
 
     [failed] = _with(report, doctor.FAIL, "MCP entry in .mcp.json")
     assert f"the copy at {old}" in failed.message
+
+
+def test_a_py310_bootstrap_entry_says_install_again(repo, env, tmp_path, monkeypatch):
+    """pip on Python 3.10 stops at 2.4.0.1, so the fix is a new install, not an upgrade."""
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    python = _program(
+        tmp_path / "py310" / "bin", "python3.10", f'echo "code-review-graph {OLD}"\n',
+    )
+    _mcp(repo, str(python), [*PY310_CLI_ARGS, "serve"])
+
+    report = doctor.diagnose(repo)
+
+    [failed] = _with(report, doctor.FAIL, "MCP entry in .mcp.json")
+    assert "install again" in failed.fix and "3.11" in failed.fix
+    assert "pip install -U" not in failed.fix
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +566,36 @@ def test_a_pinned_hook_with_a_space_in_its_path_is_checked(
     report = doctor.diagnose(repo)
 
     assert _with(report, doctor.FAIL, f"The hooks run {old_python}, which is {OLD}")
+
+
+@pytest.mark.parametrize(
+    ("args", "py310"),
+    [
+        pytest.param(SAFE_PATH_CLI_ARGS, False, id="safe-path"),
+        pytest.param(PY310_CLI_ARGS, True, id="py310-bootstrap"),
+    ],
+)
+def test_an_old_py310_hook_says_install_again(repo, env, tmp_path, monkeypatch, args, py310):
+    """pip on Python 3.10 stops at 2.4.0.1, so the fix is a new install, not an upgrade."""
+    from code_review_graph import skills
+
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    old_python = _program(tmp_path / "env" / "bin", "python3", f'echo "code-review-graph {OLD}"\n')
+    hooks = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit").write_text(
+        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(old_python, args)),
+        encoding="utf-8",
+    )
+
+    report = doctor.diagnose(repo)
+
+    [failed] = _with(report, doctor.FAIL, f"The hooks run {old_python}")
+    if py310:
+        assert "install again" in failed.fix and "3.11" in failed.fix
+        assert "pip install -U" not in failed.fix
+    else:
+        assert "pip install -U" in failed.fix
 
 
 @pytest.mark.parametrize(
