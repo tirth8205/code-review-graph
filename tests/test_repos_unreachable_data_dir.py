@@ -2,7 +2,7 @@
 
 PR #1080 made ``code-review-graph repos`` print each entry's registered
 ``data_dir`` and mark a missing one with ``[MISSING]``. The marker comes from
-``Path.is_dir()``, which on Python 3.10 to 3.13 re-raises every ``stat``
+``Path.is_dir()``, which up to Python 3.13 re-raises every ``stat``
 error other than "not found" instead of returning ``False``: a parent
 directory the user cannot search (``EACCES``), or a dead network or FUSE
 mount (``ENOTCONN``, ``ESTALE``, ``EIO``), which FAQ.md names as a use for

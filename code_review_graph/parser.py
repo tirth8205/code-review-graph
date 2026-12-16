@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import threading
+import tomllib
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterator
@@ -27,11 +28,6 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
 from typing import Any, NamedTuple, Optional
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
@@ -870,13 +866,10 @@ def _install_hint_for_probe_failure(detail: str) -> str | None:
 # ``python -c`` puts the folder it starts in first on ``sys.path``, and a build
 # usually starts in the repository it parses, so a ``tree_sitter_language_pack``
 # or ``tree_sitter`` module there would be imported instead of the installed
-# one. The probe passes ``-P`` where it exists (3.11+), drops that entry as its
-# first statement for 3.10 (``sys`` is built in, so no file can stand in for
-# it), and starts in :func:`_parser_probe_cwd`, never in the repository.
+# one. The probe passes ``-P``, which leaves that entry out, and starts in
+# :func:`_parser_probe_cwd`, never in the repository.
 _PARSER_PROBE_CODE = (
     "import sys\n"
-    "if sys.path and sys.path[0] == '':\n"
-    "    del sys.path[0]\n"
     "from tree_sitter_language_pack import get_parser\n"
     "get_parser(sys.argv[1])\n"
 )
@@ -884,8 +877,7 @@ _PARSER_PROBE_CODE = (
 
 def _parser_probe_command(grammar: str) -> list[str]:
     """Return the probe's command line; see ``_PARSER_PROBE_CODE``."""
-    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
-    return [sys.executable, *safe_path, "-c", _PARSER_PROBE_CODE, grammar]
+    return [sys.executable, "-P", "-c", _PARSER_PROBE_CODE, grammar]
 
 
 def _parser_probe_cwd() -> str | None:

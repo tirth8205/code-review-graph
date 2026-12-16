@@ -382,12 +382,9 @@ class TestLoading:
 
 
 def test_the_embeddings_extra_needs_torch_2_6_where_a_wheel_exists():
-    from packaging.requirements import Requirement
+    import tomllib
 
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        import tomli as tomllib
+    from packaging.requirements import Requirement
 
     pyproject = Path(__file__).parents[1] / "pyproject.toml"
     with pyproject.open("rb") as source:

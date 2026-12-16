@@ -325,6 +325,21 @@ def test_absolute_program_entry_asks_that_program(repo, env, tmp_path, monkeypat
     assert f"the copy at {old}" in failed.message
 
 
+def test_a_py310_bootstrap_entry_says_install_again(repo, env, tmp_path, monkeypatch):
+    """pip on Python 3.10 stops at 2.4.0.1, so the fix is a new install, not an upgrade."""
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    python = _program(
+        tmp_path / "py310" / "bin", "python3.10", f'echo "code-review-graph {OLD}"\n',
+    )
+    _mcp(repo, str(python), [*PY310_CLI_ARGS, "serve"])
+
+    report = doctor.diagnose(repo)
+
+    [failed] = _with(report, doctor.FAIL, "MCP entry in .mcp.json")
+    assert "install again" in failed.fix and "3.11" in failed.fix
+    assert "pip install -U" not in failed.fix
+
+
 # ---------------------------------------------------------------------------
 # The graph
 # ---------------------------------------------------------------------------
@@ -551,6 +566,36 @@ def test_a_pinned_hook_with_a_space_in_its_path_is_checked(
     report = doctor.diagnose(repo)
 
     assert _with(report, doctor.FAIL, f"The hooks run {old_python}, which is {OLD}")
+
+
+@pytest.mark.parametrize(
+    ("args", "py310"),
+    [
+        pytest.param(SAFE_PATH_CLI_ARGS, False, id="safe-path"),
+        pytest.param(PY310_CLI_ARGS, True, id="py310-bootstrap"),
+    ],
+)
+def test_an_old_py310_hook_says_install_again(repo, env, tmp_path, monkeypatch, args, py310):
+    """pip on Python 3.10 stops at 2.4.0.1, so the fix is a new install, not an upgrade."""
+    from code_review_graph import skills
+
+    _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
+    old_python = _program(tmp_path / "env" / "bin", "python3", f'echo "code-review-graph {OLD}"\n')
+    hooks = Path(_git(repo, "rev-parse", "--absolute-git-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / "pre-commit").write_text(
+        "#!/bin/sh\n" + skills._git_hook_block(_pinned_program(old_python, args)),
+        encoding="utf-8",
+    )
+
+    report = doctor.diagnose(repo)
+
+    [failed] = _with(report, doctor.FAIL, f"The hooks run {old_python}")
+    if py310:
+        assert "install again" in failed.fix and "3.11" in failed.fix
+        assert "pip install -U" not in failed.fix
+    else:
+        assert "pip install -U" in failed.fix
 
 
 @pytest.mark.parametrize(

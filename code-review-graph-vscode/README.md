@@ -33,7 +33,7 @@ The extension requires the `code-review-graph` Python CLI to parse your codebase
 pip install "code-review-graph>=2.4.0"   # or: pipx install "code-review-graph>=2.4.0"
 ```
 
-Requires Python 3.10+.
+Requires Python 3.11+.
 
 ### 3. Build Your Graph
 
@@ -89,7 +89,7 @@ use it with CLI 2.4.0 or later.
 ## Requirements
 
 - VS Code 1.85+
-- Python 3.10+ (for the backend CLI)
+- Python 3.11+ (for the backend CLI)
 - A workspace with source code to analyse
 
 ## Links
