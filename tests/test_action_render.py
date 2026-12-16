@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import pathlib
 import subprocess
 import sys
 from pathlib import Path
@@ -651,15 +650,9 @@ def windows_text_writes(monkeypatch):
             newline = "\r\n"
         return real_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
-    def win_path_open(self, mode="r", buffering=-1, encoding=None, errors=None,
-                      newline=None):
-        return win_open(self, mode, buffering, encoding, errors, newline)
-
+    # Path.open looks io.open up on each call, so this covers Path.write_text too.
     monkeypatch.setattr(io, "open", win_open)
     monkeypatch.setattr(builtins, "open", win_open)
-    # Path.open is what Path.write_text goes through on every supported
-    # Python; 3.10 bound io.open at import, so patching io alone misses it.
-    monkeypatch.setattr(pathlib.Path, "open", win_path_open)
 
 
 def test_the_windows_simulation_really_translates(tmp_path, windows_text_writes):

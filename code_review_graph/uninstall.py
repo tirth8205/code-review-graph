@@ -9,24 +9,19 @@ as user-owned data that may only be edited surgically.
 from __future__ import annotations
 
 import copy
-import importlib
 import json
 import os
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import install_gitignore, install_manifest, install_plan, jsonc, skills
 from .git_runner import run_git
-
-_tomllib: Any = importlib.import_module(
-    "tomllib" if sys.version_info >= (3, 11) else "tomli"
-)
 
 _ENTRY_NAME = "code-review-graph"
 # Sourced from the installer so the two can never drift apart.
@@ -301,8 +296,8 @@ def _remove_toml_entry(
     if raw is None:
         return
     try:
-        _tomllib.loads(raw)
-    except _tomllib.TOMLDecodeError as exc:
+        tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
         report.skipped_paths.append(f"{path} (TOML parse failed; left unchanged: {exc})")
         return
     lines = raw.splitlines(keepends=True)
@@ -320,8 +315,8 @@ def _remove_toml_entry(
         end += 1
     rewritten = "".join(lines[:start] + lines[end:])
     try:
-        _tomllib.loads(rewritten)
-    except _tomllib.TOMLDecodeError as exc:  # pragma: no cover - defensive validation
+        tomllib.loads(rewritten)
+    except tomllib.TOMLDecodeError as exc:  # pragma: no cover - defensive validation
         report.skipped_paths.append(f"{path} (safe TOML edit failed; left unchanged: {exc})")
         return
     _write_text(

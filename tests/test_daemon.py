@@ -180,7 +180,7 @@ class TestConfigParsing:
 
     def test_serialize_toml_escapes_backslashes_and_quotes(self):
         """Windows paths and quotes must survive serialize -> parse."""
-        from code_review_graph.daemon import tomllib
+        import tomllib
 
         config = DaemonConfig(
             session_name='quo"ted',
@@ -195,7 +195,7 @@ class TestConfigParsing:
 
     def test_serialize_toml_escapes_control_characters(self):
         """TOML-forbidden control characters must survive serialize -> parse."""
-        from code_review_graph.daemon import tomllib
+        import tomllib
 
         weird = "line1\nline2\ttabbed\x01ctrl\x7fdel"
         config = DaemonConfig(

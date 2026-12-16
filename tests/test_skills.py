@@ -6,15 +6,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - Python 3.10 backport
-    import tomli as tomllib
 
 from code_review_graph import skills as skills_module
 from code_review_graph.codex_skill import install_codex_skill
@@ -45,10 +41,6 @@ from code_review_graph.skills import (
     install_hooks,
     install_opencode_plugin,
     install_platform_configs,
-)
-
-_needs_tomllib = pytest.mark.skipif(
-    tomllib is None, reason="tomllib requires Python 3.11+",
 )
 
 
@@ -1647,7 +1639,6 @@ class TestCodeBuddyPlatform:
 
 
 class TestInstallPlatformConfigs:
-    @_needs_tomllib
     def test_install_codex_config(self, tmp_path):
         codex_config = tmp_path / ".codex" / "config.toml"
         with patch.dict(
@@ -1667,7 +1658,6 @@ class TestInstallPlatformConfigs:
         assert entry["type"] == "stdio"
         assert "serve" in entry["args"]
 
-    @_needs_tomllib
     def test_install_codex_preserves_existing_toml(self, tmp_path):
         codex_config = tmp_path / ".codex" / "config.toml"
         codex_config.parent.mkdir(parents=True)

@@ -52,7 +52,7 @@ _PINNED_SPEC_RE = re.compile(r"^code-review-graph(?:\[[^\]]*\])?(?:==|@)(\d[^\s,
 _PYTHON_RE = re.compile(r"\Apythonw?[0-9]*(?:\.[0-9]+)*\Z")
 # A hook written by a later release may name the program by its full path, or
 # a Python that runs it, instead of looking it up on PATH. That Python runs it
-# with ``-m``, ``-P -m`` (3.11+) or the bootstrap 3.10 runs with ``-c``.
+# with ``-m``, ``-P -m`` or the ``-c`` bootstrap 2.4.0.1 wrote on Python 3.10.
 _ABSOLUTE_PROGRAM_RE = re.compile(
     r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*code-review-graph(?:\.exe)?)(?=["'\s]|$)""",
     re.MULTILINE,
@@ -96,6 +96,19 @@ _UPGRADE_ANY = (
     "pip install -U code-review-graph, pipx upgrade code-review-graph or "
     "uv tool upgrade code-review-graph, whichever installed it"
 )
+
+
+def _py310_fix(what: str) -> str:
+    """The fix for an entry or hooks still on the ``-c`` start-up 2.4.0.1 wrote on 3.10.
+
+    pip on Python 3.10 stops at 2.4.0.1, so upgrading in place cannot help.
+    """
+    runs = "This entry runs" if what == "entry" else "These hooks run"
+    return (
+        f"{runs} Python 3.10, which code-review-graph no longer supports. Run "
+        f"code-review-graph install again from Python 3.11 or newer to rewrite the {what}."
+    )
+
 
 
 @dataclass
@@ -540,9 +553,14 @@ def check_mcp_entries(
         elif found.version == __version__:
             findings.append(Finding(OK, f"{label} runs {found.version} ({found.source})."))
         else:
+            runs_py310 = (
+                _PYTHON_RE.match(_launcher(tokens[0])) is not None
+                and tokens[1:3] == list(PY310_CLI_ARGS)
+            )
             findings.append(Finding(
                 FAIL,
                 f"{label} runs {found.version}, not {__version__} ({found.source}).",
+                _py310_fix("entry") if runs_py310 else
                 _mismatch_fix(found.version, "the copy the MCP entry runs", found.upgrade),
             ))
         if _PYTHON_RE.match(_launcher(tokens[0])) and tokens[1:3] == _PLAIN_MODULE_ARGS:
@@ -789,6 +807,7 @@ def check_hooks(
     hooks: list[dict[str, Any]] = []
     runners: set[str] = set()
     plain_module_run = False
+    py310_bootstrap = False
 
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is not None:
@@ -803,6 +822,7 @@ def check_hooks(
                 names.append(name)
                 runners.update(_runners(text))
                 plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+                py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -815,6 +835,7 @@ def check_hooks(
             text = path.read_text(encoding="utf-8", errors="replace")
             runners.update(_runners(text))
             plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+            py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
 
     findings: list[Finding] = []
     if not hooks:
@@ -849,9 +870,10 @@ def check_hooks(
                 "Run code-review-graph install again to rewrite the hooks.",
             ))
             continue
+        is_python = _PYTHON_RE.match(_launcher(runner)) is not None
         argv = (
             [runner, "-I", "-m", "code_review_graph", "--version"]
-            if _PYTHON_RE.match(_launcher(runner)) else [runner, "--version"]
+            if is_python else [runner, "--version"]
         )
         version = prober.version(argv)
         if version is None:
@@ -862,6 +884,7 @@ def check_hooks(
         elif version != __version__:
             findings.append(Finding(
                 FAIL, f"The hooks run {runner}, which is {version}, not {__version__}.",
+                _py310_fix("hooks") if is_python and py310_bootstrap else
                 _mismatch_fix(version, f"the copy at {runner}", _upgrade_for(runner)),
             ))
     return hooks, findings

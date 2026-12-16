@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Sequence
@@ -538,13 +539,12 @@ def _detect_cli_launcher() -> list[str]:
     3. **uvx or a uv tool** – this copy runs from ``uvx`` or ``uv tool install``,
        and ``uvx`` is on PATH → ``uvx code-review-graph``
     4. **Anything else** – the interpreter running now
-       → ``sys.executable -P -m code_review_graph`` (Python 3.11+), or
-       ``sys.executable -c <bootstrap>`` on 3.10 (see
+       → ``sys.executable -P -m code_review_graph`` (see
        :func:`~code_review_graph.constants.python_cli_args`)
 
     Step 4 is always safe: ``sys.executable`` is the exact interpreter running
-    this copy, in any virtual environment, conda env or system Python. Neither
-    form puts the folder it starts in on ``sys.path``: MCP servers and hooks
+    this copy, in any virtual environment, conda env or system Python. ``-P``
+    keeps the folder it starts in off ``sys.path``: MCP servers and hooks
     start in the repository being worked on, and a plain ``-m`` would import a
     ``code_review_graph`` package or any other module found there first. Up to
     2.4.0 step 3 picked ``uvx`` whenever it was on PATH, which could start an
@@ -626,9 +626,9 @@ _GENERATED_SERVE_ARGV: dict[tuple[str, ...], frozenset[str]] = {
     ("run", "code-review-graph", "serve"): frozenset({"poetry", "uv"}),
     # ``<interpreter> -m code_review_graph serve``, before ``-P``
     ("-m", "code_review_graph", "serve"): frozenset({"python"}),
-    # ``<interpreter> -P -m code_review_graph serve`` (Python 3.11+)
+    # ``<interpreter> -P -m code_review_graph serve``
     (*SAFE_PATH_CLI_ARGS, "serve"): frozenset({"python"}),
-    # ``<interpreter> -c <bootstrap> serve`` (Python 3.10)
+    # ``<interpreter> -c <bootstrap> serve``, as 2.4.0.1 wrote it on Python 3.10
     (*PY310_CLI_ARGS, "serve"): frozenset({"python"}),
 }
 
@@ -731,13 +731,6 @@ def _warn_legacy_opencode_config(repo_root: Path) -> None:
         )
 
 
-def _load_tomllib() -> Any:
-    """Return the TOML reader for this interpreter (``tomli`` before 3.11)."""
-    import importlib
-
-    return importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
-
-
 def _format_toml_value(value: Any) -> str:
     """Format a primitive Python value as TOML."""
     if isinstance(value, str):
@@ -821,7 +814,6 @@ def _merge_toml_mcp_server(
     lines = existing.splitlines(keepends=True)
     span = _toml_table_span(lines, table_path)
     if existing:
-        tomllib = _load_tomllib()
         current: Any = None
         parsed_ok = False
         try:
@@ -2830,8 +2822,8 @@ _PINNED_EXE_RE = r"'(?:[^']|'\"'\"')*'"
 _PINNED_GUARD_RE = (
     rf"(?:\[ -x (?P<exe>{_PINNED_EXE_RE}) \]|{re.escape(_UVX_HOOK_PROGRAM.guard)})"
 )
-# How the pinned interpreter runs this package: ``-P -m`` (3.11+), the 3.10
-# bootstrap, or the plain ``-m`` that hooks carried before either.
+# How the pinned interpreter runs this package: ``-P -m``, the bootstrap
+# 2.4.0.1 wrote on Python 3.10, or the plain ``-m`` that hooks carried before.
 _PINNED_CLI_ARGS_RE = "|".join(
     re.escape(_sh_words(args))
     for args in (SAFE_PATH_CLI_ARGS, PY310_CLI_ARGS, ("-m", "code_review_graph"))
