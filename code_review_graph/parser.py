@@ -148,6 +148,44 @@ _PY_TARGET_PATTERN_TYPES = frozenset({
 _PY_SPLAT_PATTERN_TYPES = frozenset({"list_splat", "list_splat_pattern"})
 
 
+def _python_builtin_type_unshadowed(source: bytes) -> bool:
+    """Conservatively reject builtin ``type`` evidence if the name is rebound."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, UnicodeError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "type" and isinstance(node.ctx, ast.Store):
+            return False
+        if isinstance(node, ast.arg) and node.arg == "type":
+            return False
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.name == "type"
+        ):
+            return False
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(
+                alias.name == "*" or (alias.asname or alias.name.split(".")[0]) == "type"
+                for alias in node.names
+            ):
+                return False
+        if isinstance(node, ast.ExceptHandler) and node.name == "type":
+            return False
+        if isinstance(node, ast.MatchAs) and node.name == "type":
+            return False
+        if isinstance(node, ast.MatchStar) and node.name == "type":
+            return False
+        if isinstance(node, ast.MatchMapping) and node.rest == "type":
+            return False
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "exec"
+        ):
+            return False
+    return True
+
+
 def _python_qualified_class_identity(file_path: str, class_name: str) -> str:
     """Keep a class's defining module attached to its receiver evidence."""
     return f"{_PY_CLASS_IDENTITY_PREFIX}{file_path}\x00{class_name}"
@@ -188,6 +226,7 @@ class _PyReceiverContext(NamedTuple):
     # Names this file makes a type variable: ``T = TypeVar("T")`` or the
     # ``[T]`` of a ``def`` or ``class``. None of them is a class.
     type_var_names: frozenset[str]
+    builtin_type_unshadowed: bool
 
 
 class _NodeGroup(NamedTuple):
@@ -4664,19 +4703,24 @@ class CodeParser:
                 tree.root_node, file_path_str, import_map,
             )
 
+        builtin_type_unshadowed = bool(
+            language == "python" and re.search(rb"\btype\s*\[", source)
+            and _python_builtin_type_unshadowed(source)
+        )
         typed_call_targets = self._collect_typed_call_targets(
             tree.root_node,
             language,
             file_path_str,
             import_map,
             defined_names,
+            builtin_type_unshadowed,
         )
         if language == "python":
             (
                 python_receiver_evidence,
                 python_property_read_edges,
             ) = self._collect_python_receiver_evidence(
-                tree.root_node, file_path_str, source,
+                tree.root_node, file_path_str, source, builtin_type_unshadowed,
             )
         else:
             python_receiver_evidence = {}
@@ -8904,6 +8948,7 @@ class CodeParser:
         file_path: str,
         import_map: dict[str, str],
         defined_names: set[str],
+        builtin_type_unshadowed: bool = False,
     ) -> dict[tuple[int, str, str], tuple[Optional[str], str, str]]:
         """Collect evidence-backed targets for calls on typed receivers.
 
@@ -8974,7 +9019,7 @@ class CodeParser:
                 return
             if node.type in class_types:
                 fields = self._collect_class_typed_fields(
-                    node, language, function_types, class_types,
+                    node, language, function_types, class_types, builtin_type_unshadowed,
                 )
                 class_bindings: dict[str, str] = dict(bindings)
                 if language == "csharp":
@@ -8990,7 +9035,9 @@ class CodeParser:
             if node.type in function_types:
                 scoped = dict(bindings)
                 scoped.update(class_fields)
-                scoped.update(self._collect_function_typed_parameters(node, language))
+                scoped.update(self._collect_function_typed_parameters(
+                    node, language, builtin_type_unshadowed,
+                ))
                 for child in node.children:
                     walk(child, scoped, class_fields, depth + 1)
                 return
@@ -9015,7 +9062,7 @@ class CodeParser:
                 for name in self._php_foreach_variables(node):
                     bindings.pop(name, None)
 
-            new_bindings = self._typed_bindings_from_node(node, language)
+            new_bindings = self._typed_bindings_from_node(node, language, builtin_type_unshadowed)
             assigned_names = (
                 self._php_assigned_variables(node)
                 if language == "php"
@@ -9152,6 +9199,7 @@ class CodeParser:
         language: str,
         function_types: set[str],
         class_types: set[str],
+        builtin_type_unshadowed: bool = False,
     ) -> dict[str, str]:
         """Return declared instance-field types for one class."""
         fields: dict[str, str] = {}
@@ -9167,7 +9215,7 @@ class CodeParser:
                     if name is not None and name.text == b"constructor":
                         fields.update(self._collect_ts_parameter_properties(node))
                 return
-            fields.update(self._typed_bindings_from_node(node, language))
+            fields.update(self._typed_bindings_from_node(node, language, builtin_type_unshadowed))
             for child in node.children:
                 visit(child, depth + 1)
 
@@ -9178,6 +9226,7 @@ class CodeParser:
         self,
         function_node,
         language: str,
+        builtin_type_unshadowed: bool = False,
     ) -> dict[str, str]:
         """Return typed parameters declared directly by one function."""
         bindings: dict[str, str] = {}
@@ -9201,7 +9250,9 @@ class CodeParser:
             if node is not function_node and node.type in stop_types:
                 return
             if node.type in parameter_types:
-                bindings.update(self._typed_bindings_from_node(node, language))
+                bindings.update(self._typed_bindings_from_node(
+                    node, language, builtin_type_unshadowed,
+                ))
                 return
             # Function bodies cannot contain parameters of this function.
             if node.type in ("block", "statement_block", "function_body"):
@@ -9243,6 +9294,7 @@ class CodeParser:
         self,
         node,
         language: str,
+        builtin_type_unshadowed: bool = False,
     ) -> dict[str, str]:
         """Extract typed variable declarations from one AST node."""
         result: dict[str, str] = {}
@@ -9257,7 +9309,9 @@ class CodeParser:
                     None,
                 )
             type_node = node.child_by_field_name("type")
-            self._store_typed_binding(result, name_node, type_node)
+            self._store_typed_binding(
+                result, name_node, type_node, builtin_type_unshadowed=builtin_type_unshadowed,
+            )
 
         elif language == "kotlin" and node.type in (
             "class_parameter", "parameter", "variable_declaration",
@@ -9433,6 +9487,7 @@ class CodeParser:
     @classmethod
     def _store_typed_binding(
         cls, result: dict[str, str], name_node, type_node, *, csharp: bool = False,
+        builtin_type_unshadowed: bool = False,
     ) -> None:
         if name_node is None:
             return
@@ -9446,6 +9501,7 @@ class CodeParser:
         name = name_node.text.decode("utf-8", errors="replace")
         type_name = cls._base_type_name(
             type_node.text.decode("utf-8", errors="replace"),
+            builtin_type_unshadowed=builtin_type_unshadowed,
         )
         if name and type_name:
             result[name] = type_name
@@ -9472,19 +9528,28 @@ class CodeParser:
             result[name] = qualified.group(0)
 
     @classmethod
-    def _base_type_name(cls, annotation: str) -> Optional[str]:
+    def _base_type_name(
+        cls, annotation: str, *, builtin_type_unshadowed: bool = False,
+    ) -> Optional[str]:
         """Return the receiver class from a generic/nullable annotation."""
-        path = cls._base_type_path(annotation)
+        path = cls._base_type_path(annotation, builtin_type_unshadowed=builtin_type_unshadowed)
         return path.rsplit(".", 1)[-1] if path is not None else None
 
     @classmethod
-    def _base_type_path(cls, annotation: str) -> Optional[str]:
+    def _base_type_path(
+        cls, annotation: str, *, builtin_type_unshadowed: bool = False,
+    ) -> Optional[str]:
         """Like :meth:`_base_type_name`, with any dotted prefix kept.
 
         ``Optional[asyncio.Task]`` gives ``asyncio.Task``.
         """
         current = annotation.strip()
         for _ in range(4):
+            if (
+                builtin_type_unshadowed and re.search(r"\btype\s*\[", current)
+                and cls._python_annotation_is_union(current)
+            ):
+                return None
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
             if match is None:
                 return None
@@ -9493,7 +9558,14 @@ class CodeParser:
             remainder = current[match.end():].lstrip()
             if remainder.startswith("[]"):
                 return None
-            if outer in cls._TRANSPARENT_TYPE_WRAPPERS:
+            if builtin_type_unshadowed and path == "type" and remainder.startswith("["):
+                # A union or another generic inside type[...] does not name one
+                # class. Do not choose its first component as the receiver.
+                if not re.match(r"^\[\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\]", remainder):
+                    return None
+            if outer in cls._TRANSPARENT_TYPE_WRAPPERS or (
+                builtin_type_unshadowed and path == "type" and remainder.startswith("[")
+            ):
                 openings = [
                     index for index in (current.find("["), current.find("<"))
                     if index >= 0
@@ -9658,7 +9730,7 @@ class CodeParser:
     # consulted anywhere.
 
     def _collect_python_receiver_evidence(
-        self, root, file_path: str, source: bytes,
+        self, root, file_path: str, source: bytes, builtin_type_unshadowed: bool = False,
     ) -> tuple[
         dict[tuple[int, str], tuple[str, str]],
         list[EdgeInfo],
@@ -9817,6 +9889,7 @@ class CodeParser:
             property_returns=property_returns,
             method_returns=method_returns,
             type_var_names=frozenset(type_var_names),
+            builtin_type_unshadowed=builtin_type_unshadowed,
         )
 
         module_env: dict[str, tuple[str, str]] = {}
@@ -10616,7 +10689,8 @@ class CodeParser:
         """
         if not annotation:
             return ("unknown", "")
-        type_name = self._base_type_name(annotation)
+        safe_type = defining_file == context.file_path and context.builtin_type_unshadowed
+        type_name = self._base_type_name(annotation, builtin_type_unshadowed=safe_type)
         if not type_name:
             return ("builtin", "")
         if (
@@ -10626,7 +10700,7 @@ class CodeParser:
             # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
             # so a constructor elsewhere still types the name.
             return "unknown", ""
-        type_path = self._base_type_path(annotation) or type_name
+        type_path = self._base_type_path(annotation, builtin_type_unshadowed=safe_type) or type_name
         if "." in type_path:
             dotted = self._python_dotted_annotation_evidence(
                 type_path, defining_file, context,
@@ -10826,7 +10900,9 @@ class CodeParser:
             )
             if annotation is None:
                 return None
-            type_name = self._base_type_name(annotation)
+            type_name = self._base_type_name(
+                annotation, builtin_type_unshadowed=context.builtin_type_unshadowed,
+            )
             # An annotation the type reader rejects names a builtin or a
             # container: still evidence, just not a class.
             return ("class", type_name) if type_name else ("builtin", "")
@@ -10888,7 +10964,14 @@ class CodeParser:
         if annotation is not None:
             element = self._python_annotation_at_path(annotation, path)
             if element is not None:
-                type_name = self._base_type_name(element)
+                local_callee = (
+                    callee.type == "identifier"
+                    and callee.text.decode("utf-8", errors="replace") in context.local_returns
+                )
+                type_name = self._base_type_name(
+                    element,
+                    builtin_type_unshadowed=local_callee and context.builtin_type_unshadowed,
+                )
                 if type_name and self._python_annotation_is_union(element):
                     return "unknown", ""
                 return ("class", type_name) if type_name else ("builtin", "")

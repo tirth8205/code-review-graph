@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Python calls on class objects annotated with `type[SomeClass]` can now link to
+  methods on that class, including when a local factory returns it. Ambiguous
+  class unions and files that rebind `type` remain unresolved.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
