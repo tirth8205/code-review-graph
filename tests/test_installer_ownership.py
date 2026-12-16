@@ -127,7 +127,7 @@ def test_generated_hook_commands_are_claimed(command: str) -> None:
 # Hooks name the copy that ran install. A reinstall from another copy, or an
 # uninstall, must still know them as ours, whichever way that copy's Python
 # ran the package: a plain ``-m`` before the start folder was kept off
-# ``sys.path``, ``-P -m`` on 3.11+, or the 3.10 bootstrap.
+# ``sys.path``, ``-P -m``, or the bootstrap 2.4.0.1 wrote on Python 3.10.
 _OTHER_PYTHON = "'/other venv/it'\"'\"'s/python3'"
 _OTHER_COPY = skills._HookProgram(
     f"[ -x {_OTHER_PYTHON} ]", f"{_OTHER_PYTHON} -m code_review_graph"

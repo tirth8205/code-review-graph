@@ -161,9 +161,8 @@ def _report_refresh_skipped(result: dict[str, Any], warnings: list[str]) -> None
 # their detail in the high bits, so the low byte is what identifies the family.
 _CONTENTION_ERRORCODES = frozenset({5, 6})
 
-# ``sqlite_errorcode`` arrived in Python 3.11 and is only set on exceptions the
-# sqlite3 module itself raises, so the message is the fallback for 3.10 and for
-# any error re-raised by our own code.
+# ``sqlite_errorcode`` is only set on exceptions the sqlite3 module itself
+# raises, so the message is the fallback for any error re-raised by our own code.
 _CONTENTION_MESSAGES = (
     "database is locked",
     "database table is locked",

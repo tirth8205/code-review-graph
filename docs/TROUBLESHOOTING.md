@@ -76,8 +76,7 @@ your `PATH`.
    ```
 
    `-P` stops Python from loading modules from your project folder in place
-   of the installed ones. Python 3.10 has no `-P`, so there use another
-   option here.
+   of the installed ones.
 
 4. Add the script directory to `PATH`. `pip show code-review-graph | grep Location`
    prints the `site-packages` directory; the scripts are in the sibling `bin/`
@@ -174,9 +173,8 @@ after you moved the package into a venv, deleted a venv, or switched between
 **Cause.** `install` writes the copy that ran it into the MCP entry and the
 hooks. The MCP entry uses `poetry run` or `uv run` inside a Poetry or uv
 project, `uvx` when `install` itself ran from `uvx` or a `uv tool` install, and
-otherwise the full path of the Python that ran it, with `-P -m code_review_graph`
-(on Python 3.10, which has no `-P`, a one-line `-c` start-up instead), so the
-folder it starts in is not searched for modules.
+otherwise the full path of the Python that ran it, with `-P -m code_review_graph`,
+so the folder it starts in is not searched for modules.
 The hooks name that Python, or `uvx`. An entry written
 from another environment points at that environment. When the Python a hook
 names is gone, the hook runs `code-review-graph` from `PATH` instead, and does
