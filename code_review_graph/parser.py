@@ -23,7 +23,7 @@ import threading
 import tomllib
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
@@ -3289,7 +3289,9 @@ def _php_is_container(node) -> bool:
     return False
 
 
-def _php_container_lookup_class(node) -> Optional[str]:
+def _php_container_lookup_class(
+    node, is_app_facade: Callable[[Any], bool],
+) -> Optional[str]:
     """The class a Laravel container lookup of ``X::class`` gives, else None.
 
     ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
@@ -3321,10 +3323,9 @@ def _php_container_lookup_class(node) -> Optional[str]:
         if (
             scope is None
             or method is None
-            or scope.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
-            not in _PHP_CONTAINER_FACADES
             or method.text.decode("utf-8", errors="replace").casefold()
             not in _PHP_CONTAINER_METHODS
+            or not is_app_facade(scope)
         ):
             return None
     else:
@@ -9121,7 +9122,7 @@ class CodeParser:
                         expression_calls.get((line, method), 0) + 1
                     )
                     looked_up = _php_container_lookup_class(
-                        node.child_by_field_name("object"),
+                        node.child_by_field_name("object"), self._php_is_container_facade,
                     )
                     if looked_up:
                         target = self._resolve_typed_method_target(
@@ -9392,7 +9393,9 @@ class CodeParser:
                         result[name] = type_name
             elif name_node is not None and name_node.type == "variable_name":
                 # ``$x = app(X::class)`` gives an ``X`` just as ``new X()`` does.
-                looked_up = _php_container_lookup_class(value_node)
+                looked_up = _php_container_lookup_class(
+                    value_node, self._php_is_container_facade,
+                )
                 name = name_node.text.decode("utf-8", errors="replace")
                 if name and looked_up:
                     result[name] = _PhpContainerBinding(looked_up)
@@ -18387,7 +18390,8 @@ class CodeParser:
                 extra=call_extra,
             ))
             looked_up = (
-                _php_container_lookup_class(child) if language == "php" else None
+                _php_container_lookup_class(child, self._php_is_container_facade)
+                if language == "php" else None
             )
             if looked_up:
                 # ``app(X::class)`` builds an ``X`` as ``new X()`` does, so it
@@ -19230,6 +19234,39 @@ class CodeParser:
         if namespace:
             return f"{namespace}\\{normalized}"
         return normalized
+
+    @classmethod
+    def _php_is_container_facade(cls, reference_node) -> bool:
+        """Recognize the App facade in the call's own PHP namespace scope."""
+        reference = reference_node.text.decode("utf-8", errors="replace")
+        if reference.startswith("\\"):
+            return reference.lstrip("\\").casefold() in _PHP_CONTAINER_FACADES
+
+        # Bracketed namespaces are ancestors of their calls; a file-scoped
+        # declaration instead affects the later top-level statements.
+        scope = reference_node
+        namespace = ""
+        while scope.parent is not None:
+            parent = scope.parent
+            if parent.type == "namespace_definition":
+                namespace = cls._php_namespace_name(parent)
+                break
+            scope = parent
+
+        imports: dict[str, str] = {}
+        for statement in scope.named_children:
+            if statement.start_byte >= reference_node.start_byte:
+                break
+            if statement.type == "namespace_definition" and not any(
+                child.type == "compound_statement" for child in statement.named_children
+            ):
+                namespace = cls._php_namespace_name(statement)
+                imports.clear()
+            elif statement.type == "namespace_use_declaration":
+                imports.update(cls._php_import_bindings(statement))
+
+        target = cls._php_resolve_class_reference(reference, namespace, imports)
+        return target.casefold() in _PHP_CONTAINER_FACADES
 
     def _php_class_extends_eloquent_model(
         self,
