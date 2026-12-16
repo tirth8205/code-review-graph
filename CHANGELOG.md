@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Internal
+
+- Correct the C# global generic-base fixture so it references its declared namespace.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
