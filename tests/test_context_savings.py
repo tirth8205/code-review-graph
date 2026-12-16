@@ -44,8 +44,16 @@ def test_estimate_context_savings_reports_overhead():
 
     assert estimate == {
         "estimated": True,
-        "saved_tokens": -40,
-        "saved_percent": -400,
+        "saved_tokens": 0,
+        "saved_percent": 0,
+        "extra_tokens": 40,
+        "extra_percent": 400,
+    }
+
+
+def test_equal_cost_keeps_the_original_three_fields():
+    assert estimate_context_savings(original_tokens=20, returned_tokens=20) == {
+        "estimated": True, "saved_tokens": 0, "saved_percent": 0,
     }
 
 
@@ -69,7 +77,7 @@ def test_format_context_savings_is_one_short_line():
 
 
 def test_format_context_savings_panel_reports_overhead():
-    estimate = {"estimated": True, "saved_tokens": -40, "saved_percent": -400}
+    estimate = estimate_context_savings(original_tokens=10, returned_tokens=50)
 
     assert format_context_savings(estimate) == "Estimated extra context: ~40 tokens (~400% more)"
     panel = format_context_savings_panel(estimate)

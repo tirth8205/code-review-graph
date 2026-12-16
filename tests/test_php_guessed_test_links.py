@@ -1,9 +1,10 @@
 """PHP tests whose calls the graph cannot pin are named as guesses (part of #850).
 
-Laravel tests reach a class through the service container:
-``$this->service = app(Service::class)`` or ``app(Service::class)->run()``.
-Nothing in the file says which class the call runs on, so the graph cannot
-record the test as a test of ``Service::run``. Two things went wrong:
+Laravel tests often keep a service in a property: ``$this->service =
+app(Service::class)`` in ``setUp``, then ``$this->service->run()``. Nothing at
+the call says which class it runs on, so the graph cannot record the test as a
+test of ``Service::run``. (``app(Service::class)->run()`` and a local variable
+are pinned; see ``test_php_container_receivers.py``.) Two things went wrong:
 
 * A call on an expression, such as ``$this->service->run()``, was bound to a
   method of the same name in the test file: when the test was named after the
@@ -58,6 +59,22 @@ _ARCHIVE = (
     "}\n"
 )
 
+# Two tests that take their class from the container, so their calls are
+# pinned (#850).
+_PINNED_TESTS = (
+    "    public function test_it_completes(): void\n"
+    "    {\n"
+    "        $completion = app(CompleteSupplierCount::class);\n"
+    "        $completion->execute(1);\n"
+    "    }\n"
+    "\n"
+    "    public function test_it_archives(): void\n"
+    "    {\n"
+    "        app(ArchiveSupplier::class)->execute(2);\n"
+    "    }\n"
+    "\n"
+)
+
 # The shape from the issue, plus a test named after the method it tests.
 _TEST = (
     "<?php\n"
@@ -78,17 +95,7 @@ _TEST = (
     "        $this->service = app(CompleteSupplierCount::class);\n"
     "    }\n"
     "\n"
-    "    public function test_it_completes(): void\n"
-    "    {\n"
-    "        $completion = app(CompleteSupplierCount::class);\n"
-    "        $completion->execute(1);\n"
-    "    }\n"
-    "\n"
-    "    public function test_it_archives(): void\n"
-    "    {\n"
-    "        app(ArchiveSupplier::class)->execute(2);\n"
-    "    }\n"
-    "\n"
+    f"{_PINNED_TESTS}"
     "    #[Test]\n"
     "    public function execute(): void\n"
     "    {\n"
@@ -158,15 +165,15 @@ def test_tests_for_names_a_test_its_call_could_mean_as_a_guess(
     result = query_graph("tests_for", target, repo_root=str(tmp_path))
 
     assert result["status"] == "ok"
-    # ``test_it_archives`` imports CompleteSupplierCount too and calls an
-    # ``execute``: the graph cannot tell which, so it is named, as a guess.
+    # ``test_it_completes`` takes the class from the container, so its call is
+    # pinned. ``execute`` calls ``$this->service->execute()``: the graph cannot
+    # tell which imported class that is, so it is named, as a guess.
     assert _rows(result) == {
-        "test_it_completes": "ambiguous_call",
-        "test_it_archives": "ambiguous_call",
+        "test_it_completes": None,
         "execute": "ambiguous_call",
     }
     assert all(row["indirect"] is False for row in result["results"])
-    assert "3 of them guesses" in result["summary"]
+    assert "1 of them guesses" in result["summary"]
 
 
 def test_tests_for_a_class_names_the_guesses_for_its_methods(
@@ -183,9 +190,10 @@ def test_tests_for_a_class_names_the_guesses_for_its_methods(
         "tests_for", "app/Actions/ArchiveSupplier.php", repo_root=str(tmp_path),
     )
 
+    # ``test_it_completes`` takes CompleteSupplierCount from the container, so
+    # it is no test of ArchiveSupplier, not even a guess (#850).
     expected = {
-        "test_it_completes": "ambiguous_call",
-        "test_it_archives": "ambiguous_call",
+        "test_it_archives": None,
         "execute": "ambiguous_call",
     }
     assert _rows(by_class) == expected
@@ -203,7 +211,9 @@ def test_the_guess_label_survives_minimal_detail(tmp_path: Path) -> None:
         "tests_for", target, repo_root=str(tmp_path), detail_level="minimal",
     )
 
-    assert {row["inferred_by"] for row in result["results"]} == {"ambiguous_call"}
+    assert {row.get("inferred_by") for row in result["results"]} == {
+        None, "ambiguous_call",
+    }
 
 
 def test_a_pinned_call_carries_no_guess_label(tmp_path: Path) -> None:
@@ -266,8 +276,7 @@ def test_a_test_that_does_not_import_the_class_is_not_a_guess(
             "{\n"
             "    public function test_it_archives(): void\n"
             "    {\n"
-            "        $job = app(ArchiveSupplier::class);\n"
-            "        $job->execute(1);\n"
+            "        $this->job->execute(1);\n"
             "    }\n"
             "}\n"
         ),
@@ -276,10 +285,17 @@ def test_a_test_that_does_not_import_the_class_is_not_a_guess(
         tmp_path, "app/Actions/CompleteSupplierCount.php",
         "CompleteSupplierCount.execute",
     )
+    imported = _qn(
+        tmp_path, "app/Actions/ArchiveSupplier.php", "ArchiveSupplier.execute",
+    )
 
     result = query_graph("tests_for", target, repo_root=str(tmp_path))
+    guessed = query_graph("tests_for", imported, repo_root=str(tmp_path))
 
+    # The call is unpinned, so a class the test imports gets the guess and one
+    # it does not import gets nothing.
     assert result["results"] == []
+    assert _rows(guessed) == {"test_it_archives": "ambiguous_call"}
 
 
 def test_a_test_that_builds_one_candidate_is_no_guess_for_the_others(
@@ -359,7 +375,7 @@ def test_building_one_class_does_not_hide_a_guess_for_another_call(
             "    public function test_it_runs_both(): void\n"
             "    {\n"
             "        (new UpdateBooks)->handle();\n"
-            "        app(SyncBooks::class)->handle();\n"
+            "        $this->sync->handle();\n"
             "    }\n"
             "}\n"
         ),
@@ -372,6 +388,108 @@ def test_building_one_class_does_not_hide_a_guess_for_another_call(
     # ``new UpdateBooks`` settles only the call made on it; the second call
     # could still mean SyncBooks::handle.
     assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+
+
+def test_a_class_from_the_container_does_not_hide_a_guess_for_another_call(
+    tmp_path: Path,
+) -> None:
+    job = (
+        "<?php\n"
+        "namespace App\\Jobs;\n"
+        "\n"
+        "class {name}\n"
+        "{{\n"
+        "    public function handle(): void {{}}\n"
+        "}}\n"
+    )
+    _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Jobs/UpdateBooks.php": job.format(name="UpdateBooks"),
+        "app/Jobs/SyncBooks.php": job.format(name="SyncBooks"),
+        "tests/Jobs/BooksTest.php": (
+            "<?php\n"
+            "namespace Tests\\Jobs;\n"
+            "\n"
+            "use App\\Jobs\\SyncBooks;\n"
+            "use App\\Jobs\\UpdateBooks;\n"
+            "use Tests\\TestCase;\n"
+            "\n"
+            "class BooksTest extends TestCase\n"
+            "{\n"
+            "    public function test_it_runs_both(): void\n"
+            "    {\n"
+            "        app(UpdateBooks::class)->handle();\n"
+            "        $this->sync->handle();\n"
+            "    }\n"
+            "}\n"
+        ),
+    }).close()
+
+    sync = query_graph(
+        "tests_for", "app/Jobs/SyncBooks.php", repo_root=str(tmp_path),
+    )
+    update = query_graph(
+        "tests_for", "app/Jobs/UpdateBooks.php", repo_root=str(tmp_path),
+    )
+
+    # The first call is pinned to UpdateBooks::handle, so the class taken on
+    # its line settles only that call; the second could still mean
+    # SyncBooks::handle.
+    assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+    assert _rows(update) == {"test_it_runs_both": None}
+
+
+@pytest.mark.parametrize("build", [
+    "        $job = app(UpdateBooks::class);\n",
+    "        $job = new UpdateBooks();\n",
+], ids=["container", "new"])
+def test_a_class_whose_own_call_is_pinned_does_not_hide_a_guess(
+    tmp_path: Path, build: str,
+) -> None:
+    job = (
+        "<?php\n"
+        "namespace App\\Jobs;\n"
+        "\n"
+        "class {name}\n"
+        "{{\n"
+        "    public function handle(): void {{}}\n"
+        "}}\n"
+    )
+    _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Jobs/UpdateBooks.php": job.format(name="UpdateBooks"),
+        "app/Jobs/SyncBooks.php": job.format(name="SyncBooks"),
+        "tests/Jobs/BooksTest.php": (
+            "<?php\n"
+            "namespace Tests\\Jobs;\n"
+            "\n"
+            "use App\\Jobs\\SyncBooks;\n"
+            "use App\\Jobs\\UpdateBooks;\n"
+            "use Tests\\TestCase;\n"
+            "\n"
+            "class BooksTest extends TestCase\n"
+            "{\n"
+            "    public function test_it_runs_both(): void\n"
+            "    {\n"
+            f"{build}"
+            "        $job->handle();\n"
+            "        $this->sync->handle();\n"
+            "    }\n"
+            "}\n"
+        ),
+    }).close()
+
+    sync = query_graph(
+        "tests_for", "app/Jobs/SyncBooks.php", repo_root=str(tmp_path),
+    )
+    update = query_graph(
+        "tests_for", "app/Jobs/UpdateBooks.php", repo_root=str(tmp_path),
+    )
+
+    # ``$job->handle()`` is pinned to UpdateBooks::handle, so the class built
+    # a line earlier has its call; it does not settle ``$this->sync->handle()``.
+    assert _rows(sync) == {"test_it_runs_both": "ambiguous_call"}
+    assert _rows(update) == {"test_it_runs_both": None}
 
 
 def test_a_class_built_on_its_own_line_still_settles_a_later_call(
@@ -424,7 +542,13 @@ def test_a_class_built_on_its_own_line_still_settles_a_later_call(
 def test_guesses_are_not_coverage_and_the_gap_report_says_so(
     tmp_path: Path,
 ) -> None:
-    store = _laravel(tmp_path)
+    # Only the call through ``$this->service`` is left, and it is a guess.
+    store = _build(tmp_path, {
+        "composer.json": _COMPOSER,
+        "app/Actions/CompleteSupplierCount.php": _COMPLETE,
+        "app/Actions/ArchiveSupplier.php": _ARCHIVE,
+        "tests/Feature/CompleteSupplierCountTest.php": _TEST.replace(_PINNED_TESTS, ""),
+    })
     path = str(tmp_path / "app/Actions/CompleteSupplierCount.php")
 
     result = analyze_changes(store, [path], {path: [(6, 9)]})
@@ -433,6 +557,7 @@ def test_guesses_are_not_coverage_and_the_gap_report_says_so(
     assert "execute" in {gap["name"] for gap in result["test_gaps"]}
     assert "PHP" in result["summary"]
     assert "guess" in result["summary"]
+    assert result["test_gaps_php_uncertain"] is True
 
 
 @pytest.mark.parametrize(("language", "expected"), [("php", 1), ("python", 0)])

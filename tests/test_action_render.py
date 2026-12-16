@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import pathlib
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +42,15 @@ def test_risk_level_mapping():
     assert render.risk_level(0.4) == "medium"
     assert render.risk_level(0.1) == "low"
     assert render.risk_level(0.0) == "low"
+
+
+def test_php_gap_note_uses_report_evidence_even_when_rows_are_omitted(report):
+    note = "PHP test gaps are estimates"
+    assert note not in render.render_markdown(report)
+    report["test_gaps_php_uncertain"] = True
+    report["test_gaps_total"] = 2
+    report["test_gaps"] = []
+    assert note in render.render_markdown(report)
 
 
 # ---------------------------------------------------------------------------
@@ -433,10 +441,14 @@ def test_token_savings_line_omitted_when_zero(report):
 
 
 def test_token_savings_line_reports_overhead_when_percent_rounds_to_zero(report):
-    report["context_savings"] = {"estimated": True, "saved_tokens": -2, "saved_percent": 0}
+    report["context_savings"] = {
+        "estimated": True, "saved_tokens": 0, "saved_percent": 0,
+        "extra_tokens": 2, "extra_percent": 0,
+    }
 
     body = render.render_markdown(report)
 
+    assert "**Token overhead:**" in body
     assert "used ~2 more tokens (~0%) than reading every changed file" in body
 
 
@@ -650,15 +662,9 @@ def windows_text_writes(monkeypatch):
             newline = "\r\n"
         return real_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
-    def win_path_open(self, mode="r", buffering=-1, encoding=None, errors=None,
-                      newline=None):
-        return win_open(self, mode, buffering, encoding, errors, newline)
-
+    # Path.open looks io.open up on each call, so this covers Path.write_text too.
     monkeypatch.setattr(io, "open", win_open)
     monkeypatch.setattr(builtins, "open", win_open)
-    # Path.open is what Path.write_text goes through on every supported
-    # Python; 3.10 bound io.open at import, so patching io alone misses it.
-    monkeypatch.setattr(pathlib.Path, "open", win_path_open)
 
 
 def test_the_windows_simulation_really_translates(tmp_path, windows_text_writes):

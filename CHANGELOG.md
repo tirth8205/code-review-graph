@@ -2,8 +2,35 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Python 3.11 or newer is now required. Python 3.10 reached end of life in
+  October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
+  dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
+  Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
+  `install` again from Python 3.11 or newer to rewrite them.
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
+
+## [2.4.0.1] - 2026-12-15
+
+A new `doctor` command shows every copy of code-review-graph you have, which
+one each MCP entry and hook runs, and whether the graph is current. The MCP
+entry and the hooks `install` writes now run the copy that ran `install`, and
+start Python so that it never loads modules from the repository. `install`
+writes only for the tools it finds. More calls and tests are linked to the
+right code in Go, Python, PHP, C#, Java, JavaScript and TypeScript, and large
+builds use far less memory. The graph schema stays at 15. Read the
+[Upgrade notes](#upgrade-notes) at the end of this section before you upgrade.
+
 ### Added
 
+- `serve --multi-repo` works over stdio, so an editor opened at a folder of
+  repositories can serve their registered graphs without picking the workspace
+  folder by default (#311).
+- Helm YAML templates that access .Values are linked to their chart's default
+  values.yaml file for import queries and impact analysis.
 - `install` keeps a record of the files it writes inside the repository, in
   `.code-review-graph/install-manifest.json`, even when `--data-dir` or
   `CRG_DATA_DIR` keeps the graph somewhere else. Each install adds to it and
@@ -32,9 +59,135 @@
   `detail_level="minimal"` drops source, so a search with
   `include_source=True` and `get_review_context_tool` stay at standard. Run
   `install` again for the new text.
+- Dependency minimums are raised to `mcp>=1.30.0`, `fastmcp>=3.4.10` and
+  `anyio>=4.14.2`, the oldest releases with bug fixes the server needs. mcp
+  2.0 to 2.1.1 and fastmcp 4.0 to 4.1.1 lack the same fixes and are now left
+  out, so `pip install -U` and `pipx upgrade` move off them. `uv.lock` moves
+  to newer Pillow, PyJWT, Authlib, filelock, pyasn1, urllib3, dnspython and
+  joserfc. On Python 3.10 the lock keeps the last Pillow,
+  filelock and dnspython that install there.
+- MCP tool calls can no longer choose the local embedding model. With the
+  local provider, `model` on `semantic_search_nodes_tool` and
+  `embed_graph_tool`, and `embedding_model` on `build_or_update_graph_tool`
+  and `run_postprocess_tool`, must be the model `CRG_EMBEDDING_MODEL` sets
+  (default `all-MiniLM-L6-v2`): search ignores another name with a warning,
+  and the other tools return an error. The CLI flags still take any model.
+  Search loads no model when no stored vector was made by it. A bare model
+  name is refused when a folder in the working directory matches it, as
+  written or as `sentence-transformers/<name>`; to load that folder, write
+  it as a path such as `./name`. The `embeddings` extra needs torch 2.6 or
+  newer, except on Intel Macs, which have none; on older torch a local model
+  must keep all its weights in safetensors format. Spaces around
+  `CRG_EMBEDDING_MODEL` are now ignored.
+- `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`, now
+  stops with an error unless you add the new `--allow-remote` flag, and prints
+  a warning when you do. The `Host` and `Origin` checks now stay on for that
+  bind too: clients must connect by IP address, by `localhost`, by the
+  `--host` name or by a name given with the new `--allow-host` flag, such as a
+  Compose service name. If you bind `0.0.0.0` today, for example in a
+  container, add `--allow-remote`.
+- CI runs the tests on every CPU with pytest-xdist, now in the `dev` extra, and
+  a new push to a pull request cancels the run for its older commit. Coverage
+  is still measured over the whole suite and must stay at 65% or more.
 
 ### Fixed
 
+- Go: a method call whose receiver's type the parser does not know, such as
+  `c.Close()` on a `*Client` from another file or `ts.Close()` on an
+  `*httptest.Server`, no longer links as INFERRED to a same-named function or
+  method in the caller's own file, also when the call sits in a
+  package-level `var`; when that file holds every match, the call stays
+  unresolved. A call with a match in an imported package, and a call on the
+  method's own receiver, including a method promoted from an embedded
+  struct, link as before. Trade-off: a call on a value of a type from the
+  same file, such as `x := &T{}; x.M()`, a parameter `x *T` or a range
+  variable, now also stays unresolved until the parser can type Go values.
+  Run `build` once to fix a graph already stored (#1260).
+- PHP: a class taken from the Laravel container (`app(X::class)`,
+  `resolve(X::class)`, `app()->make(X::class)`, `$this->app->make(X::class)`,
+  `App::make(X::class)`) now counts as a call to `X`, as `new X()` does. A
+  call made on it, inline or through a local variable, is pinned to `X`'s
+  method, so the test is no longer a guess. A framework class such as
+  `Illuminate\Contracts\Config\Repository`, from `app()` or `new`, is no
+  longer taken for a class with the same short name in another namespace,
+  which made a test look like it covered code it never runs. A variable set
+  again inside an `if`, a loop or a `foreach` header is no longer taken to
+  keep its first class. Some cases, shared with `new`, are still missed:
+  `X::class` written in full or through an alias does not count as a call to
+  `X`; a method `X` inherits can be pinned to a same-named method in another
+  class; and `$this->service = app(X::class)` in `setUp` does not count as
+  testing `X`. Run `build` to pick this up (#850).
+- A Go method call on a value whose type the source writes out now goes to
+  that type's method. `func Handler(c *web.Context) { c.String() }` was
+  AMBIGUOUS between every `String` in the `web` package; it now calls
+  `Context.String`, wherever in the package that method is declared, or the
+  method the type gets from a type it embeds. This covers parameters, `var`,
+  `&T{}`, `T{}`, `new(T)`, `x.(T)`, and a value from a package-level function
+  that returns one named type (`e := web.New()`). A call on an interface, on
+  a type alias, or on a type that embeds an interface or a type from outside
+  the repository keeps every method of that name as a candidate, but no
+  longer a package-level function. A call on a struct that has no such
+  method, in itself or in a type it embeds, such as `opts.Remotes()` on a
+  func-typed field, is left unresolved rather than given another type's
+  method. A result that is the function's own type parameter changes
+  nothing. Go functions now also store their single result type. Run `build`
+  once to update a graph (#1262).
+- Full builds now skip, with a warning, tracked symlinks whose targets cannot
+  be read, instead of stopping with a permission error. `update` and the
+  review tools skip them too, a walk of a folder with no Git goes on past
+  them, and Python 3.14 gives the same warning as older Pythons.
+- Risk scores and flow criticality match sensitive keywords such as `auth`,
+  `http` and `sign` only inside the repository, not in the folders above it.
+  A repository cloned into `design-system/`, or checked out by the Action at
+  `/home/runner/work/httpx/httpx`, had every symbol marked as sensitive,
+  which added 0.20 to every change's risk and could trip `fail-on-risk`. An
+  `auth/` folder inside the repository still counts. Run `build` once to
+  rescore flows already stored (#1221).
+- `apply_refactor_tool` applies a rename to every file or to none. When one
+  file could not be written (read-only, locked or a full disk), the files
+  written before it kept the new name while the rest kept the old one, the
+  result still said `ok`, and the `refactor_id` was dropped. Now the files
+  already written are put back, the result is an error that names the file,
+  `files_not_restored` lists any file that could not be put back, and the same
+  `refactor_id` can be applied again once the file is writable (#1222).
+- C# tests marked with xUnit's `[Fact]` or `[Theory]`, MSTest's `[TestMethod]`
+  or `[DataTestMethod]`, or NUnit's `[TestCase]` or `[TestCaseSource]` are now
+  recognised as tests. Only NUnit's and TUnit's `[Test]` was, so in an xUnit or
+  MSTest project `tests_for` found nothing and a change review listed covered
+  code as untested. The next `update` reads every C# file again to pick this
+  up (#1223).
+- Inline JavaScript, TypeScript and TSX arrow callbacks (such as
+  `items.map(r => ...)` or `onClick={e => ...}`) are no longer indexed as
+  standalone `Function` nodes named after their parameter or body identifier or
+  reported as dead code; calls inside them stay attributed to their enclosing
+  function (#1236). Code that a test calls from `it("...", done => ...)` now
+  counts as tested. JavaScript class fields such as `handleClick = (e) => ...` become
+  `Function` nodes, as they already did in TypeScript. Run `build` to clear
+  the old nodes from a graph you already have; `update` only re-reads files
+  that changed.
+- On Windows, two processes writing the context-history log at once no longer
+  lose the older log.
+- C# caller queries, flows and architecture reports flag missing handler
+  links when the graph sees MediatR or Mediator dispatch, also through a
+  `global using` in another file or a full type name such as
+  `MediatR.IMediator` (#936).
+- A build no longer imports Python modules from the repository it parses. The
+  grammar check and the parse workers started a new Python in the repository
+  folder, which looks there first, so a file such as
+  `tree_sitter_language_pack.py` or `multiprocessing/__init__.py` in the
+  repository was loaded in place of the installed one. They now leave that
+  folder off the import path. For the same reason the
+  MCP entry, the hooks and the daemon run `python -P -m code_review_graph`
+  (on Python 3.10, a one-line `-c` start-up), and an MCP server over HTTP
+  parses with threads. Run `install` again to update the entry and the hooks;
+  `doctor` now fails on an entry or hook that still runs a plain
+  `python -m code_review_graph`. The multi-worktree server's children, the
+  helper Python a local embedding model's progress bars start, and the GitHub
+  Action's `pip install` step no longer look in the working folder either.
+- Action review comments label PHP test gaps as estimates because Laravel's
+  service container and HTTP routes can hide coverage.
+- JavaScript and TypeScript flows stay visible when a test is the only indexed
+  caller of their entry point, including React component calls from TSX tests.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
@@ -46,6 +199,8 @@
   the hooks.
 - The git pre-commit hook runs `update --quiet`, so a commit shows only the
   short review from `detect-changes --brief`, not the update log.
+- `detect-changes --data-dir PATH` reads an existing graph from the given
+  directory for one invocation without updating the registry.
 - `install` (and `install --platform all`) writes MCP entries, skills, hooks
   and instruction files only for the tools it finds on this machine. Claude
   Code, OpenCode, Qoder and CodeBuddy Code used to count as found everywhere,
@@ -66,9 +221,6 @@
 - `uninstall` and `uninstall --dry-run` word every planned action as "would
   remove …" and every action they took as "removed …". Most planned actions
   read "would removed …", and a few that were taken read "remove …".
-- Context savings report the extra tokens when a graph response is larger
-  than its baseline. JSON and history retain the signed difference, while
-  CLI and GitHub Action summaries show the overhead.
 - `uninstall` removes a config file `install` made, such as `.mcp.json`,
   `.vscode/mcp.json` or `.claude/settings.json`, when nothing else is left in
   it, and the empty folders `install` made, instead of leaving
@@ -81,6 +233,17 @@
   `.code-review-graph/install-manifest.json`, until Git tracks them. Your first
   review now shows your change, not `.mcp.json` and hook scripts. A file you
   commit counts like any other.
+- Every git command the tools, hooks and `build` run now turns off these
+  keys in the repository's config: `core.fsmonitor`, `diff.external`,
+  textconv drivers, `gpg.program` for `log.showSignature` and the hooks in
+  `core.hooksPath` (`rev-parse` keeps the real hooks folder, so `install`
+  still finds it). Your own `core.fsmonitor=true` in the global or system
+  config still turns on Git's built-in monitor. In a partial clone, Git no
+  longer fetches a missing object while a tool runs, so a diff that needs one
+  fails until you fetch it (for example with `git backfill`). A `repo_root`
+  that Git could read as a bare repository, such as a bare repository's files
+  committed inside a checkout, is refused on every Git version, and so is a
+  review base that starts with `-`.
 - `get_minimal_context_tool` no longer says `stale_graph` right after a commit the
   pre-commit hook updated. When every file changed since the graph's commit has
   the same content in the graph, the graph counts as current.
@@ -101,6 +264,11 @@
   1.00 (high)`.
 - A graph written by a newer copy now names the copy that refused it, its
   version and its folder, and points at `doctor` to find the others.
+- `doctor` never runs a program the repository names. MCP configs and hook
+  files live in the repository, so to learn a version it runs only a program
+  on PATH, one at a full path outside the repository, or the copy that is
+  running `doctor`, and starts Python with `-I`. For a `uv run` entry it
+  prints the command to run yourself.
 - `build` ends with a next step, and warns on stderr when it found no source
   files ("Is this the project root?").
 - A first build logs one line, `Created graph database (schema v15).`,
@@ -169,6 +337,179 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+- C# `new Order(...)` now shows up as a call from the method that makes it to
+  the `Order` class, including `new App.Models.Order()`, `new Box<int>()` and
+  object initialisers. Before, a C# class that was only ever constructed looked
+  unused: `callers_of` returned nothing, and a test that built the class got no
+  `tests_for` link to it. Types that are not in the repository (such as
+  `List<int>`) stay unresolved, and the target-typed `new()` is still not
+  followed. Existing graphs reparse their C# files once, on the next update
+  (#1227).
+- Java records are now indexed as classes. Their methods, compact constructors
+  and nested types belong to the record instead of to the file, and the
+  interfaces a record implements appear as inheritance. A graph built by an
+  earlier version parses its Java files that mention `record`, and the files
+  that call them, again once on the next update.
+- JavaScript and TypeScript `new Mailer()` is now a call to the `Mailer` class,
+  as is `new lib.Mailer()` when `lib` is a whole file of the repository
+  (`import * as lib` or `const lib = require(...)`). Before, a class that was
+  only ever constructed had no callers and no tests, and `dead-code` could list
+  it. Built-in classes such as `Map` are left out unless the file imports that
+  name or declares it as more than a type. Rebuild the graph to pick this up.
+- `generate_wiki_tool`, `get_wiki_page_tool` and the `wiki` command no longer
+  follow links in the wiki folder. A link at a page name is replaced with a
+  real page and the file it points at is left alone, a read skips links and
+  names that leave the folder, and a `wiki` or `.code-review-graph` folder that
+  is itself a link is refused. A line break in a community's description no
+  longer starts a new line on its page.
+- A tool call can no longer use your home folder, a folder above it or
+  code-review-graph's own state folder as `repo_root`, however the path is
+  spelt (letter case, a macOS firmlink, a share path); `serve --repo`,
+  `CRG_REPO_ROOT` and the CLI still can. `get_review_context_tool` now shows
+  source only for files the graph holds or Git tracks, never for files Git
+  ignores.
+- Node, community and flow names that tools and the opt-in search hook return
+  now show characters that draw nothing or change the order text is shown in
+  (tag characters, zero-width characters, direction overrides and isolates, C1
+  controls, variation selectors) as visible `\u{...}` escapes, so a name reads
+  the same to a person and to an AI tool. Search signatures, unresolved call
+  and import targets, and the qualified names from `traverse_graph_tool` and
+  `path_to` are escaped too. A name sent back in that form still finds its
+  node in `query_graph_tool` and in `refactor_tool` renames. Source snippets,
+  file paths and the qualified names the analysis tools return (hubs, bridges,
+  gaps, surprising connections, question targets) still hold the text as
+  stored.
+- `build` and `update` no longer crash with `BrokenProcessPool` on a C# repository
+  where a nested class calls a member through a field of its outer class. The
+  parallel parser could not pass that call back to the main process. Setting
+  `CRG_PARSE_EXECUTOR=thread` is no longer needed as a workaround.
+- `visualize --serve` now serves only `graph.html`, its D3 copy and, with
+  `--sidecar`, its data file, on 127.0.0.1. It no longer lists the data folder
+  or serves `graph.db` and the other files there. It refuses requests whose
+  `Host` is not `localhost`, `127.0.0.1` or `[::1]` (any port, so forwarded
+  ports still work), whose `Origin` is another page, and requests made by
+  other web pages, except opening the page in a tab or a frame. A tunnel or
+  proxy that passes on its own host name is now refused: make it send
+  `Host: localhost`, or open `graph.html` as a file. The sidecar page drops
+  `window.__CRG_GRAPH_DATA__` once it has read it.
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file and looks at each line once. A small YAML file full of blank lines
+  or spaces, under `tasks/` or `roles/`, named `main.yml` or `deploy.yml`, or a
+  Spring `application.yml`, could take hours and stall `build`, `update`, the
+  hooks and the MCP server. Files up to 64 KiB get the same answer as before.
+- `build` and `update` use far less memory on a large repository. Every
+  file was sent to the parse workers at once, so parsed files piled up while
+  the graph was written one file at a time; an `update` of a Firefox checkout
+  was killed at about 4.5 GiB. Files now go to the workers in chunks of up to
+  20, with at most two chunks per worker waiting, so the parsed files waiting
+  to be written no longer grow with the size of the repository (#1232,
+  PR #1233 by @Bakul2006; thanks to @geeknik for the report and the first
+  patch).
+- A function passed by name as a JSX prop value, such as
+  `<button onClick={handleSave}>`, now gets a `REFERENCES` edge from the
+  component that passes it, so `dead-code` no longer reports it and
+  `references_to` finds the component. This covers functions declared at the
+  top of the file, exported functions and imported names. Run `build` to pick
+  it up (#1235, PR #1237).
+- A function defined inside another function and passed by name, such as
+  `retry(_post_batch)` or `<List onSelect={onSelectOwner} />` inside the
+  function that defines it, now gets a `REFERENCES` edge too, so `dead-code` no
+  longer reports it. So does a top-level arrow function that is not exported,
+  such as `const handleSave = () => {}`. Only a definition the value can see
+  counts. Run `build` to pick it up (#1235).
+- A Jupyter notebook with `null` where the format expects an object, such as
+  `"kernelspec": null` or `"metadata": null`, or a cell `source` that is not
+  text, is parsed instead of failing. `build` used to leave the notebook out
+  of the graph, and `update` kept its old functions. When the kernel's
+  language is not text, such as `5` or `["x"]`, the language now comes from
+  `language_info`, so an R notebook is no longer parsed as Python (#1265).
+- `crg-daemon` keeps every log in its log folder. `add --alias` refuses an
+  alias that is not a plain name (one with `/`, or `.` or `..`; on Windows
+  also `\`, `:` and names such as `CON`), a bad alias in `watch.toml` gives
+  way to the folder name, and `logs --repo` takes only an alias, not a path.
+- A tsconfig or jsconfig `extends` whose last name holds a dot, such as
+  `"../../tsconfig.base"` or `"../configs/tsconfig.paths"`, now finds the
+  `.json` file. `.json` was only added to a name with no dot, so that base
+  config was skipped without a word and every `baseUrl` and `paths` alias in
+  it was lost: those imports stayed bare names, and `importers_of` and the
+  impact radius of a shared library missed the apps that use it. As in tsc,
+  the path as written is tried first, then with `.json` added (#1199).
+- `inheritors_of` no longer calls a zero "a real absence" when a type is only
+  inherited with type arguments or a qualifier, such as C# `: GenericBase<string>`,
+  `: App.Plain` or `: global::Plain`, Java `extends GenericBase<String>`, PHP
+  `extends \App\Base` or Python `class C(pkg.Base)`; those edges are not bound
+  to the type yet (#943). The `confidence` note now counts them and names the
+  spelling, the edges are listed, and an answer that found other inheritors gets
+  the same note (#935). A type's own base, as in `class TestCase(unittest.TestCase)`,
+  never counts. Imports are not read yet, so a library base that only shares the
+  name, such as `unittest.TestCase` beside a local `TestCase`, does count.
+- Python: a method's return annotation now types the name its call is bound
+  to, so `conn = self.connection_from_host(host)` on a method written
+  `-> Pool` links `conn.urlopen(url)` to `Pool.urlopen`, from the same file or
+  another one. Before, only a top-level `def` or a `@property` was read and
+  the call stayed a bare `urlopen`. A comment before `self`, as in
+  `def urlopen(  # type: ignore[override]`, no longer hides the receiver. A
+  method with no annotation, two that disagree, an `async def`, one wrapped by
+  an unknown decorator, or one written `-> Any`, `-> object`, `-> Self`, or
+  a type variable or type alias, made in the file or imported, still types
+  nothing. Nor does a return written `A | B`, on a method or a top-level
+  `def`, which before linked to `A` alone; `A | None` is still `A`. A
+  dotted return on a method or `@property`, such as `-> models.Pool`, is read
+  in the module `models` names, so `-> asyncio.Task` is no longer the `Task`
+  class the file defines. A `self.x` field now also reads `self.m()` and
+  `self.prop` this way, so a field one method sets with `Http()` and another
+  with a method or property that returns another class, such as its base, is
+  now left untyped, as other clashes are (#1261).
+
+### Upgrade notes
+
+- **From 2.3.9 or earlier**, read the [2.4.0 upgrade notes](#upgrade-notes-1)
+  too: that release moves the graph from schema 13 to 15.
+- **Upgrade every copy, then run `code-review-graph install` again.** Entries
+  and hooks an earlier release wrote still run, but the MCP entry may start
+  `uvx` and the hooks run the first copy on PATH, either of which can be an
+  older copy. A new `install` makes them run the copy that ran it. Then run
+  `code-review-graph doctor`: it lists every copy and the version each entry
+  and hook runs, and fails on an entry or hook that still runs a plain
+  `python -m code_review_graph`. Restart the editor, and run
+  `crg-daemon restart` if you use the daemon.
+- **The schema stays at 15.** Nothing migrates, VS Code extension 0.4.0 still
+  reads the graph, and 2.4.0 still opens a graph that 2.4.0.1 wrote, so going
+  back needs no rebuild.
+- **Run `code-review-graph build` once.** `update` only parses files that
+  changed, and most fixes here reach a file only when it is parsed again,
+  among them Go method calls (#1260, #1262), the Laravel container (#850),
+  JavaScript and TypeScript `new`, inline arrow callbacks (#1236), functions
+  passed by name (#1235) and flow risk scores (#1221). C# files, and Java
+  files that mention `record`, are parsed again by the next `update` on its
+  own. If the graph has embeddings, run `code-review-graph embed` after the
+  build.
+- **Changes that can trip a script, a container or a CI job.**
+  - `serve --http` with a `--host` that is not localhost, such as `0.0.0.0`,
+    stops unless you add `--allow-remote`. Clients must then connect by IP
+    address, by `localhost`, by the `--host` name or by a name given with
+    `--allow-host`.
+  - MCP tool calls can no longer choose the local embedding model: `model`
+    and `embedding_model` must name the model `CRG_EMBEDDING_MODEL` sets. The
+    CLI flags still take any model.
+  - `detect-changes --base` with a revision Git does not know exits 1. It
+    used to review the working tree and exit 0.
+  - A tool call's `repo_root` can no longer be your home folder, a folder
+    above it or code-review-graph's own state folder. `serve --repo`,
+    `CRG_REPO_ROOT` and the CLI still can.
+  - `visualize --serve` refuses a tunnel or proxy that passes on its own host
+    name. Make it send `Host: localhost`, or open `graph.html` as a file.
+  - `install` writes only for the tools it finds. Add another with
+    `install --platform NAME`.
+  - Risk scores no longer count keywords such as `auth` in the folders above
+    the repository, so a score can drop, and with it a `fail-on-risk` result.
+- **Dependencies.** The lowest supported versions are now `mcp` 1.30.0,
+  `fastmcp` 3.4.10 and `anyio` 4.14.2, and mcp 2.0 to 2.1.1 and fastmcp 4.0
+  to 4.1.1 are left out. The `embeddings` extra needs torch 2.6 or newer,
+  except on Intel Macs.
+- **This version has four numbers.** pip, pipx and uv put 2.4.0.1 after 2.4.0
+  and before 2.4.1. A script that reads only the first three numbers sees
+  2.4.0. The VS Code extension keeps its own version, 0.4.0.
 
 ## [2.4.0] - 2026-11-10
 
@@ -180,7 +521,7 @@ like a real link, every call edge says how sure it is, calls to inherited
 methods and imports of workspace packages are followed, and `tests_for` finds
 Java, Ruby and PHP tests. The graph schema moves from 13 to 15. Several new
 settings are off unless you turn them on. Read the
-[Upgrade notes](#upgrade-notes) at the end of this section before you upgrade.
+[Upgrade notes](#upgrade-notes-1) at the end of this section before you upgrade.
 
 ### Added
 

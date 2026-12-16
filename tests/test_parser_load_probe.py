@@ -252,6 +252,28 @@ def test_probe_passes_env_with_language_pack_path(monkeypatch):
     assert captured["env"] == {"PYTHONPATH": "/fake/site", "PATH": "/bin"}
 
 
+def test_probe_starts_outside_the_working_folder(tmp_path, monkeypatch):
+    """A build starts in the repository it parses; the probe must not import from it."""
+    captured: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["cwd"] = kwargs.get("cwd")
+        return _completed()
+
+    monkeypatch.setattr(parser_module.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+
+    assert parser_module._run_parser_load_probe("python", 5.0)
+    cwd = captured["cwd"]
+    assert isinstance(cwd, str) and Path(cwd).is_dir()
+    assert Path(cwd).resolve() != tmp_path.resolve()
+    command = captured["command"]
+    assert isinstance(command, list) and command[-1] == "python"
+    # ``-P`` keeps the folder ``-c`` would add off ``sys.path``.
+    assert command[1 : command.index("-c")] == ["-P"]
+
+
 def test_expected_parent_load_failure_is_cached(monkeypatch):
     probe_calls: list[str] = []
     language_pack = _FakeLanguagePack({"zig": LookupError("missing grammar")})

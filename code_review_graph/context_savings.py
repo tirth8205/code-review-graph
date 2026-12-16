@@ -35,12 +35,20 @@ def estimate_tokens(value: Any) -> int:
 
 
 def estimate_file_tokens(repo_root: Path, files: Iterable[str]) -> int:
-    """Estimate tokens for changed files using file sizes, not file contents."""
+    """Estimate tokens for changed files using file sizes, not file contents.
+
+    Only files inside the repository count. A path that leaves it, by ``..``,
+    as an absolute path or through a link, is not looked at at all.
+    """
     total = 0
     root = repo_root.resolve()
     for file_name in files:
         path = Path(file_name)
         full_path = path if path.is_absolute() else root / path
+        try:
+            full_path.resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
         try:
             if full_path.is_file():
                 total += max(
@@ -76,13 +84,18 @@ def _savings(baseline: int, returned: int) -> dict[str, int | bool] | None:
     if baseline <= 0:
         return None
 
-    saved = baseline - returned
-    percent = round((saved / baseline) * 100)
-    return {
+    # Released Action renderers describe any nonzero saved_tokens as "fewer".
+    saved = max(0, baseline - returned)
+    estimate: dict[str, int | bool] = {
         "estimated": True,
         "saved_tokens": int(saved),
-        "saved_percent": int(percent),
+        "saved_percent": round((saved / baseline) * 100),
     }
+    if returned > baseline:
+        extra = returned - baseline
+        estimate["extra_tokens"] = extra
+        estimate["extra_percent"] = round((extra / baseline) * 100)
+    return estimate
 
 
 def estimate_context_savings(
@@ -92,7 +105,7 @@ def estimate_context_savings(
     original_tokens: int | None = None,
     returned_tokens: int | None = None,
 ) -> dict[str, int | bool] | None:
-    """Return signed savings metadata, or None when no baseline is available."""
+    """Return savings and optional overhead, or None when no baseline is available."""
     return _savings(*_token_counts(
         original_context, returned_context, original_tokens, returned_tokens,
     ))
@@ -136,10 +149,11 @@ def format_context_savings(estimate: dict[str, Any] | None) -> str | None:
     """Format a one-line human summary for CLI output."""
     if not estimate:
         return None
+    if extra := int(estimate.get("extra_tokens", 0)):
+        percent = int(estimate.get("extra_percent", 0))
+        return f"Estimated extra context: ~{extra:,} tokens (~{percent}% more)"
     saved = int(estimate.get("saved_tokens", 0))
     percent = int(estimate.get("saved_percent", 0))
-    if saved < 0:
-        return f"Estimated extra context: ~{-saved:,} tokens (~{abs(percent)}% more)"
     return f"Estimated context saved: ~{saved:,} tokens (~{percent}%)"
 
 
@@ -276,8 +290,9 @@ def format_context_savings_panel(
     if not estimate:
         return None
 
-    saved = int(estimate.get("saved_tokens", 0))
-    percent = int(estimate.get("saved_percent", 0))
+    extra = int(estimate.get("extra_tokens", 0))
+    saved = int(estimate.get("saved_tokens", 0)) - extra
+    percent = int(estimate.get("saved_percent", 0)) - int(estimate.get("extra_percent", 0))
 
     # Prefer exact counts before reconstructing a baseline from a rounded percentage.
     if original_tokens is None:

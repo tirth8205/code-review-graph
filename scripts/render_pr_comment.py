@@ -459,16 +459,23 @@ def render_markdown(
             )
         )
 
+    if gaps_total and report.get("test_gaps_php_uncertain") is True:
+        lines.extend([
+            "",
+            "> PHP test gaps are estimates. Calls through Laravel's service "
+            "container or HTTP routes can hide coverage.",
+        ])
+
     savings = report.get("context_savings") or {}
-    saved_tokens = savings.get("saved_tokens")
-    saved_percent = savings.get("saved_percent")
-    if saved_tokens and saved_percent is not None:
-        saved_tokens = int(saved_tokens)
-        direction = "more" if saved_tokens < 0 else "fewer"
+    extra = savings.get("extra_tokens")
+    tokens = extra or savings.get("saved_tokens")
+    percent = savings.get("extra_percent" if extra else "saved_percent")
+    if tokens and percent is not None:
+        label, direction = ("Token overhead", "more") if extra else ("Token savings", "fewer")
         lines.append("")
         lines.append(
-            f"**Token savings:** this graph-backed report used ~{abs(saved_tokens):,} "
-            f"{direction} tokens (~{abs(int(saved_percent))}%) than reading every changed file in "
+            f"**{label}:** this graph-backed report used ~{int(tokens):,} "
+            f"{direction} tokens (~{int(percent)}%) than reading every changed file in "
             "full (estimated, chars/4 approximation)."
         )
 
