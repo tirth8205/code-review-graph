@@ -89,6 +89,9 @@ builds use far less memory. The graph schema stays at 15. Read the
 
 ### Fixed
 
+- Resolve the PHP `App` facade in the current namespace before attributing service container
+  calls, so an unrelated namespaced `App` class no longer creates incorrect receiver edges.
+
 - Go: a method call whose receiver's type the parser does not know, such as
   `c.Close()` on a `*Client` from another file or `ts.Close()` on an
   `*httptest.Server`, no longer links as INFERRED to a same-named function or
