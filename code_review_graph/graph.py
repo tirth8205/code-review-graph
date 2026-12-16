@@ -53,6 +53,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
+from .go_bindings import GO_BARE_CALL_KEY
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -1946,6 +1947,26 @@ class GraphStore:
                         "(SELECT qualified_name FROM nodes WHERE file_path = ?)",
                         (file_path,),
                     )
+                if file_path.endswith(".go"):
+                    # A call in a surviving Go file still exists when the
+                    # package declaration it bound to is deleted. Put the
+                    # original spelling back before pruning incoming edges
+                    # so it can bind to a later replacement.
+                    for kind, column, raw_key in _NODE_ENDPOINTS:
+                        if kind == "REFERENCES":
+                            continue
+                        self._conn.execute(
+                            f"UPDATE edges SET {column} = json_extract(extra, ?), "  # nosec B608
+                            "confidence_tier = ?, confidence = ?, "
+                            "target_resolution = ? "
+                            f"WHERE kind = ? AND file_path != ? AND {column} IN ("
+                            "SELECT qualified_name FROM nodes WHERE file_path = ?) "
+                            "AND CASE WHEN json_valid(extra) THEN "
+                            "json_type(extra, ?) = 'text' AND json_type(extra, ?) = 'text' END",
+                            (f"$.{raw_key}", TIER_UNRESOLVED, _SCORE_UNRESOLVED,
+                             RESOLUTION_UNRESOLVED if kind == "CALLS" else None, kind,
+                             file_path, file_path, f"$.{GO_BARE_CALL_KEY}", f"$.{raw_key}"),
+                        )
                 self._conn.execute(
                     "DELETE FROM edges WHERE file_path = ? OR source_qualified IN "
                     "(SELECT qualified_name FROM nodes WHERE file_path = ?) OR "
@@ -3012,7 +3033,7 @@ class GraphStore:
                 batch = keys[start:start + 450]
                 placeholders = ",".join("?" for _ in batch)
                 for row in self._conn.execute(  # nosec B608
-                    "SELECT target_qualified, COUNT(*) AS n FROM edges "
+                    "SELECT target_qualified, COUNT(DISTINCT source_qualified) AS n FROM edges "
                     f"WHERE kind = 'CALLS' AND target_qualified IN ({placeholders}) "
                     "GROUP BY target_qualified", batch,
                 ).fetchall():
@@ -3615,6 +3636,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if GO_BARE_CALL_KEY in edge_extra:
+            # Package or lexical scope, not a name-only guess, owns this call.
+            return False
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -4436,6 +4460,43 @@ class GraphStore:
                 self._bare_endpoint_context_cache = result
         return result
 
+    @staticmethod
+    def _go_package_index(conn: sqlite3.Connection) -> tuple[
+        dict[str, tuple[str, str]],
+        dict[tuple[str, str], dict[str, list[tuple[str, bool]]]],
+        set[str],
+        dict[str, set[str]],
+    ]:
+        """Index Go package declarations and resolved dot-import directories."""
+        file_packages: dict[str, tuple[str, str]] = {}
+        packages: dict[tuple[str, str], dict[str, list[tuple[str, bool]]]] = {}
+        constrained: set[str] = set()
+        dot_import_dirs: dict[str, set[str]] = {}
+        for row in conn.execute(
+            "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'go'",
+        ):
+            extra = _load_edge_extra(row["extra"])
+            if extra.get("go_build_ignored"):
+                continue
+            package = extra.get("go_package")
+            names = extra.get("go_package_names")
+            if not isinstance(package, str) or not isinstance(names, dict):
+                continue
+            path = row["file_path"]
+            key = (PurePosixPath(path).parent.as_posix(), package)
+            file_packages[path] = key
+            declarations = packages.setdefault(key, {})
+            for name, can_call in names.items():
+                declarations.setdefault(name, []).append((path, can_call is True))
+            if extra.get("go_build_constrained"):
+                constrained.add(path)
+            dirs = extra.get("go_dot_import_dirs")
+            if isinstance(dirs, list):
+                dot_import_dirs[path] = {
+                    directory for directory in dirs if isinstance(directory, str)
+                }
+        return file_packages, packages, constrained, dot_import_dirs
+
     def _resolve_bare_endpoints(self, kind: str, endpoint: str) -> int:
         """Resolve a bare edge endpoint only when one candidate has evidence."""
         if endpoint == "target_qualified":
@@ -4443,7 +4504,8 @@ class GraphStore:
             endpoint_column = "target_qualified"
             bare_condition = (
                 "target_qualified NOT LIKE '%::%' "
-                "OR extra LIKE '%\"bare_call_target\"%'"
+                "OR extra LIKE '%\"bare_call_target\"%' "
+                f"OR extra LIKE '%\"{GO_BARE_CALL_KEY}\"%'"
             )
             select_sql = (
                 "SELECT id, source_qualified, target_qualified, file_path, extra "
@@ -4454,7 +4516,8 @@ class GraphStore:
             endpoint_column = "source_qualified"
             bare_condition = (
                 "source_qualified NOT LIKE '%::%' "
-                "OR extra LIKE '%\"bare_tested_by_source\"%'"
+                "OR extra LIKE '%\"bare_tested_by_source\"%' "
+                f"OR extra LIKE '%\"{GO_BARE_CALL_KEY}\"%'"
             )
             select_sql = (
                 "SELECT id, source_qualified, target_qualified, file_path, extra "
@@ -4535,6 +4598,7 @@ class GraphStore:
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
         updates: list[tuple[str, str, int]] = []
+        go_index = None
         for edge in bare_edges:
             raw_extra = edge["extra"]
             if not raw_extra or raw_extra == "{}":
@@ -4562,7 +4626,9 @@ class GraphStore:
                 if INHERITED_ENDPOINT_KEY in edge_extra:
                     # ``_resolve_inherited_endpoints`` owns this edge.
                     continue
-                bare_name = edge_extra.get(raw_key, edge[endpoint])
+                bare_name = edge_extra.get(
+                    GO_BARE_CALL_KEY, edge_extra.get(raw_key, edge[endpoint]),
+                )
                 if not isinstance(bare_name, str):
                     continue
                 # ``Shop::Cart.new`` runs ``Shop::Cart#initialize``.
@@ -4586,19 +4652,78 @@ class GraphStore:
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
                 caller_class = ""
+            go_call = GO_BARE_CALL_KEY in edge_extra
             go_own: list[str] = []
             go_settled = False
-            go_receiver = self._go_receiver_type(edge_extra, go_result_type)
-            if go_receiver is not None:
-                go_own, candidates, go_settled = self._go_receiver_candidates(
-                    go_receiver, candidates, parent_lookup, language_lookup, go_types,
-                )
-            class_backed = None if go_own else self._class_backed_candidates(
+            if not go_call:
+                go_receiver = self._go_receiver_type(edge_extra, go_result_type)
+                if go_receiver is not None:
+                    go_own, candidates, go_settled = self._go_receiver_candidates(
+                        go_receiver, candidates, parent_lookup, language_lookup, go_types,
+                    )
+            class_backed = None if go_call or go_own else self._class_backed_candidates(
                 edge_extra, bare_name, caller_class, caller_language, context_file,
                 inheritance,
             )
             ambiguity_supported: list[str] = []
-            if go_own:
+            go_platform_alternatives = False
+            if go_call:
+                if go_index is None:
+                    go_index = self._go_package_index(conn)
+                go_files, go_packages, constrained_go_files, go_dot_dirs = go_index
+                package = go_files.get(context_file)
+                declarations = [
+                    (path, is_function)
+                    for path, is_function in go_packages.get(package, {}).get(bare_name, ())
+                    if context_file.endswith("_test.go") or not path.endswith("_test.go")
+                ] if package is not None else []
+                local_declarations = bool(declarations)
+                if not declarations and bare_name[:1].isupper():
+                    # A dot-imported identifier is a fallback only if the
+                    # package does not declare that name itself.
+                    directories = go_dot_dirs.get(context_file, set())
+                    if directories:
+                        imported_packages = {
+                            pkg for path in import_targets.get(context_file, set())
+                            if (pkg := go_files.get(path)) is not None and pkg[0] in directories
+                        }
+                        declarations = [
+                            (path, can_call)
+                            for imported_package in sorted(imported_packages)
+                            for path, can_call in go_packages[imported_package].get(bare_name, ())
+                            if not path.endswith("_test.go")
+                        ]
+                candidates = [
+                    (f"{path}::{bare_name}", path)
+                    for path, can_call in declarations
+                    if can_call and f"{path}::{bare_name}" in parent_lookup
+                ]
+                # One known declaration remains evidence on any platform
+                # where it builds. Multiple build variants stay ambiguous.
+                supported = (
+                    [qualified for qualified, _ in candidates] if len(declarations) == 1 else []
+                )
+                if not supported and any(
+                    path == context_file for _, path in candidates
+                ) and all(
+                    path == context_file or path in constrained_go_files
+                    for path, _ in declarations
+                ):
+                    # Build-specific alternatives may be mutually exclusive.
+                    # Keep an otherwise exact same-file binding instead of
+                    # treating an alternative source file as a proven duplicate.
+                    supported = [f"{context_file}::{bare_name}"]
+                inherited_through = None
+                ambiguity_supported = [qualified for qualified, _ in candidates] if (
+                    len(declarations) > 1
+                ) else []
+                go_platform_alternatives = (
+                    local_declarations
+                    and not supported
+                    and bool(ambiguity_supported)
+                    and all(path in constrained_go_files for path, _ in declarations)
+                )
+            elif go_own:
                 supported = go_own
                 inherited_through = None
             elif class_backed is not None:
@@ -4685,7 +4810,7 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
-            managed = raw_key in edge_extra
+            managed = raw_key in edge_extra or (go_call and _is_path_qualified(edge[endpoint]))
             if (
                 len(supported) != 1
                 and not managed
@@ -4695,7 +4820,16 @@ class GraphStore:
             ):
                 continue
             desired_extra = dict(edge_extra)
-            desired_extra[raw_key] = bare_name
+            if go_platform_alternatives:
+                desired_extra["go_platform_alternatives"] = True
+            else:
+                desired_extra.pop("go_platform_alternatives", None)
+            if go_call and supported == [f"{context_file}::{bare_name}"]:
+                # Preserve the same-file parser's direct tier. The call's raw
+                # spelling is already in GO_BARE_CALL_KEY for future passes.
+                desired_extra.pop(raw_key, None)
+            else:
+                desired_extra[raw_key] = bare_name
             if inherited_through and len(supported) == 1:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
@@ -4720,7 +4854,7 @@ class GraphStore:
                 elif ambiguity_supported:
                     resolution = (
                         "ambiguous"
-                        if len(ambiguity_supported) > 1
+                        if len(ambiguity_supported) > 1 or go_platform_alternatives
                         else "unresolved"
                     )
                     resolution_candidates = ambiguity_supported
