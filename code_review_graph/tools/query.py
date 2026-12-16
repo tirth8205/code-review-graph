@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections import defaultdict, deque
@@ -10,6 +11,7 @@ from typing import Any
 
 from ..config_keys import normalize_spring_config_key
 from ..constants import (
+    CPP_BASE_SCOPE_KEY,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_TYPE_ONLY,
     IMPORT_SCOPE_KEY,
@@ -32,6 +34,7 @@ from ..graph import (
     _compatible_edge_languages,
     _sanitize_name,
     _unescape_name,
+    cpp_base_matches,
     edge_to_dict,
     import_scope_ancestors,
     node_to_dict,
@@ -468,6 +471,8 @@ class _RouteGraph:
         self._direct: dict[str, list[_Hop]] = {}
         self._all: dict[str, list[_Hop]] = {}
         self._edges: dict[str, list[GraphEdge]] = {}
+        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
+        self._cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
 
     def node(self, qualified_name: str) -> GraphNode | None:
         if qualified_name not in self._nodes:
@@ -505,9 +510,22 @@ class _RouteGraph:
         if name in _BUILTIN_CALL_NAMES or "::" in name:
             return []
         languages = _compatible_edge_languages(source.language) if source.language else None
+        candidates = self._named(name)
+        if edge.kind == "INHERITS" and (
+            source.language == "cpp" or CPP_BASE_SCOPE_KEY in edge.extra
+        ):
+            # A C++ base's scope is checked against every class of the name,
+            # as a nearer one hides the rest even when it is not a candidate.
+            candidates = cpp_base_matches(
+                edge.extra,
+                candidates,
+                source,
+                self._cpp_declaring,
+                self._cpp_file_facts(source.file_path),
+            )
         matches = [
             candidate
-            for candidate in self._named(name)
+            for candidate in candidates
             if candidate.kind != "File"
             and not self._is_test(candidate)
             and (languages is None or candidate.language in languages)
@@ -1633,10 +1651,27 @@ def query_graph(
                     seen.add(t.qualified_name)
 
         elif pattern == "inheritors_of":
+            cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
+            cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
+            same_name: list[GraphNode] | None = None
             for e in store.iter_edges_by_target(qn):
                 if e.kind in ("INHERITS", "IMPLEMENTS"):
                     child = store.get_node(e.source_qualified)
                     if child:
+                        if node is not None and child.language == "cpp" and e.kind == "INHERITS":
+                            if same_name is None:
+                                same_name = store.get_nodes_by_name(node.name)
+                            if all(
+                                match.qualified_name != qn
+                                for match in cpp_base_matches(
+                                    e.extra,
+                                    same_name,
+                                    child,
+                                    cpp_declaring,
+                                    cpp_file_facts(child.file_path),
+                                )
+                            ):
+                                continue
                         add_result(node_to_dict(child), e)
             # Fallback: INHERITS/IMPLEMENTS edges store unqualified base names
             # (e.g. "Animal") while qn is fully qualified
@@ -1653,16 +1688,34 @@ def query_graph(
                     store.count_nodes_by_name(node.name, language=language, kinds=("Class", "Type"))
                     for language in languages
                 ) > 1
+                # Every class of the name, for a C++ base written under a scope:
+                # a nearer one hides this node from it, as does a class that
+                # shows a nearer scope declares the base's first written part.
                 for kind in ("INHERITS", "IMPLEMENTS"):
                     for e in store.iter_edges_by_target_name(
                         node.name, kind=kind, language=node.language or None,
                     ):
                         child = store.get_node(e.source_qualified)
-                        if child:
-                            child_result = node_to_dict(child)
-                            if ambiguous_base:
-                                child_result["inferred_by"] = "bare_name"
-                            add_result(child_result, e)
+                        if child is None:
+                            continue
+                        if child.language == "cpp" and e.kind == "INHERITS":
+                            if same_name is None:
+                                same_name = store.get_nodes_by_name(node.name)
+                            if all(
+                                match.qualified_name != node.qualified_name
+                                for match in cpp_base_matches(
+                                    e.extra,
+                                    same_name,
+                                    child,
+                                    cpp_declaring,
+                                    cpp_file_facts(child.file_path),
+                                )
+                            ):
+                                continue
+                        child_result = node_to_dict(child)
+                        if ambiguous_base:
+                            child_result["inferred_by"] = "bare_name"
+                        add_result(child_result, e)
             if node:
                 # ``extends GenericBase<String>`` and ``: App.Plain`` are stored
                 # as written and are bound to no node until #943, so they are

@@ -28,6 +28,8 @@ import json
 import sqlite3
 from typing import Optional
 
+from .constants import CPP_BASE_HIDDEN_KEY, CPP_BASE_SCOPE_KEY
+
 #: Languages where a class has one superclass and its other parents are
 #: interfaces. A parent the graph cannot name is then taken to be an interface
 #: when another parent is a known class.
@@ -266,6 +268,12 @@ class InheritanceIndex:
             if isinstance(java_type, str) and "." in _strip_type(java_type):
                 # The parser read the imports and the package for us.
                 return self._java_fqcn.get(_strip_type(java_type))
+        if language == "cpp" and (
+            extra.get(CPP_BASE_HIDDEN_KEY) or extra.get(CPP_BASE_SCOPE_KEY)
+        ):
+            # Scoped C++ bases need full namespace/directive/inline lookup;
+            # never bind them by bare name or same-file guess here.
+            return None
         return self.resolve_type(raw, child_file, language)
 
     def _parents_of(self, class_name: str) -> tuple[list[str], bool]:

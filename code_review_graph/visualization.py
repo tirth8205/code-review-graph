@@ -16,6 +16,7 @@ Supports multiple rendering modes for large graphs:
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -28,7 +29,16 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
-from .graph import GraphNode, GraphStore, _sanitize_name, edge_to_dict, node_to_dict
+from .constants import CPP_BASE_SCOPE_KEY
+from .graph import (
+    GraphEdge,
+    GraphNode,
+    GraphStore,
+    _sanitize_name,
+    cpp_base_matches,
+    edge_to_dict,
+    node_to_dict,
+)
 from .neighbourhood import (
     DEFAULT_DEPTH,
     DEFAULT_MAX_NODES,
@@ -225,6 +235,99 @@ def _resolve_target(
     return candidates[0]
 
 
+class _EdgeResolver:
+    """Resolves both ends of a stored edge to the nodes an export shows.
+
+    ``class Other : public ext::Plain`` stores the leaf ``Plain`` as its target
+    and keeps ``ext`` on the edge. A match on the name alone would draw
+    ``Other`` under the repository's ``mine::Plain``, so such a C++ base
+    resolves only to a class ``cpp_base_matches`` keeps, as
+    ``inheritors_of`` does (#943).
+    """
+
+    def __init__(self, store: GraphStore, seen_qn: set[str], name_index: _NameIndex) -> None:
+        self._store = store
+        self._seen_qn = seen_qn
+        self._name_index = name_index
+        self._nodes: dict[str, GraphNode | None] = {}
+        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
+        self._cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
+
+    def name(self, name: str, source: str) -> str | None:
+        return _resolve_target(name, source, self._seen_qn, self._name_index)
+
+    def edge(self, edge: GraphEdge) -> dict | None:
+        """The edge as an export shows it, or None when an end does not resolve."""
+        e = edge_to_dict(edge)
+        src = self.name(e["source"], e["source"])
+        if src is None:
+            return None
+        source_node = self._node(src)
+        if (
+            edge.kind == "INHERITS"
+            and source_node is not None
+            and source_node.language == "cpp"
+        ) or (_has_cpp_base_scope(edge) and e["target"] not in self._seen_qn):
+            tgt = self._cpp_base(edge, e["target"], e["source"], src)
+        else:
+            tgt = self.name(e["target"], e["source"])
+        if tgt is None:
+            return None
+        e["source"] = src
+        e["target"] = tgt
+        return e
+
+    def cpp_bases_dropped(self) -> int:
+        """Count C++ base edges a name match keeps but scope rules filter out."""
+        dropped = 0
+        for edge in self._store.iter_cpp_inherits_edges():
+            source = _sanitize_name(edge.source_qualified)
+            target = _sanitize_name(edge.target_qualified)
+            if self.name(source, source) and self.name(target, target) and not self.edge(edge):
+                dropped += 1
+        return dropped
+
+    def _node(self, qualified_name: str) -> GraphNode | None:
+        if qualified_name not in self._nodes:
+            self._nodes[qualified_name] = self._store.get_node(qualified_name)
+        return self._nodes[qualified_name]
+
+    def _cpp_base(self, edge: GraphEdge, target: str, source: str, src: str) -> str | None:
+        derived = self._node(src)
+        if derived is None:
+            return None
+        candidate_names = (
+            [target] if target in self._seen_qn else self._name_index.get(target, ())
+        )
+        named = {
+            qualified_name: node
+            for qualified_name in candidate_names
+            if (node := self._node(qualified_name)) is not None
+        }
+        kept = {
+            id(node)
+            for node in cpp_base_matches(
+                edge.extra, named.values(), derived, self._cpp_declaring,
+                self._cpp_file_facts(derived.file_path),
+            )
+        }
+        admitted = [name for name, node in named.items() if id(node) in kept]
+        if len(admitted) <= 1:
+            return admitted[0] if admitted else None
+        # The same preferences as _resolve_target, over the admitted classes.
+        src_file = source.split("::")[0] if "::" in source else source
+        src_dir = src_file.rsplit("/", 1)[0] if "/" in src_file else ""
+        for prefix in (src_file, src_dir):
+            near = [name for name in admitted if name.startswith(prefix)]
+            if len(near) == 1:
+                return near[0]
+        return admitted[0]
+
+
+def _has_cpp_base_scope(edge: GraphEdge) -> bool:
+    return edge.kind == "INHERITS" and CPP_BASE_SCOPE_KEY in edge.extra
+
+
 def _node_payload(gnode: GraphNode, community_id: int | None) -> dict:
     """The record a full read makes for each node in export_graph_data."""
     d = node_to_dict(gnode)
@@ -294,19 +397,18 @@ def _read_node_identities(store: GraphStore) -> list[dict] | None:
     return identities
 
 
-def _count_exported_edges(
-    store: GraphStore, seen_qn: set[str], name_index: _NameIndex,
-) -> int | None:
-    """Count the edges a full export keeps, without loading an edge row.
+def _count_exported_edges(store: GraphStore, ends: _EdgeResolver) -> int | None:
+    """Count the edges a full export keeps, loading only the scoped C++ bases.
 
     An edge is kept when both its ends resolve, and whether one end resolves does
-    not depend on the other. Returns None when a stored end only resolves once
+    not depend on the other, except for a C++ base written under a scope, which
+    is counted on its own. Returns None when a stored end only resolves once
     sanitised: the targeted read looks ends up by their stored form and would
     miss that edge, so only a full read gets it right.
     """
 
     def resolves(name: str) -> bool:
-        return bool(_resolve_target(name, name, seen_qn, name_index))
+        return bool(ends.name(name, name))
 
     total = 0
     for target, count in store.iter_edge_end_counts("target_qualified"):
@@ -322,7 +424,7 @@ def _count_exported_edges(
             lost_sources.append(source)
         elif exported != source:
             return None
-    return total - sum(
+    return total - ends.cpp_bases_dropped() - sum(
         resolves(_sanitize_name(target))
         for target in store.iter_edge_targets_from(lost_sources)
     )
@@ -332,8 +434,7 @@ def _read_edges_touching_nodes(
     store: GraphStore,
     names: Iterable[str],
     by_name: dict[str, list[dict]],
-    seen_qn: set[str],
-    name_index: _NameIndex,
+    ends: _EdgeResolver,
 ) -> list[dict]:
     """Return the resolved edges with an end on one of *names*.
 
@@ -347,12 +448,8 @@ def _read_edges_touching_nodes(
             stored_ends.update(_name_index_keys(identity))
     found = []
     for edge in store.get_edges_touching(stored_ends):
-        e = edge_to_dict(edge)
-        src = _resolve_target(e["source"], e["source"], seen_qn, name_index)
-        tgt = _resolve_target(e["target"], e["source"], seen_qn, name_index)
-        if src and tgt and (src in wanted or tgt in wanted):
-            e["source"] = src
-            e["target"] = tgt
+        e = ends.edge(edge)
+        if e is not None and (e["source"] in wanted or e["target"] in wanted):
             found.append(e)
     return found
 
@@ -382,8 +479,8 @@ def _export_seeded(store: GraphStore, spec: NeighbourhoodSpec) -> dict | None:
         by_name[identity["qualified_name"]].append(identity)
     # As in the full read: an edge end is taken as is when it is a stored name.
     seen_qn = {n["stored_name"] for n in identities}
-    name_index = _build_name_index(identities, seen_qn)
-    total_edges = _count_exported_edges(store, seen_qn, name_index)
+    ends = _EdgeResolver(store, seen_qn, _build_name_index(identities, seen_qn))
+    total_edges = _count_exported_edges(store, ends)
     if total_edges is None:
         return None
 
@@ -398,7 +495,7 @@ def _export_seeded(store: GraphStore, spec: NeighbourhoodSpec) -> dict | None:
         if len(reached) > limit:
             return None
         # The outermost hop is read too: extract ranks nodes by whole-graph degree.
-        found = _read_edges_touching_nodes(store, frontier, by_name, seen_qn, name_index)
+        found = _read_edges_touching_nodes(store, frontier, by_name, ends)
         edges_by_id.update((e["id"], e) for e in found)
         if level == spec.depth:
             break
@@ -421,9 +518,7 @@ def _export_seeded(store: GraphStore, spec: NeighbourhoodSpec) -> dict | None:
     parents = set(_parent_files(edges, reached).values())
     edges_by_id.update(
         (e["id"], e)
-        for e in _read_edges_touching_nodes(
-            store, parents - reached, by_name, seen_qn, name_index,
-        )
+        for e in _read_edges_touching_nodes(store, parents - reached, by_name, ends)
     )
 
     wanted = reached | parents
@@ -539,19 +634,14 @@ def export_graph_data(
             d["community_id"] = community_map.get(gnode.qualified_name)
             nodes.append(d)
 
-    name_index = _build_name_index(nodes, seen_qn)
-
-    all_edges = [edge_to_dict(e) for e in store.get_all_edges()]
+    ends = _EdgeResolver(store, seen_qn, _build_name_index(nodes, seen_qn))
 
     # Resolve short/unqualified edge targets to full qualified names,
     # then drop edges that still can't be resolved (external/stdlib calls).
     edges = []
-    for e in all_edges:
-        src = _resolve_target(e["source"], e["source"], seen_qn, name_index)
-        tgt = _resolve_target(e["target"], e["source"], seen_qn, name_index)
-        if src and tgt:
-            e["source"] = src
-            e["target"] = tgt
+    for edge in store.get_all_edges():
+        e = ends.edge(edge)
+        if e is not None:
             edges.append(e)
 
     stats = store.get_stats()

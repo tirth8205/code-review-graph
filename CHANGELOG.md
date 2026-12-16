@@ -10,6 +10,23 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- C++ inheritance parsing now emits `INHERITS` edges for qualified and
+  templated base classes. A qualified base links only to a class its written
+  scope can name from where the derived class is declared, so a global
+  `class T : public testing::Test` is not an inheritor of the repository's
+  `mine::Test` or `proj::testing::Test`. As in C++, the nearest scope that
+  declares the first written name wins, so `Conn::Listener` gives no link when
+  a `using` declaration, alias, typedef, template parameter, local class or
+  inherited member that the graph cannot follow hides the outer `Conn`, whether
+  in the same file or in a visible header. A `using namespace` directive, a
+  class defined out of line, a nearer namespace or class from another file, and
+  an inline namespace count as nearer too, and a class in another file's
+  anonymous namespace is never matched for qualified, bare or templated bases.
+  Queries, the graph view and the exports all follow this rule. Graphs built
+  before this find such a base once its files are parsed again.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
