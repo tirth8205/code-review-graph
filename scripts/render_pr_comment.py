@@ -467,13 +467,15 @@ def render_markdown(
         ])
 
     savings = report.get("context_savings") or {}
-    saved_tokens = savings.get("saved_tokens")
-    saved_percent = savings.get("saved_percent")
-    if saved_tokens and saved_percent is not None:
+    extra = savings.get("extra_tokens")
+    tokens = extra or savings.get("saved_tokens")
+    percent = savings.get("extra_percent" if extra else "saved_percent")
+    if tokens and percent is not None:
+        label, direction = ("Token overhead", "more") if extra else ("Token savings", "fewer")
         lines.append("")
         lines.append(
-            f"**Token savings:** this graph-backed report used ~{int(saved_tokens):,} "
-            f"fewer tokens (~{int(saved_percent)}%) than reading every changed file in "
+            f"**{label}:** this graph-backed report used ~{int(tokens):,} "
+            f"{direction} tokens (~{int(percent)}%) than reading every changed file in "
             "full (estimated, chars/4 approximation)."
         )
 

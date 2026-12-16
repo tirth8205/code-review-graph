@@ -967,7 +967,7 @@ def test_runner_absolute_paths_do_not_leak_into_the_comment(happy: ActionRun):
 
 def _savings_line(body: str) -> str | None:
     for line in body.splitlines():
-        if line.startswith("**Token savings:**"):
+        if line.startswith(("**Token savings:**", "**Token overhead:**")):
             return line
     return None
 
@@ -985,44 +985,49 @@ def test_token_savings_panel_is_internally_honest(happy: ActionRun, diff_files):
     assert baseline > 0
     saved = int(savings["saved_tokens"])
     percent = int(savings["saved_percent"])
-    assert 0 <= saved <= baseline, (saved, baseline)
-    assert 0 <= percent <= 100, percent
     assert percent == round(saved / baseline * 100)
 
-    # The claim is "fewer tokens than reading every changed file in full", so
-    # it may never exceed what reading those files would have cost.
     returned = estimate_tokens({k: v for k, v in report.items() if k != "context_savings"})
-    assert saved <= max(0, baseline - returned) + 1, (saved, baseline, returned)
+    assert saved == max(0, baseline - returned)
+    assert savings.get("extra_tokens", 0) == max(0, returned - baseline)
 
 
 def test_token_savings_line_matches_the_report_numbers(happy: ActionRun):
     report = happy.report
     assert report is not None
-    saved = int(report["context_savings"]["saved_tokens"])
-    percent = int(report["context_savings"]["saved_percent"])
+    savings = report["context_savings"]
+    extra = savings.get("extra_tokens", 0)
+    tokens = extra or savings["saved_tokens"]
+    percent = savings["extra_percent"] if extra else savings["saved_percent"]
     line = _savings_line(happy.comment)
-    if not saved:
+    if not tokens:
         assert line is None, "a zero saving must not be advertised"
         return
     assert line is not None
-    assert f"~{saved:,} " in line, line
+    direction = "more" if extra else "fewer"
+    assert f"~{tokens:,} {direction} tokens" in line, line
     assert f"(~{percent}%)" in line, line
     assert "estimated" in line, "the panel must say the figure is an estimate"
 
 
-def test_token_savings_panel_never_claims_a_saving_it_did_not_make(tmp_path: Path):
-    """A report whose own JSON is larger than the files must claim nothing."""
+def test_token_savings_panel_reports_when_the_response_costs_more(tmp_path: Path):
+    """A report larger than the files must label the extra cost as overhead."""
+    from code_review_graph.context_savings import attach_context_savings
+
     report = {
         "risk_score": 0.1,
         "changed_functions": [],
         "review_priorities": [],
         "test_gaps": [],
         "affected_flows": [],
-        "context_savings": {"estimated": True, "saved_tokens": 0, "saved_percent": 0},
     }
+    attach_context_savings(report, original_tokens=1)
     assert render_report(tmp_path, report).returncode == 0
     body = (tmp_path / "out.md").read_text(encoding="utf-8")
-    assert _savings_line(body) is None
+    line = _savings_line(body)
+    assert line is not None
+    assert line.startswith("**Token overhead:**")
+    assert "more tokens" in line
 
 
 # ---------------------------------------------------------------------------
@@ -1184,7 +1189,8 @@ def test_details_input_adds_bounded_graph_context(detailed_run: ActionRun, happy
     # token-savings estimate, which measures the larger report.
     def without_savings(text: str) -> str:
         return "\n".join(
-            line for line in text.splitlines() if not line.startswith("**Token savings:**")
+            line for line in text.splitlines()
+            if not line.startswith(("**Token savings:**", "**Token overhead:**"))
         )
     outside = (
         comment[:start].rstrip("\n") + "\n\n"

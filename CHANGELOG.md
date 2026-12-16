@@ -9,6 +9,9 @@
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
 
 ## [2.4.0.1] - 2026-12-15
 
