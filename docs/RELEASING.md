@@ -106,7 +106,7 @@ Leave `CHANGELOG.md` as it is.
 Only when step 2 bumped the extension. `publish.yml` does not ship it, and an
 older extension cannot read a graph with a newer schema. Package it with
 `npm run package` in `code-review-graph-vscode/` and publish it in the same
-release.
+release. `vsce` 4 needs Node 22 or later.
 
 ## 7. Check it
 
