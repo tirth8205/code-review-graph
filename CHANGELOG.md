@@ -10,6 +10,9 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+- Python calls now use the last method or class definition in the same block
+  when reading return types. Conditional definitions still need to agree.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
