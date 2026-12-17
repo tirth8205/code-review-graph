@@ -4593,6 +4593,17 @@ class GraphStore:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
+            elif (
+                self._go_receiver_is_unknown(
+                    edge_extra,
+                    caller_language or ("go" if context_file.endswith(".go") else ""),
+                )
+                and "." in edge_extra["receiver"]
+            ):
+                # In req.Header.Set and w.Header().Set the selector is on a
+                # field or result. An import alone cannot identify its type.
+                go_settled = bool(candidates)
+                candidates = []
             class_backed = None if go_own else self._class_backed_candidates(
                 edge_extra, bare_name, caller_class, caller_language, context_file,
                 inheritance,
