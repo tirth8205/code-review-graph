@@ -150,7 +150,9 @@ The MCP entry points are `get_review_context_tool`, `get_impact_radius_tool` and
 best-score relaxation run inside SQLite. Setting `CRG_BFS_ENGINE=networkx` selects the older
 Python-side traversal instead.
 
-1. Seed with every node in the changed files.
+1. Seed with every node in the changed files, plus any symbols given as `targets`
+   (`seed_qualified_names`). A symbol seeds itself and the members it holds; one that is
+   everything in its file seeds that file instead.
 2. For each depth step (default 2, `CRG_MAX_IMPACT_DEPTH`), propagate along edges in the
    direction set per edge kind in `constants.IMPACT_EDGE_DIRECTIONS`: dependency-shaped
    edges such as `CALLS` and `IMPORTS_FROM` flow from target to source (callers and

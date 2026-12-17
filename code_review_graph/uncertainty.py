@@ -646,8 +646,14 @@ def empty_impact_confidence(
     changed_files: list[str],
     resolved_files: list[str],
     language: str | None = None,
+    *,
+    subject: str = "changed files",
 ) -> str | None:
-    """Return the marker for an empty ``get_impact_radius`` blast radius."""
+    """Return the marker for an empty ``get_impact_radius`` blast radius.
+
+    *subject* names what the radius started from: ``"changed files"``, or
+    ``"targets"`` when it started from symbols.
+    """
     try:
         if not resolved_files:
             unknown = changed_files[0] if changed_files else ""
@@ -663,16 +669,32 @@ def empty_impact_confidence(
 
         if current:
             return _bounded(
-                "changed files are indexed and the graph is current, so this "
+                f"{subject} are indexed and the graph is current, so this "
                 "0 is a real absence"
             )
         return _bounded(
-            "changed files are indexed and nothing depends on them; graph "
+            f"{subject} are indexed and nothing depends on them; graph "
             "currency unverified"
         )
     except Exception:
         logger.debug("Could not compute empty-impact confidence", exc_info=True)
         return None
+
+
+def ambiguous_targets_note(target: str, count: int, others: int = 0) -> str:
+    """Say a symbol name matches several nodes, so no radius was worked out.
+
+    A radius from the wrong one of two same-named symbols looks just as
+    certain as the right one, so the impact tool lists the candidates instead
+    of picking. *others* counts the further targets that are just as unclear.
+    """
+    more = f"; {others} more target(s) unclear" if others > 0 else ""
+    return _bounded(_interpolated_target(
+        "'",
+        target,
+        f"' matches {count} symbols{more}, so no radius was guessed; "
+        "pass a qualified_name from candidates",
+    ))
 
 
 def guessed_calls_confidence(split: dict[str, int] | None) -> str | None:

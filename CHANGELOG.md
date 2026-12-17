@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `get_impact_radius_tool` and `impact` can start from symbols, not only
+  files: pass `targets` (`--targets` on the command line) with qualified names
+  or plain names, up to 50. A class brings its methods, and a symbol that is
+  all of its file gives the same radius as the file. A plain name that several
+  symbols share, or that none has, is not guessed: the answer lists the
+  candidates for it, with a short `confidence` note, and works out no radius.
+  `query_graph_tool` `callers_of` and `callees_of` (and `query --depth`) take
+  `depth`, from 1 (the default, as before) to 5, to list callers of callers.
+  Each node is listed once, at its nearest hop, so a cycle ends the walk, and
+  past the first hop at most 100 rows are shown. The server instructions and
+  hints now send "what breaks if X changes" to `targets`.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

@@ -10,10 +10,13 @@ from typing import Any
 
 from ..config_keys import normalize_spring_config_key
 from ..constants import (
+    DEPTH_PATTERNS,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_TYPE_ONLY,
     IMPORT_SCOPE_KEY,
+    MAX_CALL_DEPTH,
     MAX_IMPACT_NODES,
+    MAX_IMPACT_TARGETS,
     QUERY_PATTERNS,
 )
 from ..context_history import CallInfo
@@ -46,8 +49,10 @@ from ..incremental import (
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
+    IMPACT_PATTERN,
     NOT_LOOKED_UP,
     NotLookedUp,
+    ambiguous_targets_note,
     empty_impact_confidence,
     empty_query_confidence,
     empty_search_confidence,
@@ -81,6 +86,23 @@ logger = logging.getLogger(__name__)
 _MAX_IMPACT_NODES_SHOWN = 100
 _MAX_IMPACT_EDGES = 150
 _MAX_IMPACT_FILES = 200
+
+# Symbols one impact call may start from (``constants.MAX_IMPACT_TARGETS``).
+_MAX_IMPACT_TARGETS = MAX_IMPACT_TARGETS
+# An unclear target is answered with its candidates instead of a radius. These
+# bound that answer: how many unclear targets are listed in full, and how many
+# candidates each one shows.
+_MAX_UNRESOLVED_TARGETS_SHOWN = 5
+_MAX_TARGET_CANDIDATES_STANDARD = 10
+_MAX_TARGET_CANDIDATES_MINIMAL = 5
+
+# ``depth`` on callers_of and callees_of. Each hop can multiply the answer, so
+# the walk stops at this many hops, expands at most this many nodes, and a
+# reply past the first hop shows at most this many rows, whatever max_results
+# asks for. One hop answers as it always has.
+_MAX_CALL_DEPTH = MAX_CALL_DEPTH
+_MAX_CALL_DEPTH_NODES = 1_000
+_MAX_CALL_DEPTH_RESULTS = 100
 
 # Hard ceilings for the other query tools. A caller may lower a bound but not ask
 # for a reply that dwarfs the client: at a huge ``limit`` these returned 1.8M
@@ -172,18 +194,25 @@ def _interleave_call_sites(
     Within a round, calls bound to a real node come before guesses, or a few
     bare ``len`` calls would fill the window and hide the real callee. The rest
     of the order is first-seen, so the result stays deterministic.
+
+    With ``depth`` above one, nearer hops come first: a cut list keeps the
+    direct callers and drops the far ones. Rows past the first hop carry
+    ``depth``; the others count as hop one.
     """
     seen_order: dict[str, int] = {}
     occurrence: dict[str, int] = {}
-    keyed: list[tuple[int, bool, int, int, dict[str, Any], GraphEdge]] = []
+    keyed: list[tuple[int, int, bool, int, int, dict[str, Any], GraphEdge]] = []
     for index, (key, result, edge) in enumerate(sites):
         seen_order.setdefault(key, len(seen_order))
         round_index = occurrence.get(key, 0)
         occurrence[key] = round_index + 1
         is_guess = result.get("target_resolution") == RESOLUTION_UNRESOLVED
-        keyed.append((round_index, is_guess, seen_order[key], index, result, edge))
-    keyed.sort(key=lambda item: item[:4])
-    return [(result, edge) for _, _, _, _, result, edge in keyed]
+        keyed.append((
+            result.get("depth", 1), round_index, is_guess, seen_order[key], index,
+            result, edge,
+        ))
+    keyed.sort(key=lambda item: item[:5])
+    return [(result, edge) for _, _, _, _, _, result, edge in keyed]
 
 
 def _test_is_named_after(test: GraphNode, name: str) -> bool:
@@ -781,6 +810,177 @@ def _query_route(
     return response
 
 
+def _validated_targets(targets: Any) -> list[str] | None:
+    """Check the ``targets`` argument and drop repeats, keeping the order."""
+    if targets is None:
+        return None
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, (list, tuple)):
+        raise ValueError("targets must be a list of symbol names")
+    names: list[str] = []
+    for target in targets:
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("targets must hold symbol names, not empty values")
+        names.append(target.strip())
+    if not names:
+        raise ValueError(
+            "targets must name at least one symbol; leave it out to use changed_files"
+        )
+    unique = list(dict.fromkeys(names))
+    if len(unique) > _MAX_IMPACT_TARGETS:
+        raise ValueError(
+            f"targets takes at most {_MAX_IMPACT_TARGETS} names; "
+            "pass changed_files for a larger change"
+        )
+    return unique
+
+
+def _impact_target_candidates(
+    store: GraphStore, root: Path, target: str,
+) -> tuple[list[GraphNode], int, bool, int]:
+    """The nodes *target* could mean, by the rules ``query_graph`` uses.
+
+    Returns the candidates, how many there are in all, whether they match the
+    name exactly, and how many same-named test symbols were set aside. A close
+    match from the full-text search is never exact: it is offered, not used.
+    """
+    node = _node_for_target(store, root, target)
+    if node is not None:
+        return [node], 1, True, 0
+    lookup = _lookup_form(store, target)
+    tail: list[GraphNode] = []
+    if "." in lookup:
+        tail = store.search_nodes_by_qualified_tail(
+            lookup, limit=_MAX_DOTTED_TARGET_CANDIDATES,
+        )
+    java = _java_fqn_candidates(store, lookup)
+    if java:
+        return java, len(java), True, 0
+    if tail:
+        return tail, store.count_nodes_by_qualified_tail(lookup), True, 0
+    if java is not None:
+        # Java-shaped with no Java match: never fall back to a fuzzy guess.
+        members = _namespaced_member_candidates(store, lookup)
+        return members, len(members), True, 0
+    exact, skipped_tests = _exact_name_candidates(store, root, lookup)
+    if exact:
+        return exact, len(exact), True, skipped_tests
+    close = store.search_nodes(lookup, limit=_MAX_BARE_TARGET_CANDIDATES)
+    return close, (store.count_search_nodes(lookup) if close else 0), False, 0
+
+
+def _impact_target_seeds(store: GraphStore, node: GraphNode) -> tuple[set[str], str | None]:
+    """The seeds for one target, or its file when the target is all of it.
+
+    A class brings the methods and nested types it holds. A target that is
+    everything in its file is seeded as that file, so its radius is the
+    file's radius: the files that import it depend on it too. Any other
+    symbol is seeded alone, and its file's importers are not counted, since
+    they may import a different symbol from that file.
+    """
+    if node.kind == "File":
+        return set(), node.file_path
+    in_file = {
+        other.qualified_name
+        for other in store.get_nodes_by_file(node.file_path)
+        if other.kind != "File"
+    }
+    prefix = f"{node.qualified_name}."
+    members = {node.qualified_name} | {qn for qn in in_file if qn.startswith(prefix)}
+    pending = list(members)
+    while pending:
+        for edge in store.get_edges_by_source(pending.pop()):
+            child = edge.target_qualified
+            if edge.kind == "CONTAINS" and child in in_file and child not in members:
+                members.add(child)
+                pending.append(child)
+    if in_file and in_file <= members:
+        return set(), node.file_path
+    return members, None
+
+
+def _resolve_impact_targets(
+    store: GraphStore, root: Path, targets: list[str], minimal: bool,
+) -> tuple[list[GraphNode], list[dict[str, Any]], int]:
+    """Pin each target to one node, or say why it could not be pinned.
+
+    Returns the resolved nodes, one entry per unclear target, and how many
+    same-named test symbols were set aside for real ones.
+    """
+    limit = _MAX_TARGET_CANDIDATES_MINIMAL if minimal else _MAX_TARGET_CANDIDATES_STANDARD
+    fields = ("qualified_name", "kind") if minimal else ("qualified_name", "kind", "line_start")
+    resolved: dict[str, GraphNode] = {}
+    unresolved: list[dict[str, Any]] = []
+    skipped_tests = 0
+    for target in targets:
+        candidates, count, exact, skipped = _impact_target_candidates(store, root, target)
+        if exact and len(candidates) == 1:
+            resolved.setdefault(candidates[0].qualified_name, candidates[0])
+            skipped_tests += skipped
+            continue
+        ranked = _rank_disambiguation_candidates(
+            candidates[:_MAX_DOTTED_TARGET_CANDIDATES], _lookup_form(store, target), root,
+        )[:limit]
+        unresolved.append({
+            "target": _sanitize_name(target),
+            "match": "ambiguous" if exact and candidates else "not_found",
+            "candidate_count": count,
+            "candidates": [{key: row[key] for key in fields} for row in ranked],
+            "candidates_truncated": count > len(ranked),
+        })
+    return list(resolved.values()), unresolved, skipped_tests
+
+
+def _unresolved_targets_response(
+    store: GraphStore,
+    root: Path,
+    unresolved: list[dict[str, Any]],
+    resolved: list[GraphNode],
+) -> dict[str, Any]:
+    """Answer with the candidates for each unclear target, and no radius.
+
+    A radius from the wrong one of two same-named symbols looks just as sure
+    as one from the right one, so nothing is guessed.
+    """
+    ambiguous = [entry for entry in unresolved if entry["match"] == "ambiguous"]
+    reasons = [
+        f"'{entry['target']}' matches {entry['candidate_count']} symbols"
+        if entry["match"] == "ambiguous"
+        else f"no symbol is named '{entry['target']}'"
+        for entry in unresolved[:3]
+    ]
+    if len(unresolved) > 3:
+        reasons.append(f"{len(unresolved) - 3} more target(s) are unclear")
+    shown = unresolved[:_MAX_UNRESOLVED_TARGETS_SHOWN]
+    response: dict[str, Any] = {
+        "status": "ambiguous" if ambiguous else "not_found",
+        "summary": (
+            "; ".join(reasons)
+            + ". No radius was worked out: pass a qualified_name from candidates "
+            "in targets."
+        ),
+        "unresolved_targets": shown,
+        "unresolved_target_count": len(unresolved),
+        "unresolved_targets_truncated": len(unresolved) > len(shown),
+        "resolved_targets": [_selectable_qualified_name(node, root) for node in resolved],
+        "hint": (
+            "Re-run with one qualified_name from each target's candidates. "
+            "query_graph_tool(pattern='file_summary') lists a file's symbols."
+        ),
+    }
+    if ambiguous:
+        first = ambiguous[0]
+        note: str | None = ambiguous_targets_note(
+            first["target"], first["candidate_count"], others=len(unresolved) - 1,
+        )
+    else:
+        note = empty_query_confidence(
+            store, root, IMPACT_PATTERN, unresolved[0]["target"], None,
+        )
+    if note:
+        response["confidence"] = note
+    return response
+
+
 def get_impact_radius(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -790,12 +990,13 @@ def get_impact_radius(
     detail_level: str = "standard",
     resolution: str = RESOLUTION_ALL,
     max_files: int = 25,
+    targets: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Analyze the blast radius of changed files.
+    """Analyze the blast radius of changed files or symbols.
 
     Args:
         changed_files: Explicit list of changed file paths (relative to repo root).
-                       If omitted, auto-detects from git diff.
+                       If omitted, and no targets are given, auto-detects from git diff.
         max_depth: How many hops to traverse in the graph (default: 2).
         max_results: Maximum impacted nodes to return (default:
             ``CRG_MAX_IMPACT_NODES``, or 500).
@@ -808,6 +1009,11 @@ def get_impact_radius(
         resolution: "all" (default) traverses every edge; "direct" refuses to
             traverse a CALLS/REFERENCES edge whose target was never bound to
             an indexed node.
+        targets: Symbols to start from, by qualified name or plain name (at
+            most 50). A class brings its methods. Taken with changed_files when
+            both are given. A name that matches several symbols, or none,
+            stops the call: the answer lists the candidates and works out no
+            radius.
 
     Returns:
         Changed nodes, impacted nodes, impacted files, connecting edges,
@@ -815,6 +1021,7 @@ def get_impact_radius(
         that calls or references the changed code directly also carries the
         ``call_site`` it does so at, and ``unresolved_call_sites`` counts the
         call sites that name a changed symbol but were never bound to it.
+        With targets, ``targets`` lists the qualified names they resolved to.
     """
     if isinstance(max_results, bool) or max_results < 1:
         raise ValueError("max_results must be an integer greater than or equal to 1")
@@ -824,13 +1031,26 @@ def get_impact_radius(
         raise ValueError(
             f"resolution must be one of {list(IMPACT_RESOLUTIONS)}, got {resolution!r}"
         )
+    target_names = _validated_targets(targets)
 
     store, root = _get_store(repo_root)
     try:
-        if changed_files is None:
+        if changed_files is None and target_names is None:
             changed_files, base = discover_review_changes(root, base)
+        changed_files = list(changed_files or [])
 
-        if not changed_files:
+        target_nodes: list[GraphNode] = []
+        skipped_tests = 0
+        if target_names:
+            target_nodes, unresolved_targets, skipped_tests = _resolve_impact_targets(
+                store, root, target_names, minimal=detail_level != "standard",
+            )
+            if unresolved_targets:
+                return _unresolved_targets_response(
+                    store, root, unresolved_targets, target_nodes,
+                )
+
+        if not changed_files and not target_nodes:
             if detail_level == "compact":
                 return _compact_impact_response(
                     {"impacted_files": [], "impacted_nodes": [],
@@ -848,20 +1068,40 @@ def get_impact_radius(
             }
 
         # Resolve user-facing paths to the file paths stored in the graph.
-        original_tokens = estimate_file_tokens(root, changed_files)
-        history_call = CallInfo(
-            data_dir=store.db_path.parent, tool="get_impact_radius_tool",
-            detail_level=detail_level, files=len(changed_files), depth=max_depth,
-        )
         abs_files, unmatched_files = _resolve_graph_file_paths_with_unmatched(
             store, root, changed_files,
+        )
+        # A symbol is seeded alone; a target that is its whole file is seeded
+        # as that file, exactly as if the file had been named.
+        symbol_seeds: set[str] = set()
+        seed_files = list(abs_files)
+        for node in target_nodes:
+            seeds, whole_file = _impact_target_seeds(store, node)
+            symbol_seeds |= seeds
+            if whole_file and whole_file not in seed_files:
+                seed_files.append(whole_file)
+        target_files = [
+            path for path in dict.fromkeys(node.file_path for node in target_nodes)
+            if path not in abs_files
+        ]
+        shown_targets = [_selectable_qualified_name(node, root) for node in target_nodes]
+        # What the empty-radius note says the radius started from.
+        subject = (
+            "changed files and targets" if changed_files and target_nodes
+            else "targets" if target_nodes else "changed files"
+        )
+        original_tokens = estimate_file_tokens(root, changed_files + target_files)
+        history_call = CallInfo(
+            data_dir=store.db_path.parent, tool="get_impact_radius_tool",
+            detail_level=detail_level, files=len(changed_files) + len(target_files),
+            depth=max_depth,
         )
         shown_unmatched, unmatched_total, unmatched_cut = _bounded(
             unmatched_files, 5 if detail_level == "minimal" else max_results, _MAX_IMPACT_FILES,
         )
         result = store.get_impact_radius(
-            abs_files, max_depth=max_depth, max_nodes=max_results,
-            resolution=resolution,
+            seed_files, max_depth=max_depth, max_nodes=max_results,
+            resolution=resolution, seed_qualified_names=symbol_seeds,
         )
 
         if detail_level == "compact":
@@ -871,12 +1111,21 @@ def get_impact_radius(
                     n.name for n in result["changed_nodes"] if n.kind != "File"
                 }),
             )
+            if target_nodes:
+                # Repository-relative like every other name in this mode; a
+                # relative qualified name still selects its node when sent back.
+                root_prefix = f"{normalize_file_path(root)}/"
+                compact_response["targets"] = [
+                    _sanitize_name(node.qualified_name.removeprefix(root_prefix))
+                    for node in target_nodes
+                ]
             if not result["impacted_nodes"]:
                 language = next(
                     (n.language for n in result["changed_nodes"] if n.language), None,
                 )
                 confidence = empty_impact_confidence(
-                    store, root, changed_files, abs_files, language,
+                    store, root, changed_files, abs_files + target_files, language,
+                    subject=subject,
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
@@ -958,19 +1207,32 @@ def get_impact_radius(
         )
         total_impacted = result["total_impacted"]
         risk = (
-            "unknown" if not abs_files else
+            "unknown" if not abs_files and not target_nodes else
             "high" if total_impacted > 20 else
             "medium" if total_impacted > 5 else "low"
         )
 
+        if target_nodes and changed_files:
+            heading = (
+                f"Blast radius for {len(changed_files)} changed file(s) "
+                f"and {len(target_nodes)} target(s):"
+            )
+        elif target_nodes:
+            heading = f"Blast radius for {len(target_nodes)} target(s):"
+        else:
+            heading = f"Blast radius for {len(changed_files)} changed file(s):"
         summary_parts = [
-            f"Blast radius for {len(changed_files)} changed file(s):",
+            heading,
             f"  - {len(result['changed_nodes'])} nodes directly changed",
             f"  - {total_impacted} nodes impacted (within {max_depth} hops)",
             f"  - {files_total} additional files affected",
         ]
         if unmatched_files:
             summary_parts.append(_unmatched_file_warning(unmatched_files))
+        if skipped_tests:
+            summary_parts.append(
+                f"  - Skipped {skipped_tests} same-named test symbol(s) for the targets"
+            )
         if len(impacted_dicts) < total_impacted:
             summary_parts.append(
                 f"  - Results truncated: showing {len(impacted_dicts)}"
@@ -991,7 +1253,8 @@ def get_impact_radius(
                 (n.language for n in result["changed_nodes"] if n.language), None,
             )
             confidence = empty_impact_confidence(
-                store, root, changed_files, abs_files, changed_language,
+                store, root, changed_files, abs_files + target_files, changed_language,
+                subject=subject,
             )
 
         if detail_level == "minimal":
@@ -1015,6 +1278,8 @@ def get_impact_radius(
                 # the radius has a blind spot at all.
                 "unresolved_call_sites": unresolved_call_sites,
             }
+            if target_nodes:
+                minimal_response["targets"] = shown_targets
             if confidence:
                 minimal_response["confidence"] = confidence
             attach_context_savings(
@@ -1043,6 +1308,8 @@ def get_impact_radius(
             "resolution": resolution,
             "unresolved_call_sites": unresolved_call_sites,
         }
+        if target_nodes:
+            response["targets"] = shown_targets
         if confidence:
             response["confidence"] = confidence
         attach_context_savings(response, original_tokens=original_tokens, call=history_call)
@@ -1061,6 +1328,208 @@ def get_impact_radius(
 # Tool 3: query_graph
 # ---------------------------------------------------------------------------
 
+#: The patterns that take ``depth``.
+_DEPTH_PATTERNS = frozenset(DEPTH_PATTERNS)
+
+#: One call site found from a node: the key that names what it reaches, the
+#: row to show, the edge, whether the edge is bound to that node, and the node
+#: it reaches (``None`` for a bare name no node has, which cannot be walked).
+_CallHop = tuple[str, dict[str, Any], GraphEdge, bool, GraphNode | None]
+
+
+def _caller_hops(
+    store: GraphStore, node: GraphNode, lookup_node: Any,
+) -> list[_CallHop]:
+    """Every call site that calls *node*, bound ones first."""
+    hops: list[_CallHop] = []
+    # Sources reached through the qualified target. A source found here is
+    # proven, so the bare-name fallback below must not also claim it; repeated
+    # calls from one source stay separate rows.
+    seen_sources: set[str] = set()
+    for e in store.iter_edges_by_target(node.qualified_name):
+        if e.kind == "CALLS":
+            caller = lookup_node(e.source_qualified)
+            if caller:
+                seen_sources.add(e.source_qualified)
+                hops.append((e.source_qualified, node_to_dict(caller), e, True, caller))
+    # Fallback: CALLS edges store unqualified target names
+    # (e.g. "generateTestCode") while qn is fully qualified
+    # (e.g. "file.ts::generateTestCode"). Search by plain name too.
+    cpp_overload_count = (
+        store.count_nodes_by_name(
+            node.name,
+            language="cpp",
+            kinds=("Function", "Test"),
+        )
+        if node.language == "cpp"
+        else 0
+    )
+    for e in store.iter_edges_by_target_name(
+        node.name,
+        language=node.language or None,
+    ):
+        # A C++ overload set deliberately keeps the target bare. Its
+        # candidates support disambiguation, but do not prove that any one
+        # exact overload was called.
+        if (
+            "ambiguous_targets" in e.extra
+            or "unresolved_targets" in e.extra
+            or (node.language == "cpp" and e.extra.get("receiver"))
+        ):
+            continue
+        if cpp_overload_count > 1:
+            continue
+        # A bare target plus a matching name is not evidence that this node
+        # was called: `some_dict.get(...)` writes the target `get`. Where the
+        # parser recorded what the receiver is, hold the fallback to the same
+        # rule the endpoint resolver applies. See: #997
+        if not store.receiver_evidence_admits(e.extra, node):
+            continue
+        if e.source_qualified in seen_sources:
+            continue
+        caller = lookup_node(e.source_qualified)
+        if caller:
+            hops.append((e.source_qualified, node_to_dict(caller), e, False, caller))
+    return hops
+
+
+def _callee_hops(
+    store: GraphStore, node: GraphNode, lookup_node: Any, described_targets: set[str],
+) -> list[_CallHop]:
+    """Every call site in *node*, with a row for a callee no node has.
+
+    The candidate list for an unresolved target is the same list at every
+    call site, so it is spelled out once per target: *described_targets*
+    holds the ones already spelled out.
+    """
+    hops: list[_CallHop] = []
+    for e in store.iter_edges_by_source(node.qualified_name):
+        if e.kind != "CALLS":
+            continue
+        callee = lookup_node(e.target_qualified)
+        if callee:
+            hops.append((e.target_qualified, node_to_dict(callee), e, True, callee))
+        elif (
+            isinstance(e.extra.get("ambiguous_targets"), list)
+            or isinstance(e.extra.get("unresolved_targets"), list)
+            or "::" not in e.target_qualified
+            or node.language == "cpp"
+        ):
+            unresolved = (
+                e.extra.get("ambiguous_targets")
+                or e.extra.get("unresolved_targets")
+            )
+            result: dict[str, Any] = {
+                "kind": "Function",
+                "name": _sanitize_name(e.target_qualified),
+                "qualified_name": _sanitize_name(
+                    e.target_qualified, max_len=None,
+                ),
+            }
+            first_sighting = e.target_qualified not in described_targets
+            described_targets.add(e.target_qualified)
+            if isinstance(unresolved, list) and first_sighting:
+                candidate_resolution = (
+                    "ambiguous"
+                    if e.extra.get("ambiguous_targets")
+                    else "unresolved"
+                )
+                result["resolution"] = candidate_resolution
+                result["candidates"] = [
+                    _sanitize_name(candidate)
+                    for candidate in unresolved[:20]
+                    if isinstance(candidate, str)
+                ]
+                candidate_count = e.extra.get(
+                    f"{candidate_resolution}_target_count",
+                )
+                if not isinstance(candidate_count, int):
+                    candidate_count = len(unresolved)
+                result["candidate_count"] = candidate_count
+                result["candidates_truncated"] = bool(
+                    e.extra.get(
+                        f"{candidate_resolution}_targets_truncated",
+                    )
+                    or candidate_count > len(result["candidates"])
+                )
+            hops.append((e.target_qualified, result, e, False, None))
+    return hops
+
+
+class _CallWalk:
+    """What a callers_of or callees_of walk found, hop by hop."""
+
+    def __init__(self) -> None:
+        #: (key, row, edge, certain) in the order they were found.
+        self.sites: list[tuple[str, dict[str, Any], GraphEdge, bool]] = []
+        #: True when the node limit stopped the walk before ``depth`` hops.
+        self.incomplete = False
+
+
+def _walk_call_sites(
+    store: GraphStore,
+    pattern: str,
+    node: GraphNode,
+    depth: int,
+    resolution: str,
+    lookup_node: Any,
+) -> _CallWalk:
+    """Walk callers or callees out to *depth* hops from *node*.
+
+    Hop one is exactly the one-hop answer. Past it, each node is listed only at
+    the nearest hop it is found, so a cycle back to a node already listed, or
+    to *node* itself, ends there rather than going round again. A row is a
+    guess when its own call is one or when any hop on its way was. With
+    ``resolution="direct"`` a guessed hop is not walked past, and at most
+    ``_MAX_CALL_DEPTH_NODES`` nodes are expanded in all.
+    """
+    walk = _CallWalk()
+    described_targets: set[str] = set()
+    # The hop each node was first found at; *node* itself is hop 0.
+    found_at: dict[str, int] = {node.qualified_name: 0}
+    frontier: list[tuple[GraphNode, bool]] = [(node, True)]
+    expanded = 0
+    for level in range(1, depth + 1):
+        level_hops: list[_CallHop] = []
+        for current, chain_certain in frontier:
+            hops = (
+                _caller_hops(store, current, lookup_node)
+                if pattern == "callers_of"
+                else _callee_hops(store, current, lookup_node, described_targets)
+            )
+            for key, row, edge, certain, reached in hops:
+                if level > 1:
+                    first = found_at.get(key)
+                    if first is not None and first < level:
+                        continue
+                    row["depth"] = level
+                    row["via"] = _sanitize_name(current.qualified_name)
+                level_hops.append((key, row, edge, certain and chain_certain, reached))
+
+        next_frontier: dict[str, tuple[GraphNode, bool]] = {}
+        for key, row, edge, certain, reached in level_hops:
+            walk.sites.append((key, row, edge, certain))
+            found_at.setdefault(key, level)
+            if (
+                level < depth
+                and reached is not None
+                and found_at[key] == level
+                and (certain or resolution != RESOLUTION_DIRECT)
+            ):
+                held = next_frontier.get(key)
+                # Walked on as certain if any route to it at this hop is.
+                next_frontier[key] = (reached, certain or (held is not None and held[1]))
+
+        room = _MAX_CALL_DEPTH_NODES - expanded
+        if len(next_frontier) > room:
+            walk.incomplete = True
+            next_frontier = dict(list(next_frontier.items())[:room])
+        expanded += len(next_frontier)
+        frontier = list(next_frontier.values())
+        if not frontier:
+            break
+    return walk
+
 
 def query_graph(
     pattern: str,
@@ -1070,6 +1539,7 @@ def query_graph(
     max_results: int = 100,
     resolution: str = RESOLUTION_ALL,
     to: str | None = None,
+    depth: int = 1,
 ) -> dict[str, Any]:
     """Run a predefined graph query.
 
@@ -1090,13 +1560,18 @@ def query_graph(
             "unresolved" keeps only the bare-name matches.
         to: For path_to, the node, qualified name or file to reach. A route is one
             answer, so max_results and the minimal cap do not cut it.
+        depth: For callers_of and callees_of, how many hops to walk (default 1,
+            at most 5; a larger value is cut to 5 and ``depth_capped`` says so).
+            Each node is listed once, at the nearest hop it is found, so a
+            cycle ends the walk instead of repeating it.
 
     Returns:
         Matching nodes and their aligned edges, with total and omitted counts.
         For callers_of, callees_of and references_to each row also carries the
         ``call_site`` it was found at, one row per call site rather than one
         per node, plus a ``resolution_split`` saying how much of the answer is
-        certain.
+        certain. Rows past the first hop also carry ``depth`` and ``via``, the
+        node one hop nearer the target.
     """
     if isinstance(max_results, bool) or max_results < 1:
         raise ValueError("max_results must be an integer greater than or equal to 1")
@@ -1104,6 +1579,9 @@ def query_graph(
         raise ValueError(
             f"resolution must be one of {list(QUERY_RESOLUTIONS)}, got {resolution!r}"
         )
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+        raise ValueError("depth must be an integer greater than or equal to 1")
+    call_depth = min(depth, _MAX_CALL_DEPTH)
 
     store, root = _get_store(repo_root)
     try:
@@ -1116,6 +1594,15 @@ def query_graph(
                 ),
             }
 
+        if depth != 1 and pattern not in _DEPTH_PATTERNS:
+            return {
+                "status": "error",
+                "error": (
+                    "depth applies to callers_of and callees_of only; "
+                    "use get_impact_radius_tool(targets=[...]) for a wider radius."
+                ),
+            }
+
         minimal = detail_level == "minimal"
         if pattern == "path_to":
             if not to:
@@ -1125,6 +1612,10 @@ def query_graph(
                 }
             return _query_route(store, root, target, to, minimal)
         response_limit = min(max_results, 5) if minimal else max_results
+        if call_depth > 1:
+            # Each hop can multiply the rows, and max_results alone would let
+            # a deep walk on a hub fill the client's context.
+            response_limit = min(response_limit, _MAX_CALL_DEPTH_RESULTS)
         results: list[dict[str, Any]] = []
         edges_out: list[dict[str, Any]] = []
         total_results = 0
@@ -1133,6 +1624,8 @@ def query_graph(
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
+        # callers_of and callees_of: the walk out to ``depth`` hops.
+        walk: _CallWalk | None = None
         # inheritors_of: edges to a base spelling no node is bound to, or
         # ``None`` when that lookup failed. The empty note reuses it, since
         # the lookup scans every inheritance edge.
@@ -1328,63 +1821,12 @@ def query_graph(
 
         qn = node.qualified_name if node else target
 
-        if pattern == "callers_of":
-            # Sources reached through the qualified target. A source found
-            # here is proven, so the bare-name fallback below must not also
-            # claim it; repeated calls from one source stay separate rows.
-            seen_sources: set[str] = set()
-            for e in store.iter_edges_by_target(qn):
-                if e.kind == "CALLS":
-                    caller = lookup_node(e.source_qualified)
-                    if caller:
-                        seen_sources.add(e.source_qualified)
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=True,
-                        )
-            # Fallback: CALLS edges store unqualified target names
-            # (e.g. "generateTestCode") while qn is fully qualified
-            # (e.g. "file.ts::generateTestCode"). Search by plain name too.
-            if node:
-                cpp_overload_count = (
-                    store.count_nodes_by_name(
-                        node.name,
-                        language="cpp",
-                        kinds=("Function", "Test"),
-                    )
-                    if node.language == "cpp"
-                    else 0
-                )
-                for e in store.iter_edges_by_target_name(
-                    node.name,
-                    language=node.language or None,
-                ):
-                    # A C++ overload set deliberately keeps the target bare.
-                    # Its candidates support disambiguation, but do not prove
-                    # that any one exact overload was called.
-                    if (
-                        "ambiguous_targets" in e.extra
-                        or "unresolved_targets" in e.extra
-                        or (node.language == "cpp" and e.extra.get("receiver"))
-                    ):
-                        continue
-                    if cpp_overload_count > 1:
-                        continue
-                    # A bare target plus a matching name is not evidence that
-                    # this node was called: `some_dict.get(...)` writes the
-                    # target `get`. Where the parser recorded what the
-                    # receiver is, hold the fallback to the same rule the
-                    # endpoint resolver applies. See: #997
-                    if not store.receiver_evidence_admits(e.extra, node):
-                        continue
-                    if e.source_qualified in seen_sources:
-                        continue
-                    caller = lookup_node(e.source_qualified)
-                    if caller:
-                        add_call_site(
-                            e.source_qualified, node_to_dict(caller), e,
-                            certain=False,
-                        )
+        if pattern in _DEPTH_PATTERNS and node is not None:
+            walk = _walk_call_sites(
+                store, pattern, node, call_depth, resolution, lookup_node,
+            )
+            for site_key, site_row, site_edge, certain in walk.sites:
+                add_call_site(site_key, site_row, site_edge, certain=certain)
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
@@ -1422,65 +1864,6 @@ def query_graph(
                             e.source_qualified, node_to_dict(source), e,
                             certain=False,
                         )
-
-        elif pattern == "callees_of":
-            # The candidate list for an unresolved target is the same list at
-            # every call site, so it is spelled out once per target.
-            described_targets: set[str] = set()
-            for e in store.iter_edges_by_source(qn):
-                if e.kind != "CALLS":
-                    continue
-                callee = lookup_node(e.target_qualified)
-                if callee:
-                    add_call_site(
-                        e.target_qualified, node_to_dict(callee), e, certain=True,
-                    )
-                elif (
-                    isinstance(e.extra.get("ambiguous_targets"), list)
-                    or isinstance(e.extra.get("unresolved_targets"), list)
-                    or "::" not in e.target_qualified
-                    or (node is not None and node.language == "cpp")
-                ):
-                    unresolved = (
-                        e.extra.get("ambiguous_targets")
-                        or e.extra.get("unresolved_targets")
-                    )
-                    result: dict[str, Any] = {
-                        "kind": "Function",
-                        "name": _sanitize_name(e.target_qualified),
-                        "qualified_name": _sanitize_name(
-                            e.target_qualified, max_len=None,
-                        ),
-                    }
-                    first_sighting = e.target_qualified not in described_targets
-                    described_targets.add(e.target_qualified)
-                    if isinstance(unresolved, list) and first_sighting:
-                        candidate_resolution = (
-                            "ambiguous"
-                            if e.extra.get("ambiguous_targets")
-                            else "unresolved"
-                        )
-                        result["resolution"] = candidate_resolution
-                        result["candidates"] = [
-                            _sanitize_name(candidate)
-                            for candidate in unresolved[:20]
-                            if isinstance(candidate, str)
-                        ]
-                        candidate_count = e.extra.get(
-                            f"{candidate_resolution}_target_count",
-                        )
-                        if not isinstance(candidate_count, int):
-                            candidate_count = len(unresolved)
-                        result["candidate_count"] = candidate_count
-                        result["candidates_truncated"] = bool(
-                            e.extra.get(
-                                f"{candidate_resolution}_targets_truncated",
-                            )
-                            or candidate_count > len(result["candidates"])
-                        )
-                    add_call_site(
-                        e.target_qualified, result, e, certain=False,
-                    )
 
         elif pattern == "imports_of":
             for e in store.iter_edges_by_source(qn):
@@ -1795,6 +2178,28 @@ def query_graph(
                 f"Found {total_results} result(s) "
                 f"for {pattern}('{shown_target}')"
             )
+        # Only a caller who asked for more than one hop sees any of this, so
+        # the one-hop answer stays exactly as it was.
+        depth_fields: dict[str, Any] = {}
+        if depth != 1 and walk is not None:
+            summary += f" within {call_depth} hop(s)"
+            depth_fields["depth"] = call_depth
+            # Counted from the rows kept, so a resolution filter is honoured.
+            keys_by_depth: dict[int, set[str]] = {}
+            for site_key, site_row, _site_edge in call_sites:
+                keys_by_depth.setdefault(site_row.get("depth", 1), set()).add(site_key)
+            depth_fields["nodes_by_depth"] = {
+                str(level): len(keys) for level, keys in sorted(keys_by_depth.items())
+            }
+            if depth > call_depth:
+                depth_fields["depth_capped"] = True
+                summary += f" (depth is capped at {_MAX_CALL_DEPTH})"
+            if walk.incomplete:
+                depth_fields["depth_incomplete"] = True
+                summary += (
+                    f"; stopped after {_MAX_CALL_DEPTH_NODES} nodes, "
+                    "so further hops can be missing"
+                )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
         if same_name_tests:
@@ -1832,6 +2237,9 @@ def query_graph(
                 # one integer. ``target_resolution`` appears only on the rows
                 # that are guesses, so certain rows pay nothing for it.
                 result_fields += ("call_site", "target_resolution")
+            if depth_fields:
+                # Only rows past the first hop have these.
+                result_fields += ("depth", "via")
             minimal_results = [
                 {
                     k: r[k]
@@ -1853,6 +2261,7 @@ def query_graph(
             if resolution_split is not None:
                 minimal_response["distinct_nodes"] = distinct_nodes
                 minimal_response["resolution_split"] = resolution_split
+            minimal_response.update(depth_fields)
             if confidence:
                 minimal_response["confidence"] = confidence
             return minimal_response
@@ -1871,6 +2280,7 @@ def query_graph(
         if resolution_split is not None:
             response["distinct_nodes"] = distinct_nodes
             response["resolution_split"] = resolution_split
+        response.update(depth_fields)
         if confidence:
             response["confidence"] = confidence
         return response
@@ -2497,9 +2907,9 @@ def traverse_graph_func(
             "truncated": approx_tokens > token_budget,
             "next_tool_suggestions": [
                 "query_graph_tool callers_of"
-                " -- focused relationship query",
-                "get_impact_radius_tool"
-                " -- blast radius analysis",
+                " -- focused relationship query (depth=2 for callers of callers)",
+                "get_impact_radius_tool targets=[<qualified_name>]"
+                " -- what breaks if a node changes",
             ],
         }
     finally:
