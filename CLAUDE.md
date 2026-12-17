@@ -18,7 +18,7 @@ All registered tool names end in `_tool`. The 30 tools are defined in `main.py`.
 
 ## Architecture
 
-Core package `code_review_graph/` (Python 3.10+):
+Core package `code_review_graph/` (Python 3.11+):
 
 - `main.py`: FastMCP server entry point. Registers 30 tools and 5 prompts.
 - `tools/`: tool implementations by domain: `build.py`, `query.py`, `review.py`, `context.py`, `flows_tools.py`, `community_tools.py`, `refactor_tools.py`, `docs.py`, `registry_tools.py`, `analysis_tools.py`; shared helpers in `_common.py`.
@@ -63,7 +63,7 @@ uv run code-review-graph --help             # full command list
 
 ## Code Conventions
 
-- Line length 100 (ruff). Python 3.10+.
+- Line length 100 (ruff). Python 3.11+.
 - SQL: parameterised queries with `?` placeholders. Never format values into SQL strings.
 - Errors: catch specific exceptions and log with `logger.warning` or `logger.error`.
 - Threads: `threading.Lock` around shared caches; SQLite opened with `check_same_thread=False`.
@@ -101,15 +101,15 @@ uv run code-review-graph --help             # full command list
 
 `.github/workflows/ci.yml`:
 
-- lint: ruff on Python 3.10.
+- lint: ruff on Python 3.11.
 - type-check: mypy.
 - security: bandit with the exemptions in `pyproject.toml`.
 - schema-sync: `LATEST_VERSION` in `migrations.py` must equal `SUPPORTED_SCHEMA_VERSION` in the VS Code extension.
-- test: pytest on Python 3.10, 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite and must be at least 65%.
+- test: pytest on Python 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite and must be at least 65%.
 - viz-browser: the browser tests (`-m browser`, needs the `browser-test` extra).
 - e2e: the real MCP client tests (`-m e2e`) on Linux, macOS and Windows. Not a required check.
 - upgrade-path: manual run only. Upgrades graphs built by released versions with this code (`-m upgrade`).
-- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt` on the same four Pythons. Raise a floor in `pyproject.toml` and that file together; `tests/test_dependency_floors.py` checks they match.
+- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt` on the same three Pythons. Raise a floor in `pyproject.toml` and that file together; `tests/test_dependency_floors.py` checks they match.
 - google-embeddings: constructs the Google provider with the `google-embeddings` and `all` extras.
 - windows-native: a subset of the suite on windows-latest.
 

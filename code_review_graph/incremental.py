@@ -176,12 +176,9 @@ _POOL_START_LOCK = threading.Lock()
 def _new_interpreters_read_safe_path() -> bool:
     """Whether the Pythons multiprocessing starts leave their working folder off ``sys.path``.
 
-    From Python 3.11 they do when ``PYTHONSAFEPATH`` is set, unless this
-    process ignores the environment (``-E``); with ``-P`` or ``-I`` they are
-    started with that flag. Python 3.10 has no such setting.
+    They do when ``PYTHONSAFEPATH`` is set, unless this process ignores the
+    environment (``-E``); with ``-P`` or ``-I`` they are started with that flag.
     """
-    if sys.version_info < (3, 11):
-        return False
     return bool(sys.flags.safe_path) or not sys.flags.ignore_environment
 
 
@@ -249,11 +246,11 @@ def _pool_workers_start_outside_repo(start_method: str) -> Iterator[bool]:
     on ``sys.path``, so a ``multiprocessing/`` package in the repository would
     be imported in place of the standard library's. While the pool starts and
     runs, this sets ``PYTHONSAFEPATH``, which keeps that folder off
-    ``sys.path`` from Python 3.11. Where it does not (3.10, or ``-E``), this
-    process also works from another folder (see
-    :func:`_working_folder_outside_repo`); workers take the folder from this
-    process, and every path they are given is absolute. Both are put back
-    afterwards. Fork workers start no interpreter, so nothing changes for them.
+    ``sys.path``. Where it does not (``-E``), this process also works from
+    another folder (see :func:`_working_folder_outside_repo`); workers take
+    the folder from this process, and every path they are given is absolute.
+    Both are put back afterwards. Fork workers start no interpreter, so
+    nothing changes for them.
 
     Yields False when no other folder could be used, so the caller can parse
     with threads instead.
@@ -2336,12 +2333,10 @@ def _inventory_candidates(
     else:
         candidates = tracked
     if not candidates:
-        # Fallback: walk directory with ``os.walk`` rather than ``rglob``.
-        # On Python 3.10, ``rglob`` stops descending into sibling directories
-        # once it encounters a symlink whose target cannot be stat'd.
-        # ``os.walk`` (default ``followlinks=False``) never descends into
-        # symlinked folders; keep symlinked directories in ``candidates`` so
-        # followed-folder discovery can still find them. No VCS tracks
+        # Fallback: walk the directory. ``os.walk`` (default
+        # ``followlinks=False``) never descends into symlinked folders; keep
+        # symlinked directories in ``candidates`` so followed-folder
+        # discovery can still find them. No VCS tracks
         # anything here, so the files ``install`` wrote are left out just as
         # Git's untracked ones are.
         installed = install_manifest_paths(repo_root)
@@ -2389,7 +2384,7 @@ def _keep_candidate(
         if full_path.is_symlink():
             # Probe the target with ``os.stat`` so Python 3.14 (where
             # ``Path.is_file()`` returns False instead of raising
-            # ``PermissionError``) logs the same warning as 3.10-3.13, while
+            # ``PermissionError``) logs the same warning as 3.11-3.13, while
             # readable and dangling links stay quiet.
             try:
                 os.stat(full_path)

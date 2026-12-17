@@ -231,10 +231,7 @@ def test_launchers_never_use_a_bare_module_run(monkeypatch):
     command, args = skills._detect_serve_command()
     assert [command, *args] == [*expected, "serve"]
     assert [command, *args][:3] != bare
-    if sys.version_info >= (3, 11):
-        assert expected[1:4] == ["-P", "-m", "code_review_graph"]
-    else:
-        assert expected[1] == "-c"
+    assert expected[1:4] == ["-P", "-m", "code_review_graph"]
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="hooks run in a POSIX shell")
@@ -344,9 +341,8 @@ def test_multi_worktree_child_ignores_modules_in_its_worktree(tmp_path, monkeypa
 
     command = started["command"]
     assert started["cwd"] == str(worktree)
-    # From Python 3.11 runpy is frozen into the interpreter, so a runpy.py
-    # beside it is never read. Turning frozen modules off makes those versions
-    # look runpy up on sys.path as 3.10 does.
+    # runpy is frozen into the interpreter, so a runpy.py beside it is never
+    # read. Turning frozen modules off makes Python look runpy up on sys.path.
     argv = [command[0], "-X", "frozen_modules=off", *command[1 : command.index("serve")]]
     proc = subprocess.run(
         [*argv, "--version"],
