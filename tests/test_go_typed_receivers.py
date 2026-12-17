@@ -766,9 +766,13 @@ class TestWhatTheGraphCannotSee:
         result = query_graph("callers_of", f"{git}/client.go::Client.Remotes", str(tmp_path))
         assert "List" not in {node["name"] for node in result["results"]}
 
-    def test_embedded_type_from_outside_is_not_a_same_named_repo_type(self, tmp_path):
+    @pytest.mark.parametrize("embedding", ["sync.Mutex", "*sync.RWMutex", "inner"])
+    def test_embedded_type_from_outside_is_not_a_same_named_repo_type(self, tmp_path, embedding):
         # ``sync.Mutex`` is not the repository's ``lock.Mutex``, though the
-        # file imports ``lock`` too. Nothing says which ``Lock`` runs.
+        # file imports ``lock`` too. Neither repository method can run.
+        guard = ""
+        if embedding == "sync.Mutex":
+            guard = "type guard struct{}\nfunc (g *guard) Lock() {}\n"
         _write(tmp_path, {
             "go.mod": _GO_MOD,
             "lock/lock.go": (
@@ -785,12 +789,10 @@ class TestWhatTheGraphCannotSee:
                 "\n"
                 "var _ = lock.Mutex{}\n"
                 "\n"
-                "type guard struct{}\n"
-                "\n"
-                "func (g *guard) Lock() {}\n"
-                "\n"
+                "type inner struct { sync.Mutex }\n"
+                f"{guard}\n"
                 "type Store struct {\n"
-                "\tsync.Mutex\n"
+                f"\t{embedding}\n"
                 "}\n"
                 "\n"
                 "func Save(s *Store) {\n"
@@ -800,10 +802,9 @@ class TestWhatTheGraphCannotSee:
         })
         with _store(tmp_path) as store:
             _build(tmp_path, store)
-            _undecided(
-                _call(store, tmp_path, "store.go::Save", "Lock"),
-                "Lock", ["lock/lock.go::Mutex.Lock", "store/store.go::guard.Lock"],
-            )
+            edge = _call(store, tmp_path, "store.go::Save", "Lock")
+            assert edge["target"] == "Lock", edge
+            assert edge["extra"].get("unresolved_targets") == [], edge
 
     @pytest.mark.parametrize("caller", [
         "func Run(s *web.S) {\n\ts.Ping()\n}\n",
