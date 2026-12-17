@@ -41,7 +41,7 @@ from typing import (
     Optional,
 )
 
-from . import install_plan
+from . import install_plan, js_config_scope
 from .build_state import advance_to_postprocess_pending
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
@@ -3419,6 +3419,7 @@ def full_build(
     _relink_stored_edges(store, repo_root, followed_dirs)
     _refresh_target_resolution(store)
     store.set_metadata(_DEPENDENTS_PENDING_KEY, "[]")
+    js_config_scope.record_full_build(store, repo_root, files)
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
     # here on leaves a graph that ``postprocess`` can genuinely finish, told
@@ -3691,6 +3692,14 @@ def incremental_update(
             except ValueError:
                 dependent_files.add(d)
 
+    # A changed tsconfig, jsconfig, package.json or pnpm-workspace.yaml can
+    # send an unchanged file's imports elsewhere, so the files under its reach
+    # are re-parsed too (their bytes are the same, so only edges are replaced).
+    config_scope = js_config_scope.affected_files(
+        store, repo_root, [*changed_files, *stale_files],
+    )
+    dependent_files |= config_scope.files
+
     # Combine changed + dependent
     all_files = set(changed_files) | dependent_files | (identity_pending or set())
     remaining_identity = set(identity_pending or [])
@@ -3865,6 +3874,10 @@ def incremental_update(
     failed_dependents = dependent_files & {error["file"] for error in errors}
     if failed_dependents != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
+    # Only now: an update stopped before this point sees the same settings as
+    # changed again. A file that failed above is retried as a pending dependent.
+    if config_scope.record is not None:
+        js_config_scope.save_record(store, config_scope.record)
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
@@ -4013,6 +4026,7 @@ def incremental_update(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        "config_changes": config_scope.changed,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
     }
 
@@ -5218,10 +5232,12 @@ def _create_watch_handler(
                     paths.add(source)
                 elif source is not None and (
                     self._parseable_file(source) or _is_csharp_project(source)
+                    or js_config_scope.may_steer_imports(source)
                 ):
                     paths.add(source)
                 if destination is not None and (
                     self._parseable_file(destination) or _is_csharp_project(destination)
+                    or js_config_scope.may_steer_imports(destination)
                 ):
                     paths.add(destination)
             return paths

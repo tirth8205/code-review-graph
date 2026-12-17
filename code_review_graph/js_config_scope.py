@@ -1,0 +1,746 @@
+"""Which JS and TS files a changed import setting can send elsewhere.
+
+``tsconfig.json`` and ``jsconfig.json`` (with the files they extend),
+``package.json`` and ``pnpm-workspace.yaml`` decide where a bare import such
+as ``@/lib/x`` or ``@acme/shared`` leads. A file whose own bytes did not
+change can still need new IMPORTS_FROM and CALLS edges when one of them
+changes, so an incremental update re-parses those files as well.
+
+The work stays bounded two ways:
+
+* Only the parts the resolvers read count. A change to ``scripts``, to
+  ``strict`` or to a dependency's version range (unless it is an ``npm:``
+  alias) re-parses nothing, and a new dependency re-parses only the files
+  that import it. The last shape seen of each setting file is kept in graph
+  metadata, so an edit is acted on once, however many updates later see it
+  in a diff.
+* Only files the setting can reach are re-parsed: those under its folder,
+  those whose ``extends`` chain reads it, and those that import the package
+  it describes. Never the whole repository unless the setting covers it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Iterable, Optional
+
+from .constants import normalize_file_path
+from .npm_alias_resolver import _parse_alias_spec
+from .tsconfig_resolver import _TSCONFIG_NAMES, RESOLUTION_OPTIONS, TsconfigResolver
+from .workspace_resolver import (
+    _DEPENDENCY_FIELDS,
+    _ENTRY_FIELDS,
+    _clean_pattern,
+    _glob_match,
+    _workspace_patterns,
+)
+
+if TYPE_CHECKING:
+    from .graph import GraphStore
+
+try:
+    import yaml as _yaml
+except ImportError:  # pragma: no cover - pyyaml is a declared dependency
+    _yaml = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+#: Graph metadata key holding the last shape seen of each setting file.
+FINGERPRINTS_KEY = "js_import_settings"
+_RECORD_VERSION = 1
+
+_MANIFEST = "package.json"
+_PNPM_WORKSPACE = "pnpm-workspace.yaml"
+_CONFIG_PREFIXES = ("tsconfig", "jsconfig")
+_JSON_SUFFIXES = (".json", ".jsonc", ".json5")
+# Lookup order within one folder: an earlier name hides a later one.
+_TSCONFIG_RANK = {name.lower(): rank for rank, name in enumerate(_TSCONFIG_NAMES)}
+
+# File node languages whose bare imports go through the tsconfig, workspace
+# and npm alias resolvers (HTML, Vue and Svelte through their scripts).
+IMPORT_LANGUAGES = ("javascript", "typescript", "tsx", "vue", "svelte", "html")
+
+# Edges that point at another file's path or symbols, as in
+# ``GraphStore.get_direct_dependent_files``.
+_EDGE_KINDS = ("IMPORTS_FROM", "CALLS", "INHERITS", "IMPLEMENTS")
+
+# ``npm_alias_resolver`` ignores a larger manifest.
+_MANIFEST_MAX_BYTES = 1_048_576
+
+_GONE: dict[str, Any] = {}
+
+
+@dataclass
+class ConfigScope:
+    """What a batch of changed paths means for import resolution."""
+
+    #: Repository-relative paths of the stored files to parse again.
+    files: set[str] = field(default_factory=set)
+    #: Setting files whose import-relevant parts changed, repository-relative.
+    changed: list[str] = field(default_factory=list)
+    #: The record to save once the files are stored, or None if unchanged.
+    record: Optional[dict[str, dict[str, Any]]] = None
+
+
+# ---------------------------------------------------------------------------
+# Which paths are settings
+# ---------------------------------------------------------------------------
+
+
+def setting_kind(rel_path: str) -> Optional[str]:
+    """``"package"``, ``"workspace"``, ``"tsconfig"`` or None for a path.
+
+    Names are matched without case: macOS and Windows open ``Package.json``
+    when a resolver asks for ``package.json``. Manifests under
+    ``node_modules`` are never workspace members or alias targets.
+    """
+    posix = normalize_file_path(rel_path)
+    folder, _, name = posix.rpartition("/")
+    name = name.lower()
+    if name.startswith(_CONFIG_PREFIXES) and name.endswith(".json"):
+        return "tsconfig"
+    if name not in (_MANIFEST, _PNPM_WORKSPACE):
+        return None
+    if "node_modules" in folder.split("/"):
+        return None
+    return "package" if name == _MANIFEST else "workspace"
+
+
+def may_steer_imports(rel_path: str) -> bool:
+    """Whether a changed file can be a setting the resolvers read.
+
+    True for the named settings, and for the files a tsconfig ``extends``
+    names in practice: JSON files, and ``tsconfig.*`` or ``jsconfig.*``
+    files with any ending (``"./tsconfig.base"`` opens that file first).
+    """
+    if setting_kind(rel_path) is not None:
+        return True
+    name = PurePosixPath(normalize_file_path(rel_path)).name.lower()
+    return name.endswith(_JSON_SUFFIXES) or name.startswith(_CONFIG_PREFIXES)
+
+
+# ---------------------------------------------------------------------------
+# Fingerprints: the parts the resolvers read
+# ---------------------------------------------------------------------------
+
+
+def _digest(value: Any) -> str:
+    try:
+        text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
+    except (TypeError, ValueError, RecursionError):
+        text = repr(value)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _tsconfig_parts(raw: bytes) -> dict[str, Any]:
+    # Read the way TsconfigResolver reads it, so the same files count as broken.
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        data = json.loads(TsconfigResolver()._strip_jsonc_comments(text))
+    except (ValueError, RecursionError):
+        return {"ts": "invalid"}
+    if not isinstance(data, dict):
+        return {"ts": "invalid"}
+    options = data.get("compilerOptions", {})
+    if isinstance(options, dict):
+        options = {key: options[key] for key in RESOLUTION_OPTIONS if key in options}
+    else:
+        options = {}
+    return {"ts": _digest({"extends": data.get("extends"), "options": options})}
+
+
+def _dependency_shape(spec: Any) -> Optional[str]:
+    """What a dependency's value means to the resolvers.
+
+    A declared name matters, an ``npm:`` alias also by its target, and a
+    value that is not text is skipped by the alias resolver.
+    """
+    if not isinstance(spec, str):
+        return None
+    spec = spec.strip()
+    return spec if spec.startswith("npm:") else ""
+
+
+def _manifest_parts(raw: bytes) -> dict[str, Any]:
+    """The parts of a ``package.json`` the workspace and npm alias resolvers read.
+
+    ``deps`` is kept as written (name to shape) rather than as a digest, so
+    adding a dependency re-parses only the files that import that name.
+    """
+    if len(raw) > _MANIFEST_MAX_BYTES:
+        whole = hashlib.sha256(raw).hexdigest()[:16]
+        return {"local": whole, "deps": None, "entry": whole, "version": whole, "name": None}
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return {
+            "local": "invalid", "deps": None, "entry": "invalid", "version": "invalid",
+            "name": None,
+        }
+    deps: dict[str, dict[str, Optional[str]]] = {}
+    odd_sections: list[str] = []
+    for section in _DEPENDENCY_FIELDS:
+        value = data.get(section)
+        if isinstance(value, dict):
+            deps[section] = {key: _dependency_shape(spec) for key, spec in value.items()}
+        elif value is not None:
+            odd_sections.append(section)
+    name = data.get("name")
+    return {
+        # Read for every file under the manifest: which package it is in,
+        # and whether the folder is a workspace root.
+        "local": _digest({
+            "name": name, "workspaces": data.get("workspaces"), "odd": odd_sections,
+        }),
+        # Read for the files under the manifest that import these names.
+        "deps": deps,
+        # Read for files that import the package: where its entry points are.
+        "entry": _digest({key: data.get(key) for key in ("name", "exports", *_ENTRY_FIELDS)}),
+        # Read only through npm aliases, which name a version range.
+        "version": _digest(data.get("version")),
+        "name": name if isinstance(name, str) and name else None,
+    }
+
+
+_MISSING = object()
+
+
+def _changed_dependencies(old: Any, new: Any) -> Optional[set[str]]:
+    """Dependency names whose declaration changed, or None when unknown."""
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None if old != new else set()
+    names: set[str] = set()
+    for section in old.keys() | new.keys():
+        before = old.get(section)
+        after = new.get(section)
+        before = before if isinstance(before, dict) else {}
+        after = after if isinstance(after, dict) else {}
+        for key in before.keys() | after.keys():
+            if before.get(key, _MISSING) != after.get(key, _MISSING):
+                names.add(key)
+    return names
+
+
+def _alias_target(shape: Any) -> Optional[str]:
+    if isinstance(shape, str) and shape.startswith("npm:"):
+        parsed = _parse_alias_spec(shape)
+        if parsed is not None:
+            return parsed[0]
+    return None
+
+
+def _workspace_parts(raw: bytes) -> dict[str, Any]:
+    if _yaml is None:  # pragma: no cover - pyyaml is a declared dependency
+        return {"ws": hashlib.sha256(raw).hexdigest()[:16]}
+    try:
+        data = _yaml.safe_load(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError, _yaml.YAMLError):
+        return {"ws": "invalid"}
+    packages = data.get("packages") if isinstance(data, dict) else None
+    return {"ws": _digest(packages if isinstance(packages, list) else None)}
+
+
+def fingerprint(path: Path, kind: str) -> dict[str, Any]:
+    """The parts of a setting file the resolvers read, each as a short digest.
+
+    An empty dict when the file is gone.
+    """
+    try:
+        if not path.is_file():
+            return dict(_GONE)
+        raw = path.read_bytes()
+    except OSError:
+        return {"unreadable": True}
+    if kind == "package":
+        return _manifest_parts(raw)
+    if kind == "workspace":
+        return _workspace_parts(raw)
+    return _tsconfig_parts(raw)
+
+
+# ---------------------------------------------------------------------------
+# The record kept in graph metadata
+# ---------------------------------------------------------------------------
+
+
+def load_record(store: GraphStore) -> dict[str, dict[str, Any]]:
+    raw = store.get_metadata(FINGERPRINTS_KEY)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict) or data.get("version") != _RECORD_VERSION:
+        return {}
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return {}
+    return {key: value for key, value in files.items() if isinstance(value, dict)}
+
+
+def save_record(store: GraphStore, record: dict[str, dict[str, Any]]) -> None:
+    store.set_metadata(
+        FINGERPRINTS_KEY,
+        json.dumps({"version": _RECORD_VERSION, "files": record}, sort_keys=True),
+    )
+
+
+def record_full_build(store: GraphStore, repo_root: Path, rel_paths: Iterable[str]) -> None:
+    """Note the shape of every named setting a full build saw.
+
+    A full build resolves every import afresh, so the record starts over
+    from what is on disk now.
+    """
+    record: dict[str, dict[str, Any]] = {}
+    for rel_path in rel_paths:
+        key = normalize_file_path(rel_path)
+        kind = setting_kind(key)
+        if kind is not None:
+            record[key] = fingerprint(repo_root / key, kind)
+    save_record(store, record)
+
+
+# ---------------------------------------------------------------------------
+# Path helpers
+# ---------------------------------------------------------------------------
+
+
+def _key(path: str | os.PathLike[str]) -> str:
+    """A path spelled for comparison on this system."""
+    return os.path.normcase(os.path.normpath(os.fspath(path)))
+
+
+def _keys(path: str | os.PathLike[str]) -> set[str]:
+    """The path as written and with its symlinks followed."""
+    keys = {_key(path)}
+    try:
+        keys.add(_key(os.path.realpath(path)))
+    except (OSError, ValueError):
+        pass
+    return keys
+
+
+def _under(path_key: str, dir_key: str) -> bool:
+    """Whether *path_key* is strictly below *dir_key*."""
+    prefix = dir_key if dir_key.endswith(os.sep) else dir_key + os.sep
+    return path_key.startswith(prefix)
+
+
+def _repo_relative(repo_root: Path, path: str) -> Optional[str]:
+    """*path* relative to the repository, POSIX-spelled, or None if outside."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        try:
+            candidate = candidate.relative_to(repo_root)
+        except ValueError:
+            return None
+    posix = normalize_file_path(candidate)
+    if not posix or posix == "." or posix.startswith("../") or posix == "..":
+        return None
+    return posix
+
+
+# ---------------------------------------------------------------------------
+# Graph queries
+# ---------------------------------------------------------------------------
+
+
+class _Graph:
+    """The few graph lookups the scope needs, each run at most once."""
+
+    def __init__(self, store: GraphStore, repo_root: Path) -> None:
+        self._store = store
+        self._repo_root = repo_root
+        self._files: Optional[dict[str, str]] = None
+
+    def import_files(self) -> dict[str, str]:
+        """Stored file path -> comparison key, for files that resolve imports."""
+        if self._files is None:
+            marks = ", ".join("?" for _ in IMPORT_LANGUAGES)
+            rows = self._store._conn.execute(
+                "SELECT DISTINCT file_path FROM nodes "  # nosec B608
+                f"WHERE kind = 'File' AND language IN ({marks})",
+                IMPORT_LANGUAGES,
+            ).fetchall()
+            self._files = {row[0]: _key(row[0]) for row in rows}
+        return self._files
+
+    def files_under(self, directory: Path) -> set[str]:
+        dir_key = _key(directory)
+        return {path for path, key in self.import_files().items() if _under(key, dir_key)}
+
+    def importers_into(self, directory: Path) -> set[str]:
+        """Files with an edge to a file, or a symbol in a file, under *directory*."""
+        found: set[str] = set()
+        spelled = {normalize_file_path(directory), os.fspath(directory)}
+        try:
+            real = os.path.realpath(directory)
+        except (OSError, ValueError):
+            real = os.fspath(directory)
+        spelled |= {normalize_file_path(real), real}
+        marks = ", ".join("?" for _ in _EDGE_KINDS)
+        for spelling in spelled:
+            separator = "\\" if "\\" in spelling else "/"
+            low = spelling.rstrip("/\\") + separator
+            high = low[:-1] + chr(ord(separator) + 1)
+            found.update(row[0] for row in self._store._conn.execute(
+                "SELECT DISTINCT file_path FROM edges "  # nosec B608
+                f"WHERE target_qualified >= ? AND target_qualified < ? AND kind IN ({marks})",
+                (low, high, *_EDGE_KINDS),
+            ))
+        return found & self.import_files().keys()
+
+    def importers_of_name(self, name: str) -> set[str]:
+        """Files with an unresolved import of package *name* or a subpath of it."""
+        rows = self._store._conn.execute(
+            "SELECT DISTINCT file_path FROM edges WHERE kind = 'IMPORTS_FROM' "
+            "AND (target_qualified = ? OR (target_qualified >= ? AND target_qualified < ?))",
+            (name, name + "/", name + "0"),
+        )
+        return {row[0] for row in rows} & self.import_files().keys()
+
+    def manifest_paths(self) -> set[str]:
+        rows = self._store._conn.execute(
+            "SELECT DISTINCT file_path FROM nodes WHERE kind = 'File' "
+            "AND (file_path = ? OR file_path LIKE ?)",
+            (_MANIFEST, "%/" + _MANIFEST),
+        )
+        return {row[0] for row in rows}
+
+
+def _read_manifest(path: Path) -> Optional[dict]:
+    """A manifest read as the npm alias resolver reads it."""
+    try:
+        if not path.is_file() or path.stat().st_size > _MANIFEST_MAX_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Scope
+# ---------------------------------------------------------------------------
+
+
+class _Scope:
+    def __init__(self, store: GraphStore, repo_root: Path) -> None:
+        self.repo_root = repo_root
+        self.graph = _Graph(store, repo_root)
+        self._chains: Optional[tuple[dict[str, set[str]], dict[str, Optional[str]]]] = None
+        self._manifests: Optional[list[tuple[Path, dict]]] = None
+        self.extra_manifests: set[Path] = set()
+
+    # -- tsconfig ----------------------------------------------------------
+
+    def chains(self) -> tuple[dict[str, set[str]], dict[str, Optional[str]]]:
+        """(setting file key -> files whose chain reads it, file -> its config).
+
+        The config is the file a lookup found, None when none was, and
+        ``"?"`` when its chain could not be read.
+        """
+        if self._chains is None:
+            readers: dict[str, set[str]] = {}
+            nearest: dict[str, Optional[str]] = {}
+            resolver = TsconfigResolver()
+            by_folder: dict[str, list[str]] = {}
+            for path in self.graph.import_files():
+                by_folder.setdefault(os.path.dirname(path), []).append(path)
+            consulted_keys: dict[str, set[str]] = {}
+            # One lookup per folder: every file in it has the same config.
+            for paths in by_folder.values():
+                config: Optional[str]
+                try:
+                    _folder, consulted = resolver.config_files_for(paths[0])
+                    # The config itself is always the first file it reads.
+                    config = consulted[0] if consulted else None
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    # Read as governed by every setting: re-parsing too much
+                    # costs time, too little leaves wrong edges.
+                    logger.debug("Cannot read the tsconfig chain of %s", paths[0], exc_info=True)
+                    config, consulted = "?", ()
+                for path in paths:
+                    nearest[path] = config
+                for consulted_path in consulted:
+                    if consulted_path not in consulted_keys:
+                        consulted_keys[consulted_path] = _keys(consulted_path)
+                    for key in consulted_keys[consulted_path]:
+                        readers.setdefault(key, set()).update(paths)
+            self._chains = (readers, nearest)
+        return self._chains
+
+    def tsconfig_files(self, rel_path: str) -> set[str]:
+        readers, nearest = self.chains()
+        absolute = self.repo_root / rel_path
+        found: set[str] = set()
+        for key in _keys(absolute):
+            found |= readers.get(key, set())
+        found |= {path for path, config in nearest.items() if config == "?"}
+        rank = _TSCONFIG_RANK.get(PurePosixPath(rel_path).name.lower())
+        if rank is None:
+            return found
+        # A config a lookup finds by name: files below it start or stop using
+        # it (created, deleted) unless a nearer config, or one that comes
+        # first in the same folder, is found instead.
+        folder_keys = _keys(absolute.parent)
+        for path in self.graph.files_under(absolute.parent):
+            config = nearest.get(path)
+            if config is not None and config != "?":
+                config_dir = _key(os.path.dirname(config))
+                if any(_under(config_dir, key) for key in folder_keys):
+                    continue
+                found_rank = _TSCONFIG_RANK.get(os.path.basename(config).lower())
+                if config_dir in folder_keys and found_rank is not None and found_rank < rank:
+                    continue
+            found.add(path)
+        return found
+
+    def is_read_by_a_chain(self, rel_path: str) -> bool:
+        readers, _nearest = self.chains()
+        return any(readers.get(key) for key in _keys(self.repo_root / rel_path))
+
+    # -- package.json ------------------------------------------------------
+
+    def manifests(self) -> list[tuple[Path, dict]]:
+        if self._manifests is None:
+            paths = {Path(path) for path in self.graph.manifest_paths()}
+            paths |= self.extra_manifests
+            found: list[tuple[Path, dict]] = []
+            for path in sorted(paths):
+                if "node_modules" in path.parts:
+                    continue
+                manifest = _read_manifest(path)
+                if manifest is not None:
+                    found.append((path.parent, manifest))
+            self._manifests = found
+        return self._manifests
+
+    def package_dirs(self, names: set[str]) -> set[Path]:
+        """Folders whose manifest is named one of *names*."""
+        return {
+            directory for directory, manifest in self.manifests()
+            if manifest.get("name") in names
+        }
+
+    def alias_targets(self, alias: str) -> set[str]:
+        """Package names any manifest maps *alias* to with ``npm:``."""
+        targets: set[str] = set()
+        for _directory, manifest in self.manifests():
+            for section in _DEPENDENCY_FIELDS:
+                deps = manifest.get(section)
+                if isinstance(deps, dict):
+                    target = _alias_target(_dependency_shape(deps.get(alias)))
+                    if target is not None:
+                        targets.add(target)
+        return targets
+
+    def alias_importers(self, names: set[str], package_dirs: set[Path]) -> set[str]:
+        """Files importing *names* through an ``npm:`` alias some manifest declares."""
+        found: set[str] = set()
+        into: Optional[set[str]] = None
+        for declaring_dir, manifest in self.manifests():
+            for section in _DEPENDENCY_FIELDS:
+                deps = manifest.get(section)
+                if not isinstance(deps, dict):
+                    continue
+                for alias, spec in deps.items():
+                    if _alias_target(_dependency_shape(spec)) not in names:
+                        continue
+                    if into is None:
+                        into = set()
+                        for directory in package_dirs:
+                            into |= self.graph.importers_into(directory)
+                    below = self.graph.files_under(declaring_dir)
+                    found |= below & (self.graph.importers_of_name(alias) | into)
+        return found
+
+    def is_workspace_member(self, folder: Path) -> bool:
+        """Whether a workspace root above *folder* lists it, manifest or not.
+
+        Only roots inside the repository count, as in ``WorkspaceResolver``.
+        """
+        if _key(folder) == _key(self.repo_root):
+            return False
+        current = folder.parent
+        while True:
+            try:
+                patterns = _workspace_patterns(current)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                return True
+            if patterns:
+                try:
+                    rel = folder.relative_to(current).as_posix()
+                except ValueError:
+                    return True
+                include = [
+                    cleaned for raw in patterns if not raw.strip().startswith("!")
+                    if (cleaned := _clean_pattern(raw)) is not None
+                ]
+                if any(_glob_match(rel, pattern) for pattern in include):
+                    return True
+            if current == self.repo_root or current.parent == current:
+                return False
+            current = current.parent
+
+    def package_files(
+        self, rel_path: str, old: Optional[dict[str, Any]], new: dict[str, Any],
+    ) -> set[str]:
+        folder = self.repo_root / PurePosixPath(rel_path).parent
+        parts = ("local", "entry", "version")
+        unreadable = "unreadable" in (old or {}).keys() | new.keys()
+        changed = {
+            part for part in parts
+            if old is None or unreadable or old.get(part) != new.get(part)
+        }
+        names = {
+            name for name in ((old or {}).get("name"), new.get("name"))
+            if isinstance(name, str) and name
+        }
+        found: set[str] = set()
+        if "local" in changed:
+            found |= self.graph.files_under(folder)
+        else:
+            found |= self.dependency_files(
+                folder, (old or {}).get("deps"), new.get("deps"),
+            )
+        if "entry" in changed and self.is_workspace_member(folder):
+            # Files that reached the package before, wherever they are, and
+            # files that import its name (old or new) and may reach it now.
+            found |= self.graph.importers_into(folder)
+            for name in names:
+                found |= self.graph.importers_of_name(name)
+            # A member that shared the name was skipped as ambiguous, and
+            # may now be the only one, or the other way round.
+            for directory in self.package_dirs(names):
+                found |= self.graph.importers_into(directory)
+        if changed & {"entry", "version"} and names:
+            found |= self.alias_importers(names, self.package_dirs(names) | {folder})
+        return found
+
+    def dependency_files(self, folder: Path, old: Any, new: Any) -> set[str]:
+        """Files under *folder* that import a dependency whose declaration changed."""
+        changed = _changed_dependencies(old, new)
+        if changed is None:
+            return self.graph.files_under(folder)
+        if not changed:
+            return set()
+        below = self.graph.files_under(folder)
+        found: set[str] = set()
+        for name in changed:
+            found |= below & self.graph.importers_of_name(name)
+            # Where the name led before or leads now: a member of that name,
+            # or the package an alias of that name (here or above) points at.
+            targets = {name} | self.alias_targets(name)
+            for deps in (old, new):
+                if isinstance(deps, dict):
+                    for section in deps.values():
+                        if isinstance(section, dict):
+                            target = _alias_target(section.get(name))
+                            if target is not None:
+                                targets.add(target)
+            for directory in self.package_dirs(targets):
+                found |= below & self.graph.importers_into(directory)
+        return found
+
+
+def affected_files(
+    store: GraphStore, repo_root: Path, changed_paths: Iterable[str],
+) -> ConfigScope:
+    """The stored JS and TS files whose imports *changed_paths* may move.
+
+    *changed_paths* are repository-relative (or absolute) paths that were
+    edited, created or deleted. Settings whose import-relevant parts match
+    the record are skipped. The returned record notes the new shapes; save
+    it with :func:`save_record` only after the files are stored again.
+
+    Never fails an update: if the graph or a file cannot be read, nothing
+    extra is re-parsed and the record is left alone, so the next update
+    tries again.
+    """
+    try:
+        return _affected_files(store, repo_root, changed_paths)
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("Could not work out which imports a setting change moves: %s", exc)
+        return ConfigScope()
+
+
+def _affected_files(
+    store: GraphStore, repo_root: Path, changed_paths: Iterable[str],
+) -> ConfigScope:
+    scope_result = ConfigScope()
+    named: dict[str, str] = {}
+    other: list[str] = []
+    for path in changed_paths:
+        rel_path = _repo_relative(repo_root, path)
+        if rel_path is None or rel_path in named:
+            continue
+        kind = setting_kind(rel_path)
+        if kind is not None:
+            named[rel_path] = kind
+        elif may_steer_imports(rel_path):
+            other.append(rel_path)
+    if not named and not other:
+        return scope_result
+
+    record = load_record(store)
+    scope = _Scope(store, repo_root)
+    updates: dict[str, dict[str, Any]] = {}
+    work: list[tuple[str, str, Optional[dict[str, Any]], dict[str, Any]]] = []
+
+    for rel_path, kind in named.items():
+        new = fingerprint(repo_root / rel_path, kind)
+        old = record.get(rel_path)
+        if old == new:
+            continue
+        updates[rel_path] = new
+        work.append((rel_path, kind, old, new))
+        if kind == "package":
+            scope.extra_manifests.add(repo_root / rel_path)
+
+    for rel_path in dict.fromkeys(other):
+        # Any file can be named by a tsconfig ``extends``; it counts only
+        # when some stored file's chain reads it.
+        old = record.get(rel_path)
+        if old is None and not scope.is_read_by_a_chain(rel_path):
+            continue
+        new = fingerprint(repo_root / rel_path, "tsconfig")
+        if old == new:
+            continue
+        updates[rel_path] = new
+        work.append((rel_path, "tsconfig", old, new))
+
+    if not updates:
+        return scope_result
+
+    found: set[str] = set()
+    for rel_path, kind, old, new in work:
+        if kind == "tsconfig":
+            found |= scope.tsconfig_files(rel_path)
+        elif kind == "workspace":
+            found |= scope.graph.files_under(repo_root / PurePosixPath(rel_path).parent)
+        else:
+            found |= scope.package_files(rel_path, old, new)
+        scope_result.changed.append(rel_path)
+
+    for path in found:
+        rel_path = _repo_relative(repo_root, path)
+        if rel_path is not None:
+            scope_result.files.add(rel_path)
+    record.update(updates)
+    scope_result.record = record
+    if scope_result.changed:
+        logger.info(
+            "Import settings changed in %s; re-resolving %d file(s)",
+            ", ".join(scope_result.changed), len(scope_result.files),
+        )
+    return scope_result

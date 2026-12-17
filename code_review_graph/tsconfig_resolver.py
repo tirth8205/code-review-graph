@@ -33,6 +33,11 @@ _PROBE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".vue", ".mts", ".cts"]
 # configs higher up the tree, matching editor/bundler behavior.
 _TSCONFIG_NAMES = ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"]
 
+# The ``compilerOptions`` keys this module reads. ``js_config_scope`` re-parses
+# importers only when one of these (or ``extends``) changes, so a key read
+# here must be listed here too.
+RESOLUTION_OPTIONS = ("baseUrl", "paths", "verbatimModuleSyntax", "importsNotUsedAsValues")
+
 
 class TsconfigResolver:
     """Resolves TypeScript path aliases (e.g., @/ -> src/) using tsconfig.json."""
@@ -96,6 +101,19 @@ class TsconfigResolver:
             "importsNotUsedAsValues",
         ) in ("preserve", "error")
 
+    def config_files_for(self, file_path: str) -> tuple[Optional[str], tuple[str, ...]]:
+        """The folder of the config that governs *file_path*, and the files it reads.
+
+        The files are the config itself and every ``extends`` target it tries,
+        found or not, as absolute paths spelled the way they were opened. A
+        change to any of them can change how *file_path* resolves imports.
+        ``(None, ())`` when no config governs the file.
+        """
+        config = self._load_tsconfig_for_file(file_path)
+        if config is None:
+            return None, ()
+        return config.get("_tsconfig_dir"), tuple(config.get("_consulted", ()))
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -135,9 +153,14 @@ class TsconfigResolver:
     def _parse_tsconfig(self, tsconfig_path: Path) -> dict:
         """Parse a tsconfig.json file (supports JSONC comments)."""
         seen: set[str] = set()
-        return self._resolve_extends(tsconfig_path, seen)
+        consulted: list[str] = []
+        config = self._resolve_extends(tsconfig_path, seen, consulted)
+        config["_consulted"] = consulted
+        return config
 
-    def _resolve_extends(self, tsconfig_path: Path, seen: set[str]) -> dict:
+    def _resolve_extends(
+        self, tsconfig_path: Path, seen: set[str], consulted: Optional[list[str]] = None,
+    ) -> dict:
         """Recursively resolve the tsconfig extends chain.
 
         ``baseUrl`` and ``paths`` are relative to the config file that declares
@@ -152,6 +175,8 @@ class TsconfigResolver:
         # By the path it was opened through, like its anchors: two symlinks to
         # one file resolve a relative ``extends`` from different directories.
         canonical = os.path.abspath(tsconfig_path)
+        if consulted is not None and canonical not in consulted:
+            consulted.append(canonical)
         if canonical in seen:
             logger.debug("TsconfigResolver: cycle detected at %s", canonical)
             return {}
@@ -165,9 +190,12 @@ class TsconfigResolver:
 
         stripped = self._strip_jsonc_comments(raw)
         try:
-            data: dict = json.loads(stripped)
-        except json.JSONDecodeError:
+            data = json.loads(stripped)
+        except (json.JSONDecodeError, RecursionError):
             logger.debug("TsconfigResolver: invalid JSON in %s", tsconfig_path)
+            return {}
+        if not isinstance(data, dict):
+            logger.debug("TsconfigResolver: %s is not a JSON object", tsconfig_path)
             return {}
 
         result: dict = {}
@@ -175,19 +203,28 @@ class TsconfigResolver:
         extends: Optional[str] = data.get("extends")
         if extends and isinstance(extends, str) and extends.startswith("."):
             parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
+            # Both spellings tsc may open are noted, found or not: creating
+            # the other one can change which file this config extends.
+            tried = [str(parent_path)]
+            if not str(parent_path).endswith(".json"):
+                tried.append(f"{parent_path}.json")
+            if consulted is not None:
+                consulted.extend(path for path in tried if path not in consulted)
             # Like tsc: the path as written first, then with ".json" appended,
             # so a dotted stem such as "../tsconfig.base" is found too.
             if not parent_path.is_file() and not str(parent_path).endswith(".json"):
                 parent_path = Path(f"{parent_path}.json")
             if parent_path.is_file():
-                parent_config = self._resolve_extends(parent_path, seen)
+                parent_config = self._resolve_extends(parent_path, seen, consulted)
                 parent_opts = parent_config.get("compilerOptions", {})
                 result.setdefault("compilerOptions", {}).update(parent_opts)
                 for anchor in ("_base_url_dir", "_paths_dir"):
                     if anchor in parent_config:
                         result[anchor] = parent_config[anchor]
 
-        child_opts: dict = data.get("compilerOptions", {})
+        child_opts = data.get("compilerOptions", {})
+        if not isinstance(child_opts, dict):
+            child_opts = {}
         result.setdefault("compilerOptions", {}).update(child_opts)
         if isinstance(child_opts, dict):
             config_dir = os.path.abspath(tsconfig_path.parent)

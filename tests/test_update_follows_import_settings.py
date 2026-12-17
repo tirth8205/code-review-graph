@@ -1,0 +1,948 @@
+"""An update re-resolves the imports a changed import setting moves.
+
+``tsconfig.json`` and ``jsconfig.json`` (with the files they extend),
+``package.json`` and ``pnpm-workspace.yaml`` decide where a bare import
+leads. Before this, a change to one of them left every importer's old
+IMPORTS_FROM and CALLS edges in place until the next full build, because the
+importers' own bytes had not changed.
+
+Every test drives a real update path (the ``update`` git diff, or a watch
+batch with ``reconcile_stale=False``), compares the graph with a fresh full
+build of the same tree, and checks that only the files under the setting's
+reach were parsed again.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from code_review_graph import js_config_scope
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import full_build, incremental_update
+from code_review_graph.parser import CodeParser
+from code_review_graph.tsconfig_resolver import TsconfigResolver
+
+UPDATE_MODES = ("git", "watch")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "user.email=t@test", "-c", "user.name=t",
+         "-c", "commit.gpgsign=false", "-C", str(repo), *args],
+        check=True, capture_output=True, text=True,
+    )
+    return result.stdout.strip()
+
+
+def _write(repo: Path, rel_path: str, content: str | dict) -> None:
+    path = repo / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(content, indent=2) if isinstance(content, dict) else content
+    path.write_text(text, encoding="utf-8")
+
+
+def _repo(tmp_path: Path, files: dict[str, str | dict]) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for rel_path, content in files.items():
+        _write(repo, rel_path, content)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    return repo.resolve()
+
+
+class _Parsed:
+    """Records the repository-relative paths every parse reads."""
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self.paths: list[str] = []
+
+    def clear(self) -> None:
+        self.paths.clear()
+
+    @property
+    def sources(self) -> set[str]:
+        """Parsed files that resolve imports, as opposed to the settings."""
+        return {
+            path for path in self.paths
+            if path.endswith((".ts", ".tsx", ".js", ".mjs", ".vue"))
+        }
+
+
+@pytest.fixture
+def parsed(monkeypatch):
+    # Serial parsing keeps every parse in this process, where the spy sees it.
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    recorder = _Parsed(Path("."))
+    original = CodeParser.parse_bytes
+
+    def spy(self, path, source):
+        try:
+            recorder.paths.append(Path(path).resolve().relative_to(recorder.repo).as_posix())
+        except ValueError:
+            recorder.paths.append(str(path))
+        return original(self, path, source)
+
+    monkeypatch.setattr(CodeParser, "parse_bytes", spy)
+    return recorder
+
+
+def _build(repo: Path, recorder: _Parsed) -> GraphStore:
+    recorder.repo = repo
+    store = GraphStore(repo.parent / "graph.db")
+    assert full_build(repo, store)["errors"] == []
+    recorder.clear()
+    return store
+
+
+def _update(repo: Path, store: GraphStore, mode: str, changed: list[str]) -> dict:
+    if mode == "git":
+        # What ``update`` and the git hooks run: a diff from the stored commit.
+        result = incremental_update(repo, store, base=store.get_metadata("git_head_sha"))
+    else:
+        # What a watch batch runs: the paths the events named.
+        result = incremental_update(repo, store, changed_files=changed, reconcile_stale=False)
+    assert result["errors"] == []
+    return result
+
+
+def _edges(store: GraphStore) -> set[tuple[str, str, str]]:
+    return {
+        (edge.kind, edge.source_qualified, edge.target_qualified)
+        for edge in store.get_all_edges()
+        if edge.kind in ("IMPORTS_FROM", "CALLS")
+    }
+
+
+def _assert_matches_full_build(repo: Path, store: GraphStore) -> None:
+    fresh = GraphStore(repo.parent / "fresh.db")
+    try:
+        assert full_build(repo, fresh)["errors"] == []
+        expected = _edges(fresh)
+    finally:
+        fresh.close()
+    actual = _edges(store)
+    assert actual == expected, (
+        f"missing from the update: {sorted(expected - actual)}\n"
+        f"extra in the update: {sorted(actual - expected)}"
+    )
+
+
+def _imports(store: GraphStore, repo: Path, rel_path: str) -> set[str]:
+    """IMPORTS_FROM targets of one file, repository-relative where they can be."""
+    targets = set()
+    for edge in store.get_edges_by_source((repo / rel_path).as_posix()):
+        if edge.kind != "IMPORTS_FROM":
+            continue
+        target = edge.target_qualified
+        prefix = repo.as_posix() + "/"
+        targets.add(target[len(prefix):] if target.startswith(prefix) else target)
+    return targets
+
+
+def _calls(store: GraphStore, repo: Path, rel_path: str) -> set[str]:
+    prefix = repo.as_posix() + "/"
+    return {
+        edge.target_qualified.removeprefix(prefix)
+        for edge in store.get_all_edges()
+        if edge.kind == "CALLS" and edge.file_path == (repo / rel_path).as_posix()
+    }
+
+
+UTIL = "export function helper(): number { return 1; }\n"
+OTHER_UTIL = "export function helper(): number { return 2; }\n"
+IMPORTER = (
+    'import { helper } from "@lib/util";\n'
+    "export function run(): number { return helper(); }\n"
+)
+
+
+def _alias_repo(tmp_path: Path) -> Path:
+    return _repo(tmp_path, {
+        "tsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}}},
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+        "src/app/main.ts": IMPORTER,
+        "src/app/plain.ts": 'import { helper } from "../lib/util";\nexport const x = helper();\n',
+        # A folder with its own config that does not extend the root one.
+        "tools/tsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@t/*": ["t/*"]}}},
+        "tools/t/a.ts": "export const a = 1;\n",
+        "tools/use.ts": 'import { a } from "@t/a";\nexport const b = a;\n',
+        "package.json": {"name": "root", "version": "1.0.0", "scripts": {"test": "x"}},
+        "data/rows.json": {"rows": [1, 2, 3]},
+    })
+
+
+# ---------------------------------------------------------------------------
+# tsconfig and jsconfig
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_changed_paths_alias_moves_the_import_edge(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        result = _update(repo, store, mode, ["tsconfig.json"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert _calls(store, repo, "src/app/main.ts") == {"src/other/util.ts::helper"}
+        assert result["config_changes"] == ["tsconfig.json"]
+        # The folder with its own config is out of reach.
+        assert "tools/use.ts" not in parsed.sources
+        assert "src/app/main.ts" in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_settings_the_resolver_does_not_read_reparse_nothing(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {
+                "baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}, "strict": True,
+            },
+            "include": ["src"],
+        })
+        _write(repo, "package.json", {
+            "name": "root", "version": "1.0.0", "scripts": {"test": "y", "lint": "z"},
+            "devDependencies": {"typescript": "^5.9.0"},
+        })
+        changed = ["tsconfig.json", "package.json"]
+        result = _update(repo, store, mode, changed)
+
+        # The new dependency counts, but no file imports ``typescript``.
+        assert parsed.sources == set()
+        assert result["config_changes"] == ["package.json"]
+        _write(repo, "package.json", {
+            "name": "root", "version": "2.0.0", "scripts": {"test": "w"},
+            "devDependencies": {"typescript": "^5.9.3"},
+        })
+        parsed.clear()
+        _update(repo, store, mode, ["package.json"])
+        assert parsed.sources == set()
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_unrelated_json_reparses_no_source(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "data/rows.json", {"rows": [4, 5, 6], "more": True})
+        _write(repo, "src/app/settings.json", {"theme": "dark"})
+        result = _update(repo, store, mode, ["data/rows.json", "src/app/settings.json"])
+
+        assert parsed.sources == set()
+        assert result["config_changes"] == []
+        assert result["dependent_files"] == []
+        record = js_config_scope.load_record(store)
+        assert "data/rows.json" not in record
+        assert "src/app/settings.json" not in record
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_a_seen_change_is_acted_on_once(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        _update(repo, store, mode, ["tsconfig.json"])
+        assert "src/app/main.ts" in parsed.sources
+
+        # The edit is still in the diff from the stored commit, and a watch
+        # can report the same save twice: neither re-parses again.
+        parsed.clear()
+        result = _update(repo, store, mode, ["tsconfig.json"])
+        assert parsed.sources == set()
+        assert result["config_changes"] == []
+    finally:
+        store.close()
+
+
+def test_committed_change_reaches_the_importer_through_the_hook_path(tmp_path, parsed):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        _git(repo, "commit", "-qam", "move the alias")
+        _update(repo, store, "git", [])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert store.get_metadata("git_head_sha") == _git(repo, "rev-parse", "HEAD")
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _extends_repo(tmp_path: Path) -> Path:
+    return _repo(tmp_path, {
+        "tsconfig.base.json": {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@shared/*": ["libs/a/*"]}},
+        },
+        "libs/a/x.ts": "export function pick(): number { return 1; }\n",
+        "libs/b/x.ts": "export function pick(): number { return 2; }\n",
+        # api reads the base through a middle config: a two-step chain.
+        "apps/api/tsconfig.json": {"extends": "./tsconfig.mid.json"},
+        "apps/api/tsconfig.mid.json": {"extends": "../../tsconfig.base.json"},
+        "apps/api/src/main.ts": (
+            'import { pick } from "@shared/x";\nexport const v = pick();\n'
+        ),
+        # web has its own config and does not read the base at all.
+        "apps/web/tsconfig.json": {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@shared/*": ["../../libs/a/*"]}},
+        },
+        "apps/web/src/main.ts": (
+            'import { pick } from "@shared/x";\nexport const v = pick();\n'
+        ),
+    })
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_base_change_reaches_files_through_an_extends_chain(tmp_path, parsed, mode):
+    repo = _extends_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "apps/api/src/main.ts") == {"libs/a/x.ts"}
+        _write(repo, "tsconfig.base.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@shared/*": ["libs/b/*"]}},
+        })
+        result = _update(repo, store, mode, ["tsconfig.base.json"])
+
+        assert _imports(store, repo, "apps/api/src/main.ts") == {"libs/b/x.ts"}
+        assert _imports(store, repo, "apps/web/src/main.ts") == {"libs/a/x.ts"}
+        assert "apps/api/src/main.ts" in parsed.sources
+        assert "apps/web/src/main.ts" not in parsed.sources
+        assert result["config_changes"] == ["tsconfig.base.json"]
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_middle_of_a_chain_can_change_too(tmp_path, parsed, mode):
+    repo = _extends_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        # ``paths`` resolve against the ``baseUrl`` the base sets: the root.
+        _write(repo, "apps/api/tsconfig.mid.json", {
+            "extends": "../../tsconfig.base.json",
+            "compilerOptions": {"paths": {"@shared/*": ["libs/b/*"]}},
+        })
+        _update(repo, store, mode, ["apps/api/tsconfig.mid.json"])
+
+        assert _imports(store, repo, "apps/api/src/main.ts") == {"libs/b/x.ts"}
+        assert "apps/web/src/main.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_deleted_extends_target_drops_the_alias_edge(tmp_path, parsed, mode):
+    repo = _extends_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "tsconfig.base.json").unlink()
+        _update(repo, store, mode, ["tsconfig.base.json"])
+
+        assert _imports(store, repo, "apps/api/src/main.ts") == {"@shared/x"}
+        assert "apps/web/src/main.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_deleted_tsconfig_drops_the_alias_edge(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "tsconfig.json").unlink()
+        result = _update(repo, store, mode, ["tsconfig.json"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"@lib/util"}
+        assert "tools/use.ts" not in parsed.sources
+        assert result["config_changes"] == ["tsconfig.json"]
+        assert js_config_scope.load_record(store)["tsconfig.json"] == {}
+        _assert_matches_full_build(repo, store)
+
+        # Still deleted on the next update: nothing more to do.
+        parsed.clear()
+        _update(repo, store, mode, ["tsconfig.json"])
+        assert parsed.sources == set()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_new_nested_config_takes_over_its_folder(tmp_path, parsed, mode):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "src/app/tsconfig.json", {
+            "compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["other/*"]}},
+        })
+        result = _update(repo, store, mode, ["src/app/tsconfig.json"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert parsed.sources <= {"src/app/main.ts", "src/app/plain.ts"}
+        assert result["config_changes"] == ["src/app/tsconfig.json"]
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _angular_repo(tmp_path: Path) -> Path:
+    # tsconfig.json comes first in a folder, so tsconfig.app.json is not read.
+    return _repo(tmp_path, {
+        "tsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}}},
+        "tsconfig.app.json": {
+            "extends": "./tsconfig.json",
+            "compilerOptions": {"paths": {"@lib/*": ["src/other/*"]}},
+        },
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+        "src/app/main.ts": IMPORTER,
+    })
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_config_hidden_by_an_earlier_name_reparses_nothing(tmp_path, parsed, mode):
+    repo = _angular_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "tsconfig.app.json", {
+            "extends": "./tsconfig.json",
+            "compilerOptions": {"paths": {"@lib/*": ["src/elsewhere/*"]}},
+        })
+        result = _update(repo, store, mode, ["tsconfig.app.json"])
+
+        assert parsed.sources == set()
+        assert result["config_changes"] == ["tsconfig.app.json"]
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_deleting_the_first_name_hands_over_to_the_next(tmp_path, parsed, mode):
+    repo = _angular_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        _write(repo, "tsconfig.app.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        (repo / "tsconfig.json").unlink()
+        _update(repo, store, mode, ["tsconfig.json", "tsconfig.app.json"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_jsconfig_alias_change_in_a_js_project(tmp_path, parsed, mode):
+    repo = _repo(tmp_path, {
+        "jsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}},
+        "src/util.js": "export function helper() { return 1; }\n",
+        "lib/util.js": "export function helper() { return 2; }\n",
+        "src/main.js": 'import { helper } from "@/util";\nexport const v = helper();\n',
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "src/main.js") == {"src/util.js"}
+        _write(repo, "jsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["lib/*"]}},
+        })
+        _update(repo, store, mode, ["jsconfig.json"])
+
+        assert _imports(store, repo, "src/main.js") == {"lib/util.js"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_extends_target_with_a_jsonc_name_is_followed(tmp_path, parsed):
+    repo = _repo(tmp_path, {
+        "base.jsonc": '{\n  // shared\n  "compilerOptions": {"baseUrl": ".", '
+                      '"paths": {"@lib/*": ["src/lib/*"]}}\n}\n',
+        "tsconfig.json": {"extends": "./base.jsonc"},
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+        "src/app/main.ts": IMPORTER,
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        _write(repo, "base.jsonc", '{"compilerOptions": {"baseUrl": ".", '
+                                   '"paths": {"@lib/*": ["src/other/*"]}}}\n')
+        _update(repo, store, "watch", ["base.jsonc"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("event", ["modified", "deleted"])
+def test_watch_handler_passes_an_extends_target_on(tmp_path, parsed, event):
+    # ``.jsonc`` has no parser, so only the setting check lets the event through.
+    watchdog_events = pytest.importorskip("watchdog.events")
+    from code_review_graph.incremental import _create_watch_handler
+
+    repo = _repo(tmp_path, {
+        "base.jsonc": '{"compilerOptions": {"baseUrl": ".", '
+                      '"paths": {"@lib/*": ["src/lib/*"]}}}\n',
+        "tsconfig.json": {"extends": "./base.jsonc"},
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+        "src/app/main.ts": IMPORTER,
+    })
+    store = _build(repo, parsed)
+    try:
+        handler = _create_watch_handler(repo, store, None)
+        target = repo / "base.jsonc"
+        if event == "modified":
+            _write(repo, "base.jsonc", '{"compilerOptions": {"baseUrl": ".", '
+                                       '"paths": {"@lib/*": ["src/other/*"]}}}\n')
+            handler.process([watchdog_events.FileModifiedEvent(str(target))])
+            expected = {"src/other/util.ts"}
+        else:
+            target.unlink()
+            handler.process([watchdog_events.FileDeletedEvent(str(target))])
+            expected = {"@lib/util"}
+        handler.raise_if_failed()
+
+        assert _imports(store, repo, "src/app/main.ts") == expected
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_graph_without_a_record_still_follows_the_change(tmp_path, parsed, mode):
+    # A graph built before the record existed, or one whose record is broken.
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        store.set_metadata(js_config_scope.FINGERPRINTS_KEY, "not json")
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        _update(repo, store, mode, ["tsconfig.json"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert "tsconfig.json" in js_config_scope.load_record(store)
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# package.json and pnpm-workspace.yaml
+# ---------------------------------------------------------------------------
+
+
+def _workspace_repo(tmp_path: Path, extra: dict | None = None) -> Path:
+    files: dict[str, str | dict] = {
+        "package.json": {"name": "root", "private": True, "workspaces": ["packages/*", "apps/*"]},
+        "packages/shared/package.json": {"name": "@acme/shared", "main": "./src/index.ts"},
+        "packages/shared/src/index.ts": "export function share(): number { return 1; }\n",
+        "packages/common/package.json": {"name": "@acme/common-old", "main": "./src/index.ts"},
+        "packages/common/src/index.ts": "export function share(): number { return 2; }\n",
+        "apps/web/package.json": {"name": "@acme/web"},
+        "apps/web/src/route.ts": (
+            "import { share } from '@acme/shared'\n"
+            "export function handler(): number { return share() }\n"
+        ),
+        "apps/web/src/next.ts": (
+            "import { share } from '@acme/next'\n"
+            "export function later(): number { return share() }\n"
+        ),
+        "apps/web/src/local.ts": "import { handler } from './route'\nexport const v = handler()\n",
+        "apps/docs/package.json": {"name": "@acme/docs"},
+        "apps/docs/src/page.ts": "export const page = 1\n",
+    }
+    files.update(extra or {})
+    return _repo(tmp_path, files)
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_workspace_package_rename_moves_the_import_edges(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "apps/web/src/route.ts") == {
+            "packages/shared/src/index.ts",
+        }
+        assert _imports(store, repo, "apps/web/src/next.ts") == {"@acme/next"}
+
+        _write(repo, "packages/shared/package.json", {
+            "name": "@acme/next", "main": "./src/index.ts",
+        })
+        result = _update(repo, store, mode, ["packages/shared/package.json"])
+
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
+        assert _imports(store, repo, "apps/web/src/next.ts") == {
+            "packages/shared/src/index.ts",
+        }
+        assert _calls(store, repo, "apps/web/src/next.ts") == {
+            "packages/shared/src/index.ts::share",
+        }
+        assert {"apps/web/src/route.ts", "apps/web/src/next.ts"} <= parsed.sources
+        assert "apps/docs/src/page.ts" not in parsed.sources
+        assert "packages/common/src/index.ts" not in parsed.sources
+        assert result["config_changes"] == ["packages/shared/package.json"]
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_package_taking_a_used_name_makes_it_ambiguous(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        # Two members with one name: no edge may claim either.
+        _write(repo, "packages/common/package.json", {
+            "name": "@acme/shared", "main": "./src/index.ts",
+        })
+        _update(repo, store, mode, ["packages/common/package.json"])
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
+        _assert_matches_full_build(repo, store)
+
+        # And back: the name is unique again.
+        _write(repo, "packages/common/package.json", {
+            "name": "@acme/common-old", "main": "./src/index.ts",
+        })
+        _update(repo, store, mode, ["packages/common/package.json"])
+        assert _imports(store, repo, "apps/web/src/route.ts") == {
+            "packages/shared/src/index.ts",
+        }
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_deleted_member_manifest_drops_the_edge(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "packages/shared/package.json").unlink()
+        _update(repo, store, mode, ["packages/shared/package.json"])
+
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
+        assert "apps/docs/src/page.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_changed_entry_point_moves_the_edge(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path, {
+        "packages/shared/src/v2.ts": "export function share(): number { return 3; }\n",
+    })
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "packages/shared/package.json", {
+            "name": "@acme/shared", "exports": {".": "./src/v2.ts"},
+        })
+        _update(repo, store, mode, ["packages/shared/package.json"])
+
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"packages/shared/src/v2.ts"}
+        assert "apps/docs/src/page.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_new_dependency_reaches_only_files_below_its_manifest(tmp_path, parsed, mode):
+    # An unscoped member name resolves only where the importer declares it.
+    repo = _workspace_repo(tmp_path, {
+        "packages/utils/package.json": {"name": "utils", "main": "./src/index.ts"},
+        "packages/utils/src/index.ts": "export function tidy(): number { return 1; }\n",
+        "apps/docs/src/tidy.ts": "import { tidy } from 'utils'\nexport const t = tidy()\n",
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "apps/docs/src/tidy.ts") == {"utils"}
+        _write(repo, "apps/docs/package.json", {
+            "name": "@acme/docs", "dependencies": {"utils": "workspace:*"},
+        })
+        _update(repo, store, mode, ["apps/docs/package.json"])
+
+        assert _imports(store, repo, "apps/docs/src/tidy.ts") == {"packages/utils/src/index.ts"}
+        assert parsed.sources == {"apps/docs/src/tidy.ts"}
+        _assert_matches_full_build(repo, store)
+
+        # Dropped again: the file that reached the member loses the edge.
+        _write(repo, "apps/docs/package.json", {"name": "@acme/docs"})
+        parsed.clear()
+        _update(repo, store, mode, ["apps/docs/package.json"])
+        assert _imports(store, repo, "apps/docs/src/tidy.ts") == {"utils"}
+        assert parsed.sources == {"apps/docs/src/tidy.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_workspace_globs_change_adds_a_member(tmp_path, parsed, mode):
+    repo = _repo(tmp_path, {
+        "package.json": {"name": "root", "private": True},
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+        "packages/a/package.json": {"name": "@acme/a"},
+        "packages/a/src/index.ts": "import { lib } from '@acme/lib'\nexport const a = lib()\n",
+        "libs/lib/package.json": {"name": "@acme/lib", "main": "./src/index.ts"},
+        "libs/lib/src/index.ts": "export function lib(): number { return 1; }\n",
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "packages/a/src/index.ts") == {"@acme/lib"}
+        _write(repo, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - 'libs/*'\n")
+        _update(repo, store, mode, ["pnpm-workspace.yaml"])
+
+        assert _imports(store, repo, "packages/a/src/index.ts") == {"libs/lib/src/index.ts"}
+        _assert_matches_full_build(repo, store)
+
+        # Comments and other keys in the file change nothing.
+        _write(repo, "pnpm-workspace.yaml",
+               "# members\npackages:\n  - 'packages/*'\n  - 'libs/*'\nonlyBuiltDependencies: []\n")
+        parsed.clear()
+        _update(repo, store, mode, ["pnpm-workspace.yaml"])
+        assert parsed.sources == set()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_version_bump_reaches_only_npm_alias_importers(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path, {
+        "apps/docs/package.json": {
+            "name": "@acme/docs", "dependencies": {"shared-v2": "npm:@acme/shared@^2.0.0"},
+        },
+        "apps/docs/src/alias.ts": "import { share } from 'shared-v2'\nexport const s = share()\n",
+        "packages/shared/package.json": {
+            "name": "@acme/shared", "version": "1.0.0", "main": "./src/index.ts",
+        },
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "apps/docs/src/alias.ts") == {"shared-v2"}
+        _write(repo, "packages/shared/package.json", {
+            "name": "@acme/shared", "version": "2.1.0", "main": "./src/index.ts",
+        })
+        _update(repo, store, mode, ["packages/shared/package.json"])
+
+        assert _imports(store, repo, "apps/docs/src/alias.ts") == {"packages/shared/src/index.ts"}
+        assert parsed.sources == {"apps/docs/src/alias.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_many_importers_reparse_in_worker_processes(tmp_path, monkeypatch, mode):
+    # Eight or more files go to the parse pool, which has its own resolvers.
+    monkeypatch.delenv("CRG_SERIAL_PARSE", raising=False)
+    files: dict[str, str | dict] = {
+        "tsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}}},
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+    }
+    for index in range(12):
+        files[f"src/app/main{index}.ts"] = IMPORTER
+    repo = _repo(tmp_path, files)
+    store = GraphStore(repo.parent / "graph.db")
+    try:
+        assert full_build(repo, store)["errors"] == []
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        result = _update(repo, store, mode, ["tsconfig.json"])
+
+        assert {f"src/app/main{index}.ts" for index in range(12)} <= set(result["dependent_files"])
+        for index in range(12):
+            assert _imports(store, repo, f"src/app/main{index}.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_a_failure_here_never_fails_the_update(tmp_path, parsed, monkeypatch, caplog):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        before = store.get_metadata(js_config_scope.FINGERPRINTS_KEY)
+
+        def broken(*_args, **_kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(js_config_scope, "_affected_files", broken)
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        result = _update(repo, store, "watch", ["tsconfig.json"])
+
+        assert result["config_changes"] == []
+        assert "Could not work out which imports" in caplog.text
+        # Left alone, so the next update sees the change and acts on it.
+        assert store.get_metadata(js_config_scope.FINGERPRINTS_KEY) == before
+        monkeypatch.undo()
+        monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+        _update(repo, store, "watch", ["tsconfig.json"])
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_alias_range_change_reaches_its_importers(tmp_path, parsed, mode):
+    repo = _workspace_repo(tmp_path, {
+        "apps/docs/package.json": {
+            "name": "@acme/docs", "dependencies": {"shared-v": "npm:@acme/shared@^2.0.0"},
+        },
+        "apps/docs/src/alias.ts": "import { share } from 'shared-v'\nexport const s = share()\n",
+        "packages/shared/package.json": {
+            "name": "@acme/shared", "version": "1.4.0", "main": "./src/index.ts",
+        },
+    })
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "apps/docs/src/alias.ts") == {"shared-v"}
+        _write(repo, "apps/docs/package.json", {
+            "name": "@acme/docs", "dependencies": {"shared-v": "npm:@acme/shared@^1.2.0"},
+        })
+        _update(repo, store, mode, ["apps/docs/package.json"])
+
+        assert _imports(store, repo, "apps/docs/src/alias.ts") == {"packages/shared/src/index.ts"}
+        assert parsed.sources == {"apps/docs/src/alias.ts"}
+        _assert_matches_full_build(repo, store)
+
+        # And out of range again.
+        _write(repo, "apps/docs/package.json", {
+            "name": "@acme/docs", "dependencies": {"shared-v": "npm:@acme/shared@^3.0.0"},
+        })
+        parsed.clear()
+        _update(repo, store, mode, ["apps/docs/package.json"])
+        assert _imports(store, repo, "apps/docs/src/alias.ts") == {"shared-v"}
+        assert parsed.sources == {"apps/docs/src/alias.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Building blocks
+# ---------------------------------------------------------------------------
+
+
+def test_resolver_reports_the_files_a_chain_reads(tmp_path):
+    _write(tmp_path, "tsconfig.base.json", {"compilerOptions": {"baseUrl": "."}})
+    _write(tmp_path, "apps/api/tsconfig.json", {"extends": "../../tsconfig.base"})
+    _write(tmp_path, "apps/api/src/main.ts", "export const x = 1;\n")
+    resolver = TsconfigResolver()
+
+    folder, consulted = resolver.config_files_for(str(tmp_path / "apps/api/src/main.ts"))
+
+    assert Path(folder) == (tmp_path / "apps/api").resolve()
+    real = Path(str(tmp_path.resolve()))
+    assert [Path(path) for path in consulted] == [
+        real / "apps/api/tsconfig.json",
+        # Both spellings tsc tries, the missing one included.
+        real / "tsconfig.base",
+        real / "tsconfig.base.json",
+    ]
+    assert resolver.config_files_for(str(tmp_path.parent / "elsewhere.ts")) == (None, ())
+
+
+@pytest.mark.parametrize("text", ["[]", '"x"', '{"compilerOptions": []}', "{"])
+def test_resolver_reads_a_malformed_config_as_empty(tmp_path, text):
+    _write(tmp_path, "tsconfig.json", text)
+    importer = tmp_path / "main.ts"
+    importer.write_text("export const x = 1;\n", encoding="utf-8")
+    resolver = TsconfigResolver()
+
+    assert resolver.resolve_alias("@lib/util", str(importer)) is None
+    assert resolver.keeps_empty_imports(str(importer)) is False
+
+
+@pytest.mark.parametrize(("path", "kind"), [
+    ("tsconfig.json", "tsconfig"),
+    ("apps/api/TSConfig.App.json", "tsconfig"),
+    ("tsconfig.base.json", "tsconfig"),
+    ("jsconfig.json", "tsconfig"),
+    ("package.json", "package"),
+    ("apps/web/Package.json", "package"),
+    ("node_modules/x/package.json", None),
+    ("pnpm-workspace.yaml", "workspace"),
+    ("data/rows.json", None),
+    ("src/main.ts", None),
+])
+def test_setting_kind(path, kind):
+    assert js_config_scope.setting_kind(path) == kind
+
+
+@pytest.mark.parametrize(("path", "steers"), [
+    ("tsconfig.json", True),
+    ("base.jsonc", True),
+    ("configs/ts.json5", True),
+    ("tsconfig.base", True),
+    ("data/rows.json", True),
+    ("src/main.ts", False),
+    ("README.md", False),
+])
+def test_may_steer_imports(path, steers):
+    assert js_config_scope.may_steer_imports(path) is steers
+
+
+def test_full_build_starts_the_record_from_disk(tmp_path, parsed):
+    repo = _workspace_repo(tmp_path, {
+        "tsconfig.json": {"compilerOptions": {"baseUrl": "."}},
+        "node_modules/dep/package.json": {"name": "dep"},
+    })
+    store = _build(repo, parsed)
+    try:
+        record = js_config_scope.load_record(store)
+        assert set(record) == {
+            "package.json", "tsconfig.json", "apps/web/package.json",
+            "apps/docs/package.json", "packages/shared/package.json",
+            "packages/common/package.json",
+        }
+        assert record["packages/shared/package.json"]["name"] == "@acme/shared"
+    finally:
+        store.close()

@@ -10,6 +10,19 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- `update`, the git hooks and watch mode now re-parse the JS and TS files
+  whose imports a changed `tsconfig.json` or `jsconfig.json` (or a file it
+  extends), `package.json` or `pnpm-workspace.yaml` can move. Their
+  IMPORTS_FROM and CALLS edges used to point at the old place until a full
+  build. Only files the setting can reach are parsed again: those under its
+  folder, those whose `extends` chain reads it, and those that import the
+  package it names. A change the import lookup does not read, such as a new
+  script or `strict`, re-parses nothing. The graph keeps what it last saw of
+  each setting in the new `js_import_settings` metadata key; the schema stays
+  at 15.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

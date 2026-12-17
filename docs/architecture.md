@@ -69,6 +69,7 @@ All modules live in `code_review_graph/`.
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
 | `inheritance.py` | Which class a name means, and which ancestor declares an inherited method |
+| `js_config_scope.py` | Which JS and TS files an update re-parses when a `tsconfig.json`, `jsconfig.json`, `package.json` or `pnpm-workspace.yaml` changes |
 | `helm.py` | Links Helm chart templates that read `.Values` to their chart's `values.yaml` |
 | `flows.py` | Execution flow detection and criticality scoring |
 | `communities.py` | Leiden community detection (igraph) with a file-based fallback |
