@@ -212,6 +212,15 @@ def _update_target(payload: Any, existing_only: bool = False) -> Path | None:
     return _repo_for_file(edited, session_repo, existing_only)
 
 
+def _edited_files(payload: Any) -> list[str] | None:
+    """The file the tool call changed, for the note an update leaves if it skips.
+
+    None (a shell command, say) makes that note ask for a rescan instead.
+    """
+    edited = _payload_file(payload, _payload_cwd(payload))
+    return [str(edited)] if edited is not None else None
+
+
 def run_update_hook(existing_only: bool = False) -> None:
     """Update the graph of the repository that holds the edited file.
 
@@ -221,22 +230,26 @@ def run_update_hook(existing_only: bool = False) -> None:
     built: the Codex hook asks for that, as Codex builds a graph only when the
     user asks for one.
     """
-    repo_root = _update_target(_read_payload(), existing_only)
+    payload = _read_payload()
+    repo_root = _update_target(payload, existing_only)
     if repo_root is None:
         return
-    _update_repo(repo_root)
+    _update_repo(repo_root, _edited_files(payload))
 
 
-def _update_repo(repo_root: Path) -> None:
+def _update_repo(repo_root: Path, edited_files: list[str] | None = None) -> None:
     from .tools._common import trusted_repo_root
     from .tools.build import build_or_update_graph
 
     # The host's session folder, or a graph that already exists, picked this
-    # repository. No tool call did, so it may be any folder.
+    # repository. No tool call did, so it may be any folder. When another
+    # write holds the lock, the update stands down and leaves a note naming
+    # *edited_files*, so that write updates the graph again for this edit.
+    named: dict[str, Any] = {"edited_files": edited_files} if edited_files else {}
     try:
         with trusted_repo_root(repo_root):
             result = build_or_update_graph(
-                full_rebuild=False, repo_root=str(repo_root), postprocess="minimal"
+                full_rebuild=False, repo_root=str(repo_root), postprocess="minimal", **named
             )
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -56,6 +56,13 @@ from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreErro
 from .git_runner import run_git
 from .graph import GraphStore
 from .locking import WriteLock, write_lock_path
+from .pending_updates import (
+    PendingBatch,
+    PendingDrain,
+    is_pending_note,
+    pending_dir,
+    record_pending_update,
+)
 
 if TYPE_CHECKING:
     from .parser import CodeParser
@@ -5003,6 +5010,21 @@ def _event_only_touches(event: Any, target: Path) -> bool:
     return all(os.path.normcase(os.path.realpath(path)) == wanted for path in paths)
 
 
+def _event_only_touches_notes(event: Any, directory: Path) -> bool:
+    """True when every path *event* names is a pending-update note in *directory*."""
+    paths = [
+        os.fsdecode(path)
+        for path in (event.src_path, getattr(event, "dest_path", ""))
+        if path
+    ]
+    if not paths or not all(is_pending_note(path) for path in paths):
+        return False
+    wanted = os.path.normcase(os.path.realpath(directory))
+    return all(
+        os.path.normcase(os.path.realpath(os.path.dirname(path))) == wanted for path in paths
+    )
+
+
 def _holds_symlink(directory: Path, relative: str, ignore_patterns: list[str]) -> bool:
     """Return whether a symlink that is not ignored sits below *directory*."""
     for current, dirnames, filenames in os.walk(directory):
@@ -5060,6 +5082,12 @@ def _create_watch_handler(
             # The same again across processes, taken per batch: a watcher lives
             # for days, and holding this throughout would stop every build.
             self.write_lock = WriteLock(store.db_path)
+            # The pending-update notes this watcher left while another writer
+            # held the lock, and what they named (None: a rescan). A batch
+            # that waits is retried every debounce, and must not leave a new
+            # note each time.
+            self.notes: list[Path] = []
+            self.noted: set[str] | None = set()
 
         def _relative_path(self, path: str, *, apply_ignores: bool = True) -> str | None:
             candidate = Path(os.path.abspath(path))
@@ -5292,6 +5320,103 @@ def _create_watch_handler(
             self._remember_followed()
             return int(result["files_updated"])
 
+        def _skipped_paths(self, events: list[FileSystemEvent]) -> list[str] | None:
+            """The files a batch that waits names, or None to ask for a rescan.
+
+            Kept to what is cheap and certain: a folder event, a change to
+            the ignore rules or a project file, or a path through a followed
+            link asks for a rescan rather than an answer worked out here.
+            """
+            paths: set[str] = set()
+            for event in events:
+                if event.is_directory:
+                    return None
+                for raw in (event.src_path, getattr(event, "dest_path", "")):
+                    if not raw:
+                        continue
+                    relative = self._relative_path(os.fsdecode(raw), apply_ignores=False)
+                    if relative is None:
+                        if follow:
+                            return None
+                        continue
+                    name = Path(relative).name
+                    if (
+                        name in (".code-review-graphignore", ".gitignore")
+                        or name in manifest_names
+                        or name.endswith(".gemspec")
+                    ):
+                        return None
+                    if _should_ignore(relative, ignore_patterns):
+                        continue
+                    paths.add(Path(relative).as_posix())
+            return sorted(paths)
+
+        def _note_skipped(self, events: list[FileSystemEvent]) -> None:
+            """Leave a pending-update note for a batch that has to wait.
+
+            The batch is retried anyway, so the note is for the writer that
+            holds the lock (it can add the change before it lets go) and for
+            a watcher that dies before its retry.
+            """
+            files = self._skipped_paths(events)
+            if files == []:
+                return
+            if not self.notes or not self.notes[-1].exists():
+                # The holder has read them, or none were left yet.
+                self.notes, self.noted = [], set()
+            elif self.noted is None or (files is not None and set(files) <= self.noted):
+                return
+            note = record_pending_update(store.db_path, files)
+            if note is None:
+                return
+            self.notes.append(note)
+            if files is None or self.noted is None:
+                self.noted = None
+            else:
+                self.noted |= set(files)
+
+        def run_pending_pass(self, batch: PendingBatch) -> bool:
+            """One extra pass for the notes that runs which stood down left.
+
+            Files that fail to parse are logged rather than raised: the pass
+            is for someone else's edit, and a note that failed the watcher
+            would fail it again on every restart.
+            """
+            if batch.rescan:
+                # What the run that stood down would have done: Git's changes
+                # since the graph's commit, every stored file's hash, and
+                # stale files. If Git cannot answer, the hashes and stale
+                # files still can, as at start-up.
+                result = None
+                base = resolve_incremental_base(repo_root, store)
+                if base is not None:
+                    try:
+                        result = incremental_update(
+                            repo_root, store, base=base, follow_symlinks=follow,
+                        )
+                    except ChangeDiscoveryError as exc:
+                        logger.warning(
+                            "Pending update pass for %s could not ask Git what "
+                            "changed: %s", repo_root, exc,
+                        )
+                if result is None:
+                    result = incremental_update(
+                        repo_root, store, changed_files=[], follow_symlinks=follow,
+                    )
+            else:
+                result = incremental_update(
+                    repo_root, store, changed_files=list(batch.files),
+                    reconcile_stale=False, follow_symlinks=follow,
+                )
+            if result.get("errors"):
+                logger.warning(
+                    "Pending update pass for %s could not parse: %s", repo_root,
+                    ", ".join(str(e.get("file", "?")) for e in result["errors"][:5]),
+                )
+            if on_files_updated is not None and result.get("files_updated", 0) > 0:
+                _raise_watch_postprocess_warnings(on_files_updated(store))
+            return True
+
         def process(self, events: list[FileSystemEvent]) -> None:
             with self.lock:
                 if not self.write_lock.acquire():
@@ -5302,8 +5427,13 @@ def _create_watch_handler(
                         "Watch batch for %s waits on the write lock (PID %s)",
                         repo_root, self.write_lock.holder_pid(),
                     )
+                    try:
+                        self._note_skipped(events)
+                    except OSError as exc:
+                        logger.warning("Cannot note a waiting watch batch: %s", exc)
                     debouncer.requeue(events)
                     return
+                drain = PendingDrain(store.db_path)
                 # Recorded before the work so a stalled watcher is distinguishable
                 # from a watcher whose repository is simply quiet.
                 self.last_event_at = time.time()
@@ -5338,10 +5468,21 @@ def _create_watch_handler(
                     ):
                         postprocess_result = on_files_updated(store)
                         _raise_watch_postprocess_warnings(postprocess_result)
+                    # This batch was what this watcher's own notes asked for.
+                    drain.covered(self.notes)
+                    self.notes, self.noted = [], set()
+                    # Runs that stood down while this batch wrote, hooks
+                    # included, are added before the lock goes.
+                    drain.run(self.run_pending_pass)
                 except BaseException as exc:
                     self.failure = exc
                 finally:
                     self.write_lock.release()
+                if self.failure is None:
+                    try:
+                        drain.after_release(self.write_lock, self.run_pending_pass)
+                    except BaseException as exc:
+                        self.failure = exc
 
         def raise_if_failed(self) -> None:
             if self.failure is not None:
@@ -5350,6 +5491,7 @@ def _create_watch_handler(
     processor = WatchBatchProcessor()
     debouncer = _WatchDebouncer(_DEBOUNCE_SECONDS, processor.process)
     write_lock_file = write_lock_path(store.db_path)
+    notes_dir = pending_dir(store.db_path)
 
     class GraphUpdateHandler(FileSystemEventHandler):
         def dispatch(self, event: FileSystemEvent) -> None:
@@ -5361,6 +5503,11 @@ def _create_watch_handler(
                 # Every batch rewrites the lock file when it takes the lock. A
                 # watch on the whole repository sees that, and acting on it
                 # would take the lock again, once a debounce, for ever.
+                return
+            if _event_only_touches_notes(event, notes_dir):
+                # Pending-update notes come and go with every skipped run. A
+                # data directory inside the repository must not turn them into
+                # batches of their own.
                 return
             if (
                 event.is_directory
@@ -5388,6 +5535,10 @@ def _create_watch_handler(
 
         def raise_if_failed(self) -> None:
             processor.raise_if_failed()
+
+        def run_pending_pass(self, batch: PendingBatch) -> bool:
+            """One extra pass for pending-update notes, as a batch runs it."""
+            return processor.run_pending_pass(batch)
 
         @property
         def ignore_patterns(self) -> list[str]:
@@ -5567,6 +5718,7 @@ def watch(
             observer_started = True
             write_lock = WriteLock(store.db_path)
             if _wait_for_watch_write_lock(write_lock, supervisor, stop_event):
+                drain = PendingDrain(store.db_path)
                 try:
                     initial = incremental_update(
                         repo_root, store, changed_files=[], follow_symlinks=follow_symlinks,
@@ -5575,8 +5727,12 @@ def watch(
                     if initial["files_updated"] > 0 and on_files_updated is not None:
                         postprocess_result = on_files_updated(store)
                         _raise_watch_postprocess_warnings(postprocess_result)
+                    # Notes left by runs that stood down, including any a
+                    # killed process left behind.
+                    drain.run(handler.run_pending_pass)
                 finally:
                     write_lock.release()
+                drain.after_release(write_lock, handler.run_pending_pass)
     except BaseException:
         # Outside the lock, so a batch already waiting can finish; stopping the
         # debouncer joins it, and no writer outlives this call.

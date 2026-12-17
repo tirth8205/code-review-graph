@@ -33,8 +33,10 @@ Properties this relies on, all of them deliberate:
   protected commands directly: wrapping them in another flock makes them
   contend with their own wrapper (or deadlock with ``--wait``).
 * **Non-blocking by default.** Skipping is the right answer for a hook: the
-  in-flight build already covers the same working tree. Callers that want to
-  wait (a human running ``build``/``update`` by hand) ask for it.
+  in-flight build covers the same working tree, and a ``build`` or ``update``
+  that skips leaves a note so the holder adds any edit it read too early
+  (:mod:`code_review_graph.pending_updates`). Callers that want to wait (a
+  human running ``build``/``update`` by hand) ask for it.
 * **Kernel-released.** ``flock`` drops the lock when the holder dies, including
   on ``SIGKILL`` where no cleanup code of ours runs, so a crashed build never
   wedges a repository. A forked child would keep it alive, so children close

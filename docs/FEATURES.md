@@ -12,7 +12,7 @@ What code-review-graph does, then the highlights of each release. Every change i
 | **Framework-aware PHP parsing** | Composer PSR-4 imports kept inside the repository, Blade template references, Laravel Route-to-controller and Eloquent relationship edges when the source shows evidence for them, and classes taken from the Laravel container |
 | **Framework-aware Java parsing** | Spring dependency-injection call resolution, request endpoints and WebFlux routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice edges, Temporal workflow and activity edges, and Spring Boot config keys indexed without their values |
 | **Blast-radius analysis** | Which functions, classes and files a change is likely to affect |
-| **Auto-update hooks** | Editor hooks, git hooks (before each commit, after checkout, merge and rebase) and watch mode update the graph as you work |
+| **Auto-update hooks** | Editor hooks, git hooks (before each commit, after checkout, merge and rebase) and watch mode update the graph as you work. An edit saved while another update runs is added before that update ends |
 | **Semantic search** | Optional vector embeddings through sentence-transformers, Google Gemini, MiniMax, Voyage AI, or any OpenAI-compatible endpoint |
 | **Interactive visualisation** | D3.js force-directed graph with search, community legend toggles and nodes sized by links, plus a neighbourhood view seeded from a symbol, file, flow or change |
 | **Hub and bridge detection** | Most-connected nodes and chokepoints (betweenness centrality) |

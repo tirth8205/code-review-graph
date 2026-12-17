@@ -1250,6 +1250,23 @@ def _exit_if_contended(result: dict) -> None:
     sys.exit(EXIT_TEMPFAIL)
 
 
+def _report_pending_passes(result: dict, quiet: bool) -> None:
+    """Say when a run did extra passes for changes made while it ran.
+
+    Those passes are for runs that stood down and left a note; one that could
+    not finish leaves its notes for the next update, which is worth a warning.
+    """
+    passes = result.get("pending_passes")
+    if passes and not quiet:
+        print(f"Also ran {passes} more pass(es) for changes made during the run.")
+    if result.get("pending_left"):
+        print(
+            "Warning: some changes made during the run are left for the next "
+            "update. Run 'code-review-graph update' to add them now.",
+            file=sys.stderr,
+        )
+
+
 def _warn_failed_files(result: dict) -> None:
     """Report files that failed to parse; their previous graph rows are kept."""
     failed = result.get("errors") or []
@@ -1360,6 +1377,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                 )
             elif parsed:
                 print(_BUILD_NEXT_STEP)
+        _report_pending_passes(result, args.quiet)
 
     elif args.command == "update":
         pp = (
@@ -1413,6 +1431,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                     f" (postprocess={pp})"
                 )
         _warn_failed_files(result)
+        _report_pending_passes(result, args.quiet)
 
         # --brief: append a one-line change-impact summary with the same
         # estimated context-savings approximation that detect-changes uses.
@@ -1469,6 +1488,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                             store.close()
                     finally:
                         brief_lock.release()
+                _run_pending_updates(repo_root, db_path)
 
 
 def _print_savings_panel(
@@ -1579,6 +1599,17 @@ def _handle_forget(args, repo_root: Path, db_path: Path, *, legacy: bool = False
         finally:
             if lock is not None:
                 lock.release()
+    if lock is not None:
+        _run_pending_updates(repo_root, db_path)
+
+
+def _run_pending_updates(repo_root: Path, db_path: Path) -> None:
+    """Run the update a skipped run left a note for while this command wrote."""
+    from .tools.build import run_pending_updates
+
+    update = run_pending_updates(repo_root, db_path)
+    if update is not None:
+        logger.info("Updated the graph for changes made meanwhile: %s", update.get("summary"))
 
 
 def main() -> None:

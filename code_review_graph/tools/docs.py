@@ -16,7 +16,7 @@ from ._common import (
     _validate_positive_int,
     _validate_repo_root,
 )
-from .build import _lock_or_skip
+from .build import _lock_or_skip, _note_pending_update, run_pending_updates
 
 logger = logging.getLogger(__name__)
 
@@ -82,66 +82,76 @@ def embed_graph(
     if contended is not None:
         return contended
     try:
-        if not read_only_requested():
-            # What ``get_db_path(root)`` did here before, now under the lock.
-            _prepare_db_path(root, db_path)
-        store, root = _get_store(str(root), db_path=db_path)
-        try:
-            try:
-                emb_store = EmbeddingStore(db_path, provider=provider, model=model)
-            except ValueError as exc:
-                # Unknown provider name or missing provider env vars — surface
-                # as a structured error rather than a traceback.
-                logger.error("embed_graph: %s", exc)
-                return {"status": "error", "error": str(exc)}
-            try:
-                if not emb_store.available:
-                    if provider in ("openai", "google", "minimax", "voyage"):
-                        err = (
-                            f"The '{provider}' embedding provider is not available. "
-                            "Check the required environment variables "
-                            "(see docs/USAGE.md#environment-variables and the "
-                            "`get_provider()` docstring) and that the endpoint is "
-                            "reachable."
-                        )
-                    else:
-                        err = (
-                            "The local embedding provider needs sentence-transformers. "
-                            "Install with: pip install "
-                            "\"code-review-graph[embeddings]\" — "
-                            "or switch provider to 'openai' / 'google' / 'minimax' "
-                            "/ 'voyage'."
-                        )
-                    return {"status": "error", "error": err}
-
-                try:
-                    newly_embedded = embed_all_nodes(store, emb_store)
-                except EmbeddingModelError as exc:
-                    logger.error("embed_graph: %s", exc)
-                    return {"status": "error", "error": str(exc)}
-                total = emb_store.count()
-                search_status = (
-                    "Semantic search is now active."
-                    if total > 0
-                    else "No embeddings are available for semantic search."
-                )
-
-                return {
-                    "status": "ok",
-                    "summary": (
-                        f"Embedded {newly_embedded} new node(s). "
-                        f"Total embeddings: {total}. "
-                        f"{search_status}"
-                    ),
-                    "newly_embedded": newly_embedded,
-                    "total_embeddings": total,
-                }
-            finally:
-                emb_store.close()
-        finally:
-            store.close()
+        result = _embed_under_lock(root, db_path, model=model, provider=provider)
     finally:
         lock.release()
+    # An update that started meanwhile stood down and left a note.
+    _note_pending_update(result, run_pending_updates(root, db_path))
+    return result
+
+
+def _embed_under_lock(
+    root: Path, db_path: Path, *, model: str | None, provider: str | None,
+) -> dict[str, Any]:
+    """The body of :func:`embed_graph`, for a caller holding the write lock."""
+    if not read_only_requested():
+        # What ``get_db_path(root)`` did here before, now under the lock.
+        _prepare_db_path(root, db_path)
+    store, root = _get_store(str(root), db_path=db_path)
+    try:
+        try:
+            emb_store = EmbeddingStore(db_path, provider=provider, model=model)
+        except ValueError as exc:
+            # Unknown provider name or missing provider env vars — surface
+            # as a structured error rather than a traceback.
+            logger.error("embed_graph: %s", exc)
+            return {"status": "error", "error": str(exc)}
+        try:
+            if not emb_store.available:
+                if provider in ("openai", "google", "minimax", "voyage"):
+                    err = (
+                        f"The '{provider}' embedding provider is not available. "
+                        "Check the required environment variables "
+                        "(see docs/USAGE.md#environment-variables and the "
+                        "`get_provider()` docstring) and that the endpoint is "
+                        "reachable."
+                    )
+                else:
+                    err = (
+                        "The local embedding provider needs sentence-transformers. "
+                        "Install with: pip install "
+                        "\"code-review-graph[embeddings]\" — "
+                        "or switch provider to 'openai' / 'google' / 'minimax' "
+                        "/ 'voyage'."
+                    )
+                return {"status": "error", "error": err}
+
+            try:
+                newly_embedded = embed_all_nodes(store, emb_store)
+            except EmbeddingModelError as exc:
+                logger.error("embed_graph: %s", exc)
+                return {"status": "error", "error": str(exc)}
+            total = emb_store.count()
+            search_status = (
+                "Semantic search is now active."
+                if total > 0
+                else "No embeddings are available for semantic search."
+            )
+
+            return {
+                "status": "ok",
+                "summary": (
+                    f"Embedded {newly_embedded} new node(s). "
+                    f"Total embeddings: {total}. "
+                    f"{search_status}"
+                ),
+                "newly_embedded": newly_embedded,
+                "total_embeddings": total,
+            }
+        finally:
+            emb_store.close()
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------

@@ -64,7 +64,7 @@ All modules live in `code_review_graph/`.
 | `graph.py` | `GraphStore`: SQLite storage, queries, impact radius |
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
-| `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `locking.py`, `pending_updates.py`, `build_state.py` | The per-repository write lock, the notes a skipped update leaves, and how much of a build finished |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
@@ -130,6 +130,14 @@ All modules live in `code_review_graph/`.
 exits `75` instead of doing the same work again; `--wait` waits for the first to finish.
 `watch` takes the lock for each write and lets go between them. Two repositories never
 block each other.
+
+The running write may have read a file before the edit that started the second run, so a
+`build`, `update` or watch batch that stands down leaves a note (`pending_updates.py`):
+`<data dir>/pending-update.<pid>.<random>.json`, naming the changed files or asking for a
+rescan. Before the lock holder lets go, it runs one more incremental pass for all the notes
+at once, up to three times, and it looks again just after letting go. A note is deleted only
+after its pass, so one left by a killed process is read by the next update. `postprocess`,
+`embed` and `forget` run that update once they let go.
 
 ### Review context (`tools/review.py: get_review_context()`)
 1. Changed files come from a git diff or an explicit list.

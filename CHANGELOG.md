@@ -10,6 +10,19 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- An edit saved while another update holds the write lock is no longer lost.
+  A hook, `build`, `update` or watch write that stands down now leaves a note
+  in the data directory (`pending-update.<pid>.<random>.json`) naming the
+  changed files, or asking for a rescan. Before the running write lets go of
+  the lock it runs one more update for all the notes at once, up to three
+  times, and the rest wait for the next update. A note is deleted only after
+  its update, so one left by a killed process is read next time.
+  `postprocess`, `embed` and `forget` run that update once they finish. The
+  skip message now says `left a note`, and MCP results carry
+  `pending_noted`, `pending_passes` and `pending_left`.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
