@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Python parameters and return values now agree on optional types such as
+  `None | Pool`. A union of distinct classes no longer picks the first one.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on

@@ -521,6 +521,33 @@ def test_a_return_that_may_be_two_classes_adds_no_evidence(tmp_path, annotation)
     assert set(_bindings(tmp_path, "use.py", "raw").values()) == {"unknown"}
 
 
+@pytest.mark.parametrize(("annotation", "single"), [
+    ("Pool | None", True),
+    ("None | Pool", True),
+    ("Union[Pool, None]", True),
+    ("typing.Union[None, Pool]", True),
+    ("'Union[Pool, None]'", True),
+    ("Optional[Union[Pool, None]]", True),
+    ("Pool | Spare", False),
+    ("Union[Pool, Spare]", False),
+    ("Optional[Pool | Spare]", False),
+])
+def test_union_parameter_and_factory_agree(tmp_path, annotation, single):
+    (tmp_path / "models.py").write_text(
+        "import typing\nfrom typing import Optional, Union\n\n"
+        "class Pool:\n    def urlopen(self): pass\n\n"
+        "class Spare:\n    def urlopen(self): pass\n\n"
+        f"def factory() -> {annotation}:\n    return Pool()\n\n"
+        f"def parameter(x: {annotation}):\n    if x is not None: x.urlopen()\n\n"
+        "def result():\n    x = factory()\n    if x is not None: x.urlopen()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    expected = {"parameter", "result"} if single else set()
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == expected
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+
+
 # ``-> asyncio.Task`` is not the ``Task`` this file defines; ``-> models.Pool``
 # is the ``Pool`` of the module ``models`` names, not a same-named decoy; and
 # ``-> Outer.Inner`` and ``-> Frame.Part`` are still the nested classes.
