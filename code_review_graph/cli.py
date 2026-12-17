@@ -1264,6 +1264,19 @@ def _warn_failed_files(result: dict) -> None:
     )
 
 
+def _print_build_summary(result: dict) -> None:
+    """Print the short summary a build or update ends with, if it has one.
+
+    Files no parser reads, the slowest files with the line that skips each,
+    and a note when the repository is too small for the graph to help much.
+    See :mod:`code_review_graph.build_summary`.
+    """
+    from .build_summary import render_lines
+
+    for line in render_lines(result.get("build_summary")):
+        print(line)
+
+
 def _open_graph_store(db_path: Path, command: str):
     """Open a store; CLI builds request recovery inside their write lock."""
     from .tools._common import _open_graph_store as open_store
@@ -1349,6 +1362,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             )
             if result.get("errors"):
                 print(f"Errors: {len(result['errors'])}")
+            _print_build_summary(result)
             if parsed == 0 and not result.get("errors"):
                 # An empty graph is a working build of the wrong folder far
                 # more often than a project with nothing in it.
@@ -1412,6 +1426,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                     f"{nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
+            _print_build_summary(result)
         _warn_failed_files(result)
 
         # --brief: append a one-line change-impact summary with the same

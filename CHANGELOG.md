@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `build` and `update` end with a short summary, and
+  `build_or_update_graph_tool` returns it as `build_summary`. It says how many
+  source files no parser reads, with the top extensions; names up to five
+  files that were slow to parse or large, each with its time, its size and
+  the exact line that skips it in `.code-review-graphignore`; and says when the
+  repository is so small that the graph adds little. It shows only when it has
+  something to say. `detail_level="minimal"` gives it as one text string. The
+  build does no extra reads for it.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

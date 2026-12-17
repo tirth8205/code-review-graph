@@ -257,6 +257,23 @@ A hook or CI job can tell these apart without reading the message. `75` is
   full rebuild.
 - `update` prints a `Warning:` line on stderr naming files that failed to
   parse. Those files keep their previous graph rows.
+- `build` and `update` end with a short summary, only when it has something to
+  say (`-q` hides it):
+
+  ```
+  No parser for 12 of 240 source files (5%), so the graph leaves them out: .groovy 9, .pyi 3.
+  Slow files. To skip one, add its line to .code-review-graphignore:
+     2.41 s    1.3 MB  web/static/bundle.min.js
+  Small repository (6 files): the graph adds little over reading the files.
+  ```
+
+  The first line counts files whose extension is source code that no parser
+  reads (`.groovy`, `.pyi`, `.mm`, `.proto` and so on), not docs or data; after
+  `update`, only the changed files. The slow files are up to five that took
+  half a second or more to parse, or are 512 KB or more; each row ends with
+  the exact line for `.code-review-graphignore`. The last line shows when the
+  graph has fewer than 10 files and 200 nodes; after `update`, only when it
+  parsed something.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
@@ -556,6 +573,7 @@ postprocess: str = "full"            # "full", "minimal" (signatures + FTS), or 
 recurse_submodules: bool | None      # None falls back to CRG_RECURSE_SUBMODULES
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
 embedding_model: str | None          # Exact model for embedding_provider
+detail_level: str = "standard"       # "minimal" gives build_summary as one text string
 ```
 With `embedding_provider="local"`, `embedding_model` must be the model
 `CRG_EMBEDDING_MODEL` sets (default `all-MiniLM-L6-v2`); another name is an
@@ -563,6 +581,12 @@ error. The CLI's `--embedding-model` takes any model.
 
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
+
+`build_summary` holds what the CLI summary says, and is left out when there
+is nothing to say: `no_parser` (`files`, `of`, `share`, the top three
+extensions in `by_extension`, the rest in `other`), `slow_files` (up to five,
+each with `ignore_line`, `seconds` and `bytes`), `ignore_file`, and
+`small_repo`. With `detail_level="minimal"` it is one `text` string.
 
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`

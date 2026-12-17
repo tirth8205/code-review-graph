@@ -575,11 +575,23 @@ exit `75` (`EX_TEMPFAIL`).
 
   A directory name without a slash matches at any depth; a leading slash
   anchors the pattern to the repository root.
+- `build` and `update` name up to five files that took half a second or more
+  to parse, or are 512 KB or more, with the line that skips each one. Copy a
+  line into `.code-review-graphignore` as it is: a name with `*`, `?`, `[` or
+  a leading `#` is written so it still means only that file.
+
+  ```
+  Slow files. To skip one, add its line to .code-review-graphignore:
+     2.41 s    1.3 MB  web/static/bundle.min.js
+  ```
 
 ## Missing nodes after build
 
 - Check the file's language is supported (see [FEATURES.md](FEATURES.md)) or
   added through `languages.toml` (see [CUSTOM_LANGUAGES.md](CUSTOM_LANGUAGES.md)).
+  `build` says how many source files have no parser, by extension, for
+  example `No parser for 12 of 240 source files (5%), so the graph leaves them
+  out: .groovy 9, .pyi 3.`
 - Check git does not ignore the file, and it is not matched by
   `.code-review-graphignore` or the nested build-output detection described
   below.

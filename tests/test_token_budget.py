@@ -52,7 +52,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -134,29 +134,32 @@ def _write_fixture_repo(root: Path) -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def graph_repo(tmp_path_factory) -> dict[str, Any]:
+def graph_repo(tmp_path_factory) -> Iterator[dict[str, Any]]:
     """Build the fixture graph exactly once for the whole module."""
     root = tmp_path_factory.mktemp("token-budget-repo")
     rel_paths = _write_fixture_repo(root)
 
     db_path = root / ".code-review-graph" / "graph.db"
     # Serial parsing keeps the build deterministic and avoids spawning a
-    # ProcessPoolExecutor inside the test session.
-    os.environ["CRG_SERIAL_PARSE"] = "1"
-    with GraphStore(db_path) as store:
-        full_build(root, store)
+    # ProcessPoolExecutor inside the test session. Set for this module only:
+    # left in os.environ, it made later tests in the same worker that need a
+    # parse pool parse serially instead, and fail.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("CRG_SERIAL_PARSE", "1")
+        with GraphStore(db_path) as store:
+            full_build(root, store)
 
-    # Populate communities and flows so the tools that read them have data.
-    asyncio.run(crg_main.run_postprocess_tool(repo_root=str(root)))
-    asyncio.run(crg_main.generate_wiki_tool(repo_root=str(root)))
+        # Populate communities and flows so the tools that read them have data.
+        asyncio.run(crg_main.run_postprocess_tool(repo_root=str(root)))
+        asyncio.run(crg_main.generate_wiki_tool(repo_root=str(root)))
 
-    return {
-        "root": str(root),
-        "files": rel_paths,
-        # The last module of the last package: imported by nothing, so a
-        # change there is an ordinary change rather than a repo-wide one.
-        "leaf_file": f"pkg{_PACKAGES - 1}/mod{_MODULES_PER_PACKAGE - 1}.py",
-    }
+        yield {
+            "root": str(root),
+            "files": rel_paths,
+            # The last module of the last package: imported by nothing, so a
+            # change there is an ordinary change rather than a repo-wide one.
+            "leaf_file": f"pkg{_PACKAGES - 1}/mod{_MODULES_PER_PACKAGE - 1}.py",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -241,8 +244,11 @@ ABSOLUTE_MAX_TOKENS = 50_000
 BUDGETS: dict[str, dict[str, Any]] = {
     "build_or_update_graph_tool": {
         "default": {"postprocess": "none"},
-        "worst": {"postprocess": "none"},
+        "worst": {"postprocess": "none", "detail_level": "standard"},
         "default_max": 1_500,
+        # A full build with every part of ``build_summary`` filled is
+        # measured on its own repository by
+        # ``test_a_full_build_summary_stays_in_the_build_budget``.
         "worst_max": 1_500,
     },
     "run_postprocess_tool": {
@@ -1031,6 +1037,64 @@ def test_dfs_expands_a_node_reached_again_by_a_shorter_path(tmp_path):
     names = [entry["name"] for entry in result["traversal"]]
     assert "far_leaf" in names
     assert len(names) == len(set(names))
+
+
+def _summary_flood_repo(root: Path) -> None:
+    """Every part of ``build_summary`` full, with paths long enough to cost.
+
+    Twelve kinds of file no parser reads (only three are named), twelve
+    Python files under long folders (only five are named) and few enough
+    files for the small-repository note. Paths stay under Windows' limit.
+    """
+    (root / ".code-review-graph").mkdir(parents=True, exist_ok=True)
+    folder = root / ("long-folder-name-" * 3).rstrip("-") / ("nested-part-" * 3).rstrip("-")
+    folder.mkdir(parents=True)
+    for index in range(12):
+        (folder / f"module_with_a_long_name_{index:02d}.py").write_text(
+            f"def f{index}():\n    return {index}\n", encoding="utf-8",
+        )
+    for ext in (".groovy", ".hs", ".pyi", ".mm", ".fs", ".ml", ".erl", ".clj",
+                ".proto", ".cmake", ".nim", ".hx"):
+        (root / f"unparsed{ext}").write_text("x\n", encoding="utf-8")
+
+
+def test_a_full_build_summary_stays_in_the_build_budget(tmp_path, monkeypatch):
+    """``build_summary`` at its fullest still fits the build tool's budget.
+
+    The lists it holds are capped (five files, three extensions), so its
+    size does not grow with the repository; ``minimal`` is smaller still.
+    """
+    from code_review_graph import build_summary
+
+    monkeypatch.setattr(build_summary, "SLOW_FILE_SECONDS", 0.0)
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    root = tmp_path / "token-budget-repo0"
+    _summary_flood_repo(root)
+    spec = BUDGETS["build_or_update_graph_tool"]
+
+    standard = _invoke(
+        crg_main.build_or_update_graph_tool,
+        repo_root=str(root), full_rebuild=True, postprocess="none",
+    )
+    minimal = _invoke(
+        crg_main.build_or_update_graph_tool,
+        repo_root=str(root), full_rebuild=True, postprocess="none", detail_level="minimal",
+    )
+
+    summary = standard["build_summary"]
+    assert len(summary["slow_files"]) == build_summary.MAX_LISTED_FILES
+    assert len(summary["no_parser"]["by_extension"]) == build_summary.MAX_LISTED_EXTENSIONS
+    assert summary["no_parser"]["other"] == 9
+    assert "small_repo" not in summary  # twelve files is not small
+    standard_tokens = count_tokens(standard, str(root))
+    minimal_tokens = count_tokens(minimal, str(root))
+    assert standard_tokens <= spec["worst_max"], (
+        f"build_or_update_graph_tool returned {standard_tokens} tokens with a full "
+        f"build_summary, over its {spec['worst_max']} ceiling."
+    )
+    assert minimal_tokens < standard_tokens
+    summary_tokens = count_tokens(summary, str(root))
+    assert summary_tokens <= 600, f"build_summary alone costs {summary_tokens} tokens"
 
 
 class TestTruncationContract:
