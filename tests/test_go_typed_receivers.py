@@ -164,6 +164,26 @@ def _undecided(edge: dict, method: str, candidates: list[str]) -> None:
 
 
 class TestIssueRepository:
+    def test_chained_selectors_do_not_borrow_an_imported_method(self, tmp_path):
+        _issue_repo(
+            tmp_path,
+            web__web=_WEB + "\nfunc (c *Context) Set(key string, val any) {}\n",
+            mw__mw=(
+                "package mw\n\n"
+                'import (\n\t"net/http"\n\tw "example.com/demo/web"\n)\n\n'
+                "func Request(req *http.Request) { req.Header.Set(\"X\", \"1\") }\n"
+                "func Response(r http.ResponseWriter) { r.Header().Set(\"X\", \"1\") }\n"
+                "func Direct(c *w.Context) { c.Set(\"X\", \"1\") }\n"
+            ),
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(_call(store, tmp_path, "mw.go::Direct", "Set"), "web/web.go::Context.Set")
+            for caller in ("Request", "Response"):
+                edge = _call(store, tmp_path, f"mw.go::{caller}", "Set")
+                assert edge["target"] == "Set", edge
+                assert edge["tier"] == "UNRESOLVED", edge
+
     def test_parameter_and_constructor_result_bind_to_their_types(self, tmp_path):
         _issue_repo(tmp_path)
         with _store(tmp_path) as store:
