@@ -2953,6 +2953,33 @@ def _python_decorator_names(node) -> list[str]:
     return names
 
 
+def _python_declaration_children(node):
+    """Skip plain definitions replaced later in the same unconditional body.
+
+    Only direct module classes and class methods shadow each other here.
+    Branches and decorated definitions still go through the ambiguity checks.
+    """
+    if node.type == "module":
+        kind = "class_definition"
+    elif node.type == "block" and node.parent.type == "class_definition":
+        kind = "function_definition"
+    else:
+        return node.children
+    children = node.children
+    last = {}
+    for child in children:
+        if child.type == kind:
+            name = child.child_by_field_name("name")
+            if name is not None:
+                last[name.text] = child
+    return [
+        child for child in children
+        if child.type != kind
+        or (name := child.child_by_field_name("name")) is None
+        or last[name.text] == child
+    ]
+
+
 def _python_method_return_annotation(node) -> str:
     """Return annotation a call to this method gives back, or ``""``.
 
@@ -9729,7 +9756,7 @@ class CodeParser:
                     )
                 elif name_node is not None:
                     # An ordinary method types the name its call is bound to.
-                    # A method written twice must say the same both times.
+                    # Competing definitions in branches must agree.
                     key = (
                         owner_class,
                         name_node.text.decode("utf-8", errors="replace"),
@@ -9771,7 +9798,7 @@ class CodeParser:
                         symbol_binding_candidates.setdefault(name, set()).add(
                             (origin, imported_name),
                         )
-            for child in node.children:
+            for child in _python_declaration_children(node):
                 scan_declarations(
                     child, owner_class,
                     in_function or node.type == "function_definition",
@@ -10516,7 +10543,7 @@ class CodeParser:
                 for child in node.children:
                     visit(child, owner_class, True, depth + 1)
                 return
-            for child in node.children:
+            for child in _python_declaration_children(node):
                 visit(child, owner_class, in_function, depth + 1)
 
         visit(tree.root_node)

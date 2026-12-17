@@ -318,14 +318,14 @@ def test_an_unannotated_method_types_nothing(pool_urlopen_callers):
     assert "through_unannotated_return" not in pool_urlopen_callers
 
 
-def test_two_definitions_that_disagree_type_nothing(repo, pool_urlopen_callers):
+def test_last_method_in_the_class_body_wins(repo, pool_urlopen_callers):
     assert "through_disagreeing_return" not in pool_urlopen_callers
-    assert "through_disagreeing_return" not in _callers(
+    assert "through_disagreeing_return" in _callers(
         repo, _qn(repo, "pkg/pool.py", "ProxyManager.urlopen"),
     )
 
 
-def test_two_same_named_classes_type_nothing(tmp_path):
+def test_last_class_in_the_module_supplies_the_method(tmp_path):
     (tmp_path / "models.py").write_text(
         "class Pool:\n"
         "    def urlopen(self, url):\n        return url\n\n"
@@ -338,10 +338,11 @@ def test_two_same_named_classes_type_nothing(tmp_path):
         "        return conn.urlopen(url)\n",
         encoding="utf-8",
     )
-    assert set(_bindings(tmp_path, "models.py", "conn").values()) == {"unknown"}
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
 
 
-def test_disagreeing_classes_in_another_module_type_nothing(tmp_path):
+def test_last_class_in_another_module_wins(tmp_path):
     (tmp_path / "models.py").write_text(
         "class Pool:\n"
         "    def urlopen(self, url):\n        return url\n\n"
@@ -360,7 +361,9 @@ def test_disagreeing_classes_in_another_module_type_nothing(tmp_path):
         "    return conn.urlopen(url)\n",
         encoding="utf-8",
     )
-    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Other.urlopen"))
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
 
 
 def test_a_builtin_return_stays_bare(repo):
@@ -858,14 +861,32 @@ def _write_maker_and_use(tmp_path: Path, models: str) -> None:
     )
 
 
-def test_one_method_written_twice_in_another_module_types_nothing(tmp_path):
+def test_last_method_in_another_module_wins(tmp_path):
     _write_maker_and_use(
         tmp_path,
         "class Maker:\n"
         "    def make(self) -> Pool:\n        return Pool()\n\n"
         "    def make(self) -> Other:  # noqa: F811\n        return Other()\n",
     )
-    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Other.urlopen"))
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+
+
+def test_conditional_methods_still_have_two_possible_returns(tmp_path):
+    _write_maker_and_use(
+        tmp_path,
+        "import os\nclass Maker:\n"
+        "    if os.getenv('FAST'):\n"
+        "        def make(self) -> Pool: return Pool()\n"
+        "    else:\n"
+        "        def make(self) -> Other: return Other()\n"
+        "    def inside(self):\n"
+        "        conn = self.make()\n"
+        "        return conn.urlopen('/')\n",
+    )
+    for module in ("models.py", "use.py"):
+        assert set(_bindings(tmp_path, module, "conn").values()) == {"unknown"}
 
 
 def test_a_class_written_twice_in_another_module_types_nothing(tmp_path):
