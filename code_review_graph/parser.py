@@ -9120,9 +9120,18 @@ class CodeParser:
                     expression_calls[(line, method)] = (
                         expression_calls.get((line, method), 0) + 1
                     )
-                    looked_up = _php_container_lookup_class(
-                        node.child_by_field_name("object"),
-                    )
+                    obj = node.child_by_field_name("object")
+                    while obj is not None and obj.type == "parenthesized_expression":
+                        obj = obj.named_child(0)
+                    evidence = "container_receiver"
+                    looked_up = _php_container_lookup_class(obj)
+                    if obj is not None and obj.type == "object_creation_expression":
+                        evidence = "constructed_receiver"
+                        looked_up = next((
+                            child.text.decode("utf-8", errors="replace")
+                            for child in obj.named_children
+                            if child.type in ("name", "qualified_name")
+                        ), None)
                     if looked_up:
                         target = self._resolve_typed_method_target(
                             looked_up,
@@ -9134,7 +9143,7 @@ class CodeParser:
                         )
                         if target:
                             container_targets[(line, "", method)] = (
-                                target, looked_up, "container_receiver",
+                                target, looked_up, evidence,
                             )
 
             for child in node.children:
