@@ -133,8 +133,9 @@ code-review-graph query callers_of <target>    # Takes every query_graph_tool pa
                                                 #   advised_by, handlers_of, endpoints_for, consumers_of,
                                                 #   file_summary, path_to
 code-review-graph query path_to <a> --to <b>  # How a reaches b, hop by hop
+code-review-graph query <pattern> <target> [--detail-level minimal|terse]  # terse: one "<path>:<line>  <name>" line per hit
 code-review-graph impact [--files F ...] [--depth N] [--max-results N] [--base REF] [--detail-level compact] [--max-files N]
-code-review-graph search <query> [--kind Function] [--limit N]
+code-review-graph search <query> [--kind Function] [--limit N] [--detail-level minimal|terse]
 code-review-graph flows [--sort criticality] [--limit N] [--kind KIND]
 code-review-graph flow --id ID | --name NAME [--source]
 code-review-graph communities [--sort size] [--min-size N]
@@ -241,11 +242,15 @@ is stdio only and cannot be combined with `--http`.
 | `0` | Done, including when there was nothing to do. | `No changes detected.`; `uninstall` answered no (`Aborted.`) |
 | `1` | It failed, and one `Error:` line (or a line saying what is missing) on stderr says why. | no graph yet; an unusable `graph.db`; git missing or too slow; a `--base` Git does not know; `--repo` that is not a project root; `doctor` found a problem |
 | `2` | The command line is wrong, so nothing ran. | an unknown command (with "Did you mean ...?"); an unknown flag; flags that cannot go together, such as `detect-changes --details all --brief`; a `visualize` seed it cannot find |
+| `3` | `query` only: the target name means more than one symbol. The answer lists them. | `query callers_of run` when two files define `run` |
+| `4` | `query` and `search` only: nothing matched. | a name the graph does not hold; a function nothing calls; a search with no hits |
 | `75` | Another write to this repository's graph is running, so this one did nothing. | `build`, `update`, `postprocess`, `forget` or `embed` without `--wait` |
 | `130` | Stopped with Ctrl-C. | Ctrl-C at `install`'s question; nothing was written |
 
 A hook or CI job can tell these apart without reading the message. `75` is
-"skipped", not "failed": the running write covers the same work.
+"skipped", not "failed": the running write covers the same work. `query` and
+`search` exit `0` only when they found something, so a script can branch on
+the code alone.
 
 ### Notes
 
@@ -291,6 +296,21 @@ A hook or CI job can tell these apart without reading the message. `75` is
   ```
   Error: base 'nope' is not a known revision. Check it with `git branch -a`, or run `git fetch origin <branch>` in a shallow clone.
   ```
+- `query` and `search` take `--detail-level terse` to print one line per hit
+  instead of JSON: the file's path from the repository root, the line, two
+  spaces, and the name without its file part. Notes such as the count go to
+  stderr, so stdout holds only these lines. An ambiguous target prints the
+  symbols it could mean, in the same form, and exits 3:
+
+  ```
+  $ code-review-graph query callers_of helper --detail-level terse
+  pkg/core.py:9  entry
+  pkg/core.py:14  Widget.render
+  pkg/util.py:5  double_all
+  ```
+
+  Send `<path>::<name>` from a line back as the target, such as
+  `pkg/core.py::Widget.render`.
 - `status`, `detect-changes`, `visualize`, `wiki`, `watch`, `forget`,
   `dead-code` and the read-only graph queries (`query` to `refactor` above)
   exit 1 when no graph exists and do not create one. `status`,
@@ -647,11 +667,25 @@ pattern: str    # callers_of, references_to, callees_of, imports_of, importers_o
                 # endpoints_for, consumers_of, file_summary, path_to
 target: str     # Node name, qualified name, or file path
 repo_root: str | None
-detail_level: str = "standard"   # "standard" or "minimal"
-max_results: int = 100           # Minimal mode also caps visible results at 5
+detail_level: str = "standard"   # "standard", "minimal", or "terse"
+max_results: int = 100           # At most 5 in minimal mode, 200 in terse mode
 resolution: str = "all"          # "all", "direct", or "unresolved"
 to: str | None                   # path_to only: the node or file to reach
 ```
+`detail_level="terse"` answers with one text row per hit in `results`:
+`<path>:<line>  <name>`. The path is from the repository root, with forward
+slashes on every system; a file outside the repository keeps its full path.
+The name is the qualified name without its file part, such as
+`Widget.render`, so `<path>::<name>` from a row selects that node again. A
+file's own row shows its path as the name. Line `0` means the graph holds no
+line. For `callers_of`, `callees_of` and `references_to`, the path and line
+are the call site, so each row is still one call. For `imports_of` and
+`importers_of`, they are the import line. For `path_to`, each row is one hop:
+where it is written and the node it reaches. An ambiguous target lists its
+candidates as rows too. Names are made safe the same way as in the other
+modes, and a tab or line break is written as `\u{0009}` or `\u{000A}`, so
+a row is always one line.
+
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the
 call is written outside the row's own `file_path`), and rows whose target was
@@ -749,7 +783,7 @@ limit: int = 20      # At most 100; at most 5 with detail_level "minimal"
 repo_root: str | None
 model: str | None    # Embedding model (falls back to provider-specific env vars)
 provider: str | None # local, openai, google, minimax, voyage
-detail_level: str = "standard"
+detail_level: str = "standard"   # "standard", "minimal", or "terse" (rows as in query_graph_tool)
 include_source: bool = False     # Attach each hit's source lines
 expand_neighbors: bool = False   # With include_source: also the top hits' callers and callees
 max_source_lines: int = 60       # Lines per snippet (1-60)
@@ -760,13 +794,15 @@ loaded when no stored vector was made by it.
 
 Search ranks three times what it shows. `total` and `result_count` count the
 matches it ranked, `results_omitted` those not shown, and `total_is_lower_bound`
-says there may be more.
+says there may be more. A terse answer has the same shape as a terse
+`query_graph_tool` answer: it keeps `result_count`, `results_omitted` and
+`total_is_lower_bound`, and drops `total`, `truncated` and `search_mode`.
 
 `include_source=True` lets you answer from the reply instead of opening the
 files. All snippets share one budget of 240 lines, or 700 with
 `expand_neighbors=True`, which adds up to four callers and callees for each of
 the top three hits. A cut snippet carries `source_truncated`. Source is not
-attached when `detail_level="minimal"`.
+attached when `detail_level` is `"minimal"` or `"terse"`.
 
 `kind` is applied before the hits are cut. Test code ranks below production
 code unless the query asks about tests (`kind="Test"`, or a word such as

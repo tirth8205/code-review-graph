@@ -325,6 +325,45 @@ BUDGETS: dict[str, dict[str, Any]] = {
         # the caller's own value is the ceiling.
         "worst_max": 40_000,
     },
+    # The same widest call-site list, as one "<path>:<line>  <name>" row per
+    # call site. Measured 896 (len/4) and 1,707 (tiktoken) at the 100-result
+    # default, against 16,948 and 21,646 for the standard rows above, and
+    # 1,281 and 2,437 for all 146 call sites. The terse ceiling is 200 rows.
+    "query_graph_tool:terse": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "CALLEE_QN", "detail_level": "terse"},
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "detail_level": "terse",
+            "max_results": HUGE,
+        },
+        "default_max": 3_500,
+        "worst_max": 5_000,
+    },
+    # An ambiguous target lists its candidates as rows. Measured 241 and 407;
+    # the standard answer to the same call is 3,239 and 3,995.
+    "query_graph_tool:terse-ambiguous": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "helper_0_0", "detail_level": "terse"},
+        "worst": {
+            "pattern": "callers_of", "target": "helper_0_0", "detail_level": "terse",
+            "max_results": HUGE,
+        },
+        "default_max": 1_000,
+        "worst_max": 1_000,
+    },
+    "query_graph_tool:path_to-terse": {
+        "tool": "query_graph_tool",
+        "default": {
+            "pattern": "path_to", "target": "helper_0_0_5", "to": "helper_0_0_0",
+            "detail_level": "terse",
+        },
+        "worst": {
+            "pattern": "path_to", "target": "helper_0_0_5", "to": "helper_0_0_0",
+            "detail_level": "terse", "max_results": HUGE,
+        },
+        "default_max": 600,
+        "worst_max": 600,
+    },
     # A route is one answer, so neither max_results nor the minimal cap cuts it.
     # What bounds it is _MAX_ROUTE_HOPS rows. This walks one helper chain across
     # the fixture, the longest route it holds.
@@ -360,6 +399,15 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "default_max": 8_000,
         # 100 rows, the ceiling in query.py.
         "worst_max": 30_000,
+    },
+    # One row per hit. Measured 228 and 403 at the default 20 hits, and 882
+    # and 1,683 at the 100-row ceiling, which is the standard one.
+    "semantic_search_nodes_tool:terse": {
+        "tool": "semantic_search_nodes_tool",
+        "default": {"query": "helper", "detail_level": "terse"},
+        "worst": {"query": "helper", "limit": HUGE, "detail_level": "terse"},
+        "default_max": 1_000,
+        "worst_max": 3_500,
     },
     "embed_graph_tool": {
         # sentence-transformers is not a test dependency, so this exercises
@@ -847,6 +895,8 @@ MAX_CEILINGS = {
     "query._MAX_IMPACT_FILES": (query._MAX_IMPACT_FILES, 200),
     "query._MAX_SEARCH_RESULTS_STANDARD": (query._MAX_SEARCH_RESULTS_STANDARD, 100),
     "query._MAX_SEARCH_RESULTS_MINIMAL": (query._MAX_SEARCH_RESULTS_MINIMAL, 5),
+    "query._MAX_SEARCH_RESULTS_TERSE": (query._MAX_SEARCH_RESULTS_TERSE, 100),
+    "query._MAX_TERSE_QUERY_RESULTS": (query._MAX_TERSE_QUERY_RESULTS, 200),
     "query._SEARCH_WINDOW_FACTOR": (query._SEARCH_WINDOW_FACTOR, 3),
     "query._MAX_LARGE_FUNCTIONS_STANDARD": (query._MAX_LARGE_FUNCTIONS_STANDARD, 100),
     "query._MAX_LARGE_FUNCTIONS_MINIMAL": (query._MAX_LARGE_FUNCTIONS_MINIMAL, 25),
@@ -1172,6 +1222,53 @@ class TestTruncationContract:
         assert set(minimal["results"][0]) <= {
             "name", "kind", "relative_path", "line_start", "line_count",
         }
+
+    @pytest.mark.parametrize("tool, kwargs", [
+        (
+            "query_graph_tool",
+            {"pattern": "callers_of", "target": "CALLEE_QN", "max_results": 5},
+        ),
+        ("semantic_search_nodes_tool", {"query": "helper", "limit": 5}),
+    ])
+    def test_terse_costs_less_than_minimal_for_the_same_hits(self, tool, kwargs, repo):
+        """Terse is the cheapest way to ask where things are.
+
+        Five hits each way, so the comparison is row for row: minimal caps at
+        five, and terse must undercut it there, not only by listing fewer.
+        """
+        costs = {}
+        for level in ("standard", "minimal", "terse"):
+            result = _call(tool, {"tool": tool}, {**kwargs, "detail_level": level}, repo)
+            assert len(result["results"]) == 5, (level, result)
+            costs[level] = count_tokens(result, repo["root"])
+        assert costs["terse"] < costs["minimal"] < costs["standard"], costs
+        assert costs["terse"] * 2 < costs["minimal"], costs
+
+    def test_terse_query_holds_its_own_ceiling(self, repo, monkeypatch):
+        # The fixture's widest answer is under 200 rows, so a lower ceiling
+        # proves the cap is applied, and the counts still cover everything.
+        monkeypatch.setattr(query, "_MAX_TERSE_QUERY_RESULTS", 7)
+        result = _call(
+            "query_graph_tool", {"tool": "query_graph_tool"},
+            {
+                "pattern": "callers_of", "target": "CALLEE_QN",
+                "detail_level": "terse", "max_results": HUGE,
+            },
+            repo,
+        )
+        assert len(result["results"]) == 7
+        assert result["results_omitted"] == result["result_count"] - 7 > 0
+
+    def test_terse_search_uses_its_ceiling(self, repo):
+        result = _invoke(
+            crg_main.semantic_search_nodes_tool,
+            repo_root=repo["root"], query="helper", limit=HUGE, detail_level="terse",
+        )
+        assert len(result["results"]) == query._MAX_SEARCH_RESULTS_TERSE
+        assert result["results_omitted"] == (
+            result["result_count"] - query._MAX_SEARCH_RESULTS_TERSE
+        ) > 0
+        assert all(isinstance(row, str) for row in result["results"])
 
     def test_traversal_stops_walking_when_the_budget_ends(self, repo, monkeypatch):
         walked: list[str] = []

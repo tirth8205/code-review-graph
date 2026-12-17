@@ -647,8 +647,12 @@ async def query_graph_tool(
             that one non-test symbol has resolves to it; otherwise the answer
             is "ambiguous" and lists qualified names to choose from.
         repo_root: Repository root path. Auto-detected if omitted.
-        detail_level: "standard" for full output, "minimal" for compact summary. Default: standard.
-        max_results: Maximum results to return. Default: 100.
+        detail_level: "standard" for full output, "minimal" for compact summary,
+            "terse" for one "<path>:<line>  <name>" row per hit, path from the
+            repo root (for callers_of, callees_of and references_to, the call
+            site). Send <path>::<name> back as a target. Default: standard.
+        max_results: Maximum results to return. Default: 100. At most 5 with
+            "minimal" and 200 with "terse".
         resolution: "all" (default), "direct" for only calls bound to an indexed
             node, or "unresolved" for only the bare-name matches.
         to: For path_to, the node name, qualified name, or file path to reach.
@@ -745,11 +749,14 @@ async def semantic_search_nodes_tool(
         provider: Embedding provider: "local" (default), "openai", "google",
                   "minimax", or "voyage". Must match the provider used during
                   embed_graph.
-        detail_level: "standard" for full output, "minimal" for compact summary. Default: standard.
+        detail_level: "standard" for full output, "minimal" for compact summary,
+                      "terse" for one "<path>:<line>  <name>" row per hit, path
+                      from the repo root. Default: standard.
         include_source: Return the source of each hit alongside its location,
                         so you can answer without opening the files. Costs
                         tokens; leave off when you only need locations.
-                        Ignored when detail_level is "minimal". Default: False.
+                        Ignored when detail_level is "minimal" or "terse".
+                        Default: False.
         expand_neighbors: With include_source, also return each top hit's direct
                           callers and callees with their source, so one call
                           answers "how does X work". Default: False.

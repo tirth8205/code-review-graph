@@ -32,6 +32,8 @@ QUERY_PATTERNS = (
     "path_to",
 )
 SEARCH_KINDS = ("File", "Class", "Function", "Type", "Test")
+# "terse" prints one "<path>:<line>  <name>" line per hit instead of JSON.
+DETAIL_LEVELS = ("standard", "minimal", "terse")
 READ_ONLY_COMMANDS = {
     "status",
     "search",
@@ -118,11 +120,13 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("query")
     search.add_argument("--kind", choices=SEARCH_KINDS, default=None)
     search.add_argument("--limit", type=int, default=20)
+    search.add_argument("--detail-level", choices=DETAIL_LEVELS, default=None)
     _add_common(search)
     query = sub.add_parser("query", help="Query graph relationships")
     query.add_argument("pattern", choices=QUERY_PATTERNS)
     query.add_argument("target")
     query.add_argument("--to", default=None, help="For path_to: the node or file to reach")
+    query.add_argument("--detail-level", choices=DETAIL_LEVELS, default=None)
     _add_common(query)
     impact = sub.add_parser("impact", help="Analyze change blast radius")
     impact.add_argument("--files", nargs="+", default=None)
@@ -196,10 +200,14 @@ def _command_args(args: argparse.Namespace, root: Path) -> list[str]:
         if args.kind:
             result.extend(("--kind", args.kind))
         result.extend(("--limit", str(args.limit)))
+        if args.detail_level:
+            result.extend(("--detail-level", args.detail_level))
     elif command == "query":
         result.extend((args.pattern, args.target))
         if args.to:
             result.extend(("--to", args.to))
+        if args.detail_level:
+            result.extend(("--detail-level", args.detail_level))
     elif command == "impact":
         if args.files:
             result.extend(("--files", *args.files))
