@@ -772,8 +772,8 @@ class _GoTypes:
 
         Go takes a promoted method from the shallowest embedding that has
         it, so the first level that answers a call is the answer. Each level
-        also says whether it holds an embedding whose methods the graph does
-        not show: an interface, or a type the graph cannot name.
+        also says whether it holds an embedding the graph cannot name.
+        Known interfaces stay in the level so callers can distinguish them.
         """
         key = (type_name, package_dir)
         if key not in self._levels:
@@ -792,7 +792,6 @@ class _GoTypes:
                             elif embedded not in seen:
                                 seen.add(embedded)
                                 level.add(embedded)
-                                hidden = hidden or not self.is_closed(embedded)
                 if not level and not hidden:
                     break
                 levels.append((level, hidden))
@@ -3516,7 +3515,7 @@ class GraphStore:
         # may be a type with the interface's own name (``gh.Config`` holding
         # a ``config.Config``).
         hidden = not index.is_closed(receiver) or through_alias({package_dir})
-        for level, level_hidden in index.promoted_from(type_name, package_dir):
+        for level, missing in index.promoted_from(type_name, package_dir):
             # ``type Context struct { *web.Context }`` has ``web.Context``'s
             # methods.
             promoted = methods_of(level)
@@ -3527,12 +3526,15 @@ class GraphStore:
                     return [], methods, False
                 return promoted, candidates, False
             hidden = (
-                hidden or level_hidden
+                hidden or any(not index.is_closed(key) for key in level)
                 or through_alias({directory for _, directory in level})
             )
+            if missing and not hidden:
+                # An unknown embedding such as sync.Mutex gives no evidence
+                # for an unrelated Lock in this file or an imported package.
+                return [], [], bool(candidates)
         if hidden:
-            # The method may come from an interface, or from a type outside
-            # the graph that is one (``struct { io.Reader }``).
+            # A known interface or a method declared through an alias.
             return [], methods, False
         # A struct the graph holds in full, with every type it embeds, and
         # none has the method: ``opts.Remotes()`` calls a func-typed field.

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Go calls through embedded types such as `sync.Mutex` no longer list unrelated
+  repository methods as callees when the embedded type is outside the graph.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
