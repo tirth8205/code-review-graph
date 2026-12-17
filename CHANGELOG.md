@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a JavaScript or TypeScript `get` accessor is now a call to the getter.
+  `this.isB` in the class's own methods, `m.isB` where `m` is declared as the
+  class, and `new Mode().isB` give the getter a caller, so `callers_of`,
+  `references_to` and the impact radius no longer report 0 for a getter that is
+  only ever read. Receivers of unknown type are still not linked. Rebuild the
+  graph to pick this up.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
