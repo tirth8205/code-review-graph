@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- PHP calls on an unimported class now use the caller's namespace when
+  multiple classes share its name. Unrelated imports no longer get test coverage.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

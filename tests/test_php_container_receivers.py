@@ -65,13 +65,15 @@ def _test_file(body: str) -> str:
     )
 
 
-def _build(tmp_path: Path, body: str) -> GraphStore:
+def _build(tmp_path: Path, body: str, *, import_a: bool = True) -> GraphStore:
     files = {
         "composer.json": _COMPOSER,
         _A: _ACTION.format(name="A"),
         _B: _ACTION.format(name="B"),
         _TEST: _test_file(body),
     }
+    if not import_a:
+        files[_TEST] = files[_TEST].replace("use App\\Actions\\A;\n", "")
     for rel, source in files.items():
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +100,29 @@ def _pinned_to(tmp_path: Path, body: str) -> tuple[dict, dict]:
         _tests_for(tmp_path, _A, "A.execute"),
         _tests_for(tmp_path, _B, "B.execute"),
     )
+
+
+@pytest.mark.parametrize("body", [
+    "app(A::class)->execute(1);",
+    "resolve(A::class)->execute(1);",
+    "$a = new A(); $a->execute(1);",
+    "(new A())->execute(1);",
+])
+def test_unimported_receiver_uses_its_own_namespace(tmp_path, body):
+    local = "tests/Feature/A.php"
+    path = tmp_path / local
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        _ACTION.format(name="A").replace("App\\Actions", "Tests\\Feature"), encoding="utf-8",
+    )
+    _build(tmp_path, body, import_a=False).close()
+    assert _tests_for(tmp_path, local, "A.execute") == {"test_it_runs": None}
+    assert "test_it_runs" not in _tests_for(tmp_path, _B, "B.execute")
+
+
+def test_unimported_receiver_without_local_match_does_not_cover_b(tmp_path):
+    _build(tmp_path, "app(A::class)->execute(1);", import_a=False).close()
+    assert "test_it_runs" not in _tests_for(tmp_path, _B, "B.execute")
 
 
 def test_a_variable_holding_a_container_lookup_pins_the_call(tmp_path: Path) -> None:
@@ -279,7 +304,7 @@ def test_a_container_lookup_counts_as_a_call_to_the_class(tmp_path: Path) -> Non
     )
     rows = store._conn.execute(
         "SELECT extra FROM edges WHERE kind = 'CALLS' AND target_qualified = ?",
-        (f"{tmp_path}/{_A}::A",),
+        (f"{tmp_path.as_posix()}/{_A}::A",),
     ).fetchall()
     store.close()
 

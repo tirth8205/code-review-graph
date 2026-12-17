@@ -473,9 +473,19 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             new_target = disambiguate(
                 candidates, row["file_path"], class_name, language
             )
+            via = "import"
+            if new_target is None and language == "php" and receiver_scope:
+                # An unimported A in App\Http names App\Http\A even when
+                # another namespace also defines A with the same method.
+                local = [
+                    candidate for candidate in candidates
+                    if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
+                ]
+                if len(local) == 1:
+                    new_target = local[0]
+                    via = "namespace"
             if new_target is None:
                 continue
-            via = "import"
 
         extra["scoped_resolved"] = True
         extra["scoped_via"] = via

@@ -4581,6 +4581,10 @@ class GraphStore:
                     )
 
             context_file = edge["file_path"]
+            if context_file.endswith(".php") and edge_extra.get("receiver_scope"):
+                # The scoped pass already tried the class named by new or
+                # the container. An import of another class cannot answer.
+                candidates = []
             caller = edge[caller_column]
             caller_language = language_lookup.get(caller, "")
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
