@@ -10,6 +10,15 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Python: a parameter annotated with a dotted name, such as `task: asyncio.Task`
+  or `task: pkg.shapes.Task`, is no longer linked to a same-named class of the
+  caller's file. The type is read in the module its prefix names, so
+  `asyncio.Task` links to no repository method and `pkg.shapes.Task`,
+  `shapes.Task` and `sh.Task` link to `pkg/shapes.py`. A return annotation
+  such as `-> pkg.shapes.Task` is read the same way (#1296).
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
