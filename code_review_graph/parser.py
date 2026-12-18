@@ -9258,6 +9258,15 @@ class CodeParser:
                 )
             type_node = node.child_by_field_name("type")
             self._store_typed_binding(result, name_node, type_node)
+            if name_node is not None and type_node is not None:
+                # ``asyncio.Task`` is not the ``Task`` of this file: keep the
+                # prefix, so only the module it names can answer.
+                name = name_node.text.decode("utf-8", errors="replace")
+                path = self._base_type_path(
+                    type_node.text.decode("utf-8", errors="replace"),
+                )
+                if name in result and path and "." in path:
+                    result[name] = path
 
         elif language == "kotlin" and node.type in (
             "class_parameter", "parameter", "variable_declaration",
@@ -9545,6 +9554,15 @@ class CodeParser:
             class_name = type_name.rsplit(".", 1)[-1]
             return f"{self._qualify(class_name, package_file, None)}.{method}"
 
+        if (
+            language == "python"
+            and "." in type_name
+            and type_name.split(".", 1)[0] not in defined_names
+        ):
+            # A dotted annotation is read through the module its prefix names,
+            # by the receiver evidence, not by its last name here. A prefix
+            # this file defines, as in ``Outer.Inner``, is a class.
+            return None
         base_type = self._base_type_name(type_name)
         if not base_type:
             return None
@@ -9935,7 +9953,13 @@ class CodeParser:
                 for name, type_name in self._collect_function_typed_parameters(
                     node, "python",
                 ).items():
-                    scoped[name] = ("class", type_name)
+                    scoped[name] = (
+                        self._python_dotted_annotation_evidence(
+                            type_name, context.file_path, context,
+                        )
+                        if "." in type_name
+                        else None
+                    ) or ("class", type_name.rsplit(".", 1)[-1])
                 name_node = node.child_by_field_name("name")
                 function_name = (
                     name_node.text.decode("utf-8", errors="replace")
@@ -10686,8 +10710,19 @@ class CodeParser:
             # outside the repository is no class of it.
             return ("unknown", "") if root in context.imported_names else None
         if "." in rest:
-            # ``pkg.models.Pool`` is left to the name, as before, unless this
-            # file has a ``Pool`` of its own, which it cannot mean.
+            # ``import pkg.shapes`` then ``pkg.shapes.Task``: the module the
+            # whole prefix names says what ``Task`` is.
+            module_file = self._resolve_module_to_file(
+                type_path.rsplit(".", 1)[0], context.file_path, "python",
+            )
+            if module_file and self._python_module_defines_class(
+                module_file, type_name,
+            ):
+                return "class", _python_qualified_class_identity(
+                    module_file, type_name,
+                )
+            # Otherwise ``pkg.models.Pool`` is left to the name, as before,
+            # unless this file has a ``Pool`` of its own, which it cannot mean.
             if type_name in context.class_names or type_name in context.imported_names:
                 return "unknown", ""
             return "class", type_name

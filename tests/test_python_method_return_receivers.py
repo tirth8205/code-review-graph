@@ -628,12 +628,87 @@ def test_a_dotted_return_is_read_in_the_module_its_prefix_names(tmp_path):
     assert "use_part" in _callers(
         tmp_path, _qn(tmp_path, "pkg/shapes.py", "Part.bend"),
     )
-    assert set(_bindings(tmp_path, "pkg/runner.py", "task").values()) == {"unknown"}
+    # ``-> asyncio.Task`` is no class here; ``-> pkg.shapes.Task`` is the one
+    # ``pkg/shapes.py`` defines.
+    assert sorted(_bindings(tmp_path, "pkg/runner.py", "task").values()) == [
+        "class", "unknown",
+    ]
+    assert "use_shaped" in _callers(
+        tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel"),
+    )
     assert set(_bindings(tmp_path, "pkg/use.py", "task").values()) == {"unknown"}
     assert "use_pool" in _callers(
         tmp_path, _qn(tmp_path, "pkg/models.py", "Pool.urlopen"),
     )
     assert not _callers(tmp_path, _qn(tmp_path, "pkg/decoy.py", "Pool.urlopen"))
+
+
+_DOTTED_PARAMETERS = '''\
+import asyncio
+
+import pkg.shapes
+import pkg.shapes as sh
+from pkg import shapes
+
+
+class Task:
+    def cancel(self):
+        return None
+
+
+class Outer:
+    class Inner:
+        def go(self):
+            return 1
+
+
+def stop(task: asyncio.Task):
+    return task.cancel()
+
+
+def stop_quoted(task: "asyncio.Task"):
+    return task.cancel()
+
+
+def stop_shape(task: pkg.shapes.Task):
+    return task.cancel()
+
+
+def stop_module(task: shapes.Task):
+    return task.cancel()
+
+
+def stop_alias(task: sh.Task):
+    return task.cancel()
+
+
+def stop_local(task: Task):
+    return task.cancel()
+
+
+def go_inner(found: Outer.Inner):
+    return found.go()
+'''
+
+
+def test_a_dotted_parameter_annotation_is_read_in_the_module_its_prefix_names(
+    tmp_path,
+):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "shapes.py").write_text(_SHAPES, encoding="utf-8")
+    (package / "runner.py").write_text(_DOTTED_PARAMETERS, encoding="utf-8")
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "pkg/runner.py", "Task.cancel")) == {
+        "stop_local",
+    }
+    assert {"stop_shape", "stop_module", "stop_alias"} <= _callers(
+        tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel"),
+    )
+    assert "go_inner" in _callers(
+        tmp_path, _qn(tmp_path, "pkg/runner.py", "Inner.go"),
+    )
 
 
 # ---------------------------------------------------------------------------
