@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Review requests match whole path components, so asking about `core.py`
+  no longer picks up `score.py`. An empty name is now reported as
+  unmatched instead of marking every file as changed.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on

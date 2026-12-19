@@ -35,7 +35,9 @@ def graph(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('tool', [query.get_impact_radius, review.get_review_context])
 @pytest.mark.parametrize('detail', ['minimal', 'standard'])
-@pytest.mark.parametrize('path', ['src/ap.py', 'src/ghost.py', 'src/app.py::handle'])
+@pytest.mark.parametrize(
+    'path', ['src/ap.py', 'src/ghost.py', 'src/app.py::handle', '', 'pp.py', 'rc/app.py'],
+)
 def test_unmatched_path_is_unknown(graph, tool, detail, path):
     result = tool(changed_files=[path], detail_level=detail)
     assert result['risk'] == 'unknown'
@@ -268,18 +270,23 @@ def test_empty_request_keeps_the_no_changes_answer(reopening_graph):
     assert 'unmatched_files' not in context
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        'pre-existing, not introduced by #1084: get_files_matching() builds an '
-        'unescaped LIKE suffix, so an empty path resolves to every file in the '
-        'graph and the request reads as a low-risk all-clear'
-    ),
-)
 @pytest.mark.parametrize('tool', TOOLS)
-def test_empty_string_path_is_not_an_all_clear(graph, tool):
-    result = tool(changed_files=['src/app.py', ''], detail_level='minimal')
-    assert result['risk'] != 'low'
+@pytest.mark.parametrize('detail', DETAILS)
+def test_empty_string_path_is_not_an_all_clear(graph, tool, detail):
+    result = tool(changed_files=['src/app.py', ''], detail_level=detail)
+    assert result['risk'] == 'high'
+    assert result['unmatched_files'] == ['']
+
+
+def test_suffix_matches_whole_path_components(graph):
+    store, root = graph
+    app = (root / 'src' / 'app.py').as_posix()
+    for name in ('app.py', 'src/myapp.py', 'other_src/app.py'):
+        store.upsert_node(NodeInfo('File', name, name, 1, 1, 'python'))
+
+    assert store.get_files_matching('') == []
+    assert store.get_files_matching('src\\app.py') == [app]
+    assert set(store.get_files_matching('app.py')) == {app, 'app.py', 'other_src/app.py'}
 
 
 # ---------------------------------------------------------------------------
