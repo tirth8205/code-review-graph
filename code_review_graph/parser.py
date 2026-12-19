@@ -8889,7 +8889,7 @@ class CodeParser:
     _UNRESOLVED_TYPE_LANGUAGES = frozenset({
         "java", "kotlin", "javascript", "typescript", "tsx",
     })
-    _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type"})
+    _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type", "type"})
     _NON_RECEIVER_TYPE_NAMES = frozenset({
         "Array", "Collection", "Dict", "Iterable", "List", "Map", "Mapping",
         "MutableList", "MutableMap", "MutableMapping", "ReadonlyArray",
