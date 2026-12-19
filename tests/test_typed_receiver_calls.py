@@ -245,3 +245,25 @@ def test_this_call_resolves_to_its_enclosing_class(tmp_path: Path) -> None:
     assert _calls_from(edges, "::Second.run") == [
         f"{source.resolve().as_posix()}::Second.work",
     ]
+
+
+def test_python_builtin_type_receiver_resolves_like_typing_type(tmp_path: Path) -> None:
+    module = tmp_path / "m.py"
+    module.write_text(
+        "from typing import Type\n\n\n"
+        "class Pool:\n"
+        "    @classmethod\n"
+        "    def create(cls):\n"
+        "        return cls()\n\n\n"
+        "def use_typing(cls: Type[Pool]):\n"
+        "    return cls.create()\n\n\n"
+        "def use_builtin(cls: type[Pool]):\n"
+        "    return cls.create()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    target = f"{module.resolve().as_posix()}::Pool.create"
+    assert _calls_from(edges, "::use_typing") == [target]
+    assert _calls_from(edges, "::use_builtin") == [target]
