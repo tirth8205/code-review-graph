@@ -11,6 +11,24 @@ def _calls_from(edges, source_suffix: str) -> list[str]:
     ]
 
 
+def test_python_typed_receivers_keep_unicode_class_names(tmp_path: Path) -> None:
+    source = tmp_path / "names.py"
+    source.write_text(
+        "class Caf:\n    def work(self): ...\n\n"
+        "class Café:\n    def work(self): ...\n\n"
+        "class 连接池:\n    def work(self): ...\n\n"
+        "def use(value: Café):\n    value.work()\n\n"
+        "def call(value: 连接池):\n    value.work()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(source)
+
+    path = source.resolve().as_posix()
+    assert _calls_from(edges, "::use") == [f"{path}::Café.work"]
+    assert _calls_from(edges, "::call") == [f"{path}::连接池.work"]
+
+
 def test_python_imported_class_and_typed_receivers_resolve(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
     pkg.mkdir()
