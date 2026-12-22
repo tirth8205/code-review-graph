@@ -9481,11 +9481,12 @@ class CodeParser:
     def _base_type_path(cls, annotation: str) -> Optional[str]:
         """Like :meth:`_base_type_name`, with any dotted prefix kept.
 
-        ``Optional[asyncio.Task]`` gives ``asyncio.Task``.
+        ``Optional[asyncio.Task]`` gives ``asyncio.Task``. Keep Unicode letters
+        intact so that a type such as ``Café`` cannot resolve to ``Caf``.
         """
         current = annotation.strip()
         for _ in range(4):
-            match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
+            match = re.search(r"[\"']?([^\W\d][\w.]*)", current)
             if match is None:
                 return None
             path = match.group(1)

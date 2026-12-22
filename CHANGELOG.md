@@ -10,6 +10,11 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Calls on typed receivers now keep Unicode letters in the class name. A
+  parameter annotated as `Café` could previously point to methods on `Caf`.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
