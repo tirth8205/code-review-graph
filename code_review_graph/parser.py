@@ -777,7 +777,10 @@ _SQL_KEYWORDS: frozenset[str] = frozenset({
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_PARSER_LOAD_TIMEOUT_SECONDS = 5.0
+# Only a grammar that hangs should reach this limit (#459). A healthy one loads
+# in under a second, but the first load after an install or a reboot can take
+# more than five on a slow or busy disk. An edit hook ends an update after 30.
+_DEFAULT_PARSER_LOAD_TIMEOUT_SECONDS = 20.0
 _PARSER_PROBE_RESULTS: dict[str, bool] = {}
 _PARSER_PROBE_FAILURE_DETAILS: dict[str, str] = {}
 _PARSER_PROBE_LOCK = threading.Lock()
@@ -840,6 +843,11 @@ def _parser_probe_env() -> dict[str, str]:
 def _install_hint_for_probe_failure(detail: str) -> str | None:
     """Return installable guidance for common probe failure modes."""
     lowered = detail.lower()
+    if "did not load within" in lowered:
+        return (
+            "If the machine was busy, run 'code-review-graph build' again; "
+            "CRG_PARSER_LOAD_TIMEOUT_SECONDS sets a longer limit"
+        )
     if "tree_sitter_language_pack" in lowered and (
         "modulenotfounderror" in lowered
         or "no module named" in lowered
@@ -911,7 +919,12 @@ def _run_parser_load_probe(grammar: str, timeout_seconds: float) -> bool:
             env=_parser_probe_env(),
             cwd=_parser_probe_cwd(),
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        _PARSER_PROBE_FAILURE_DETAILS[grammar] = (
+            f"it did not load within {timeout_seconds:g} seconds"
+        )
+        return False
+    except OSError as exc:
         _PARSER_PROBE_FAILURE_DETAILS[grammar] = str(exc)
         logger.debug("tree-sitter parser probe failed for %s: %s", grammar, exc)
         return False
@@ -4283,6 +4296,14 @@ class CodeParser:
                 return None
             self._parsers[language] = parser
         return self._parsers[language]
+
+    def grammar_failed_to_load(self, path: Path) -> bool:
+        """Return whether this process could not load the grammar of *path*."""
+        language = self.detect_language(path)
+        custom = self._custom_languages.get(language or "")
+        grammar = custom.grammar if custom is not None else language
+        with _PARSER_PROBE_LOCK:
+            return _PARSER_PROBE_RESULTS.get(grammar or "") is False
 
     def clear_caches(
         self, include_parsers: bool = False, release_memory: bool = True

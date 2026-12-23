@@ -604,6 +604,7 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_PARSE_WORKERS` | Most parse workers a build or update starts | the number of CPUs, at most `8` |
 | `CRG_PARSE_EXECUTOR` | `process` or `thread`: how parse workers run. The MCP server, and Windows with no terminal, use threads | `process` |
 | `CRG_SERIAL_PARSE` | Set to `1` to parse one file at a time (for debugging) | - |
+| `CRG_PARSER_LOAD_TIMEOUT_SECONDS` | How long the parser of a language may take to load before its files are skipped | `20` |
 | `CRG_ENABLE_ENRICHMENT` | Set to `1` to resolve Python method calls with Jedi on every build and update (needs the `enrichment` extra; about a second more per Python file). Same as `build --enrich` | off |
 | `CRG_DISABLE_ENRICHMENT` | Set to `1` to never run Jedi, even when asked to | - |
 
