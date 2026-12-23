@@ -594,6 +594,10 @@ exit `75` (`EX_TEMPFAIL`).
   `Warning: no source files found under <root>. Is this the project root?`
   on stderr. Run it from the project root, or pass `--repo`.
 - Look for a parse warning (next entry) after `update`.
+- `Skipping unavailable tree-sitter parser for <language>` means that the build
+  parsed no file of that language. If the reason is that it `did not load within
+  20 seconds`, the machine was very busy: run `build` again, or set
+  `CRG_PARSER_LOAD_TIMEOUT_SECONDS` to a longer limit.
 - After upgrading to 2.4.0, run `code-review-graph build` once. `update` parses
   only changed files, so files of the new types (HTML, XSLT, Liquid, JSON,
   plain YAML, `.cjs` and `.kts`) that have not changed since reach the graph

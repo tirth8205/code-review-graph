@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from code_review_graph import parser as parser_module
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 
 
@@ -83,6 +85,66 @@ def test_probe_timeout_skips_only_the_failing_grammar(monkeypatch):
     assert CodeParser()._get_parser("tsx") is None
     assert probe_calls == ["tsx", "python"]
     assert language_pack.calls == ["python"]
+
+
+def test_grammar_that_takes_seconds_to_load_is_used(monkeypatch):
+    """A cold start on a slow disk took more than the old limit of 5 seconds."""
+
+    def fake_run(command, **kwargs):
+        if kwargs["timeout"] < 10:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return _completed()
+
+    monkeypatch.delenv("CRG_PARSER_LOAD_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(parser_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        parser_module.importlib,
+        "import_module",
+        lambda _name: _FakeLanguagePack(),
+    )
+
+    assert CodeParser()._get_parser("typescript") is not None
+
+
+def test_probe_timeout_warning_says_what_to_do(monkeypatch, caplog):
+    def fake_run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setenv("CRG_PARSER_LOAD_TIMEOUT_SECONDS", "7")
+    monkeypatch.setattr(parser_module.subprocess, "run", fake_run)
+
+    with caplog.at_level("WARNING"):
+        assert CodeParser()._get_parser("typescript") is None
+
+    assert "for typescript: it did not load within 7 seconds" in caplog.text
+    assert "CRG_PARSER_LOAD_TIMEOUT_SECONDS" in caplog.text
+
+
+@pytest.mark.parametrize("file_count", [1, 9], ids=["serial", "parallel"])
+def test_update_keeps_files_whose_grammar_did_not_load(
+    tmp_path, monkeypatch, file_count
+):
+    monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")  # shares the probe results
+    names = [f"module_{i}.py" for i in range(file_count)]
+    for name in names:
+        (tmp_path / name).write_text("def before():\n    pass\n", encoding="utf-8")
+
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(tmp_path, store)
+        for name in names:
+            (tmp_path / name).write_text("def after():\n    pass\n", encoding="utf-8")
+
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "python", False)
+        failed = incremental_update(tmp_path, store, changed_files=names)
+        kept = {node.name for f in names for node in store.get_nodes_by_file(str(tmp_path / f))}
+
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "python", True)
+        incremental_update(tmp_path, store, changed_files=names)
+        updated = {node.name for f in names for node in store.get_nodes_by_file(str(tmp_path / f))}
+
+    assert sorted(error["file"] for error in failed["errors"]) == names
+    assert "before" in kept
+    assert "after" in updated and "before" not in updated
 
 
 def test_nonzero_probe_skips_only_the_failing_grammar(monkeypatch):

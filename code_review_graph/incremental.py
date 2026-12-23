@@ -358,6 +358,8 @@ _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
+# An update reports a file like this as failed, so that it keeps its rows.
+_GRAMMAR_NOT_LOADED = "its tree-sitter grammar could not be loaded"
 
 
 def _load_pending_paths(store: GraphStore, key: str) -> set[str]:
@@ -3824,6 +3826,8 @@ def incremental_update(
                 source = abs_path.read_bytes()
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
+                if not nodes and parser.grammar_failed_to_load(abs_path):
+                    raise RuntimeError(_GRAMMAR_NOT_LOADED)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
                 continue
@@ -3852,6 +3856,10 @@ def incremental_update(
                 max_outstanding=2 * _MAX_PARSE_WORKERS,
             )) as results:
                 for rel_path, nodes, edges, error, fhash in results:
+                    if not (nodes or error) and parser.grammar_failed_to_load(
+                        repo_root / rel_path
+                    ):
+                        error = _GRAMMAR_NOT_LOADED
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})

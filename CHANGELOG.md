@@ -10,6 +10,14 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- On a slow or busy machine a build could leave out every file of a language,
+  because its parser had only 5 seconds to load. It has 20 now, and the warning
+  names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
+  still cannot be loaded, `update` keeps what the graph holds for the changed
+  files and reports them, instead of removing them from the graph.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
