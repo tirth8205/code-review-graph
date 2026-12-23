@@ -10,6 +10,12 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Change reviews no longer list every function in an edited file when your git
+  config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
+  `color.diff=always` or `diff.interHunkContext`.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
