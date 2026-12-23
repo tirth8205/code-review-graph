@@ -2091,6 +2091,9 @@ _JS_IMPORT_ORIGINAL_PREFIX_KEY = "__crg_js_import_original__:"
 # ``const ns = require(...)``), not to one of its exports. Only such a name
 # makes ``new ns.X()`` mean the module's own ``X``.
 _JS_NAMESPACE_IMPORT_KEY = "__crg_js_namespace_import__:"
+# Marks a JS/TS local name bound to the default export of a module. The importer
+# chooses that name, so it says nothing about the function or class behind it.
+_JS_DEFAULT_IMPORT_KEY = "__crg_js_default_import__:"
 # Marks a Python local name bound to a MODULE rather than to a symbol inside
 # one (``from . import cli``). The value is that module's file; a reference to
 # the name belongs to the file node, not to ``<file>::<name>``.
@@ -9549,11 +9552,8 @@ class CodeParser:
         if not base_type:
             return None
         if base_type in import_map:
-            resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(base_type, import_map),
-                import_map[base_type],
-                file_path,
-                language,
+            resolved = self._resolve_import_binding(
+                base_type, import_map, file_path, language,
             )
             if resolved:
                 return f"{resolved}.{method}"
@@ -22367,7 +22367,9 @@ class CodeParser:
         for child in clause_node.children:
             if child.type == "identifier":
                 # Default import
-                import_map[child.text.decode("utf-8", errors="replace")] = module
+                local_name = child.text.decode("utf-8", errors="replace")
+                import_map[local_name] = module
+                import_map[f"{_JS_DEFAULT_IMPORT_KEY}{local_name}"] = module
             elif child.type == "namespace_import":
                 for sub in child.children:
                     if sub.type == "identifier":
@@ -23797,15 +23799,33 @@ class CodeParser:
                 # module's file node; `<pkg>/__init__.py::cli` (what this used
                 # to produce) matches no node in any graph.
                 return module_binding
-            resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(call_name, import_map),
-                import_map[call_name],
-                file_path,
-                language,
+            resolved = self._resolve_import_binding(
+                call_name, import_map, file_path, language,
             )
             if resolved:
                 return resolved
         return call_name
+
+    def _resolve_import_binding(
+        self,
+        local_name: str,
+        import_map: dict[str, str],
+        file_path: str,
+        language: str,
+    ) -> Optional[str]:
+        """Resolve a local name of *import_map* to the symbol it stands for."""
+        module = import_map[local_name]
+        if f"{_JS_DEFAULT_IMPORT_KEY}{local_name}" in import_map:
+            module_file = self._resolve_module_to_file(module, file_path, language)
+            target = module_file and self._resolve_exported_symbol(module_file, "default")
+            if target:
+                return target
+        return self._resolve_imported_symbol(
+            self._js_imported_symbol_name(local_name, import_map),
+            module,
+            file_path,
+            language,
+        )
 
     def _resolve_imported_symbol(
         self,
@@ -23924,6 +23944,15 @@ class CodeParser:
             if child.type != "export_statement":
                 continue
 
+            if symbol_name == "default" and any(
+                sub.type == "default" for sub in child.children
+            ):
+                result = self._resolve_default_export(
+                    child, module_file, language, import_map, seen,
+                )
+                self._export_symbol_cache[cache_key] = result
+                return result
+
             export_clause = None
             target_module = None
             has_star_export = False
@@ -23944,7 +23973,7 @@ class CodeParser:
                     names = [
                         part.text.decode("utf-8", errors="replace")
                         for part in spec.children
-                        if part.type in ("identifier", "property_identifier")
+                        if part.type in ("identifier", "property_identifier", "default")
                     ]
                     if not names:
                         continue
@@ -23959,7 +23988,15 @@ class CodeParser:
                         if resolved_module:
                             result = self._resolve_exported_symbol(
                                 resolved_module, original_name, seen,
-                            ) or self._qualify(original_name, resolved_module, None)
+                            )
+                            if result is None and exported_name != "default":
+                                # An unnamed default export is best known by the
+                                # name that this module gives it.
+                                result = self._qualify(
+                                    exported_name if original_name == "default" else original_name,
+                                    resolved_module,
+                                    None,
+                                )
                             self._export_symbol_cache[cache_key] = result
                             return result
                     result = self._qualify(original_name, module_file, None)
@@ -23981,6 +24018,51 @@ class CodeParser:
 
         self._export_symbol_cache[cache_key] = None
         return None
+
+    def _resolve_default_export(
+        self,
+        statement,
+        module_file: str,
+        language: str,
+        import_map: dict[str, str],
+        seen: set[tuple[str, str]],
+    ) -> Optional[str]:
+        """Resolve what an ``export default`` *statement* exports, if it has a name."""
+        declaration = statement.child_by_field_name("declaration")
+        if declaration is not None:
+            exported = declaration.child_by_field_name("name")
+        else:
+            exported = statement.child_by_field_name("value")
+        if exported is None or exported.type not in ("identifier", "type_identifier"):
+            return None
+        name = exported.text.decode("utf-8", errors="replace")
+        # A file can define ``Graph`` and import a type of that name as well.
+        if (
+            declaration is not None
+            or name not in import_map
+            or self._js_file_declares(statement.parent, name)
+        ):
+            return self._qualify(name, module_file, None)
+        origin = self._resolve_module_to_file(import_map[name], module_file, language)
+        if not origin:
+            return None
+        if f"{_JS_DEFAULT_IMPORT_KEY}{name}" in import_map:
+            original_name = "default"
+        else:
+            original_name = self._js_imported_symbol_name(name, import_map)
+        return self._resolve_exported_symbol(origin, original_name, seen)
+
+    @staticmethod
+    def _js_file_declares(root, name: str) -> bool:
+        """Return whether a top-level statement of the JS/TS file *root* declares *name*."""
+        for statement in root.children:
+            declared = [statement.child_by_field_name("name")]
+            if statement.type in ("lexical_declaration", "variable_declaration"):
+                declared = [sub.child_by_field_name("name") for sub in statement.children]
+            if any(node is not None and node.text.decode("utf-8", errors="replace") == name
+                   for node in declared):
+                return True
+        return False
 
     def _qualify(self, name: str, file_path: str, enclosing_class: Optional[str]) -> str:
         """Create a qualified name: file_path::ClassName.name or file_path::name.
