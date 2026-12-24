@@ -9,6 +9,9 @@
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
+  faster: line numbers no longer reread the file from the start for each
+  statement.
 
 ## [2.4.0.1] - 2026-12-15
 
