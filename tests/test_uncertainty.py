@@ -29,6 +29,7 @@ from code_review_graph.tools.query import (
     query_graph,
     semantic_search_nodes,
 )
+from code_review_graph.tools.refactor_tools import refactor_func
 from code_review_graph.uncertainty import (
     LANGUAGE_GAPS,
     MAX_CONFIDENCE_CHARS,
@@ -659,6 +660,72 @@ def test_unresolved_target_on_an_empty_graph_says_build(tmp_path):
 
     assert "graph is empty" in result["confidence"]
     assert "build" in result["confidence"]
+
+
+def _rename(repo: Path, old_name: str) -> dict:
+    return refactor_func(
+        mode="rename", old_name=old_name, new_name="renamed", repo_root=str(repo),
+    )
+
+
+def test_rename_of_an_unknown_name_carries_the_query_marker(repo):
+    """A rename preview says why it found nothing, as query_graph does (#1329)."""
+    result = _rename(repo, "NoSuchSymbol")
+    query = query_graph(
+        pattern="callers_of", target="NoSuchSymbol", repo_root=str(repo),
+    )
+
+    assert result["status"] == "not_found"
+    assert "NoSuchSymbol" in result["confidence"]
+    assert result["confidence"] == query["confidence"]
+
+
+def test_rename_on_an_empty_graph_says_build(tmp_path):
+    root = (tmp_path / "empty").resolve()
+    (root / ".code-review-graph").mkdir(parents=True)
+    (root / ".git").mkdir()
+    GraphStore(root / ".code-review-graph" / "graph.db").close()
+
+    result = _rename(root, "Anything")
+
+    assert result["status"] == "not_found"
+    assert "graph is empty" in result["confidence"]
+    assert "build" in result["confidence"]
+
+
+def test_rename_of_a_moved_definition_says_stale_not_unindexed(repo):
+    """The graph holds the symbol, so "not indexed" would be false.
+
+    The file keeps an old mtime, so only the missing definition shows that the
+    graph is out of date.
+    """
+    auth = repo / "auth.py"
+    auth.write_text("import os\n\n\ndef login():\n    pass\n", encoding="utf-8")
+    os.utime(auth, (1, 1))
+
+    result = _rename(repo, "login")
+
+    assert result["status"] == "not_found"
+    assert "stale" in result["confidence"]
+    assert "auth.py" in result["confidence"]
+    assert "update" in result["confidence"]
+    assert "not indexed" not in result["confidence"]
+
+
+def test_successful_rename_has_no_confidence_key(repo):
+    result = _rename(repo, "login")
+
+    assert result["status"] == "ok"
+    assert "confidence" not in result
+
+
+def test_rename_failure_degrades_to_no_marker(repo, monkeypatch):
+    monkeypatch.setattr(uncertainty, "not_indexed_note", lambda target: 1 / 0)
+
+    result = _rename(repo, "NoSuchSymbol")
+
+    assert result["status"] == "not_found"
+    assert "confidence" not in result
 
 
 def test_resolved_target_with_results_still_has_no_marker(repo):

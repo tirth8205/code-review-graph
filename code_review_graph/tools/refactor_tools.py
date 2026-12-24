@@ -8,11 +8,13 @@ from typing import Any
 from ..hints import generate_hints, get_session
 from ..incremental import find_project_root
 from ..refactor import (
+    _rename_target,
     apply_refactor,
     find_dead_code,
     rename_preview,
     suggest_refactorings,
 )
+from ..uncertainty import rename_not_found_confidence
 from ._common import (
     _bounded,
     _get_store,
@@ -97,10 +99,16 @@ def refactor_func(
                 }
             preview = rename_preview(store, old_name, new_name)
             if preview is None:
-                return {
+                missing: dict[str, Any] = {
                     "status": "not_found",
                     "summary": f"No node found matching '{old_name}'.",
                 }
+                note = rename_not_found_confidence(
+                    store, root, old_name, _rename_target(store, old_name),
+                )
+                if note:
+                    missing["confidence"] = note
+                return missing
             # Bound only the response copy. ``preview`` is the object held in
             # the pending-refactor registry, so apply_refactor still writes
             # every edit; slicing it here would silently drop real edits.
