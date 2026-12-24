@@ -9,6 +9,8 @@
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+- `detect-changes` and the affected-flows tool answer much faster when many
+  flows run through the changed files.
 
 ## [2.4.0.1] - 2026-12-15
 

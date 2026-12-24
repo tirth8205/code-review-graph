@@ -5713,6 +5713,20 @@ class GraphStore:
         ).fetchone()
         return self._row_to_node(row) if row else None
 
+    def iter_nodes_by_ids(self, node_ids: Iterable[int]) -> Iterator[GraphNode]:
+        """Yield the nodes with these ids, in no set order; unknown ids are skipped."""
+        ids = list(node_ids)
+        batch_size = 450
+        for i in range(0, len(ids), batch_size):
+            batch = ids[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(  # nosec B608
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                yield self._row_to_node(row)
+
     def get_nodes_by_kind(
         self,
         kinds: list[str],
