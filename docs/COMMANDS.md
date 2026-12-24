@@ -976,7 +976,9 @@ keeps every edit, so `apply_refactor_tool` applies the full set.
 `old_name` is matched exactly: a name, `Class.method` or a qualified name such as
 `pkg/util.py::helper`. When a bare name belongs to several symbols, the first by
 file and line is renamed and the preview's `qualified_name` says which; pass a
-qualified name to pick another. A name that matches no symbol gives `not_found`.
+qualified name to pick another. A name that matches no symbol gives `not_found`,
+and so does a symbol that moved since the last build. A `confidence` note then
+says whether the graph is empty, out of date or has no such name.
 The preview also edits the import and export lines that name the symbol. Each
 edit carries the `column` where the old name starts and its `site` (`definition`,
 `call`, `reference`, `import`, `export`, `attribute` or `__all__`), and applying
