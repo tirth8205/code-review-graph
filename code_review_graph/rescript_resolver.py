@@ -105,6 +105,8 @@ def resolve_rescript_cross_module(store: GraphStore) -> dict:
     call_updates: list[tuple[str, int]] = []
     open_call_updates: list[tuple[str, str, int]] = []
     for row in call_rows:
+        if row["file_path"] not in rescript_files:
+            continue
         target = row["target_qualified"]
         if "::" in target:
             continue  # already resolved
@@ -137,6 +139,8 @@ def resolve_rescript_cross_module(store: GraphStore) -> dict:
         "WHERE kind = 'IMPORTS_FROM'"
     ).fetchall()
     for row in import_rows_full:
+        if row["file_path"] not in rescript_files:
+            continue
         target = row["target_qualified"]
         if target in rescript_files:
             continue  # already a file path
