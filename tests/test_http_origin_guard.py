@@ -185,3 +185,67 @@ class TestHelpers:
         assert not is_loopback_bind(" 127.0.0.1")
         assert not is_loopback_bind("")
         assert not is_loopback_bind("0.0.0.0")
+
+    def test_split_host_port_rejects_non_ascii_digits_without_raising(self) -> None:
+        # Latin-1 superscripts (U+00B2/B3/B9) satisfy str.isdigit() but fail int();
+        # Arabic-Indic digits satisfy both but are not valid ASCII TCP port digits.
+        assert split_host_port("127.0.0.1:\xb2") == ("", None)
+        assert split_host_port("[::1]:\xb3") == ("", None)
+        assert split_host_port("127.0.0.1:\u0665\u0665\u0665\u0665") == ("", None)
+
+
+class TestDuplicateHeadersAndLatin1Ports:
+    """Duplicate Host/Origin headers and non-ASCII port digits must be rejected."""
+
+    @staticmethod
+    def _run_guard(headers: list[tuple[bytes, bytes]]) -> tuple[int, bool]:
+        import asyncio
+
+        reached = False
+        status_code = 0
+
+        async def app(scope, receive, send) -> None:
+            nonlocal reached
+            reached = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def send(message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+
+        guard = LoopbackOriginGuard(app, host=HOST, port=PORT)
+        scope = {"type": "http", "headers": headers}
+        asyncio.run(guard(scope, lambda: None, send))
+        return status_code, reached
+
+    def test_duplicate_origin_header_cannot_bypass_guard(self) -> None:
+        status, reached = self._run_guard(
+            [
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+                (b"origin", b"https://evil.example"),
+                (b"origin", BASE_URL.encode("latin-1")),
+            ]
+        )
+        assert status == 403
+        assert not reached
+
+    def test_duplicate_host_header_cannot_bypass_guard(self) -> None:
+        status, reached = self._run_guard(
+            [
+                (b"host", b"evil.example"),
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+            ]
+        )
+        assert status == 403
+        assert not reached
+
+    def test_latin1_superscript_digit_port_returns_403_without_crash(self) -> None:
+        status, reached = self._run_guard(
+            [
+                (b"host", b"127.0.0.1:\xb2"),
+            ]
+        )
+        assert status == 403
+        assert not reached
