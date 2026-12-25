@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -281,6 +282,75 @@ class TestConfigParsing:
         original = load_config(sample_config_file)
         updated = remove_repo_from_config("nonexistent", config_path=sample_config_file)
         assert len(updated.repos) == len(original.repos)
+
+    @staticmethod
+    def _config_with_offline_repo(tmp_path):
+        """watch.toml with comments, a live repo and one on an unmounted drive."""
+        for name in ("repo-a", "repo-b"):
+            (tmp_path / name / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        config.write_text(
+            "# my watch list\n"
+            "[daemon]\n"
+            "poll_interval = 5   # slower polling\n"
+            "\n"
+            "# work repo\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "repo-a").as_posix()}"\n'
+            'alias = "alpha"\n'
+            "\n"
+            "# external drive, often unmounted\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "offline").as_posix()}"\n'
+            'alias = "mono"\n',
+            encoding="utf-8",
+        )
+        return config
+
+    def test_add_repo_keeps_unloaded_entries_and_comments(self, tmp_path):
+        """add only appends; a repo the daemon skips today stays in the file."""
+        config = self._config_with_offline_repo(tmp_path)
+        before = config.read_text(encoding="utf-8")
+
+        cfg = add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+
+        assert [r.alias for r in cfg.repos] == ["alpha", "repo-b"]
+        after = config.read_text(encoding="utf-8")
+        assert after.startswith(before)
+        assert [r["alias"] for r in tomllib.loads(after)["repos"]] == ["alpha", "mono", "repo-b"]
+
+    def test_remove_repo_keeps_unloaded_entries_and_comments(self, tmp_path):
+        """remove deletes only its own [[repos]] table and the comment above it."""
+        config = self._config_with_offline_repo(tmp_path)
+
+        cfg = remove_repo_from_config("alpha", config_path=config)
+
+        assert cfg.repos == []
+        assert config.read_text(encoding="utf-8") == (
+            "# my watch list\n"
+            "[daemon]\n"
+            "poll_interval = 5   # slower polling\n"
+            "\n"
+            "# external drive, often unmounted\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "offline").as_posix()}"\n'
+            'alias = "mono"\n'
+        )
+
+    def test_add_repo_to_inline_repos_array_keeps_entries(self, tmp_path):
+        """A layout that can't be edited in place is rewritten without losing repos."""
+        (tmp_path / "repo-b" / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        offline = (tmp_path / "offline").as_posix()
+        config.write_text(f'repos = [{{path = "{offline}", alias = "mono"}}]\n', encoding="utf-8")
+
+        add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+
+        repos = tomllib.loads(config.read_text(encoding="utf-8"))["repos"]
+        assert [(r["path"], r["alias"]) for r in repos] == [
+            (offline, "mono"),
+            (str((tmp_path / "repo-b").resolve()), "repo-b"),
+        ]
 
 
 # ===========================================================================
