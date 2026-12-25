@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Asking what references a C# class or interface now lists the code that uses it
+  as a parameter, return, field, property, event or delegate type, also inside
+  `List<Order>`, `Order[]` and `Order?`. Changing a type shows that code in the
+  impact too. A name that fits several types is not linked. Neither is a name used
+  inside a type with a base, if any type in the repository has a nested type of
+  that name, because the base may declare it. The next `update` reads existing C#
+  files once to add the links (#1225).
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

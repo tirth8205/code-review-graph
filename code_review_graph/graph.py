@@ -1831,6 +1831,10 @@ class GraphStore:
         updates: list[tuple[str, str, str, float, str, str | None, int]] = []
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
+            if row["kind"] == "REFERENCES" and "csharp_raw_target" in extra:
+                # The C# binder owns these. It tells ``Box`` from ``Box<T>``,
+                # which share a base name here.
+                return
             candidates = current(base)
             endpoint = row[column]
             if len(candidates) > 1:

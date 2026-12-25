@@ -251,11 +251,36 @@ update parses no files; successful full flow replacement clears it atomically.
 This reuses the existing full trace until the binder can provide a complete
 affected set for incremental tracing.
 
-`CSHARP_IDENTITY_VERSION = "6"` upgrades the old namespace-free format, the
+C# signatures also reference the types they name. A parameter, return, field, property,
+indexer, event, delegate or operator type, and the type arguments, array and nullable
+element types inside it, give a `REFERENCES` edge. Its source is the member's node where
+there is one, else the enclosing type, else the file. Predefined types, `dynamic` and the
+enclosing type parameters are skipped. Base lists (`INHERITS`), `new T()` (a constructor
+call), attributes, casts, `typeof`, function pointers, local variables and patterns emit
+no `REFERENCES`. The edge keeps the normalized name (no spaces, comments or `@`) in
+`csharp_raw_target` and binds through the same type lookup as a constructor call, so
+namespaces, usings, aliases, nested types, generic arity and project-owned global usings
+apply. The edge stays unbound, with that name as its target and `unresolved_targets` like
+an unbound call, for:
+
+- a type that names no declaration (`System.Uri`, `List<Order>`), or more than one (two
+  namespaces both imported, a partial type declared in several files);
+- a type nested in a constructed generic (`Outer<Order>.Inner`), or an alias of one
+  (`using Ints = Lib.Box<int>;`);
+- a name used inside a type with a base list, if the type does not declare it itself and
+  any type in the repository nests a type of that name. The base may declare it, which
+  would hide an outer type, and bases are not searched. If nothing in the repository
+  nests a type of that name, an outer type of the name is bound, as `INFERRED`, even
+  where a base outside the repository, or a nested delegate, declares it.
+
+Rebinding, and the raw restore before a target file is deleted, treat these edges like
+calls. They do not touch `TESTED_BY` mirrors or flows, which only follow `CALLS`.
+
+`CSHARP_IDENTITY_VERSION = "7"` upgrades the old namespace-free format, the
 nested-type-only format proposed in #937, and graphs lacking per-call lexical
 context, static/callable evidence, generic arity, attribute-marked tests such as
-xUnit `[Fact]`, or `new T()` calls. Incremental updates reparse existing C# files
-despite matching hashes.
+xUnit `[Fact]`, `new T()` calls, or signature type references. Incremental updates
+reparse existing C# files despite matching hashes.
 The attempted version is recorded together with
 failed file paths; subsequent updates retry those files alone and preserve their
 last stored data until parsing succeeds. This avoids extending #944's repeated
