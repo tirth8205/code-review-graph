@@ -8434,6 +8434,11 @@ class CodeParser:
 
         is_cpp = any(node.language == "cpp" for node in nodes)
         is_go = any(node.language == "go" for node in nodes)
+        is_python = any(node.language == "python" for node in nodes)
+        python_class_scopes = {
+            node.name for node in nodes
+            if node.language == "python" and node.kind == "Class"
+        }
 
         def cpp_resolution_extra(
             extra: dict,
@@ -8707,6 +8712,16 @@ class CodeParser:
                 and (not has_receiver or cpp_lexical_receiver)
             ):
                 entries = candidate_entries(edge.target, edge.kind)
+                if is_python and not has_receiver:
+                    # An unqualified name never resolves to a class attribute
+                    # in Python; methods need ``self.``/``cls.``. Keeping them
+                    # here made builtins or imports with the same name as a
+                    # method look like calls to that method.
+                    entries = [
+                        (qualified, parent)
+                        for qualified, parent in entries
+                        if parent not in python_class_scopes
+                    ]
                 candidates = [qualified for qualified, _ in entries]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
