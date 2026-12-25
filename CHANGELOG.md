@@ -10,6 +10,15 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- `detect-changes` and the review tools now count a decorator, attribute or
+  template header as part of the definition below it. A diff that only dropped
+  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
+  changed function and no risk in Python and Rust, and the same went for
+  TypeScript methods and exported classes, Dart and C++ templates. Run
+  `code-review-graph build` once to get it for files already in the graph.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
