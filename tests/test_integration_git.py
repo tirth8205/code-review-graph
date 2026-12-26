@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
-from code_review_graph.changes import parse_git_diff_ranges
+from code_review_graph.changes import DiffRanges, parse_git_diff_ranges
 from code_review_graph.errors import ChangeDiscoveryError
 from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import GraphStore
@@ -415,6 +415,38 @@ def test_git_discovery_preserves_literal_separator_characters(
 # ------------------------------------------------------------------
 # 2. parse_git_diff_ranges with a real git repo
 # ------------------------------------------------------------------
+
+
+def test_quoted_paths_with_spaces_keep_their_own_diff_ranges(tmp_path: Path) -> None:
+    """Git appends a tab even when it also C-quotes the name."""
+    repo = _init_repo(tmp_path)
+    _git_ok(repo, "config", "core.quotePath", "true")
+    _git_ok(repo, "config", "diff.renames", "true")
+    old, new = "旧 文件.py", "新 文件.py"
+    (repo / old).write_text("first = 1\nsecond = 2\nthird = 3\nfourth = 4\n")
+    _git_ok(repo, "add", "--", old)
+    _git_ok(repo, "commit", "-m", "add file with a space")
+
+    (repo / "a.py").write_text("def alpha():\n    return 2\n")
+    _git_ok(repo, "mv", "--", old, new)
+    (repo / new).write_text("first = 1\nthird = 3\nfourth = 4\n")
+
+    ranges = parse_git_diff_ranges(str(repo), base="HEAD")
+    assert ranges == {"a.py": [(2, 2)], new: [(1, 1)]}
+    assert isinstance(ranges, DiffRanges)
+    assert ranges.deletions[new].old_path == old
+
+
+def test_quoted_headers_in_a_hunk_do_not_steal_the_next_edit(tmp_path: Path) -> None:
+    """The removed and added lines look exactly like a pair of quoted paths."""
+    repo = _init_repo(tmp_path)
+    path = repo / "example.txt"
+    path.write_text('-- "a/caf\\303\\251 menu"\t\nkeep\nold\n')
+    _git_ok(repo, "add", "--", path.name)
+    _git_ok(repo, "commit", "-m", "add example")
+    path.write_text('++ "b/caf\\303\\251 menu"\t\nkeep\nnew\n')
+
+    assert parse_git_diff_ranges(str(repo), base="HEAD") == {path.name: [(1, 1), (3, 3)]}
 
 
 def test_parse_git_diff_ranges_real_git(git_repo: Path) -> None:

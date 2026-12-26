@@ -360,10 +360,9 @@ def _unquote_c_path(quoted: str) -> str:
 def _diff_header_path(rest: str, prefix: str = "b/") -> str | None:
     """Extract the path from the text after ``+++ `` (or ``--- ``).
 
-    Git writes the path three ways, and only the plainest one is a bare
-    ``b/path``: it appends a TAB when the path contains a space, and
-    C-quotes the whole ``"b/path"`` when it contains a non-ASCII or control
-    byte. Returns None for ``/dev/null``, the post-image of a deleted file
+    Git appends a TAB when the path contains a space, even when it also
+    C-quotes the whole ``"b/path"`` for a non-ASCII or control byte.
+    Returns None for ``/dev/null``, the post-image of a deleted file
     (and the pre-image of a new one). *prefix* is ``"a/"`` for ``--- ``.
     """
     rest = rest.rstrip("\r")
@@ -380,20 +379,13 @@ def _diff_header_path(rest: str, prefix: str = "b/") -> str | None:
     return None
 
 
-# The post-image header, in every spelling git writes it: a bare ``b/path``,
-# the same with the TAB git appends when the path contains a space, the
-# C-quoted ``"b/path"`` it uses when the path contains a non-ASCII or
-# control byte, and ``/dev/null`` for a deleted file. Anchored on those
-# three shapes so an added line that merely starts with "+++ " is not read
-# as a header.
+# Both plain and C-quoted paths can have a trailing TAB. Keep the anchors
+# so text after a closing quote cannot become part of the path.
 _POST_IMAGE_HEADER = re.compile(
-    r'^\+\+\+ (/dev/null|"b/(?:[^"\\]|\\.)*"|b/.*)$'
+    r'^\+\+\+ (/dev/null|"b/(?:[^"\\]|\\.)*"\t?|b/.*)$'
 )
-# The pre-image header, in the same spellings. A deleted line whose text
-# starts with "-- a/" also reads "--- a/...", so this one only counts when the
-# next line is a post-image header, which is how git always writes the pair.
 _PRE_IMAGE_HEADER = re.compile(
-    r'^--- (/dev/null|"a/(?:[^"\\]|\\.)*"|a/.*)$'
+    r'^--- (/dev/null|"a/(?:[^"\\]|\\.)*"\t?|a/.*)$'
 )
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -490,21 +482,22 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     old_file: str | None = None
 
     lines = diff_text.splitlines()
+    git_diff = False
     for index, line in enumerate(lines):
-        file_match = _POST_IMAGE_HEADER.match(line)
-        if file_match:
-            current_file = _diff_header_path(file_match.group(1))
-            if index == 0 or not _PRE_IMAGE_HEADER.match(lines[index - 1]):
-                # No pre-image header for this file: its old side has the
-                # same path, not the previous file's.
-                old_file = current_file
+        # A hunk can itself contain what looks like a --- / +++ pair.
+        # Git marks each new file explicitly. Plain unified diffs need
+        # the header pair alone to switch files.
+        if line.startswith("diff --git "):
+            git_diff = True
+            current_file = None
             continue
-        pre_match = _PRE_IMAGE_HEADER.match(line)
-        if pre_match and index + 1 < len(lines) and _POST_IMAGE_HEADER.match(
-            lines[index + 1]
-        ):
-            old_file = _diff_header_path(pre_match.group(1), "a/")
-            continue
+        if not git_diff or current_file is None:
+            post = _POST_IMAGE_HEADER.match(line)
+            if post:
+                current_file = _diff_header_path(post.group(1))
+                pre = _PRE_IMAGE_HEADER.match(lines[index - 1]) if index else None
+                old_file = _diff_header_path(pre.group(1), "a/") if pre else current_file
+                continue
 
         hunk_match = _HUNK_HEADER.match(line)
         if not hunk_match or current_file is None:
