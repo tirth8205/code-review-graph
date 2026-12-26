@@ -1200,6 +1200,20 @@ def _has_incompatible_schema(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
     return True
 
 
+def corruption_error(
+    db_path: str | Path, exc: sqlite3.DatabaseError
+) -> CorruptGraphDatabaseError | None:
+    """*exc* as a :class:`CorruptGraphDatabaseError`, or None when it is not damage.
+
+    For a file that opens and turns out to be damaged further in: SQLite reads
+    a page only when a statement needs it, so opening the graph proves little.
+    """
+    path = Path(db_path)
+    if is_lock_error(exc) or not _is_unreadable_database(path, exc):
+        return None
+    return CorruptGraphDatabaseError(path, exc)
+
+
 def discard_corrupt_database(db_path: str | Path) -> bool:
     """Delete an unusable graph database and its WAL sidecars.
 

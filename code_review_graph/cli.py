@@ -1626,6 +1626,17 @@ def main() -> None:
             file=sys.stderr,
         )
         raise SystemExit(1) from None
+    except sqlite3.DatabaseError as exc:
+        # The graph opened, and a page this command needed is damaged.
+        code = getattr(exc, "sqlite_errorcode", None) or 0
+        if code & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise
+        print(
+            f"Error: the graph database is damaged ({exc}). Run "
+            "`code-review-graph build` to rebuild it from scratch.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
 
 
 # Subparsers that _dispatch() needs after parsing, to print a subcommand's help

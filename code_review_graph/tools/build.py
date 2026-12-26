@@ -19,6 +19,7 @@ from ..build_state import (
     read_build_state,
 )
 from ..constants import normalize_file_path
+from ..graph import corruption_error, discard_corrupt_database
 from ..incremental import (
     VERIFIED_FILE_COUNT_KEY,
     _prepare_db_path,
@@ -555,6 +556,61 @@ def build_or_update_graph(
     lock, contended = _lock_or_skip(db_path, wait_for_lock)
     if contended is not None:
         return contended
+
+    def run() -> dict[str, Any]:
+        return _build_holding_lock(
+            root,
+            db_path,
+            full_rebuild=full_rebuild,
+            base=base,
+            postprocess=postprocess,
+            recurse_submodules=recurse_submodules,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            recover_corrupt=recover_corrupt,
+            enrich=enrich,
+            follow_symlinks=follow_symlinks,
+        )
+
+    try:
+        try:
+            return run()
+        except sqlite3.DatabaseError as exc:
+            # The file opened, and a page inside it is damaged. Opening is
+            # where ``_open_graph_store`` replaces an unusable graph, so
+            # without this every later ``build`` stops at the same page.
+            damage = corruption_error(db_path, exc)
+            if damage is None:
+                raise
+            if not (full_rebuild and recover_corrupt):
+                raise damage from exc
+            logger.warning(
+                "Graph database at %s is damaged (%s); discarding it and "
+                "building from scratch.",
+                db_path, damage.reason,
+            )
+        # Once, and outside the handler: a second failure is not old damage.
+        discard_corrupt_database(db_path)
+        return run()
+    finally:
+        lock.release()
+
+
+def _build_holding_lock(
+    root: Path,
+    db_path: Path,
+    *,
+    full_rebuild: bool,
+    base: str | None,
+    postprocess: str,
+    recurse_submodules: bool | None,
+    embedding_provider: str | None,
+    embedding_model: str | None,
+    recover_corrupt: bool,
+    enrich: bool | None,
+    follow_symlinks: bool | None,
+) -> dict[str, Any]:
+    """The body of :func:`build_or_update_graph`, which holds the write lock."""
     store = None
     try:
         recovery_reason: str | None = None
@@ -801,11 +857,8 @@ def build_or_update_graph(
         build_result["repaired_interrupted_build"] = interrupted
         return build_result
     finally:
-        try:
-            if store is not None:
-                store.close()
-        finally:
-            lock.release()
+        if store is not None:
+            store.close()
 
 
 def _lock_or_skip(
