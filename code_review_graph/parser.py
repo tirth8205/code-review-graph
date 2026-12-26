@@ -2953,6 +2953,52 @@ def _python_decorator_names(node) -> list[str]:
     return names
 
 
+# Nodes that wrap a definition together with its decorators, its ``export`` or
+# its ``template <...>``.
+_DEFINITION_WRAPPERS = frozenset({
+    "decorated_definition", "export_statement", "template_declaration",
+})
+# Decorators and attributes that some grammars put beside the definition.
+_DECORATOR_SIBLINGS = {
+    "dart": "annotation",
+    "rust": "attribute_item",
+    "tsx": "decorator",
+    "typescript": "decorator",
+}
+_MAX_DECORATOR_SIBLINGS = 50
+
+
+def _lines_above_definition(node, language: str) -> int:
+    """How many lines above *node* belong to the definition it holds.
+
+    A node's ``line_start`` is the line of the grammar's definition node. Java
+    or C# keep annotations inside it, but Python, Rust, TypeScript, Dart and C++
+    leave decorators, attributes or a template header outside, on the lines
+    above.
+    """
+    outer = node
+    parent = node.parent
+    if parent is not None and (
+        parent.type in _DEFINITION_WRAPPERS
+        or (language == "dart" and parent.type == "method_signature")
+    ):
+        outer = parent
+    first = outer.start_point[0]
+    decorator = _DECORATOR_SIBLINGS.get(language)
+    sibling = outer.prev_sibling if decorator is not None else None
+    # Each step costs a search of the parent's children, so the walk over the
+    # comments above a definition is bounded.
+    for _ in range(_MAX_DECORATOR_SIBLINGS):
+        if sibling is None:
+            break
+        if sibling.type == decorator:
+            first = sibling.start_point[0]
+        elif "comment" not in sibling.type:
+            break
+        sibling = sibling.prev_sibling
+    return node.start_point[0] - first
+
+
 def _python_method_return_annotation(node) -> str:
     """Return annotation a call to this method gives back, or ``""``.
 
@@ -17527,6 +17573,10 @@ class CodeParser:
         if class_decorators and "decorators" not in extra:
             extra["decorators"] = class_decorators
 
+        lines_above = _lines_above_definition(child, language)
+        if lines_above:
+            extra["lines_above"] = lines_above
+
         docstring = self._get_docstring_summary(child, language)
         if docstring:
             extra["docstring"] = docstring
@@ -17904,6 +17954,10 @@ class CodeParser:
             # Lets consumers tell a constructor from a method; Spring AOP,
             # for one, cannot intercept constructors.
             method_extra["java_constructor"] = True
+
+        lines_above = _lines_above_definition(child, language)
+        if lines_above:
+            method_extra["lines_above"] = lines_above
 
         docstring = self._get_docstring_summary(child, language)
         if docstring:

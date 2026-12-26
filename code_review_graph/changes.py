@@ -763,6 +763,11 @@ def compute_file_churn_with_status(
 # ---------------------------------------------------------------------------
 
 
+def _first_line(node: GraphNode | NodeInfo) -> int:
+    """The line a definition starts on, its decorators and attributes included."""
+    return (node.line_start or 0) - node.extra.get("lines_above", 0)
+
+
 def map_changes_to_nodes(
     store: GraphStore,
     changed_ranges: dict[str, list[tuple[int, int]]],
@@ -815,7 +820,7 @@ def map_changes_to_nodes(
                 continue
             # Check overlap with any changed range.
             for start, end in ranges:
-                if node.line_start <= end and node.line_end >= start:
+                if _first_line(node) <= end and node.line_end >= start:
                     result.append(node)
                     seen.add(node.qualified_name)
                     break
@@ -1183,7 +1188,7 @@ def _review_pure_deletions(
                 and node.line_start is not None
                 and node.line_end is not None
                 and any(
-                    node.line_start <= hunk.anchor < node.line_end
+                    _first_line(node) <= hunk.anchor < node.line_end
                     for hunk in held.hunks
                 )
             )
@@ -1194,7 +1199,7 @@ def _review_pure_deletions(
         for qualified_name, info in old_side.nodes:
             hit = [
                 hunk for hunk in held.hunks
-                if info.line_start <= hunk.old_end
+                if _first_line(info) <= hunk.old_end
                 and info.line_end >= hunk.old_start
             ]
             if not hit:
