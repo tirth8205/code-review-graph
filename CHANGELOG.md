@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Change reviews now keep edits with the correct file when Git quotes a name
+  containing spaces, such as `café menu.py`, or when edited lines look like Git diff headers.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
