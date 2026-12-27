@@ -3479,6 +3479,11 @@ class GraphStore:
         if class_file:
             qualified = f"{class_file}::{class_name}"
             return qualified if inheritance.is_class(qualified) else None
+        # A bare name does not say which of two same-named classes was meant:
+        # ``x.Foo()`` or an imported factory's ``-> Foo`` is not the local
+        # ``Foo``. Leave those to the file and import evidence.
+        if inheritance.is_shared_name(class_name, caller_language):
+            return None
         return inheritance.resolve_type(class_name, context_file, caller_language)
 
     @staticmethod

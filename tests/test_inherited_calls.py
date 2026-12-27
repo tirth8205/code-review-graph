@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
@@ -619,6 +621,38 @@ def test_python_instance_whose_base_is_outside_the_graph_does_not_bind(tmp_path)
 
     # Mixin may declare ``other`` too, and Python would look there first.
     assert row["target"] == "other"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "from lib import x\n\n\ndef build():\n    return x.Foo()\n",
+        "from lib.x import make\n\n\ndef build():\n    return make()\n",
+    ],
+    ids=["dotted-constructor", "return-annotation"],
+)
+def test_python_instance_of_a_same_named_class_keeps_its_own_method(tmp_path, setup):
+    """A local ``Foo`` must not take a call away from the imported ``Foo``."""
+    head, _, body = setup.partition("\n\n\ndef build():\n    return ")
+    store = _build(tmp_path, {
+        "lib/x.py": (
+            "class Foo:\n    def ping(self):\n        return 2\n\n\n"
+            "def make() -> Foo:\n    return Foo()\n"
+        ),
+        "use.py": (
+            f"{head}\n\n\n"
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Foo(Base):\n    pass\n\n\n"
+            f"def run():\n    s = {body.strip()}\n    return s.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "use.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/lib/x.py::Foo.ping"
 
 
 # -- Updates, cost and other readers -------------------------------------------
