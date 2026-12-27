@@ -52,6 +52,7 @@ from .constants import (
     read_only_requested,
     release_os_memory,
 )
+from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
@@ -957,6 +958,13 @@ _IMPACT_AOP_EXTRA_LIKE = '%"aop_resolved"%'
 _IMPACT_AOP_DIRECTION_CASE = (
     "CASE WHEN e.extra LIKE ? THEN ? ELSE COALESCE(p.direction, ?) END"
 )
+
+# Markdown and RST sections are left out of impact results: a doc that names a
+# symbol does not depend on it the way code does, and change reports list such
+# docs on their own (``doc_sections``). They are sinks, so leaving them out of
+# the answer is the same as never reaching them.
+_DOC_SECTION_N = doc_section_sql("n")
+_DOC_CITE_NEEDLE = f'"{DOC_CITE_KEY}"'
 
 
 def _impact_candidate_sql(resolution_guard: str) -> str:
@@ -5359,6 +5367,7 @@ class GraphStore:
                 "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                 "WHERE s.qn IS NULL "
                 "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                f"AND NOT {_DOC_SECTION_N} "
                 "ORDER BY b.score DESC, b.node_qn "
                 "LIMIT ?",
                 (max_nodes + 1,),
@@ -5371,7 +5380,8 @@ class GraphStore:
                     "JOIN nodes n ON n.qualified_name = b.node_qn "
                     "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                     "WHERE s.qn IS NULL "
-                    "AND n.extra NOT LIKE '%\"verilog_kind\"%'"
+                    "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                    f"AND NOT {_DOC_SECTION_N}"
                 ).fetchone()[0]
             else:
                 total_impacted = len(rows)
@@ -5511,6 +5521,7 @@ class GraphStore:
         impacted_nodes = [
             node for node in impacted_nodes
             if not node.extra.get("verilog_kind")
+            and not is_doc_section(node.kind, node.language)
         ]
         impacted_nodes.sort(
             key=lambda node: (
@@ -6199,17 +6210,21 @@ class GraphStore:
         Counts edges of every kind, which is the measure
         :func:`~code_review_graph.analysis.find_hub_nodes` ranks hubs by,
         without loading every edge into Python. ``include_tests=False``
-        leaves out nodes marked as test code.
+        leaves out nodes marked as test code. Markdown and RST sections and
+        their links to code are not code structure, so they are not counted.
         """
+        not_doc_link = "NOT (e.kind = 'REFERENCES' AND instr(e.extra, ?) > 0)"
         sql = (
-            "SELECT n.qualified_name, "
-            "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name), "
-            "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name) "
-            "FROM nodes n WHERE n.kind != 'File'"
+            "SELECT n.qualified_name, "  # nosec B608
+            "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name "
+            f"AND {not_doc_link}), "
+            "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name "
+            f"AND {not_doc_link}) "
+            f"FROM nodes n WHERE n.kind != 'File' AND NOT {_DOC_SECTION_N}"
         )
         if not include_tests:
             sql += " AND n.is_test = 0 AND n.kind != 'Test'"
-        rows = self._conn.execute(sql).fetchall()
+        rows = self._conn.execute(sql, (_DOC_CITE_NEEDLE, _DOC_CITE_NEEDLE)).fetchall()
         return {row[0]: (int(row[1]), int(row[2])) for row in rows}
 
     def get_communities_by_ids(self, ids: Iterable[int]) -> dict[int, sqlite3.Row]:
@@ -6289,6 +6304,10 @@ class GraphStore:
                 source = r["source_qualified"]
                 target = r["target_qualified"]
                 kind = r["kind"]
+                # A doc's link to code is no dependency: impact and the
+                # bridge ranking both read this graph as code structure.
+                if kind == "REFERENCES" and _DOC_CITE_NEEDLE in (r["extra"] or ""):
+                    continue
                 candidate_weight = IMPACT_EDGE_WEIGHTS.get(
                     kind, IMPACT_DEFAULT_EDGE_WEIGHT,
                 )

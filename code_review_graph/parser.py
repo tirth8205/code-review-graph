@@ -42,6 +42,15 @@ from .constants import (
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .doc_links import (
+    DOC_CITES_KEY,
+    DOC_EXTENSIONS,
+    DOC_LANGUAGES,
+    DOC_SECTION_KIND,
+    doc_links_enabled,
+    is_history_doc,
+    parse_doc_sections,
+)
 from .helm import VALUES_LINE_KEY, template_values_line
 from .npm_alias_resolver import NpmAliasResolver
 
@@ -4253,6 +4262,9 @@ class CodeParser:
         self._import_types: dict[str, list[str]] = _IMPORT_TYPES
         self._call_types: dict[str, list[str]] = _CALL_TYPES
         self._custom_languages: dict[str, CustomLanguage] = {}
+        # Markdown and RST sections (doc_links.py). Read once per parser, so
+        # one build sees one answer; CRG_DOC_LINKS=0 turns them off.
+        self._doc_links = doc_links_enabled()
         if repo_root is not None:
             self._custom_languages = load_custom_languages(
                 Path(repo_root),
@@ -4349,6 +4361,11 @@ class CodeParser:
             return None
         if lang is not None:
             return lang
+        # Markdown and RST are not in the extension map, so a custom language
+        # in languages.toml can still claim them; then it wins, as here.
+        doc_language = DOC_EXTENSIONS.get(suffix) if self._doc_links else None
+        if doc_language is not None and doc_language not in self._custom_languages:
+            return doc_language
         # Only probe shebang for files without any extension — "README", "LICENSE",
         # and other extension-less text files also fall here, but the probe is a
         # cheap 256-byte read that returns None when no shebang is found.
@@ -4518,6 +4535,8 @@ class CodeParser:
             return self._parse_blade(path, source)
         if language == "liquid":
             return self._parse_liquid(path, source)
+        if language in DOC_LANGUAGES and language not in self._custom_languages:
+            return self._parse_doc(path, source, language)
 
         # Vue SFCs: parse with vue parser, then delegate script blocks to JS/TS
         if language == "vue":
@@ -5468,6 +5487,63 @@ class CodeParser:
                     ))
 
         return all_nodes, all_edges
+
+    def _parse_doc(
+        self, path: Path, source: bytes, language: str,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Parse a Markdown or RST file: one ``DocSection`` per heading.
+
+        Each section keeps the names it cites in ``extra`` (see
+        ``doc_links.py``); ``link_doc_sections`` turns those into links once
+        the whole graph is stored. Release notes keep their sections but cite
+        nothing.
+        """
+        file_path_str = normalize_file_path(path)
+        test_file = self._is_test_path(file_path_str)
+        file_node = NodeInfo(
+            kind="File",
+            name=file_path_str,
+            file_path=file_path_str,
+            line_start=1,
+            line_end=source.count(b"\n") + 1,
+            language=language,
+            is_test=test_file,
+        )
+        # Judged inside the repository, so a folder above it named "changes"
+        # does not turn every doc into release notes.
+        relative = repo_relative_path(file_path_str, self._repo_root) or path.name
+        sections, truncated = parse_doc_sections(
+            source, language, cite=not is_history_doc(relative),
+        )
+        if truncated:
+            file_node.extra["doc_truncated"] = True
+        nodes: list[NodeInfo] = [file_node]
+        edges: list[EdgeInfo] = []
+        for section in sections:
+            extra: dict[str, Any] = {
+                "docstring": section.heading,
+                "doc_level": section.level,
+            }
+            if section.cites:
+                extra[DOC_CITES_KEY] = [[text, line] for text, line in section.cites]
+            nodes.append(NodeInfo(
+                kind=DOC_SECTION_KIND,
+                name=section.anchor,
+                file_path=file_path_str,
+                line_start=section.line_start,
+                line_end=section.line_end,
+                language=language,
+                is_test=test_file,
+                extra=extra,
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS",
+                source=file_path_str,
+                target=self._qualify(section.anchor, file_path_str, None),
+                file_path=file_path_str,
+                line=section.line_start,
+            ))
+        return nodes, edges
 
     def _add_html_section(
         self,

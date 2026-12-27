@@ -18,6 +18,18 @@ from typing import Any
 
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import env_float, env_int
+from .doc_links import (
+    CODE_KINDS as _DOC_CITED_KINDS,
+)
+from .doc_links import (
+    DOC_LANGUAGES,
+    CitingSection,
+    has_cited_doc_sections,
+    is_doc_link,
+    is_doc_section,
+    sections_citing,
+    sections_citing_removed,
+)
 from .errors import ChangeDiscoveryError
 from .flows import (
     _trace_single_flow,
@@ -847,6 +859,9 @@ class _DeletionReview:
     removed: list[dict[str, Any]] = field(default_factory=list)
     removed_total: int = 0
     files_not_read: int = 0
+    # Every removed symbol as ``(qualified_name, name)``, unbounded and
+    # unsanitized: what the doc-section lookup matches cites against.
+    removed_names: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _nodes_in_file(store: GraphStore, file_path: str) -> list[GraphNode]:
@@ -993,7 +1008,9 @@ def _removed_symbol_users(store: GraphStore, removed: GraphNode) -> _RemovedUser
         }
 
     for edge in store.get_edges_by_target(qualified_name):
-        if edge.kind != "CONTAINS":
+        # A doc that names the symbol breaks nothing when it goes; it is
+        # listed under ``doc_sections`` instead.
+        if edge.kind != "CONTAINS" and not is_doc_link(edge.extra):
             add(edge.source_qualified, edge.kind, edge.line)
     # TESTED_BY points from the production symbol to its test.
     for edge in store.get_edges_by_source(qualified_name):
@@ -1011,7 +1028,7 @@ def _removed_symbol_users(store: GraphStore, removed: GraphNode) -> _RemovedUser
             continue
         if edge.kind == "TESTED_BY":
             add(edge.target_qualified, edge.kind, edge.line)
-        elif edge.kind != "CONTAINS":
+        elif edge.kind != "CONTAINS" and not is_doc_link(edge.extra):
             add(edge.source_qualified, edge.kind, edge.line)
     found.users = sorted(
         users.values(), key=lambda u: (u["qualified_name"], u["line"] or 0),
@@ -1217,6 +1234,7 @@ def _review_pure_deletions(
                 review.changed.append(survivor)
 
     review.removed_total = len(candidates)
+    review.removed_names = [(item.node.qualified_name, item.node.name) for item in candidates]
     looked_up = candidates[:_MAX_REMOVED_SYMBOLS]
     for item in looked_up:
         item.found = _removed_symbol_users(store, item.node)
@@ -1262,6 +1280,148 @@ def _removed_summary_lines(review: _DeletionReview) -> list[str]:
             )
         lines.append(f"  - Removed but still used: {'; '.join(named)}")
     return lines
+
+
+#: Most doc sections one change analysis lists; ``doc_sections_total`` counts
+#: them all.
+_MAX_DOC_SECTIONS = 50
+#: Most cited names shown per doc section.
+_MAX_DOC_CITES_SHOWN = 3
+#: Most changed code files whose old side is read to find the symbols a doc
+#: may still name after they were renamed or removed by hand.
+_MAX_DOC_OLD_SIDE_FILES = _MAX_DELETION_FILES
+#: Most such symbols matched against docs in one analysis.
+_MAX_DOC_REMOVED_NAMES = 2000
+
+
+def _symbols_gone_since_base(
+    store: GraphStore,
+    changed_files: list[str],
+    deletions: dict[str, FileDeletions],
+    repo_root: str | None,
+    base: str,
+    known: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """``(qualified_name, name)`` of code symbols at *base* the graph lost.
+
+    The deletion review finds the symbols a pure deletion took; a rename by
+    hand or a function rewritten under a new name leaves new lines too, so
+    the old side of each changed code file is read here as well. Only done
+    when some doc section names code at all, so a repository without such
+    docs pays one indexed query.
+    """
+    if repo_root is None or not changed_files or not has_cited_doc_sections(store):
+        return []
+    seen = {qualified_name for qualified_name, _ in known}
+    gone: list[tuple[str, str]] = []
+    parser: CodeParser | None = None
+    read = 0
+    for file_path in changed_files:
+        if read >= _MAX_DOC_OLD_SIDE_FILES or len(gone) >= _MAX_DOC_REMOVED_NAMES:
+            break
+        relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
+        if relative is None:
+            continue
+        if parser is None:
+            parser = CodeParser(Path(repo_root))
+        language = parser.detect_language(Path(file_path))
+        if language is None or language in DOC_LANGUAGES:
+            continue
+        held = deletions.get(file_path)
+        read += 1
+        old_side = _old_side_nodes(
+            parser, repo_root, base, held.old_path if held else relative, file_path,
+        )
+        if old_side is None:
+            continue
+        candidates = [
+            (qualified_name, node.name) for qualified_name, node in old_side.nodes
+            if qualified_name not in seen
+        ]
+        live = {
+            node.qualified_name
+            for node in store.get_nodes_by_qualified_names(qn for qn, _ in candidates)
+        }
+        for qualified_name, name in candidates:
+            if qualified_name not in live:
+                seen.add(qualified_name)
+                gone.append((qualified_name, name))
+    return gone[:_MAX_DOC_REMOVED_NAMES]
+
+
+def _doc_section_entry(section: CitingSection) -> dict[str, Any]:
+    """One doc section for a change report: where it is and what it names."""
+    entry: dict[str, Any] = {
+        "name": _sanitize_name(section.heading or _symbol_part(section.qualified_name)),
+        "qualified_name": _sanitize_name(section.qualified_name),
+        "file": section.file_path,
+        "line": section.line,
+    }
+    if section.cites:
+        entry["cites"] = [_sanitize_name(c) for c in section.cites[:_MAX_DOC_CITES_SHOWN]]
+    if section.cites_removed:
+        entry["cites_removed"] = [
+            _sanitize_name(c) for c in section.cites_removed[:_MAX_DOC_CITES_SHOWN]
+        ]
+    return entry
+
+
+def _doc_sections_for_change(
+    store: GraphStore,
+    changed_nodes: list[GraphNode],
+    removed_names: list[tuple[str, str]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Doc sections that cite a changed or removed symbol, and how many.
+
+    A section the change itself edits is left out: its author has it open.
+    The rest may now say something the code no longer does.
+    """
+    edited = {
+        node.qualified_name for node in changed_nodes
+        if is_doc_section(node.kind, node.language)
+    }
+    targets = [
+        node.qualified_name for node in changed_nodes
+        if node.kind in _DOC_CITED_KINDS and not node.extra.get("verilog_kind")
+    ]
+    found: dict[str, CitingSection] = {}
+    if targets:
+        for section in sections_citing(store, targets, skip=edited):
+            found[section.qualified_name] = section
+    if removed_names:
+        for section in sections_citing_removed(store, removed_names, skip=edited):
+            known = found.get(section.qualified_name)
+            if known is None:
+                found[section.qualified_name] = section
+            else:
+                known.cites_removed = section.cites_removed
+                known.line = min(known.line, section.line)
+    ordered = sorted(found.values(), key=lambda s: (s.file_path, s.line_start))
+    return (
+        [_doc_section_entry(s) for s in ordered[:_MAX_DOC_SECTIONS]],
+        len(ordered),
+    )
+
+
+def _doc_summary_line(
+    entries: list[dict[str, Any]], total: int, root: str | None,
+) -> list[str]:
+    """``- 2 doc section(s) name code this change touches, ...: README.md#usage``."""
+    if not total:
+        return []
+    shown = []
+    for entry in entries[:3]:
+        path = str(entry["file"])
+        if root:
+            relative = _repo_relative_path(normalize_file_path(path), root)
+            path = relative or path
+        anchor = entry["qualified_name"].rsplit("::", 1)[-1]
+        shown.append(_sanitize_name(f"{path}{anchor}"))
+    more = f" and {total - len(shown)} more" if total > len(shown) else ""
+    return [
+        f"  - {total} doc section(s) name code this change touches, check they still hold: "
+        f"{', '.join(shown)}{more}"
+    ]
 
 
 def _symbol_part(qualified_name: str) -> str:
@@ -1770,6 +1930,12 @@ def analyze_changes(
     # Review priorities: top 10 by risk score.
     review_priorities = sorted(node_risks, key=lambda x: x["risk_score"], reverse=True)[:10]
 
+    # Docs that name what changed, so a stale one is caught in review.
+    gone = deletion_review.removed_names + _symbols_gone_since_base(
+        store, changed_files, deletions, repo_root, base, deletion_review.removed_names,
+    )
+    doc_sections, doc_sections_total = _doc_sections_for_change(store, changed_nodes, gone)
+
     # Build summary.
     # "no direct test", not "no test in reach": the graph sees TESTED_BY edges
     # and CALLS paths, not the suite. On the very delta of #1047 two symbols in
@@ -1791,6 +1957,7 @@ def analyze_changes(
         *_removed_summary_lines(deletion_review),
         f"  - {affected['total']} affected flow(s)",
         gap_line,
+        *_doc_summary_line(doc_sections, doc_sections_total, gap_root),
         _OVERALL_RISK_LINE.format(overall_risk),
     ]
 
@@ -1897,6 +2064,10 @@ def analyze_changes(
         # score, and the code around the hole did not change.
         "removed_symbols": deletion_review.removed,
         "removed_symbols_total": deletion_review.removed_total,
+        # Markdown and RST sections that name a changed or removed symbol and
+        # that the change does not edit: docs that may now be stale.
+        "doc_sections": doc_sections,
+        "doc_sections_total": doc_sections_total,
         "review_priorities": review_priorities,
         "functions_truncated": funcs_truncated,
         "yaml_paths_truncated": yaml_paths_truncated,

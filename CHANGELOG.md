@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) files are
+  indexed: each heading becomes a `DocSection` node. A section links to code
+  only when it writes a name as inline code and that name means exactly one
+  function, class, type or test, such as `` `build_index()` ``,
+  `` `GraphStore.get` `` or ``:func:`pkg.core.build_index` ``. Plain words,
+  common words such as `get`, names that fit more than one symbol, names in
+  code blocks and release notes link nothing. `detect-changes`,
+  `detect_changes_tool` and the rename preview of `refactor_tool` list the
+  sections that name a changed, deleted or renamed symbol under
+  `doc_sections`, so a stale doc is caught in review. Applying a rename leaves
+  docs alone. Doc sections stay out of impact results, dead-code checks,
+  communities, hubs and gaps, and search ranks them below code. Set
+  `CRG_DOC_LINKS=0` to turn this off. Run `build` once to index the docs of an
+  existing graph. The graph schema stays at 15.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

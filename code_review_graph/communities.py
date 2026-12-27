@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import env_int
+from .doc_links import DOC_SECTION_SQL, is_doc_section
 from .graph import GraphEdge, GraphNode, GraphStore, _sanitize_name
 
 _CommunityEdge = namedtuple(
@@ -857,8 +858,13 @@ def detect_communities(
             "SELECT kind, source_qualified, target_qualified FROM edges"
         ).fetchall()
     ]
-    # Gather all nodes (exclude File nodes to focus on code entities)
-    unique_nodes = store.get_all_nodes(exclude_files=True)
+    # Gather all nodes (exclude File nodes to focus on code entities). Markdown
+    # and RST sections stay out too: a README's headings are not a module, and
+    # a section naming code in two groups would glue them together.
+    unique_nodes = [
+        node for node in store.get_all_nodes(exclude_files=True)
+        if not is_doc_section(node.kind, node.language)
+    ]
 
     logger.debug(
         "Loaded %d unique nodes, %d edges",
@@ -1036,6 +1042,7 @@ def incremental_detect_communities(
         row = conn.execute(
             f"SELECT COUNT(DISTINCT community_id), "  # nosec B608
             f"SUM(CASE WHEN community_id IS NULL AND kind != 'File' "
+            f"AND NOT {DOC_SECTION_SQL} "
             f"THEN 1 ELSE 0 END) FROM nodes "
             f"WHERE file_path IN ({placeholders})",
             batch,

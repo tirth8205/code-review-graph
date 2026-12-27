@@ -556,6 +556,21 @@ def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
         return None
 
 
+def _run_doc_links(store: GraphStore) -> Optional[dict]:
+    """Link Markdown and RST sections to the code they cite.
+
+    Runs after every other resolver, since any of them can add, move or drop
+    a symbol a doc names. Best-effort like them: a failure costs the doc
+    links, never the build.
+    """
+    try:
+        from .doc_links import link_doc_sections
+        return link_doc_sections(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Doc link pass failed: %s", exc)
+        return None
+
+
 def _run_helm_resolver(store: GraphStore) -> None:
     """Recompute dependencies on chart defaults from indexed YAML files."""
     from .helm import resolve_helm_values
@@ -3417,6 +3432,7 @@ def full_build(
     scoped_stats = _run_scoped_resolver(store, repo_root)
     jedi_stats = _run_jedi_enrichment(store, repo_root, enrich=enrich)
     _relink_stored_edges(store, repo_root, followed_dirs)
+    doc_link_stats = _run_doc_links(store)
     _refresh_target_resolution(store)
     store.set_metadata(_DEPENDENTS_PENDING_KEY, "[]")
     # Storing is over: every file that could be parsed has its rows. Recorded
@@ -3444,6 +3460,7 @@ def full_build(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        "doc_links": doc_link_stats,
     }
 
 
@@ -3964,6 +3981,10 @@ def incremental_update(
     )
     if files_updated and followed_dirs:
         _relink_stored_edges(store, repo_root, followed_dirs)
+    # Any stored change can make or break a doc link: a doc edited, or a
+    # symbol a doc names added, renamed or removed anywhere. The pass reads
+    # only the cited names and writes only the links that changed.
+    doc_link_stats = _run_doc_links(store) if has_graph_changes else None
     if has_graph_changes or scoped_changed:
         _refresh_target_resolution(store)
 
@@ -4013,6 +4034,7 @@ def incremental_update(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        "doc_links": doc_link_stats,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
     }
 
