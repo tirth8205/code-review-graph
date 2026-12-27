@@ -5,6 +5,8 @@ than about a whole file. ``targets`` takes qualified names or plain names. A
 plain name that several symbols share, or that none has, is never guessed: the
 answer lists the candidates, carries a ``confidence`` note, and works out no
 radius. A symbol that is everything in its file gives exactly the file's radius.
+
+Added in PR #1345.
 """
 
 from __future__ import annotations

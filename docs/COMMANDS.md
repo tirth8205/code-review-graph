@@ -619,8 +619,8 @@ its methods with it. A symbol seeds only itself, so the files that import its
 file are not counted, as they may import something else from it. A symbol
 that is everything in its file gives the same radius as the file. With
 `targets` and no `changed_files`, nothing is read from Git; with both, both
-are seeded. An empty `targets` list counts as not given. The answer lists the qualified names used in `targets`
-(repository-relative in compact mode).
+are seeded. An empty `targets` list counts as not given. The answer lists
+the qualified names used in `targets` (repository-relative in compact mode).
 
 A plain name is never guessed. When several symbols share it, the answer is
 `status: "ambiguous"`; when none has it, `status: "not_found"`. Either way no

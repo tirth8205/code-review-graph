@@ -5,6 +5,8 @@
 ends the walk, a row is a guess when any hop on its way is one, and the walk
 stops at ``_MAX_CALL_DEPTH`` hops, ``_MAX_CALL_DEPTH_NODES`` expanded nodes and
 ``_MAX_CALL_DEPTH_RESULTS`` rows shown.
+
+Added in PR #1345.
 """
 
 from __future__ import annotations
