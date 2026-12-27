@@ -1,8 +1,9 @@
 """Markdown and RST sections are indexed and linked to the code they name.
 
 A doc section links to a symbol only when inline code names exactly one
-function, class, type or test. Change reports and rename previews then list
-the sections that name what changed, so a stale doc is caught in review.
+function, class or type outside test files. Change reports and rename previews
+then list the sections that name what changed, so a stale doc is caught in
+review.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,13 @@ from code_review_graph import cli
 from code_review_graph.doc_links import (
     DOC_CITE_KEY,
     DOC_LINKS_ENV,
+    MAX_CITES_PER_SECTION,
+    MAX_DOC_BYTES,
+    MAX_HEADING_CHARS,
+    MAX_LINE_CHARS,
+    MAX_SECTION_CHARS,
     is_history_doc,
+    link_doc_sections,
     normalize_cite,
     parse_doc_sections,
 )
@@ -49,6 +57,7 @@ from code_review_graph.tools.review import detect_changes_func
     ("~Foo.bar", "Foo.bar"),
     ("@decorate_me", "decorate_me"),
     ("tokenize()", "tokenize"),
+    ("tokenize( )", "tokenize"),
 ])
 def test_names_that_count(raw, expected):
     assert normalize_cite(raw) == expected
@@ -57,8 +66,9 @@ def test_names_that_count(raw, expected):
 @pytest.mark.parametrize("raw", [
     # Common words, with or without a call.
     "get", "set", "run", "init", "get()", "run()", "Run", "_get",
-    # A plain lower-case word is prose, not a symbol.
-    "render", "twice",
+    # A plain lower-case word is prose, not a symbol, and with arguments it
+    # reads as SQL or pseudo-code as often as a call.
+    "render", "twice", "communities(parent_id)", "tokenize(text)",
     # All capitals, short names, dunder names.
     "JSON", "ab", "__init__",
     # A name on an instance says nothing about which class.
@@ -160,6 +170,83 @@ def test_release_notes_are_history(path, history):
     assert is_history_doc(path) is history
 
 
+# ---------------------------------------------------------------------------
+# Size limits: a crafted doc cannot stall a build
+# ---------------------------------------------------------------------------
+
+# Each of these took seconds to hours before every scan was made linear.
+_CRAFTED = {
+    "huge emphasis heading": "# " + "*a " * (MAX_DOC_BYTES // 3),
+    "huge link heading": "# " + "[" * (MAX_DOC_BYTES - 4),
+    "huge comment heading": "# " + "<!--" * (MAX_DOC_BYTES // 4 - 1),
+    "heading with a long gap": ("# a" + " " * 9_000 + "b\n") * 200,
+    "many long headings": ("# " + "_a " * 300 + "\n") * 2_000,
+    "huge line of comment openers": "# x\n" + "<!--" * (MAX_DOC_BYTES // 4 - 2),
+    "lines of comment openers": "# x\n" + ("<!--" * 2_000 + "\n") * 240,
+    "backtick runs that never close": "# x\n" + "".join(
+        "`" * width + "a" for width in range(1_800, 0, -1)
+    ),
+    "lines of backticks": "# x\n" + ("``a` `b`` ```c" * 600 + "\n") * 230,
+}
+
+
+@pytest.mark.parametrize("text", list(_CRAFTED.values()), ids=list(_CRAFTED))
+def test_a_crafted_markdown_file_parses_fast(text):
+    source = text.encode("utf-8")[:MAX_DOC_BYTES]
+    started = time.perf_counter()
+    parse_doc_sections(source, "markdown")
+    assert time.perf_counter() - started < 5.0
+
+
+@pytest.mark.parametrize("text", [
+    "Title\n=====\n\n" + ":a" * (MAX_DOC_BYTES // 2 - 10),
+    "Title\n=====\n\n" + (":a" * 4_000 + "\n") * 240,
+], ids=["one line of roles", "lines of roles"])
+def test_a_crafted_rst_file_parses_fast(text):
+    started = time.perf_counter()
+    parse_doc_sections(text.encode("utf-8"), "rst")
+    assert time.perf_counter() - started < 5.0
+
+
+def test_a_long_heading_is_cut():
+    (section,) = _sections("# " + "Word " * 2_000 + "\n\ntext\n")
+    assert len(section.heading) == MAX_HEADING_CHARS
+    assert section.heading.startswith("Word Word")
+
+
+def test_names_past_the_line_limit_are_not_read():
+    padding = "x" * (MAX_LINE_CHARS - len("`before_cut` "))
+    (section,) = _sections(f"# Intro\n\n`before_cut` {padding}`after_cut`\n")
+    assert [text for text, _ in section.cites] == ["before_cut"]
+
+
+def test_names_past_the_section_limit_are_not_read():
+    filler = ("x" * 999 + "\n") * (MAX_SECTION_CHARS // 1_000 + 1)
+    first, second = _sections(
+        f"# One\n\n`early_name`\n{filler}`late_name`\n\n# Two\n\n`next_name`\n"
+    )
+    assert [text for text, _ in first.cites] == ["early_name"]
+    # The next section starts with a fresh allowance.
+    assert [text for text, _ in second.cites] == ["next_name"]
+
+
+def test_a_section_keeps_at_most_fifty_names():
+    names = " ".join(f"`name_{index}`" for index in range(MAX_CITES_PER_SECTION + 10))
+    (section,) = _sections(f"# Intro\n\n{names}\n")
+    assert len(section.cites) == MAX_CITES_PER_SECTION
+    assert section.cites[-1][0] == f"name_{MAX_CITES_PER_SECTION - 1}"
+
+
+def test_inline_code_spans_match_by_width():
+    (section,) = _sections(
+        "# Intro\n\n"
+        "``code_with ` tick`` then `plain_name` and ``` wide_name ``` and "
+        "`` `ticked_name` `` and \\`escaped_name`\n"
+    )
+    # ``ticked_name`` keeps its inner backticks, so it is no name.
+    assert [text for text, _ in section.cites] == ["plain_name", "wide_name"]
+
+
 def test_parser_indexes_docs_as_sections(tmp_path):
     readme = tmp_path / "README.md"
     readme.write_text("# Intro\n\nCall `build_index()`.\n", encoding="utf-8")
@@ -180,6 +267,22 @@ def test_parser_indexes_docs_as_sections(tmp_path):
     nodes, _ = parser.parse_file(changelog)
     entry = next(n for n in nodes if n.kind == "DocSection")
     assert "doc_cites" not in entry.extra
+
+
+def test_parser_reads_mdx_as_markdown(tmp_path):
+    page = tmp_path / "docs" / "page.mdx"
+    page.parent.mkdir()
+    page.write_text(
+        "---\ntitle: Page\n---\n\nimport Chart from './Chart'\n\n"
+        "# Usage\n\n<Chart />\n\nCall `build_index()`.\n",
+        encoding="utf-8",
+    )
+    parser = CodeParser(tmp_path)
+    assert parser.detect_language(page) == "markdown"
+    nodes, _ = parser.parse_file(page)
+    section = next(n for n in nodes if n.kind == "DocSection")
+    assert section.name == "#usage"
+    assert section.extra["doc_cites"] == [["build_index", 11]]
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +459,87 @@ def test_search_ranks_code_above_a_heading_with_the_same_words(repo):
     assert docs and all(row["kind"] == "DocSection" for row in docs)
 
 
+def test_doc_links_count_toward_no_hub_or_gap(repo):
+    from code_review_graph.analysis import find_hub_nodes, find_knowledge_gaps
+
+    store = GraphStore(get_db_path(repo))
+    try:
+        hubs = find_hub_nodes(store, top_n=100)
+        gaps = find_knowledge_gaps(store)
+        degrees = store.get_node_degrees()
+        qualified = store._conn.execute(
+            "SELECT qualified_name FROM nodes WHERE name = 'build_index'"
+        ).fetchone()[0]
+        code_edges = store._conn.execute(
+            "SELECT count(*) FROM edges WHERE target_qualified = ? "
+            "AND instr(extra, '\"doc_cite\"') = 0",
+            (qualified,),
+        ).fetchone()[0]
+    finally:
+        store.close()
+    assert not any(hub["kind"] == "DocSection" for hub in hubs)
+    hub = next(hub for hub in hubs if hub["name"] == "build_index")
+    assert hub["in_degree"] == code_edges
+    assert degrees[qualified][0] == code_edges
+    assert not any(node["kind"] == "DocSection" for node in gaps["isolated_nodes"])
+    # README names it, but only its class holds it: it is still isolated.
+    assert any(node["name"] == "lookup_entry" for node in gaps["isolated_nodes"])
+
+
+def test_doc_links_do_not_change_community_cohesion(repo):
+    from code_review_graph.communities import detect_communities
+
+    store = GraphStore(get_db_path(repo))
+    try:
+        with_links = {c["name"]: c["cohesion"] for c in detect_communities(store, min_size=1)}
+        store._conn.execute("DELETE FROM edges WHERE instr(extra, '\"doc_cite\"') > 0")
+        store.commit()
+        without = {c["name"]: c["cohesion"] for c in detect_communities(store, min_size=1)}
+    finally:
+        store.close()
+    assert with_links and with_links == without
+
+
+def test_doc_sections_get_no_embeddings(repo):
+    from unittest.mock import patch
+
+    from code_review_graph.embeddings import EmbeddingStore
+
+    class Provider:
+        name = "test:provider"
+
+        def __init__(self):
+            self.texts: list[str] = []
+
+        def embed(self, texts):
+            self.texts.extend(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+        def embed_query(self, text):
+            return [1.0, 0.0]
+
+        @property
+        def dimension(self):
+            return 2
+
+    provider = Provider()
+    store = GraphStore(get_db_path(repo))
+    try:
+        nodes = store.get_all_nodes(exclude_files=True)
+        with patch("code_review_graph.embeddings.get_provider", return_value=provider):
+            embeddings = EmbeddingStore(repo / "embeddings.db")
+            try:
+                embedded = embeddings.embed_nodes(nodes)
+            finally:
+                embeddings.close()
+    finally:
+        store.close()
+    code = [n for n in nodes if n.kind != "DocSection"]
+    assert any(n.kind == "DocSection" for n in nodes)
+    assert embedded == len(code)
+    assert not any(text.startswith("#") for text in provider.texts)
+
+
 def test_doc_sections_stay_out_of_communities(repo):
     store = GraphStore(get_db_path(repo))
     try:
@@ -382,10 +566,109 @@ def test_update_drops_a_link_when_its_name_becomes_ambiguous(repo):
 def test_update_follows_an_edited_doc(repo):
     _write(repo, "README.md", README.replace("`build_index()` first, then ", ""))
     _commit(repo, "doc edit")
-    _update(repo)
+    result = _update(repo)
     links = _links(repo)
     assert ("README.md", "#project", "build_index") not in links
     assert ("README.md", "#project", "GraphStore.lookup_entry") in links
+    # Only the edited doc's sections were checked, not guide.rst.
+    assert result["doc_links"]["sections"] == 2
+
+
+def test_update_that_adds_or_removes_no_symbol_checks_no_section(repo):
+    _write(repo, "pkg/core.py", CORE.replace("list(items)", "tuple(items)"))
+    _commit(repo, "body only")
+    result = _update(repo)
+    assert result["doc_links"]["sections"] == 0
+    assert len(_links(repo)) == 5
+
+
+def test_update_links_a_name_that_becomes_unique(repo):
+    # ``double_it()`` names two functions, so it has no link and no edge to
+    # find it by; removing one must still make the link.
+    (repo / "pkg" / "dup.py").unlink()
+    _commit(repo, "delete dup.py")
+    result = _update(repo)
+    assert 0 < result["doc_links"]["sections"] < 4
+    links = _links(repo)
+    store = GraphStore(get_db_path(repo))
+    try:
+        targets = {
+            row[0] for row in store._conn.execute(
+                "SELECT target_qualified FROM edges WHERE kind = 'REFERENCES' "
+                "AND source_qualified LIKE '%README.md::#helpers'"
+            )
+        }
+    finally:
+        store.close()
+    assert ("README.md", "#helpers", "double_it") in links
+    assert len(targets) == 1 and next(iter(targets)).endswith("other.py::double_it")
+
+
+def test_link_pass_removes_only_doc_links(repo):
+    store = GraphStore(get_db_path(repo))
+    try:
+        section, readme = store._conn.execute(
+            "SELECT qualified_name, file_path FROM nodes "
+            "WHERE kind = 'DocSection' AND name = '#project'"
+        ).fetchone()
+        store._conn.execute(
+            "INSERT INTO edges (kind, source_qualified, target_qualified, file_path, "
+            "line, extra, updated_at) VALUES ('REFERENCES', ?, 'elsewhere::thing', ?, "
+            "1, '{}', 0)",
+            (section, readme),
+        )
+        store.commit()
+        link_doc_sections(store)
+        kept = store._conn.execute(
+            "SELECT count(*) FROM edges WHERE target_qualified = 'elsewhere::thing'"
+        ).fetchone()[0]
+    finally:
+        store.close()
+    assert kept == 1
+    assert len(_links(repo)) == 5
+
+
+def test_update_links_an_mdx_doc(repo):
+    _write(repo, "docs/page.mdx", "import X from './x'\n\n# Page\n\nSee `GraphStore`.\n")
+    _commit(repo, "mdx page")
+    _update(repo)
+    assert ("page.mdx", "#page", "GraphStore") in _links(repo)
+
+
+# ---------------------------------------------------------------------------
+# Names that must not link
+# ---------------------------------------------------------------------------
+
+
+def test_names_in_test_files_never_link(repo):
+    _write(
+        repo, "tests/test_core.py",
+        "import pytest\n\n\n@pytest.fixture\ndef communities():\n    return []\n\n\n"
+        "def fixture_helper():\n    return 1\n\n\n"
+        "def build_index():\n    return None\n",
+    )
+    _write(
+        repo, "docs/schema.md",
+        "# Indexes\n\n`communities(parent_id)`, `communities()` and `fixture_helper`.\n",
+    )
+    _commit(repo, "tests and schema doc")
+    _update(repo)
+    links = _links(repo)
+    assert not any(doc == "schema.md" for doc, _, _ in links)
+    # ``build_index`` in a test file does not make the README cite ambiguous.
+    assert ("README.md", "#project", "build_index") in links
+
+
+def test_removing_a_test_function_lists_no_doc(repo):
+    _write(repo, "tests/test_core.py", "def fixture_helper():\n    return 1\n")
+    _write(repo, "docs/testing.md", "# Testing\n\nUse `fixture_helper`.\n")
+    _commit(repo, "test helper and doc")
+    _update(repo)
+    _write(repo, "tests/test_core.py", "def other_helper():\n    return 1\n")
+    _commit(repo, "remove the helper")
+    _update(repo)
+    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    assert result["doc_sections"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +758,26 @@ def test_detect_changes_lists_docs_that_name_code_in_a_deleted_file(repo):
     # ``double_it()`` still means the function in other.py; only the
     # qualified ``dup.double_it`` lost its symbol.
     assert entries == [("README.md", ["dup.double_it"])]
+
+
+def test_detect_changes_reads_each_old_file_once(repo, monkeypatch):
+    from code_review_graph import changes
+
+    _write(repo, "pkg/core.py", CORE.split("\n\n\nclass")[0] + "\n")
+    _commit(repo, "remove GraphStore")
+    _update(repo)
+    reads: list[str] = []
+    real = changes._old_side_nodes
+
+    def counting(parser, repo_root, base, old_path, parse_path):
+        reads.append(old_path)
+        return real(parser, repo_root, base, old_path, parse_path)
+
+    monkeypatch.setattr(changes, "_old_side_nodes", counting)
+    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    # The deletion review read core.py; the doc lookup used what it read.
+    assert reads == ["pkg/core.py"]
+    assert result["doc_sections_total"] == 2
 
 
 def test_detect_changes_skips_a_doc_the_change_also_edits(repo):

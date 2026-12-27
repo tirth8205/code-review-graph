@@ -6213,19 +6213,29 @@ class GraphStore:
         leaves out nodes marked as test code. Markdown and RST sections and
         their links to code are not code structure, so they are not counted.
         """
-        not_doc_link = "NOT (e.kind = 'REFERENCES' AND instr(e.extra, ?) > 0)"
         sql = (
             "SELECT n.qualified_name, "  # nosec B608
-            "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name "
-            f"AND {not_doc_link}), "
-            "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name "
-            f"AND {not_doc_link}) "
+            "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name), "
+            "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name) "
             f"FROM nodes n WHERE n.kind != 'File' AND NOT {_DOC_SECTION_N}"
         )
         if not include_tests:
             sql += " AND n.is_test = 0 AND n.kind != 'Test'"
-        rows = self._conn.execute(sql, (_DOC_CITE_NEEDLE, _DOC_CITE_NEEDLE)).fetchall()
-        return {row[0]: (int(row[1]), int(row[2])) for row in rows}
+        rows = self._conn.execute(sql).fetchall()
+        # A doc section's only outgoing edges are its links to code, so they
+        # are the edges whose source is one. Taking them off by that, rather
+        # than by reading every edge's extra, keeps the counts index-only.
+        doc_links = {
+            row[0]: int(row[1]) for row in self._conn.execute(
+                "SELECT e.target_qualified, COUNT(*) FROM nodes n "  # nosec B608
+                "JOIN edges e ON e.source_qualified = n.qualified_name "
+                f"WHERE {_DOC_SECTION_N} GROUP BY e.target_qualified"
+            )
+        }
+        return {
+            row[0]: (int(row[1]) - doc_links.get(row[0], 0), int(row[2]))
+            for row in rows
+        }
 
     def get_communities_by_ids(self, ids: Iterable[int]) -> dict[int, sqlite3.Row]:
         """``id -> row`` with ``id``, ``name`` and ``size`` for these communities."""

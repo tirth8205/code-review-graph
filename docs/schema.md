@@ -129,7 +129,8 @@ lines run to the next heading. `extra` holds the heading under `docstring`, its 
 `doc_level`, and the names the section writes as inline code under `doc_cites`. Release notes
 (`CHANGELOG`, `HISTORY`, `NEWS` and the like) keep their sections but cite nothing. A file over
 2 MB keeps only its `File` node, and past 500 headings the rest is not read; both set
-`doc_truncated` on the `File` node. Search ranks these sections below code unless the query
+`doc_truncated` on the `File` node. Each line is read up to 10,000 characters and each section
+up to 200,000. Search ranks these sections below code unless the query
 asks for them with `kind="DocSection"`. They are left out of impact results, communities, hubs,
 bridges and knowledge gaps. `CRG_DOC_LINKS=0` stops indexing these files.
 
@@ -200,11 +201,13 @@ names the class the call went through. Both are `INFERRED`.
 
 A Markdown or RST section also links to code with `REFERENCES`, marked by `extra.doc_cite` (the
 name as written). It links only when the name is written as inline code and names exactly one
-function, class, type or test: a bare name must look like code (an underscore, a digit or a
-capital letter) or be written as a call, and must not be a common word such as `get` or `run`;
+function, class or type outside test files: a bare name must look like code (an underscore, a
+digit or a capital letter) or be written as a call with nothing in the brackets (`tokenize()`),
+and must not be a common word such as `get` or `run`;
 a qualified name such as `GraphStore.get` or `pkg.module.func` must match the end of one
-symbol's path. Names in code blocks never count. These links are made again after every build
-and update, so a name that becomes ambiguous loses its link. They keep nothing alive in dead-code
+symbol's path. Names in code blocks never count. These links are checked again after every
+build and update (an update checks the docs it stored and the names of symbols it added or
+removed), so a name that becomes ambiguous loses its link. They keep nothing alive in dead-code
 reports and are not followed by impact analysis. `detect_changes_tool` lists them as
 `doc_sections`, and the rename preview of `refactor_tool` lists them too.
 

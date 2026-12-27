@@ -859,9 +859,13 @@ class _DeletionReview:
     removed: list[dict[str, Any]] = field(default_factory=list)
     removed_total: int = 0
     files_not_read: int = 0
-    # Every removed symbol as ``(qualified_name, name)``, unbounded and
-    # unsanitized: what the doc-section lookup matches cites against.
+    # Every removed symbol outside test files as ``(qualified_name, name)``,
+    # unbounded and unsanitized: what the doc-section lookup matches cites
+    # against. Docs never link to test code, so its symbols are left out.
     removed_names: list[tuple[str, str]] = field(default_factory=list)
+    # The old side of each file read here (None when it could not be read),
+    # so the doc-section lookup does not read the same file again.
+    old_sides: dict[str, _OldSide | None] = field(default_factory=dict)
 
 
 def _nodes_in_file(store: GraphStore, file_path: str) -> list[GraphNode]:
@@ -1192,6 +1196,7 @@ def _review_pure_deletions(
             old_side = _old_side_nodes(
                 parser, repo_root, base, held.old_path, file_path,
             )
+            review.old_sides[file_path] = old_side
         if old_side is None:
             review.files_not_read += 1
             review.changed.extend(
@@ -1234,7 +1239,10 @@ def _review_pure_deletions(
                 review.changed.append(survivor)
 
     review.removed_total = len(candidates)
-    review.removed_names = [(item.node.qualified_name, item.node.name) for item in candidates]
+    review.removed_names = [
+        (item.node.qualified_name, item.node.name) for item in candidates
+        if not _is_test_symbol(item.node.kind, item.node.is_test)
+    ]
     looked_up = candidates[:_MAX_REMOVED_SYMBOLS]
     for item in looked_up:
         item.found = _removed_symbol_users(store, item.node)
@@ -1294,49 +1302,61 @@ _MAX_DOC_OLD_SIDE_FILES = _MAX_DELETION_FILES
 _MAX_DOC_REMOVED_NAMES = 2000
 
 
+def _is_test_symbol(kind: str, is_test: bool) -> bool:
+    """Whether a symbol is test code, which no doc section links to."""
+    return bool(is_test) or kind == "Test"
+
+
 def _symbols_gone_since_base(
     store: GraphStore,
     changed_files: list[str],
+    review: _DeletionReview,
     deletions: dict[str, FileDeletions],
     repo_root: str | None,
     base: str,
-    known: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
     """``(qualified_name, name)`` of code symbols at *base* the graph lost.
 
     The deletion review finds the symbols a pure deletion took; a rename by
     hand or a function rewritten under a new name leaves new lines too, so
-    the old side of each changed code file is read here as well. Only done
-    when some doc section names code at all, so a repository without such
-    docs pays one indexed query.
+    the old side of each changed code file is looked at here as well. A file
+    the deletion review already read is not read again. Only done when some
+    doc section names code at all, so a repository without such docs pays
+    one indexed query. Symbols in test files are left out: no doc links to
+    them.
     """
     if repo_root is None or not changed_files or not has_cited_doc_sections(store):
         return []
-    seen = {qualified_name for qualified_name, _ in known}
+    seen = {qualified_name for qualified_name, _ in review.removed_names}
     gone: list[tuple[str, str]] = []
     parser: CodeParser | None = None
     read = 0
     for file_path in changed_files:
-        if read >= _MAX_DOC_OLD_SIDE_FILES or len(gone) >= _MAX_DOC_REMOVED_NAMES:
+        if len(gone) >= _MAX_DOC_REMOVED_NAMES:
             break
-        relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
-        if relative is None:
-            continue
-        if parser is None:
-            parser = CodeParser(Path(repo_root))
-        language = parser.detect_language(Path(file_path))
-        if language is None or language in DOC_LANGUAGES:
-            continue
-        held = deletions.get(file_path)
-        read += 1
-        old_side = _old_side_nodes(
-            parser, repo_root, base, held.old_path if held else relative, file_path,
-        )
+        if file_path in review.old_sides:
+            old_side = review.old_sides[file_path]
+        else:
+            if read >= _MAX_DOC_OLD_SIDE_FILES:
+                continue
+            relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
+            if relative is None:
+                continue
+            if parser is None:
+                parser = CodeParser(Path(repo_root))
+            language = parser.detect_language(Path(file_path))
+            if language is None or language in DOC_LANGUAGES:
+                continue
+            held = deletions.get(file_path)
+            read += 1
+            old_side = _old_side_nodes(
+                parser, repo_root, base, held.old_path if held else relative, file_path,
+            )
         if old_side is None:
             continue
         candidates = [
             (qualified_name, node.name) for qualified_name, node in old_side.nodes
-            if qualified_name not in seen
+            if qualified_name not in seen and not _is_test_symbol(node.kind, node.is_test)
         ]
         live = {
             node.qualified_name
@@ -1932,7 +1952,7 @@ def analyze_changes(
 
     # Docs that name what changed, so a stale one is caught in review.
     gone = deletion_review.removed_names + _symbols_gone_since_base(
-        store, changed_files, deletions, repo_root, base, deletion_review.removed_names,
+        store, changed_files, deletion_review, deletions, repo_root, base,
     )
     doc_sections, doc_sections_total = _doc_sections_for_change(store, changed_nodes, gone)
 

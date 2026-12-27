@@ -11,9 +11,11 @@ because a wrong link is worse than none:
 
 * the name is written as inline code: Markdown backticks or ``<code>``, or in
   RST a literal, the default role or a code role such as ``:func:``;
-* it names exactly one function, class, type or test in the graph;
+* it names exactly one function, class or type in the graph, outside test
+  files (a doc names the code it documents, not the tests);
 * a bare name must look like code (an underscore, a digit or a capital letter)
-  or be written as a call (``tokenize()``), and must not be a common word such as
+  or be written as a call with nothing in the brackets (``tokenize()``, not
+  ``count(x)``, which is as often SQL), and must not be a common word such as
   ``get`` or ``run``;
 * a qualified name (``GraphStore.get``, ``pkg.module.func``, ``Foo::bar``) must
   match the end of exactly one symbol's module, class and name path;
@@ -26,8 +28,13 @@ doc that goes stale.
 The parser keeps each section's candidate names in the node's ``extra``. The
 links are made after every build and update by :func:`link_doc_sections`, in
 one pass that looks up only the cited names through the ``nodes.name`` index
-and writes only the links that changed. ``CRG_DOC_LINKS=0`` turns the whole
-feature off: these files are not indexed, and the next update drops them.
+and writes only the links that changed. An update checks only the docs it
+stored and the sections that cite a symbol name it added or removed.
+``CRG_DOC_LINKS=0`` turns the whole feature off: these files are not indexed,
+and the next update drops them.
+
+Every scan of a doc's text is linear in its length, and lines, headings and
+sections are cut to fixed sizes first, so a crafted file cannot stall a build.
 
 This module imports nothing from the parser or the store at import time, so
 both can import it.
@@ -35,6 +42,7 @@ both can import it.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import os
@@ -69,8 +77,9 @@ DOC_LANGUAGES: tuple[str, ...] = ("markdown", "rst")
 DOC_CITES_KEY = "doc_cites"
 #: Edge ``extra`` key that marks a doc link and holds the cited text.
 DOC_CITE_KEY = "doc_cite"
-#: The node kinds a cited name may resolve to.
-CODE_KINDS: tuple[str, ...] = ("Function", "Class", "Type", "Test")
+#: The node kinds a cited name may resolve to. Symbols in test files never
+#: count, whatever their kind.
+CODE_KINDS: tuple[str, ...] = ("Function", "Class", "Type")
 
 
 def doc_section_sql(alias: str = "") -> str:
@@ -88,14 +97,26 @@ def doc_section_sql(alias: str = "") -> str:
 DOC_SECTION_SQL = doc_section_sql()
 
 # Bounds. A file over the byte limit keeps only its file node; past the section
-# limit the rest of the file is not read. Both mark the file as truncated.
+# limit the rest of the file is not read. Both mark the file as truncated. The
+# other limits keep one huge line, heading or section from costing much: what
+# is past them is not read.
 MAX_DOC_BYTES = 2_097_152
 MAX_DOC_SECTIONS = 500
 MAX_HEADING_CHARS = 200
+#: Each line is cut to this many characters before it is read.
+MAX_LINE_CHARS = 10_000
+#: A section's lines are read for names up to this many characters.
+MAX_SECTION_CHARS = 200_000
 MAX_CITES_PER_SECTION = 50
 _MAX_CITE_CHARS = 200
+# Markup is taken out of at most this much of a heading before it is cut to
+# MAX_HEADING_CHARS, so a long link target still comes out whole.
+_MAX_RAW_HEADING_CHARS = 2 * MAX_HEADING_CHARS
 _MIN_BARE_NAME_CHARS = 3
 _SQL_BATCH = 400
+# Past this many symbol names an update checks every section, which then costs
+# less than looking for each name.
+_MAX_SCOPED_NAMES = 500
 
 
 def doc_links_enabled() -> bool:
@@ -190,7 +211,8 @@ def normalize_cite(raw: str) -> Optional[str]:
     ``GraphStore.get()`` gives ``GraphStore.get``. A plain word, a common word,
     a short name, a dunder name, a name on ``self``, or anything that is not
     an identifier path (spaces, operators, file names with a dash) gives
-    ``None``.
+    ``None``. A plain word counts only as a bare call: ``tokenize()`` does,
+    ``communities(parent_id)`` does not, as it reads as SQL just as well.
     """
     text = raw.strip()
     if not text or len(text) > _MAX_CITE_CHARS:
@@ -208,7 +230,8 @@ def normalize_cite(raw: str) -> Optional[str]:
             return None
         if name.lower() in _COMMON_WORDS or name.strip("_").lower() in _COMMON_WORDS:
             return None
-        if not _looks_like_code(name) and match.group("call") is None:
+        call = match.group("call")
+        if not _looks_like_code(name) and (call is None or call[1:-1].strip()):
             return None
     elif parts[0] in _INSTANCE_QUALIFIERS:
         return None
@@ -274,7 +297,7 @@ def parse_doc_sections(
         text = text[1:]
     # Split on newlines only: ``str.splitlines`` also splits on form feeds and
     # other separators, which would shift every line number after them.
-    lines = [line.rstrip("\r") for line in text.split("\n")]
+    lines = [line.rstrip("\r")[:MAX_LINE_CHARS] for line in text.split("\n")]
     autodoc: dict[int, str] = {}
     if language == "rst":
         headings, prose, autodoc = _scan_rst(lines)
@@ -313,13 +336,40 @@ _MD_LINK_RE = re.compile(r"!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])")
 _MD_STRONG_RE = re.compile(r"(\*\*|__)(.+?)\1")
 _MD_EMPHASIS_RE = re.compile(r"(?<![\w*])[*_](?=\S)(.+?)(?<=\S)[*_](?![\w*])")
 _INLINE_TAG_RE = re.compile(r"<[^<>]+>")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
 _ANCHOR_DROP_RE = re.compile(r"[^\w\- ]")
 
 
+def _strip_html_comments(text: str) -> tuple[str, int]:
+    """*text* without its closed ``<!-- -->`` comments, and where an unclosed
+    one starts in what is left (``-1`` when none does).
+
+    One pass with ``str.find``: a line of nothing but ``<!--`` costs no more
+    than any other line.
+    """
+    start = text.find("<!--")
+    if start < 0:
+        return text, -1
+    kept: list[str] = []
+    position = 0
+    while start >= 0:
+        end = text.find("-->", start + 4)
+        if end < 0:
+            before = "".join(kept) + text[position:start]
+            return before + text[start:], len(before)
+        kept.append(text[position:start])
+        position = end + 3
+        start = text.find("<!--", position)
+    kept.append(text[position:])
+    return "".join(kept), -1
+
+
 def _heading_text(raw: str) -> str:
-    """A heading as a reader sees it: no link, emphasis or code markup."""
-    text = _HTML_COMMENT_RE.sub("", raw)
+    """A heading as a reader sees it: no link, emphasis or code markup.
+
+    Only the start of a long heading is read: the patterns below can take
+    time that grows with the square of their input.
+    """
+    text = _strip_html_comments(raw[:_MAX_RAW_HEADING_CHARS])[0]
     text = _MD_LINK_RE.sub(r"\1", text)
     text = text.replace("`", "")
     text = _MD_STRONG_RE.sub(r"\2", text)
@@ -344,8 +394,7 @@ def _unique_anchor(heading: str, used: set[str]) -> str:
 
 _MD_FENCE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 _MD_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
-_MD_ATX_RE = re.compile(r"^ {0,3}(?P<marks>#{1,6})(?:[ \t]+(?P<text>.*?))?[ \t]*$")
-_MD_ATX_CLOSE_RE = re.compile(r"(?:^|[ \t]+)#+$")
+_MD_ATX_RE = re.compile(r"^ {0,3}(?P<marks>#{1,6})(?:[ \t]+(?P<text>.*))?$")
 _MD_SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-{2,})[ \t]*$")
 _MD_BLOCK_START_RE = re.compile(
     r"^[ \t]*(?:[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|>|\||<|#|`{3}|~{3})"
@@ -353,6 +402,17 @@ _MD_BLOCK_START_RE = re.compile(
 _MD_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _MD_QUOTE_RE = re.compile(r"^(?:[ \t]{0,3}>[ \t]?)+")
 _MD_CODE_TAG_RE = re.compile(r"<code>([^<]{1,200})</code>")
+_MD_BACKTICKS_RE = re.compile(r"`+")
+_MD_TICK_OR_ESCAPE_RE = re.compile(r"[`\\]")
+
+
+def _atx_title(text: str) -> str:
+    """An ATX heading's text without trailing blanks or a closing ``#`` run."""
+    text = text.rstrip(" \t")
+    body = text.rstrip("#")
+    if body != text and (not body or body[-1] in " \t"):
+        return body.rstrip(" \t")
+    return text
 
 
 def _markdown_code_lines(lines: list[str]) -> list[bool]:
@@ -395,8 +455,8 @@ def _markdown_code_lines(lines: list[str]) -> list[bool]:
             fence = (opening.group("fence")[0], len(opening.group("fence")))
             code[index] = True
             continue
-        if "<!--" in _HTML_COMMENT_RE.sub("", line):
-            # The text before the comment still counts; see _markdown_prose.
+        if _strip_html_comments(line)[1] >= 0:
+            # The text before the comment still counts; see _scan_markdown.
             in_comment = True
     return code
 
@@ -414,12 +474,11 @@ def _scan_markdown(
         if code[index]:
             prose.append(None)
             continue
-        text = _HTML_COMMENT_RE.sub("", line)
-        cut = text.find("<!--")
+        text, cut = _strip_html_comments(line)
         prose.append(text[:cut] if cut >= 0 else text)
         atx = _MD_ATX_RE.match(line)
         if atx:
-            title = _MD_ATX_CLOSE_RE.sub("", atx.group("text") or "")
+            title = _atx_title(atx.group("text") or "")
             headings.append((index, len(atx.group("marks")), title))
             heading_lines.add(index)
             continue
@@ -448,39 +507,39 @@ def _is_paragraph_line(
 
 
 def _markdown_spans(line: str) -> list[str]:
-    """The inline code on one line: backtick spans and ``<code>`` elements."""
+    """The inline code on one line: backtick spans and ``<code>`` elements.
+
+    Every run of backticks is found once, and a span's closing run is looked
+    up by its width, so the scan stays linear however the backticks fall.
+    """
     spans: list[str] = [match.group(1) for match in _MD_CODE_TAG_RE.finditer(line)]
-    index = 0
+    if "`" not in line:
+        return spans
+    # Where each whole run of backticks starts, by its width. A span ends at
+    # the first whole run after it of exactly as many backticks.
+    starts_by_width: dict[int, list[int]] = {}
+    for run in _MD_BACKTICKS_RE.finditer(line):
+        starts_by_width.setdefault(run.end() - run.start(), []).append(run.start())
     length = len(line)
-    while index < length:
-        char = line[index]
-        if char == "\\":
+    index = 0
+    while True:
+        mark = _MD_TICK_OR_ESCAPE_RE.search(line, index)
+        if mark is None:
+            break
+        index = mark.start()
+        if line[index] == "\\":
             index += 2
-            continue
-        if char != "`":
-            index += 1
             continue
         run_end = index
         while run_end < length and line[run_end] == "`":
             run_end += 1
         width = run_end - index
-        # The span ends at the next run of exactly as many backticks.
-        probe = run_end
-        close = -1
-        while probe < length:
-            if line[probe] != "`":
-                probe += 1
-                continue
-            other_end = probe
-            while other_end < length and line[other_end] == "`":
-                other_end += 1
-            if other_end - probe == width:
-                close = probe
-                break
-            probe = other_end
-        if close < 0:
+        starts = starts_by_width.get(width, [])
+        found = bisect.bisect_left(starts, run_end)
+        if found == len(starts):
             index = run_end
             continue
+        close = starts[found]
         content = line[run_end:close]
         if len(content) > 2 and content.startswith(" ") and content.endswith(" "):
             content = content[1:-1]
@@ -508,9 +567,11 @@ _RST_AUTODOC_DIRECTIVES = frozenset({
     "autofunction", "autoclass", "automethod", "autoexception",
     "autodecorator", "autoattribute", "autodata", "autoproperty",
 })
+# Roles are bounded in length: an unbounded one is retried from every colon of
+# a line such as ``:a:a:a...``, which takes time that grows with its square.
 _RST_INLINE_RE = re.compile(
     r"``(?P<literal>[^`]+?)``"
-    r"|(?::(?P<role>[\w.+:-]+):)?`(?P<text>[^`]+)`(?P<after>__?|:[\w.+:-]+:)?"
+    r"|(?::(?P<role>[\w.+:-]{1,64}):)?`(?P<text>[^`]+)`(?P<after>__?|:[\w.+:-]{1,64}:)?"
 )
 # The roles that name a code object; ``:ref:``, ``:doc:`` and ``:term:`` do not.
 _RST_CODE_ROLES = frozenset({
@@ -650,17 +711,27 @@ def _collect_cites(
     autodoc: dict[int, str],
     language: str,
 ) -> None:
-    """Give each section the names its lines cite, first line first."""
+    """Give each section the names its lines cite, first line first.
+
+    A section is read until it has ``MAX_CITES_PER_SECTION`` names or
+    ``MAX_SECTION_CHARS`` characters have been read from it.
+    """
     starts = [section.line_start - 1 for section in sections]
     last = sections[-1].line_end
     position = 0
+    read = 0
     seen: list[set[str]] = [set() for _ in sections]
     for index in range(starts[0], min(len(lines), last)):
         while position + 1 < len(sections) and index >= starts[position + 1]:
             position += 1
+            read = 0
+        if read >= MAX_SECTION_CHARS or len(seen[position]) >= MAX_CITES_PER_SECTION:
+            continue
         text = prose[index] if index < len(prose) else None
         raw: list[str] = []
         if text:
+            text = text[:MAX_SECTION_CHARS - read]
+            read += len(text)
             raw = _rst_spans(text) if language == "rst" else _markdown_spans(text)
         if index in autodoc:
             raw.append(autodoc[index])
@@ -721,23 +792,52 @@ def resolve_cite(
     return [qn for qn in candidates if _matches(parts, qn)]
 
 
+# The symbols a doc can link to: code of these kinds, outside test files.
+_CODE_SYMBOL_SQL = (
+    f"kind IN ({','.join('?' for _ in CODE_KINDS)}) AND is_test = 0"
+)
+
+
 def _code_symbols_named(
     conn: sqlite3.Connection, names: Iterable[str],
 ) -> dict[str, list[str]]:
     """Qualified names of the code symbols with each name, by name."""
     by_name: dict[str, list[str]] = {}
     ordered = sorted(set(names))
-    kinds = ",".join("?" for _ in CODE_KINDS)
     for start in range(0, len(ordered), _SQL_BATCH):
         batch = ordered[start:start + _SQL_BATCH]
         placeholders = ",".join("?" for _ in batch)
         for name, qualified_name in conn.execute(
             "SELECT name, qualified_name FROM nodes "  # nosec B608
-            f"WHERE name IN ({placeholders}) AND kind IN ({kinds})",
+            f"WHERE name IN ({placeholders}) AND {_CODE_SYMBOL_SQL}",
             (*batch, *CODE_KINDS),
         ):
             by_name.setdefault(name, []).append(qualified_name)
     return by_name
+
+
+def code_symbols_in_files(
+    conn: sqlite3.Connection, file_paths: Iterable[str],
+) -> set[tuple[str, str]]:
+    """``(qualified_name, name)`` of the symbols in these files a doc can name.
+
+    An update reads this before and after it stores its files. A link depends
+    only on a section's cites and on which symbols carry each cited name, so
+    the names that differ are the only ones whose links can change.
+    """
+    found: set[tuple[str, str]] = set()
+    paths = sorted(set(file_paths))
+    for start in range(0, len(paths), _SQL_BATCH):
+        batch = paths[start:start + _SQL_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        found.update(
+            (row[0], row[1]) for row in conn.execute(
+                "SELECT qualified_name, name FROM nodes "  # nosec B608
+                f"WHERE file_path IN ({placeholders}) AND {_CODE_SYMBOL_SQL}",
+                (*batch, *CODE_KINDS),
+            )
+        )
+    return found
 
 
 def _section_cites(extra_json: Optional[str]) -> list[tuple[str, int]]:
@@ -761,14 +861,60 @@ def _section_cites(extra_json: Optional[str]) -> list[tuple[str, int]]:
     return cites
 
 
-def link_doc_sections(store: GraphStore) -> dict[str, int]:
-    """Make every doc section's links to code match what it cites now.
+def _cited_sections(
+    conn: sqlite3.Connection,
+    doc_files: Optional[Iterable[str]],
+    names: Sequence[str],
+) -> list[tuple[str, str, str]]:
+    """``(qualified_name, file_path, extra)`` of the sections to check.
 
-    One pass over the Markdown and RST sections. A name links only when it
-    resolves to exactly one symbol (see the module docstring), so a symbol
-    added, removed or renamed anywhere can make or break a link: the pass
-    runs after every build and update, and writes only the links that
-    changed. With ``CRG_DOC_LINKS=0`` it removes them all.
+    With *doc_files* ``None``, every section that cites something. Otherwise
+    the citing sections in *doc_files* and those that may cite one of
+    *names*: their stored cites hold the name at the end of a string. That
+    test can match a little more than it must, which costs only time.
+    """
+    needle = f'"{DOC_CITES_KEY}"'
+    select = (
+        "SELECT qualified_name, file_path, extra FROM nodes "  # nosec B608
+        f"WHERE {DOC_SECTION_SQL} AND instr(extra, ?) > 0"
+    )
+    if doc_files is None:
+        return [(row[0], row[1], row[2]) for row in conn.execute(select, (needle,))]
+    found: dict[str, tuple[str, str, str]] = {}
+    files = sorted(set(doc_files))
+    for start in range(0, len(files), _SQL_BATCH):
+        batch = files[start:start + _SQL_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        for row in conn.execute(
+            f"{select} AND file_path IN ({placeholders})", (needle, *batch),
+        ):
+            found[row[0]] = (row[0], row[1], row[2])
+    for start in range(0, len(names), 50):
+        batch = list(names[start:start + 50])
+        condition = " OR ".join("instr(extra, ?) > 0" for _ in batch)
+        # The name as it ends a string in the stored JSON (non-ASCII escaped).
+        needles = [json.dumps(name)[1:-1] + '"' for name in batch]
+        for row in conn.execute(f"{select} AND ({condition})", (needle, *needles)):
+            found[row[0]] = (row[0], row[1], row[2])
+    return list(found.values())
+
+
+def link_doc_sections(
+    store: GraphStore,
+    *,
+    doc_files: Optional[Iterable[str]] = None,
+    names: Optional[Iterable[str]] = None,
+) -> dict[str, int]:
+    """Make doc sections' links to code match what they cite now.
+
+    A name links only when it resolves to exactly one symbol (see the module
+    docstring), so a symbol added, removed or renamed anywhere can make or
+    break a link. A build checks every section. An update passes the doc
+    files it stored as *doc_files*, and as *names* the names of the symbols
+    it added or removed; then only those docs and the sections that cite one
+    of the names are checked. Only the links that changed are written, and
+    only doc links are ever removed. With ``CRG_DOC_LINKS=0`` every doc link
+    is removed.
     """
     conn = store._conn  # intentional: bounded post-build maintenance pass
     stats = {"sections": 0, "cites": 0, "links": 0, "added": 0, "removed": 0}
@@ -779,18 +925,22 @@ def link_doc_sections(store: GraphStore) -> dict[str, int]:
         # there is nothing to add and nothing left to remove.
         return stats
 
+    enabled = doc_links_enabled()
+    name_list = sorted(set(names or ()))
+    scoped = (
+        (doc_files is not None or names is not None)
+        and enabled
+        and len(name_list) <= _MAX_SCOPED_NAMES
+    )
     # Only sections that cite something can have links. A doc whose cites are
     # all gone was parsed again, and that dropped its old links with it.
-    sections = conn.execute(
-        "SELECT qualified_name, file_path, extra FROM nodes "  # nosec B608
-        f"WHERE {DOC_SECTION_SQL} AND instr(extra, ?) > 0",
-        (f'"{DOC_CITES_KEY}"',),
-    ).fetchall()
+    sections = _cited_sections(
+        conn, (doc_files or ()) if scoped else None, name_list,
+    )
     stats["sections"] = len(sections)
-    doc_files = sorted({row[1] for row in sections})
 
     wanted: dict[tuple[str, str, str], tuple[int, str]] = {}
-    if doc_links_enabled():
+    if enabled:
         cited: list[tuple[str, str, str, int, tuple[str, ...]]] = []
         for qualified_name, file_path, extra_json in sections:
             for text, line in _section_cites(extra_json):
@@ -808,15 +958,19 @@ def link_doc_sections(store: GraphStore) -> dict[str, int]:
                 wanted[key] = (line, text)
     stats["links"] = len(wanted)
 
+    # The doc links these sections have now. Any other edge is left alone.
     have: dict[tuple[str, str, str], tuple[int, int, Optional[str]]] = {}
     stale_ids: list[int] = []
-    for start in range(0, len(doc_files), _SQL_BATCH):
-        batch = doc_files[start:start + _SQL_BATCH]
+    sources = sorted({row[0] for row in sections})
+    cite_needle = f'"{DOC_CITE_KEY}"'
+    for start in range(0, len(sources), _SQL_BATCH):
+        batch = sources[start:start + _SQL_BATCH]
         placeholders = ",".join("?" for _ in batch)
         for edge_id, source, target, file_path, line, extra_json in conn.execute(
             "SELECT id, source_qualified, target_qualified, file_path, line, extra "  # nosec B608
-            f"FROM edges WHERE file_path IN ({placeholders}) AND kind = 'REFERENCES'",
-            batch,
+            f"FROM edges WHERE source_qualified IN ({placeholders}) "
+            "AND kind = 'REFERENCES' AND instr(extra, ?) > 0",
+            (*batch, cite_needle),
         ):
             key = (source, target, file_path)
             if key in have:

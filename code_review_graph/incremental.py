@@ -556,19 +556,61 @@ def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
         return None
 
 
-def _run_doc_links(store: GraphStore) -> Optional[dict]:
+def _run_doc_links(
+    store: GraphStore,
+    *,
+    doc_files: Optional[list[str]] = None,
+    names: Optional[set[str]] = None,
+) -> Optional[dict]:
     """Link Markdown and RST sections to the code they cite.
 
     Runs after every other resolver, since any of them can add, move or drop
     a symbol a doc names. Best-effort like them: a failure costs the doc
-    links, never the build.
+    links, never the build. With no *doc_files* and *names* every section is
+    checked; see :func:`~code_review_graph.doc_links.link_doc_sections`.
     """
     try:
         from .doc_links import link_doc_sections
-        return link_doc_sections(store)
+        return link_doc_sections(store, doc_files=doc_files, names=names)
     except Exception as exc:  # noqa: BLE001 - best-effort post-pass
         logger.warning("Doc link pass failed: %s", exc)
         return None
+
+
+def _doc_link_symbols(store: GraphStore, paths: list[str]) -> Optional[set[tuple[str, str]]]:
+    """The symbols in *paths* a doc can link to, or None when unreadable."""
+    from .doc_links import code_symbols_in_files
+
+    try:
+        return code_symbols_in_files(store._conn, paths)
+    except sqlite3.Error as exc:
+        logger.warning("Could not read symbols for the doc link pass: %s", exc)
+        return None
+
+
+def _doc_link_scope(
+    store: GraphStore,
+    paths: list[str],
+    before: Optional[set[tuple[str, str]]],
+) -> dict[str, Any]:
+    """What an update's doc link pass must check, or ``{}`` to check it all.
+
+    *paths* are the stored paths the update parsed or removed, and *before*
+    their symbols as they were. A link depends only on a section's cites and
+    on which symbols carry each cited name, so only the docs in *paths* and
+    the names of symbols added or removed can change one.
+    """
+    after = _doc_link_symbols(store, paths) if before is not None else None
+    if before is None or after is None:
+        return {}
+    from .doc_links import DOC_EXTENSIONS
+
+    return {
+        "doc_files": [
+            path for path in paths if PurePosixPath(path).suffix.lower() in DOC_EXTENSIONS
+        ],
+        "names": {name for _, name in before ^ after},
+    }
 
 
 def _run_helm_resolver(store: GraphStore) -> None:
@@ -3811,6 +3853,14 @@ def incremental_update(
         store, lifecycle_inputs, repo_root=repo_root,
     )
     community_by_qn = capture_community_assignments(store, lifecycle_paths)
+    # The symbols a doc may name in the files about to change, read again once
+    # they are stored, so the doc link pass checks only what changed.
+    doc_scope_paths = sorted({
+        *(normalize_file_path(str(repo_root / rel_path)) for rel_path in to_parse),
+        *missing_paths,
+        *stale_files,
+    })
+    doc_symbols_before = _doc_link_symbols(store, doc_scope_paths)
     cleared_entry_qns: set[str] = set()
     flow_node_ids: dict[int, str] = {}
 
@@ -3981,10 +4031,15 @@ def incremental_update(
     )
     if files_updated and followed_dirs:
         _relink_stored_edges(store, repo_root, followed_dirs)
-    # Any stored change can make or break a doc link: a doc edited, or a
-    # symbol a doc names added, renamed or removed anywhere. The pass reads
-    # only the cited names and writes only the links that changed.
-    doc_link_stats = _run_doc_links(store) if has_graph_changes else None
+    # A stored change can make or break a doc link: a doc edited, or a symbol
+    # a doc names added, renamed or removed. The pass checks only those docs
+    # and the sections that cite those names, and writes only what changed.
+    doc_link_stats = (
+        _run_doc_links(
+            store, **_doc_link_scope(store, doc_scope_paths, doc_symbols_before),
+        )
+        if has_graph_changes else None
+    )
     if has_graph_changes or scoped_changed:
         _refresh_target_resolution(store)
 

@@ -851,12 +851,20 @@ def detect_communities(
         dominant_language, description, members, member_qns.
     """
     # Detection reads only kind and endpoints, so skip building a GraphEdge
-    # (and decoding its JSON extra) for every edge in the graph.
+    # (and decoding its JSON extra) for every edge in the graph. A Markdown or
+    # RST section's links to code are left out: the section is in no
+    # community, so each link would count against its target's cohesion.
+    doc_sections = {
+        row[0] for row in store._conn.execute(
+            f"SELECT qualified_name FROM nodes WHERE {DOC_SECTION_SQL}"  # nosec B608
+        )
+    }
     all_edges: Sequence[GraphEdge | _CommunityEdge] = [
         _CommunityEdge(row[0], row[1], row[2])
         for row in store._conn.execute(
             "SELECT kind, source_qualified, target_qualified FROM edges"
         ).fetchall()
+        if row[1] not in doc_sections
     ]
     # Gather all nodes (exclude File nodes to focus on code entities). Markdown
     # and RST sections stay out too: a README's headings are not a module, and

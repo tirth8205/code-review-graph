@@ -469,19 +469,21 @@ an existing graph to replace rows created with colliding identities.
 ### Docs linked to code
 
 Each heading in a Markdown or RST file becomes a `DocSection` node. A section links to a
-function, class, type or test only when it names it as inline code (`` `build_index()` ``, or in
+function, class or type only when it names it as inline code (`` `build_index()` ``, or in
 RST ``` ``GraphStore`` ``` or ``:func:`pkg.core.build_index` ``) and the name means exactly one
-symbol in the graph. Plain words, common words such as `get` or `run`, names that fit more than
-one symbol, and names in code blocks link nothing. Release notes such as `CHANGELOG.md` cite
-nothing.
+symbol in the graph. Code in test files never counts. Plain words (unless written as a bare call
+such as `` `tokenize()` ``), common words such as `get` or `run`, names that fit more than one
+symbol, and names in code blocks link nothing. Release notes such as `CHANGELOG.md` cite
+nothing. Doc sections get no embeddings: search finds them by keyword.
 
 `detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
 name a changed, renamed or deleted symbol. To find a name that is gone, the old version of each
-changed code file is read, but only when some doc names code at all. A rename preview from `refactor_tool` lists them too; applying
-the rename leaves docs alone, so update them by hand. The links are checked again after every
-build and update in one pass over the cited names. Set `CRG_DOC_LINKS=0` to turn this off: the
-next update drops the doc sections and their links. A graph built by an older release gets doc
-sections for files it has not seen once you run `build` again.
+changed code file is read once, but only when some doc names code at all. A rename preview from
+`refactor_tool` lists them too; applying the rename leaves docs alone, so update them by hand. A
+build checks every link; an update checks only the docs it stored and the sections that name a
+symbol it added or removed. Set `CRG_DOC_LINKS=0` to turn this off: the next update drops the doc
+sections and their links. A graph built by an older release gets doc sections for files it has
+not seen once you run `build` again.
 
 Storybook CSF files (`*.stories.js`, `.jsx`, `.ts`, `.tsx`) are indexed as test/demo code.
 Their imports, calls, and references alone do not keep application symbols alive in
