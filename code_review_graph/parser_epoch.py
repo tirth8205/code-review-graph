@@ -53,10 +53,12 @@ How a graph compares with the running copy (:func:`check_parser_record`):
     as a full build brings them back.
 
     Only an update that rebuilds flows and communities re-parses: a plain
-    ``update``, the MCP build tool's default and the watcher. A full parse
-    gives every node a new id, so ``update --skip-flows`` (which the editor
-    hooks run) or ``--skip-postprocess`` would leave flows and communities
-    pointing at nodes that are gone. Those leave it to the next plain update.
+    ``update`` and the MCP build tool's default. A full parse gives every
+    node a new id, so ``update --skip-flows`` (which the editor hooks run)
+    or ``--skip-postprocess`` would leave flows and communities pointing at
+    nodes that are gone. So would the watcher (``watch``, ``serve --watch``,
+    ``crg-daemon``), which skips post-processing when any file fails. Those
+    leave it to the next plain update.
 ``newer``
     A newer copy parsed it. This copy leaves it alone: re-parsing here would
     only be undone by that copy, and two copies taking turns would re-parse

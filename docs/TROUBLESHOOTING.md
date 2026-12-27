@@ -634,7 +634,7 @@ is never a cause.
 - `OUTDATED` and the message says the next update re-parses every file: run
   `code-review-graph update`, or wait for the git hook to run it. It happens
   once. Editor hooks run `update --skip-flows`, which leaves it, as flows and
-  communities must be rebuilt after it.
+  communities must be rebuilt after it. `watch` leaves it too.
 - `OUTDATED` and the message names `build`: parsing every file again would take
   longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
   seconds, so a commit hook does not wait long), or `forget` dropped files

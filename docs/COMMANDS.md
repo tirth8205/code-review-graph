@@ -260,8 +260,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
 - A full build records which parser built the graph. When this copy's parser
   epoch or tree-sitter-language-pack version differs, a plain `update` parses
   every file again once and prints `Full rebuild (the parser changed since
-  the last full build)`. `--skip-flows` and `--skip-postprocess` leave it to
-  the next plain `update`, as flows and communities must be rebuilt after it.
+  the last full build)`. `--skip-flows`, `--skip-postprocess`, `watch`,
+  `serve --watch` and `crg-daemon` leave it to the next plain `update`, as
+  flows and communities must be rebuilt after it.
   If the last full build says it would take more than
   `CRG_REPARSE_MAX_SECONDS` (default 15), `update` updates as usual. A new
   code-review-graph version alone changes nothing. A graph built by an older

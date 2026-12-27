@@ -3490,7 +3490,7 @@ def incremental_update(
     *,
     reconcile_followed: bool = False,
     recurse_submodules: bool | None = None,
-    parser_reparse: bool = True,
+    parser_reparse: bool = False,
 ) -> dict:
     """Incremental update: re-parse changed + dependent files only.
 
@@ -3498,8 +3498,12 @@ def incremental_update(
     second is used only when this update has to parse every file.
 
     *parser_reparse* lets this update parse every file when the parser changed
-    since the last full build. A full parse gives every node a new id, so a
-    caller that will not rebuild flows and communities after it passes False.
+    since the last full build. Only ``build_or_update_graph`` turns it on: it
+    marks the build as running first and rebuilds flows and communities whole
+    after, even when a file fails. A full parse gives every node a new id, so
+    a caller that does not, such as the watcher, would leave flows and
+    communities pointing at nodes that are gone. Such callers leave the
+    re-parse to the next plain update.
 
     *follow_symlinks* matches :func:`full_build`: when on (or when the graph
     holds files a followed folder brought in), a reconciling update also
@@ -3528,8 +3532,8 @@ def incremental_update(
         and base == stored_git_sha
     )
 
-    # ``build_or_update_graph`` makes this choice before it gets here; this is
-    # for callers that come straight here, such as the watcher.
+    # ``build_or_update_graph`` makes this choice before it gets here; this
+    # covers the case where the parser moved between its check and this one.
     parser_check = parser_epoch.check_store(store)
     if parser_check.record_replaced:
         # An older copy wrote rows since the record. This update writes the

@@ -3,9 +3,9 @@
 Every full build writes ``parser_epoch``, the tree-sitter-language-pack
 version and the code-review-graph version to the graph's metadata. When the
 epoch or the grammars differ from the running copy's, a plain ``update``
-re-parses every file once (one that skips flows leaves it, as flows and
-communities must be rebuilt after it), or leaves it for ``build`` when that
-would be slow. A new
+re-parses every file once (one that skips flows, and the watcher, leave it,
+as flows and communities must be rebuilt after it), or leaves it for
+``build`` when that would be slow. A new
 code-review-graph version alone changes nothing, a graph with no record is
 "unknown" (never rebuilt by ``update``), and a graph a newer copy built is left
 alone so two copies cannot take turns re-parsing everything. ``update`` never
@@ -621,14 +621,19 @@ def test_rows_a_newer_copy_writes_into_an_old_record_are_parsed_again(repo, monk
     assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == []
 
 
-def test_watch_and_other_direct_callers_re_parse_too(repo, monkeypatch):
-    """The watcher calls incremental_update itself, not build_or_update_graph."""
+def test_a_direct_update_call_leaves_the_re_parse_to_a_plain_update(repo, monkeypatch):
+    """The watcher and other tools call incremental_update themselves. They do
+    not rebuild flows and communities whole after it, so they never re-parse."""
     monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
     with GraphStore(get_db_path(repo)) as store:
         result = incremental_update(repo, store, changed_files=[])
-    assert result["parser_reparse"] is True
-    assert result["files_updated"] == 2
-    assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(parser_epoch.PARSER_EPOCH)
+    assert "parser_reparse" not in result
+    assert _state(repo) == OUTDATED
+
+    assert build_or_update_graph(full_rebuild=False, repo_root=str(repo))["recovery_reason"] == (
+        "parser_changed"
+    )
+    assert _state(repo) == CURRENT
 
 
 def _flows_and_communities(repo: Path) -> dict[str, object]:
@@ -649,11 +654,8 @@ def _flows_and_communities(repo: Path) -> dict[str, object]:
         conn.close()
 
 
-def test_only_an_update_that_rebuilds_flows_re_parses(tmp_path, monkeypatch, capsys):
-    """Editor hooks run ``update --skip-flows``. A full parse gives every node
-    a new id, and that level rebuilds neither flows nor communities, so a
-    re-parse there would leave them pointing at nodes that are gone. It is
-    left to the next plain update, which ends as a fresh build would."""
+def _flows_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> Path:
+    """A repository with flows and communities, built at the full level."""
     monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
     monkeypatch.delenv("CRG_REPARSE_MAX_SECONDS", raising=False)
     root = tmp_path / "flows"
@@ -664,8 +666,19 @@ def test_only_an_update_that_rebuilds_flows_re_parses(tmp_path, monkeypatch, cap
         "def c():\n    return 1\n\n\ndef main():\n    a()\n",
         encoding="utf-8",
     )
+    for name in extra:
+        (root / name).write_text(f"def {Path(name).stem}():\n    return 0\n", encoding="utf-8")
     _commit(root, "m.py", "from a import main\n\n\ndef run():\n    main()\n")
     assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+    return root
+
+
+def test_only_an_update_that_rebuilds_flows_re_parses(tmp_path, monkeypatch, capsys):
+    """Editor hooks run ``update --skip-flows``. A full parse gives every node
+    a new id, and that level rebuilds neither flows nor communities, so a
+    re-parse there would leave them pointing at nodes that are gone. It is
+    left to the next plain update, which ends as a fresh build would."""
+    root = _flows_repo(tmp_path, monkeypatch)
     built = _flows_and_communities(root)
     assert built["flows"] and built["nodes_in_a_community"]
 
@@ -689,6 +702,44 @@ def test_only_an_update_that_rebuilds_flows_re_parses(tmp_path, monkeypatch, cap
     assert _state(root) == CURRENT
     after = _flows_and_communities(root)
     assert after["lost_members"] == 0
+    build_or_update_graph(full_rebuild=True, repo_root=str(root))
+    assert after == _flows_and_communities(root) == built
+
+
+def test_a_watch_batch_after_a_parser_change_keeps_flows_and_communities(
+    tmp_path, monkeypatch,
+):
+    """A re-parse inside a watch batch returned the errors of every file, so
+    one bad file anywhere failed the batch before post-processing. Flows and
+    communities pointed at nodes that were gone, the record read current,
+    and the next update dropped them all. The watcher leaves the re-parse to
+    the next plain update, which ends as a fresh build would."""
+    from watchdog.events import FileModifiedEvent
+
+    from code_review_graph.incremental import _create_watch_handler
+    from code_review_graph.postprocessing import run_post_processing
+
+    root = _flows_repo(tmp_path, monkeypatch, "bad.py")
+    built = _flows_and_communities(root)
+    assert built["flows"] and built["nodes_in_a_community"]
+
+    monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
+    with monkeypatch.context() as failing:
+        _fail_parsing(failing, "bad.py")
+        (root / "a.py").write_text(
+            (root / "a.py").read_text(encoding="utf-8") + "\n# edit\n", encoding="utf-8",
+        )
+        with GraphStore(get_db_path(root)) as store:
+            handler = _create_watch_handler(root, store, run_post_processing)
+            handler.process([FileModifiedEvent(str(root / "a.py"))])
+            handler.raise_if_failed()
+        assert _state(root) == OUTDATED
+        assert _flows_and_communities(root) == built
+
+    update = build_or_update_graph(full_rebuild=False, repo_root=str(root))
+    assert update["recovery_reason"] == "parser_changed"
+    assert _state(root) == CURRENT
+    after = _flows_and_communities(root)
     build_or_update_graph(full_rebuild=True, repo_root=str(root))
     assert after == _flows_and_communities(root) == built
 
