@@ -9,6 +9,7 @@ review.
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import time
@@ -17,6 +18,8 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import cli
+from code_review_graph.change_details import build_change_details
+from code_review_graph.changes import analyze_changes
 from code_review_graph.doc_links import (
     DOC_CITE_KEY,
     DOC_LINKS_ENV,
@@ -25,6 +28,7 @@ from code_review_graph.doc_links import (
     MAX_HEADING_CHARS,
     MAX_LINE_CHARS,
     MAX_SECTION_CHARS,
+    cite_parts,
     is_history_doc,
     link_doc_sections,
     normalize_cite,
@@ -78,6 +82,30 @@ def test_names_that_count(raw, expected):
 ])
 def test_names_that_do_not_count(raw):
     assert normalize_cite(raw) is None
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("pkg/core.py", "pkg/core.py"),
+    ("./pkg/core.py", "pkg/core.py"),
+    ("core.py", "core.py"),
+    ("src/app.ts", "src/app.ts"),
+    (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
+    # Outside the repository, or not a plain relative path.
+    ("../core.py", None),
+    ("/etc/core.py", None),
+    ("pkg/./core.py", None),
+    # Docs are not code; an unknown extension is not a file the graph reads.
+    ("docs/USAGE.md", None),
+    ("notes/todo.txt", None),
+])
+def test_file_paths_that_count(raw, expected):
+    assert normalize_cite(raw) == expected
+
+
+def test_a_file_path_splits_on_folders_and_a_symbol_path_on_dots():
+    assert cite_parts("pkg/core.py") == ("pkg", "core.py")
+    assert cite_parts("core.py") == ("core.py",)
+    assert cite_parts("GraphStore.get") == ("GraphStore", "get")
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +345,11 @@ def _update(repo: Path) -> dict:
 
 
 def _links(repo: Path) -> set[tuple[str, str, str]]:
-    """Every doc link as ``(doc file, section anchor, target symbol)``."""
+    """Every doc link as ``(doc file, section anchor, target)``.
+
+    The target is the symbol path, or ``file:`` and the last two parts of a
+    file's path.
+    """
     store = GraphStore(get_db_path(repo))
     try:
         rows = store._conn.execute(
@@ -331,7 +363,10 @@ def _links(repo: Path) -> set[tuple[str, str, str]]:
         if DOC_CITE_KEY not in json.loads(extra or "{}"):
             continue
         doc, _, anchor = source.partition("::")
-        links.add((Path(doc).name, anchor, target.split("::", 1)[1]))
+        if "::" in target:
+            links.add((Path(doc).name, anchor, target.split("::", 1)[1]))
+        else:
+            links.add((Path(doc).name, anchor, "file:" + "/".join(Path(target).parts[-2:])))
     return links
 
 
@@ -628,6 +663,53 @@ def test_link_pass_removes_only_doc_links(repo):
     assert len(_links(repo)) == 5
 
 
+def _drop_doc_links(store: GraphStore) -> None:
+    store._conn.execute(
+        "DELETE FROM edges WHERE kind = 'REFERENCES' AND instr(extra, ?) > 0",
+        (f'"{DOC_CITE_KEY}"',),
+    )
+    store.commit()
+
+
+def test_link_pass_writes_its_links_in_one_transaction(repo):
+    store = GraphStore(get_db_path(repo))
+    statements: list[str] = []
+    try:
+        _drop_doc_links(store)
+        store._conn.set_trace_callback(statements.append)
+        stats = link_doc_sections(store)
+        store._conn.set_trace_callback(None)
+    finally:
+        store.close()
+    assert stats["added"] == 5
+    writes = [i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO edges")]
+    begins = [i for i, sql in enumerate(statements) if sql.startswith("BEGIN")]
+    commits = [i for i, sql in enumerate(statements) if sql.startswith("COMMIT")]
+    # Without it every row is its own commit and disk sync (issue #721).
+    assert len(begins) == 1 and len(commits) == 1
+    assert begins[0] < writes[0] and writes[-1] < commits[0]
+
+
+def test_link_pass_writes_nothing_when_a_write_fails(repo):
+    store = GraphStore(get_db_path(repo))
+    try:
+        _drop_doc_links(store)
+        # The third doc link written fails, after two went in.
+        store._conn.execute(
+            "CREATE TEMP TRIGGER fail_third BEFORE INSERT ON main.edges "
+            "WHEN instr(NEW.extra, '\"doc_cite\"') > 0 AND (SELECT count(*) FROM edges "
+            "WHERE instr(extra, '\"doc_cite\"') > 0) >= 2 "
+            "BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+        )
+        with pytest.raises(sqlite3.Error):
+            link_doc_sections(store)
+        assert not store._conn.in_transaction
+        store._conn.execute("DROP TRIGGER fail_third")
+    finally:
+        store.close()
+    assert _links(repo) == set()
+
+
 def test_update_links_an_mdx_doc(repo):
     _write(repo, "docs/page.mdx", "import X from './x'\n\n# Page\n\nSee `GraphStore`.\n")
     _commit(repo, "mdx page")
@@ -760,6 +842,24 @@ def test_detect_changes_lists_docs_that_name_code_in_a_deleted_file(repo):
     assert entries == [("README.md", ["dup.double_it"])]
 
 
+def test_doc_links_are_not_coupling(repo):
+    _change_build_index(repo)
+    store = GraphStore(get_db_path(repo))
+    try:
+        report = analyze_changes(
+            store, ["pkg/core.py"], repo_root=str(repo), base="HEAD~1",
+        )
+        # The changed files feed only the impact section.
+        details = build_change_details(store, report, ["coupling"], changed_files=[])
+    finally:
+        store.close()
+    # The docs do name the changed function, yet that is not coupling.
+    assert report["doc_sections"]
+    sources = [edge["source"] for edge in details["coupling"]["edges"]]
+    assert not any(".md::" in source or ".rst::" in source for source in sources)
+    assert details["coupling"]["cross_language"] == 0
+
+
 def test_detect_changes_reads_each_old_file_once(repo, monkeypatch):
     from code_review_graph import changes
 
@@ -787,6 +887,59 @@ def test_detect_changes_skips_a_doc_the_change_also_edits(repo):
     _update(repo)
     result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
     assert _doc_files(result["doc_sections"]) == [("guide.rst", 4)]
+
+
+# ---------------------------------------------------------------------------
+# File paths
+# ---------------------------------------------------------------------------
+
+
+def _doc_links_from(repo: Path, doc: str) -> set[tuple[str, str]]:
+    return {(anchor, target) for name, anchor, target in _links(repo) if name == doc}
+
+
+def test_a_file_path_links_to_the_one_file_it_ends(repo):
+    _write(repo, "lib/other.py", "VALUE = 1\n")
+    _write(
+        repo, "docs/files.md",
+        "# Files\n\nSee `pkg/core.py` and `./pkg/dup.py`.\n\n"
+        "# Vague\n\n`other.py` fits two files and `pkg/other.py` one; "
+        "`gone.py` fits none.\n",
+    )
+    _commit(repo, "a doc that names files")
+    _update(repo)
+    assert _doc_links_from(repo, "files.md") == {
+        ("#files", "file:pkg/core.py"),
+        ("#files", "file:pkg/dup.py"),
+        ("#vague", "file:pkg/other.py"),
+    }
+
+
+def test_update_links_a_file_path_once_the_file_exists(repo):
+    _write(repo, "docs/files.md", "# Files\n\nSee `pkg/later.py`.\n")
+    _commit(repo, "doc first")
+    _update(repo)
+    assert _doc_links_from(repo, "files.md") == set()
+    _write(repo, "pkg/later.py", "def later_fn():\n    return 1\n")
+    _commit(repo, "then the file")
+    result = _update(repo)
+    assert _doc_links_from(repo, "files.md") == {("#files", "file:pkg/later.py")}
+    # Only the section that names the new file was checked.
+    assert result["doc_links"]["sections"] == 1
+
+
+def test_detect_changes_lists_docs_that_name_a_moved_file(repo):
+    _write(repo, "docs/files.md", "# Files\n\nThe index lives in `pkg/core.py`.\n")
+    _commit(repo, "a doc that names a file")
+    _update(repo)
+    assert _doc_links_from(repo, "files.md") == {("#files", "file:pkg/core.py")}
+    _git(repo, "mv", "pkg/core.py", "pkg/engine.py")
+    _commit(repo, "move core.py")
+    _update(repo)
+    assert _doc_links_from(repo, "files.md") == set()
+    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    entry = next(e for e in result["doc_sections"] if e["file"].endswith("files.md"))
+    assert entry["cites_removed"] == ["pkg/core.py"]
 
 
 def test_rename_preview_lists_docs_and_apply_leaves_them_alone(repo):

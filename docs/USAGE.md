@@ -466,25 +466,6 @@ methods use the full chain too (`Alpha.Same.run` and `Beta.Same.run`). C# names 
 namespace and the full containing-type path. Local calls stay in that lexical class. Rebuild
 an existing graph to replace rows created with colliding identities.
 
-### Docs linked to code
-
-Each heading in a Markdown or RST file becomes a `DocSection` node. A section links to a
-function, class or type only when it names it as inline code (`` `build_index()` ``, or in
-RST ``` ``GraphStore`` ``` or ``:func:`pkg.core.build_index` ``) and the name means exactly one
-symbol in the graph. Code in test files never counts. Plain words (unless written as a bare call
-such as `` `tokenize()` ``), common words such as `get` or `run`, names that fit more than one
-symbol, and names in code blocks link nothing. Release notes such as `CHANGELOG.md` cite
-nothing. Doc sections get no embeddings: search finds them by keyword.
-
-`detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
-name a changed, renamed or deleted symbol. To find a name that is gone, the old version of each
-changed code file is read once, but only when some doc names code at all. A rename preview from
-`refactor_tool` lists them too; applying the rename leaves docs alone, so update them by hand. A
-build checks every link; an update checks only the docs it stored and the sections that name a
-symbol it added or removed. Set `CRG_DOC_LINKS=0` to turn this off: the next update drops the doc
-sections and their links. A graph built by an older release gets doc sections for files it has
-not seen once you run `build` again.
-
 Storybook CSF files (`*.stories.js`, `.jsx`, `.ts`, `.tsx`) are indexed as test/demo code.
 Their imports, calls, and references alone do not keep application symbols alive in
 dead-code reports. Normal application callers and ordinary test evidence still count.
@@ -494,6 +475,28 @@ dead-code reports. Normal application callers and ordinary test evidence still c
 - **Confidence**: each `CALLS`, `REFERENCES` and `TESTED_BY` edge has a `confidence_tier`: `EXTRACTED` (1.0) when the source names a real node, `INFERRED` (0.8, or the resolver's own score) when a resolver chose it, `AMBIGUOUS` (0.4) when several nodes fit, and `UNRESOLVED` (0.2) when none does
 
 See [schema.md](schema.md) for details.
+
+### Docs linked to code
+
+Each heading in a Markdown or RST file becomes a `DocSection` node. A section links to a
+function, class or type only when it names it as inline code (`` `build_index()` ``, or in
+RST ``` ``GraphStore`` ``` or ``:func:`pkg.core.build_index` ``) and the name means exactly one
+symbol in the graph. Symbols in test files never count. A file path written the same way
+(`` `pkg/core.py` ``, or just `` `core.py` ``) links to the code file whose path it ends, when
+exactly one does. Plain words (unless written as a bare call such as `` `tokenize()` ``),
+common words such as `get` or `run`, names that fit more than one symbol, and names in code
+blocks link nothing. Release notes such as `CHANGELOG.md` cite nothing. Doc sections get no
+embeddings: search finds them by keyword.
+
+`detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
+name a changed, renamed or deleted symbol, or a file the change deleted or moved. To find a
+name that is gone, the old version of each changed code file is read once, but only when some
+doc names code at all. A rename preview from `refactor_tool` lists them too; applying the
+rename leaves docs alone, so update them by hand. A build checks every link; an update checks
+only the docs it stored and the sections that name a symbol or file it added or removed. Set
+`CRG_DOC_LINKS=0` to turn this off: the next update drops the doc sections and their links. A
+graph built by an older release gets doc sections for files it has not seen once you run
+`build` again.
 
 ## Ignore Patterns
 

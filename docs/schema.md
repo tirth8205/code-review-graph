@@ -203,11 +203,12 @@ A Markdown or RST section also links to code with `REFERENCES`, marked by `extra
 name as written). It links only when the name is written as inline code and names exactly one
 function, class or type outside test files: a bare name must look like code (an underscore, a
 digit or a capital letter) or be written as a call with nothing in the brackets (`tokenize()`),
-and must not be a common word such as `get` or `run`;
-a qualified name such as `GraphStore.get` or `pkg.module.func` must match the end of one
-symbol's path. Names in code blocks never count. These links are checked again after every
-build and update (an update checks the docs it stored and the names of symbols it added or
-removed), so a name that becomes ambiguous loses its link. They keep nothing alive in dead-code
+and must not be a common word such as `get` or `run`; a qualified name such as `GraphStore.get` or
+`pkg.module.func` must match the end of one symbol's path. A file path such as `pkg/core.py` (or a
+bare `core.py`) whose extension the parser reads links to the `File` node whose path it ends, when
+exactly one does. Names in code blocks never count. These links are checked again after every
+build and update (an update checks the docs it stored and the names of symbols and files it added
+or removed), so a name that becomes ambiguous loses its link. They keep nothing alive in dead-code
 reports and are not followed by impact analysis. `detect_changes_tool` lists them as
 `doc_sections`, and the rename preview of `refactor_tool` lists them too.
 

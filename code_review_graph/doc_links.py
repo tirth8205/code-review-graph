@@ -19,6 +19,8 @@ because a wrong link is worse than none:
   ``get`` or ``run``;
 * a qualified name (``GraphStore.get``, ``pkg.module.func``, ``Foo::bar``) must
   match the end of exactly one symbol's module, class and name path;
+* a file path (``pkg/core.py``, or just ``core.py``) must end the path of
+  exactly one code file in the graph; only extensions the parser reads count;
 * names in fenced code blocks, RST literal blocks and doctest blocks never count.
 
 Release notes (``CHANGELOG``, ``HISTORY``, ``NEWS`` and the like) keep their
@@ -43,6 +45,7 @@ both can import it.
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import logging
 import os
@@ -78,7 +81,7 @@ DOC_CITES_KEY = "doc_cites"
 #: Edge ``extra`` key that marks a doc link and holds the cited text.
 DOC_CITE_KEY = "doc_cite"
 #: The node kinds a cited name may resolve to. Symbols in test files never
-#: count, whatever their kind.
+#: count, whatever their kind. A cited file path resolves to a ``File`` node.
 CODE_KINDS: tuple[str, ...] = ("Function", "Class", "Type")
 
 
@@ -190,6 +193,29 @@ _CITE_SPLIT_RE = re.compile(r"::|[.#]")
 # Qualifiers that name an instance, not a module or class: ``self.save`` says
 # nothing about which class it is.
 _INSTANCE_QUALIFIERS = frozenset({"self", "this", "cls", "super", "obj", "me"})
+# A relative file path: folders and a file name with an extension.
+_FILE_CITE_RE = re.compile(r"^(?:[\w.\-]+/)*[\w\-][\w.\-]*\.\w+$")
+
+
+@functools.lru_cache(maxsize=1)
+def _code_extensions() -> frozenset[str]:
+    """The file extensions the parser reads as code (docs left out)."""
+    from .parser import EXTENSION_TO_LANGUAGE  # here: the parser imports this module
+
+    return frozenset(ext for ext in EXTENSION_TO_LANGUAGE if ext not in DOC_EXTENSIONS)
+
+
+def is_file_cite(text: str) -> bool:
+    """Whether a cite is a file path (``pkg/core.py``), not a symbol path.
+
+    The last part must end in an extension the parser reads as code, so
+    ``GraphStore.get`` is a symbol and ``core.py`` a file.
+    """
+    if _FILE_CITE_RE.match(text) is None:
+        return False
+    if any(part in (".", "..") for part in text.split("/")):
+        return False
+    return PurePosixPath(text).suffix.lower() in _code_extensions()
 
 
 def _looks_like_code(name: str) -> bool:
@@ -206,17 +232,22 @@ def _looks_like_code(name: str) -> bool:
 
 
 def normalize_cite(raw: str) -> Optional[str]:
-    """The symbol path a piece of inline code cites, or ``None``.
+    """The symbol or file path a piece of inline code cites, or ``None``.
 
-    ``GraphStore.get()`` gives ``GraphStore.get``. A plain word, a common word,
-    a short name, a dunder name, a name on ``self``, or anything that is not
-    an identifier path (spaces, operators, file names with a dash) gives
-    ``None``. A plain word counts only as a bare call: ``tokenize()`` does,
+    ``GraphStore.get()`` gives ``GraphStore.get``, and ``./pkg/core.py`` gives
+    ``pkg/core.py``. A plain word, a common word, a short name, a dunder name,
+    a name on ``self``, or anything that is neither an identifier path nor a
+    code file's path (spaces, operators, ``my-file.md``) gives ``None``. A
+    plain word counts only as a bare call: ``tokenize()`` does,
     ``communities(parent_id)`` does not, as it reads as SQL just as well.
     """
     text = raw.strip()
     if not text or len(text) > _MAX_CITE_CHARS:
         return None
+    if text.startswith("./"):
+        text = text[2:]
+    if is_file_cite(text):
+        return text
     match = _CITE_RE.match(text)
     if match is None:
         return None
@@ -239,7 +270,13 @@ def normalize_cite(raw: str) -> Optional[str]:
 
 
 def cite_parts(path: str) -> tuple[str, ...]:
-    """``Foo::bar`` and ``pkg.Foo.bar`` split into their names."""
+    """``Foo::bar`` and ``pkg.Foo.bar`` split into their names.
+
+    A file path splits into its folders and file name: ``pkg/core.py`` gives
+    ``("pkg", "core.py")``.
+    """
+    if is_file_cite(path):
+        return tuple(part for part in path.split("/") if part)
     return tuple(part for part in _CITE_SPLIT_RE.split(path) if part)
 
 
@@ -578,7 +615,7 @@ _RST_CODE_ROLES = frozenset({
     "any", "attr", "class", "const", "data", "decorator", "decomethod",
     "enum", "enumerator", "exc", "func", "function", "interface", "macro",
     "member", "meth", "method", "obj", "property", "struct", "type", "union",
-    "var",
+    "var", "file",
 })
 
 
@@ -773,9 +810,17 @@ def symbol_path(qualified_name: str) -> tuple[str, ...]:
     return (*module, *(part for part in _SYMBOL_SPLIT_RE.split(symbol) if part))
 
 
+def _file_path_parts(path: str) -> tuple[str, ...]:
+    """The folders and name of a stored file path."""
+    return tuple(part for part in path.replace("\\", "/").split("/") if part)
+
+
 def _matches(parts: tuple[str, ...], qualified_name: str) -> bool:
-    """Whether a cited path names this symbol: its parts end the symbol's."""
-    full = symbol_path(qualified_name)
+    """Whether a cited path names this symbol or file: its parts end the target's."""
+    if is_file_cite(parts[-1]):
+        full = _file_path_parts(qualified_name)
+    else:
+        full = symbol_path(qualified_name)
     return len(full) >= len(parts) and full[-len(parts):] == parts
 
 
@@ -784,8 +829,9 @@ def resolve_cite(
 ) -> list[str]:
     """The qualified names among *candidates* that a cited path names.
 
-    *candidates* are the code symbols whose name equals the path's last part.
-    A link is made only when exactly one is returned.
+    *candidates* are the code symbols whose name equals the path's last part,
+    or for a file path the files with that file name. A link is made only
+    when exactly one is returned.
     """
     if len(parts) == 1:
         return list(candidates)
@@ -801,9 +847,21 @@ _CODE_SYMBOL_SQL = (
 def _code_symbols_named(
     conn: sqlite3.Connection, names: Iterable[str],
 ) -> dict[str, list[str]]:
-    """Qualified names of the code symbols with each name, by name."""
+    """Qualified names of the code symbols with each name, by name.
+
+    A file name (``core.py``) gives the code files with that name. Their
+    ``name`` column holds the whole path, so the file nodes are read once
+    and matched here, and only when a file name is asked for.
+    """
     by_name: dict[str, list[str]] = {}
     ordered = sorted(set(names))
+    file_names = {name for name in ordered if is_file_cite(name)}
+    if file_names:
+        ordered = [name for name in ordered if name not in file_names]
+        for (path,) in conn.execute("SELECT qualified_name FROM nodes WHERE kind = 'File'"):
+            file_name = path.replace("\\", "/").rpartition("/")[2]
+            if file_name in file_names:
+                by_name.setdefault(file_name, []).append(path)
     for start in range(0, len(ordered), _SQL_BATCH):
         batch = ordered[start:start + _SQL_BATCH]
         placeholders = ",".join("?" for _ in batch)
@@ -823,20 +881,27 @@ def code_symbols_in_files(
 
     An update reads this before and after it stores its files. A link depends
     only on a section's cites and on which symbols carry each cited name, so
-    the names that differ are the only ones whose links can change.
+    the names that differ are the only ones whose links can change. A code
+    file counts too, by its file name, so adding or removing one rechecks
+    the sections that cite a path ending in that name.
     """
     found: set[tuple[str, str]] = set()
     paths = sorted(set(file_paths))
     for start in range(0, len(paths), _SQL_BATCH):
         batch = paths[start:start + _SQL_BATCH]
         placeholders = ",".join("?" for _ in batch)
-        found.update(
-            (row[0], row[1]) for row in conn.execute(
-                "SELECT qualified_name, name FROM nodes "  # nosec B608
-                f"WHERE file_path IN ({placeholders}) AND {_CODE_SYMBOL_SQL}",
-                (*batch, *CODE_KINDS),
-            )
-        )
+        for qualified_name, name, kind in conn.execute(
+            "SELECT qualified_name, name, kind FROM nodes "  # nosec B608
+            f"WHERE file_path IN ({placeholders}) "
+            f"AND (({_CODE_SYMBOL_SQL}) OR kind = 'File')",
+            (*batch, *CODE_KINDS),
+        ):
+            if kind == "File":
+                parts = _file_path_parts(qualified_name)
+                if not parts or not is_file_cite(parts[-1]):
+                    continue
+                name = parts[-1]
+            found.add((qualified_name, name))
     return found
 
 
@@ -1001,6 +1066,10 @@ def link_doc_sections(
     stats["removed"] = len(stale_ids)
     if not (inserts or updates or stale_ids):
         return stats
+    # One transaction: the store autocommits, so without it each row would be
+    # its own commit and sync (issue #721), and a failure would leave half
+    # the links written.
+    store._begin_immediate()
     try:
         if stale_ids:
             conn.executemany("DELETE FROM edges WHERE id = ?", [(i,) for i in stale_ids])
@@ -1016,9 +1085,10 @@ def link_doc_sections(
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 inserts,
             )
-        store.commit()
-    except sqlite3.Error:
-        store.rollback()
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        store._invalidate_cache()
         raise
     store._invalidate_cache()
     logger.info("Doc links: %s", stats)

@@ -27,6 +27,7 @@ from .doc_links import (
     has_cited_doc_sections,
     is_doc_link,
     is_doc_section,
+    is_file_cite,
     sections_citing,
     sections_citing_removed,
 )
@@ -1307,6 +1308,23 @@ def _is_test_symbol(kind: str, is_test: bool) -> bool:
     return bool(is_test) or kind == "Test"
 
 
+def _files_gone(store: GraphStore, changed_files: list[str]) -> list[tuple[str, str]]:
+    """``(path, file name)`` of changed code files the change deleted or moved.
+
+    Such a file is in neither the graph nor the disk, and a doc that names
+    its path now points at nothing. ``changed_files`` holds both paths of a
+    rename, so the old one is caught too.
+    """
+    paths = [path for path in changed_files if is_file_cite(Path(path).name)]
+    if not paths:
+        return []
+    held = {node.qualified_name for node in store.get_nodes_by_qualified_names(paths)}
+    return [
+        (path, Path(path).name) for path in paths
+        if path not in held and not os.path.exists(path)
+    ][:_MAX_DOC_REMOVED_NAMES]
+
+
 def _symbols_gone_since_base(
     store: GraphStore,
     changed_files: list[str],
@@ -1315,7 +1333,7 @@ def _symbols_gone_since_base(
     repo_root: str | None,
     base: str,
 ) -> list[tuple[str, str]]:
-    """``(qualified_name, name)`` of code symbols at *base* the graph lost.
+    """``(qualified_name, name)`` of code symbols and files at *base* the graph lost.
 
     The deletion review finds the symbols a pure deletion took; a rename by
     hand or a function rewritten under a new name leaves new lines too, so
@@ -1323,12 +1341,13 @@ def _symbols_gone_since_base(
     the deletion review already read is not read again. Only done when some
     doc section names code at all, so a repository without such docs pays
     one indexed query. Symbols in test files are left out: no doc links to
-    them.
+    them. Code files the change deleted or moved away come first.
     """
     if repo_root is None or not changed_files or not has_cited_doc_sections(store):
         return []
+    gone = _files_gone(store, changed_files)
     seen = {qualified_name for qualified_name, _ in review.removed_names}
-    gone: list[tuple[str, str]] = []
+    seen.update(path for path, _ in gone)
     parser: CodeParser | None = None
     read = 0
     for file_path in changed_files:

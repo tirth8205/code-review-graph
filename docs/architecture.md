@@ -70,6 +70,7 @@ All modules live in `code_review_graph/`.
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
 | `inheritance.py` | Which class a name means, and which ancestor declares an inherited method |
 | `helm.py` | Links Helm chart templates that read `.Values` to their chart's `values.yaml` |
+| `doc_links.py` | Markdown and RST headings as `DocSection` nodes, and the pass after each build and update that links them to the code symbols and files they name |
 | `flows.py` | Execution flow detection and criticality scoring |
 | `communities.py` | Leiden community detection (igraph) with a file-based fallback |
 | `search.py` | Hybrid search: FTS5 BM25 plus vector similarity |
@@ -106,7 +107,9 @@ All modules live in `code_review_graph/`.
    in one transaction, storing the hash for change detection.
 5. Metadata is written: `last_updated`, `last_build_type`, and the git or SVN head.
 6. Post-build resolvers qualify cross-file targets (Jedi, in `jedi_resolver.py`, runs only
-   with `--enrich` or `CRG_ENABLE_ENRICHMENT=1`), then `run_post_processing()` computes
+   with `--enrich` or `CRG_ENABLE_ENRICHMENT=1`). The doc link pass (`doc_links.py`) runs
+   after them, since any of them can add or move a symbol a doc names. Then
+   `run_post_processing()` computes
    signatures, rebuilds the FTS index, traces flows and detects communities, unless skipped.
    It refreshes embeddings only when both a provider and a model are given
    (`--embedding-provider` and `--embedding-model`, or `embedding_provider` and
@@ -186,8 +189,8 @@ node type tables (`_CLASS_TYPES`, `_FUNCTION_TYPES` and similar in `parser.py`) 
 Languages that have a bundled Tree-sitter grammar but no built-in parser can be added
 through `.code-review-graph/languages.toml` (`docs/CUSTOM_LANGUAGES.md`). Some formats have a parser of their own. For notebooks, Vue,
 Svelte and Blade files, HTML pages, XSLT, JSON and SQL it still uses a Tree-sitter grammar;
-Liquid, Robot Framework, ReScript, VB.NET, generic YAML, Ansible and Spring configuration are
-read without one.
+Liquid, Robot Framework, ReScript, VB.NET, generic YAML, Ansible, Spring configuration,
+Markdown and RST are read without one.
 
 ### C# namespace identity and binding
 
