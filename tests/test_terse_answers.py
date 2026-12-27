@@ -18,6 +18,8 @@ This pins the row format, that rows of every pattern can be sent back, that
 paths are from the root (also for Windows spellings), that names are made
 safe and stay on one line, the exit codes, and that the ``minimal`` and
 ``standard`` answers did not change.
+
+Added in PR #1350.
 """
 
 from __future__ import annotations
