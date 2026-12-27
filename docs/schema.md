@@ -374,7 +374,7 @@ CREATE TABLE embeddings (
 | `intentionally_incomplete` | `forget` sets `1`; a full build sets `0` |
 | `symlink_followed_files`, `symlink_followed_dirs` | Builds that follow symlinked folders (`--follow-symlinks` or `CRG_FOLLOW_SYMLINKS`): files and outside folders reached through a link |
 | `dependents_reparse_pending` | Incremental updates; importers whose re-parse failed, to retry. A full build clears it |
-| `js_import_settings` | Builds and updates; the parts of each `tsconfig.json`, `jsconfig.json`, `package.json` and `pnpm-workspace.yaml` that steer imports, as last seen. An update re-parses importers only when these change. A full build starts it again |
+| `js_import_settings` | Builds and updates; the parts of each `tsconfig.json`, `jsconfig.json`, `package.json` and `pnpm-workspace.yaml` that steer imports, and of each file a `tsconfig.json` extends, as last seen. An update re-parses importers only when these change. A full build starts it again |
 | `cpp_identity_version`, `cpp_identity_pending`, `csharp_identity_version`, `csharp_identity_pending_files`, `nested_scope_identity_version`, `nested_scope_identity_pending_files`, `java_record_identity_version` | Builds and updates; force one re-parse when node names change shape |
 | `csharp_flows_dirty` | C# call resolution sets `1`; rebuilding flows clears it |
 

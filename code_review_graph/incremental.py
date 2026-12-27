@@ -3639,6 +3639,15 @@ def incremental_update(
     if followed_gone:
         stale_files = sorted(set(stale_files) | set(followed_gone))
 
+    # A changed tsconfig, jsconfig, package.json or pnpm-workspace.yaml can
+    # send an unchanged file's imports elsewhere, so the files under its reach
+    # are re-parsed too (their bytes are the same, so only edges are replaced).
+    # Worked out before the check below: a setting can change back with no
+    # path listed at all.
+    config_scope = js_config_scope.affected_files(
+        store, repo_root, [*changed_files, *stale_files],
+    )
+
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
     # still fall through to the freshness write below — otherwise an empty
     # commit leaves the graph looking stale (#952 / PR #673 review).
@@ -3647,7 +3656,10 @@ def incremental_update(
         and not stale_files
         and not identity_pending
         and not authoritative_git_sync
+        and not config_scope.files
     ):
+        if config_scope.record is not None:
+            js_config_scope.save_record(store, config_scope.record)
         return {
             "files_updated": 0,
             "total_nodes": 0,
@@ -3692,12 +3704,6 @@ def incremental_update(
             except ValueError:
                 dependent_files.add(d)
 
-    # A changed tsconfig, jsconfig, package.json or pnpm-workspace.yaml can
-    # send an unchanged file's imports elsewhere, so the files under its reach
-    # are re-parsed too (their bytes are the same, so only edges are replaced).
-    config_scope = js_config_scope.affected_files(
-        store, repo_root, [*changed_files, *stale_files],
-    )
     dependent_files |= config_scope.files
 
     # Combine changed + dependent

@@ -11,9 +11,11 @@ The work stays bounded two ways:
 * Only the parts the resolvers read count. A change to ``scripts``, to
   ``strict`` or to a dependency's version range (unless it is an ``npm:``
   alias) re-parses nothing, and a new dependency re-parses only the files
-  that import it. The last shape seen of each setting file is kept in graph
-  metadata, so an edit is acted on once, however many updates later see it
-  in a diff.
+  that import it. The last shape seen of each setting file, and of each file
+  a tsconfig ``extends``, is kept in graph metadata, so an edit is acted on
+  once, however many updates later see it in a diff. Every update also
+  checks those files on disk: an edit undone before a commit leaves no diff,
+  and the graph holds no hash of a target such as ``base.jsonc``.
 * Only files the setting can reach are re-parsed: those under its folder,
   those whose ``extends`` chain reads it, and those that import the package
   it describes. Never the whole repository unless the setting covers it.
@@ -272,18 +274,26 @@ def fingerprint(path: Path, kind: str) -> dict[str, Any]:
 
 
 def load_record(store: GraphStore) -> dict[str, dict[str, Any]]:
+    return _load_record(store) or {}
+
+
+def _load_record(store: GraphStore) -> Optional[dict[str, dict[str, Any]]]:
+    """The saved record, or None when there is none or it cannot be read.
+
+    In a saved record, a setting file that is not listed is not on disk.
+    """
     raw = store.get_metadata(FINGERPRINTS_KEY)
     if not raw:
-        return {}
+        return None
     try:
         data = json.loads(raw)
     except ValueError:
-        return {}
+        return None
     if not isinstance(data, dict) or data.get("version") != _RECORD_VERSION:
-        return {}
+        return None
     files = data.get("files")
     if not isinstance(files, dict):
-        return {}
+        return None
     return {key: value for key, value in files.items() if isinstance(value, dict)}
 
 
@@ -295,18 +305,55 @@ def save_record(store: GraphStore, record: dict[str, dict[str, Any]]) -> None:
 
 
 def record_full_build(store: GraphStore, repo_root: Path, rel_paths: Iterable[str]) -> None:
-    """Note the shape of every named setting a full build saw.
+    """Note the shape of every setting a full build saw, and what they extend.
 
     A full build resolves every import afresh, so the record starts over
     from what is on disk now.
     """
+    save_record(store, _initial_record(repo_root, rel_paths))
+
+
+def _initial_record(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[str, Any]]:
     record: dict[str, dict[str, Any]] = {}
     for rel_path in rel_paths:
         key = normalize_file_path(rel_path)
         kind = setting_kind(key)
         if kind is not None:
-            record[key] = fingerprint(repo_root / key, kind)
-    save_record(store, record)
+            shape = fingerprint(repo_root / key, kind)
+            if shape:
+                record[key] = shape
+    _refresh_extends_targets(record, repo_root)
+    return record
+
+
+def _refresh_extends_targets(record: dict[str, dict[str, Any]], repo_root: Path) -> None:
+    """Make the record hold the files its configs' ``extends`` chains read.
+
+    A missing target stays in as gone, so creating it is noticed. A file no
+    chain reads any more is dropped.
+    """
+    resolver = TsconfigResolver()
+    targets: set[str] = set()
+    for config in [path for path in record if setting_kind(path) == "tsconfig"]:
+        try:
+            read = resolver.files_read_by(repo_root / config)
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read the extends chain of %s: %s", config, exc)
+            continue
+        for path in read:
+            rel_path = _repo_relative(repo_root, path)
+            if rel_path is not None:
+                targets.add(rel_path)
+    for path in list(record):
+        if setting_kind(path) is None and path not in targets:
+            del record[path]
+    for path in targets - record.keys():
+        kind = setting_kind(path)
+        shape = fingerprint(repo_root / path, kind or "tsconfig")
+        # Only a file with no setting name is kept as gone: for a named
+        # setting, not being listed already means that.
+        if shape or kind is None:
+            record[path] = shape
 
 
 # ---------------------------------------------------------------------------
@@ -409,12 +456,26 @@ class _Graph:
         return {row[0] for row in rows} & self.import_files().keys()
 
     def manifest_paths(self) -> set[str]:
+        # Stored paths are absolute, so every manifest has a folder before it.
         rows = self._store._conn.execute(
-            "SELECT DISTINCT file_path FROM nodes WHERE kind = 'File' "
-            "AND (file_path = ? OR file_path LIKE ?)",
-            (_MANIFEST, "%/" + _MANIFEST),
+            "SELECT DISTINCT file_path FROM nodes WHERE kind = 'File' AND file_path LIKE ?",
+            ("%/" + _MANIFEST,),
         )
         return {row[0] for row in rows}
+
+    def setting_paths(self) -> set[str]:
+        """Repository-relative paths of the stored setting files."""
+        rows = self._store._conn.execute(
+            "SELECT DISTINCT file_path FROM nodes WHERE kind = 'File' AND ("
+            "file_path LIKE ? OR file_path LIKE ? OR file_path LIKE ? OR file_path LIKE ?)",
+            ("%/" + _MANIFEST, "%/" + _PNPM_WORKSPACE, "%/tsconfig%.json", "%/jsconfig%.json"),
+        )
+        found: set[str] = set()
+        for (path,) in rows:
+            rel_path = _repo_relative(self._repo_root, path)
+            if rel_path is not None and setting_kind(rel_path) is not None:
+                found.add(rel_path)
+        return found
 
 
 def _read_manifest(path: Path) -> Optional[dict]:
@@ -504,10 +565,6 @@ class _Scope:
                     continue
             found.add(path)
         return found
-
-    def is_read_by_a_chain(self, rel_path: str) -> bool:
-        readers, _nearest = self.chains()
-        return any(readers.get(key) for key in _keys(self.repo_root / rel_path))
 
     # -- package.json ------------------------------------------------------
 
@@ -659,9 +716,10 @@ def affected_files(
     """The stored JS and TS files whose imports *changed_paths* may move.
 
     *changed_paths* are repository-relative (or absolute) paths that were
-    edited, created or deleted. Settings whose import-relevant parts match
-    the record are skipped. The returned record notes the new shapes; save
-    it with :func:`save_record` only after the files are stored again.
+    edited, created or deleted. Every file the record holds is checked on
+    disk as well. Settings whose import-relevant parts match the record are
+    skipped. The returned record notes the new shapes; save it with
+    :func:`save_record` only after the files are stored again.
 
     Never fails an update: if the graph or a file cannot be read, nothing
     extra is re-parsed and the record is left alone, so the next update
@@ -678,48 +736,42 @@ def _affected_files(
     store: GraphStore, repo_root: Path, changed_paths: Iterable[str],
 ) -> ConfigScope:
     scope_result = ConfigScope()
-    named: dict[str, str] = {}
-    other: list[str] = []
+    batch: dict[str, None] = {}
     for path in changed_paths:
         rel_path = _repo_relative(repo_root, path)
-        if rel_path is None or rel_path in named:
-            continue
-        kind = setting_kind(rel_path)
-        if kind is not None:
-            named[rel_path] = kind
-        elif may_steer_imports(rel_path):
-            other.append(rel_path)
-    if not named and not other:
-        return scope_result
+        if rel_path is not None:
+            batch[rel_path] = None
 
-    record = load_record(store)
     scope = _Scope(store, repo_root)
+    record = _load_record(store)
+    seeded = record is None
+    if record is None:
+        # Built before the record existed, or the record is broken: start it
+        # from the settings the graph holds. The paths in this batch count as
+        # unknown, so they are acted on.
+        record = _initial_record(repo_root, scope.graph.setting_paths())
     updates: dict[str, dict[str, Any]] = {}
     work: list[tuple[str, str, Optional[dict[str, Any]], dict[str, Any]]] = []
 
-    for rel_path, kind in named.items():
-        new = fingerprint(repo_root / rel_path, kind)
-        old = record.get(rel_path)
+    # The batch, then every other file in the record: a file can change back
+    # without git listing it. A file with no setting name counts only when a
+    # recorded config extends it, so an unrelated JSON edit costs nothing.
+    for rel_path in [*batch, *(path for path in record if path not in batch)]:
+        kind = setting_kind(rel_path)
+        if kind is None and rel_path not in record:
+            continue
+        new = fingerprint(repo_root / rel_path, kind or "tsconfig")
+        old = None if seeded and rel_path in batch else record.get(rel_path, _GONE)
         if old == new:
             continue
         updates[rel_path] = new
-        work.append((rel_path, kind, old, new))
+        work.append((rel_path, kind or "tsconfig", old, new))
         if kind == "package":
             scope.extra_manifests.add(repo_root / rel_path)
 
-    for rel_path in dict.fromkeys(other):
-        # Any file can be named by a tsconfig ``extends``; it counts only
-        # when some stored file's chain reads it.
-        old = record.get(rel_path)
-        if old is None and not scope.is_read_by_a_chain(rel_path):
-            continue
-        new = fingerprint(repo_root / rel_path, "tsconfig")
-        if old == new:
-            continue
-        updates[rel_path] = new
-        work.append((rel_path, "tsconfig", old, new))
-
-    if not updates:
+    if not work:
+        if seeded:
+            scope_result.record = record
         return scope_result
 
     found: set[str] = set()
@@ -736,7 +788,13 @@ def _affected_files(
         rel_path = _repo_relative(repo_root, path)
         if rel_path is not None:
             scope_result.files.add(rel_path)
-    record.update(updates)
+    for rel_path, new in updates.items():
+        if new or setting_kind(rel_path) is None:
+            record[rel_path] = new
+        else:
+            record.pop(rel_path, None)
+    if any(kind == "tsconfig" for _rel_path, kind, _old, _new in work):
+        _refresh_extends_targets(record, repo_root)
     scope_result.record = record
     if scope_result.changed:
         logger.info(

@@ -114,6 +114,13 @@ class TsconfigResolver:
             return None, ()
         return config.get("_tsconfig_dir"), tuple(config.get("_consulted", ()))
 
+    def files_read_by(self, config_path: Path) -> tuple[str, ...]:
+        """*config_path* and every ``extends`` target it tries, found or not.
+
+        Spelled as :meth:`config_files_for` spells them.
+        """
+        return tuple(self._parse_tsconfig(config_path)["_consulted"])
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -226,15 +233,14 @@ class TsconfigResolver:
         if not isinstance(child_opts, dict):
             child_opts = {}
         result.setdefault("compilerOptions", {}).update(child_opts)
-        if isinstance(child_opts, dict):
-            config_dir = os.path.abspath(tsconfig_path.parent)
-            base_url = child_opts.get("baseUrl")
-            if isinstance(base_url, str):
-                result["_base_url_dir"] = os.path.normpath(os.path.join(config_dir, base_url))
-            elif base_url is None and "baseUrl" in child_opts:
-                result.pop("_base_url_dir", None)
-            if "paths" in child_opts:
-                result["_paths_dir"] = config_dir
+        config_dir = os.path.abspath(tsconfig_path.parent)
+        base_url = child_opts.get("baseUrl")
+        if isinstance(base_url, str):
+            result["_base_url_dir"] = os.path.normpath(os.path.join(config_dir, base_url))
+        elif base_url is None and "baseUrl" in child_opts:
+            result.pop("_base_url_dir", None)
+        if "paths" in child_opts:
+            result["_paths_dir"] = config_dir
 
         compiler_options = result.get("compilerOptions", {})
         if "baseUrl" in compiler_options:

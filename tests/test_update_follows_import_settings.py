@@ -247,10 +247,18 @@ def test_settings_the_resolver_does_not_read_reparse_nothing(tmp_path, parsed, m
 
 
 @pytest.mark.parametrize("mode", UPDATE_MODES)
-def test_unrelated_json_reparses_no_source(tmp_path, parsed, mode):
+def test_unrelated_json_reparses_no_source(tmp_path, parsed, mode, monkeypatch):
     repo = _alias_repo(tmp_path)
     store = _build(repo, parsed)
     try:
+        lookups: list[str] = []
+        original = TsconfigResolver.config_files_for
+
+        def counted(self, file_path):
+            lookups.append(file_path)
+            return original(self, file_path)
+
+        monkeypatch.setattr(TsconfigResolver, "config_files_for", counted)
         _write(repo, "data/rows.json", {"rows": [4, 5, 6], "more": True})
         _write(repo, "src/app/settings.json", {"theme": "dark"})
         result = _update(repo, store, mode, ["data/rows.json", "src/app/settings.json"])
@@ -258,6 +266,9 @@ def test_unrelated_json_reparses_no_source(tmp_path, parsed, mode):
         assert parsed.sources == set()
         assert result["config_changes"] == []
         assert result["dependent_files"] == []
+        # No recorded config reads these files, so no folder's config is
+        # looked up to find out.
+        assert lookups == []
         record = js_config_scope.load_record(store)
         assert "data/rows.json" not in record
         assert "src/app/settings.json" not in record
@@ -392,7 +403,8 @@ def test_deleted_tsconfig_drops_the_alias_edge(tmp_path, parsed, mode):
         assert _imports(store, repo, "src/app/main.ts") == {"@lib/util"}
         assert "tools/use.ts" not in parsed.sources
         assert result["config_changes"] == ["tsconfig.json"]
-        assert js_config_scope.load_record(store)["tsconfig.json"] == {}
+        # Gone from the record too: not listed means not on disk.
+        assert "tsconfig.json" not in js_config_scope.load_record(store)
         _assert_matches_full_build(repo, store)
 
         # Still deleted on the next update: nothing more to do.
@@ -493,23 +505,153 @@ def test_jsconfig_alias_change_in_a_js_project(tmp_path, parsed, mode):
         store.close()
 
 
-def test_extends_target_with_a_jsonc_name_is_followed(tmp_path, parsed):
-    repo = _repo(tmp_path, {
-        "base.jsonc": '{\n  // shared\n  "compilerOptions": {"baseUrl": ".", '
-                      '"paths": {"@lib/*": ["src/lib/*"]}}\n}\n',
+JSONC_BASE = (
+    '{\n  // shared\n  "compilerOptions": {"baseUrl": ".", '
+    '"paths": {"@lib/*": ["src/lib/*"]}}\n}\n'
+)
+JSONC_OTHER = '{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}}}\n'
+
+
+def _jsonc_repo(tmp_path: Path) -> Path:
+    # ``.jsonc`` has no parser, so the graph never stores the extends target.
+    return _repo(tmp_path, {
+        "base.jsonc": JSONC_BASE,
         "tsconfig.json": {"extends": "./base.jsonc"},
         "src/lib/util.ts": UTIL,
         "src/other/util.ts": OTHER_UTIL,
         "src/app/main.ts": IMPORTER,
     })
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_extends_target_with_a_jsonc_name_is_followed(tmp_path, parsed, mode):
+    repo = _jsonc_repo(tmp_path)
     store = _build(repo, parsed)
     try:
+        assert "base.jsonc" in js_config_scope.load_record(store)
         assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
-        _write(repo, "base.jsonc", '{"compilerOptions": {"baseUrl": ".", '
-                                   '"paths": {"@lib/*": ["src/other/*"]}}}\n')
-        _update(repo, store, "watch", ["base.jsonc"])
+        _write(repo, "base.jsonc", JSONC_OTHER)
+        _update(repo, store, mode, ["base.jsonc"])
 
         assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_creating_a_missing_extends_target_is_followed(tmp_path, parsed, mode):
+    repo = _jsonc_repo(tmp_path)
+    (repo / "base.jsonc").unlink()
+    _git(repo, "commit", "-qam", "drop the base")
+    store = _build(repo, parsed)
+    try:
+        # Kept as gone, so its creation is noticed.
+        assert js_config_scope.load_record(store)["base.jsonc"] == {}
+        assert _imports(store, repo, "src/app/main.ts") == {"@lib/util"}
+        _write(repo, "base.jsonc", JSONC_OTHER)
+        _update(repo, store, mode, ["base.jsonc"])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_undone_edit_to_an_unstored_extends_target_is_followed(tmp_path, parsed):
+    repo = _jsonc_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "base.jsonc", JSONC_OTHER)
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+
+        # Undone before a commit: git lists nothing now, and the graph holds
+        # no hash of the file, so only the record can tell.
+        _write(repo, "base.jsonc", JSONC_BASE)
+        parsed.clear()
+        result = _update(repo, store, "git", [])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        assert result["config_changes"] == ["base.jsonc"]
+        assert "src/app/main.ts" in parsed.sources
+        _assert_matches_full_build(repo, store)
+
+        parsed.clear()
+        _update(repo, store, "git", [])
+        assert parsed.sources == set()
+    finally:
+        store.close()
+
+
+def test_change_found_with_no_path_listed_is_still_acted_on(tmp_path, parsed):
+    # A watch batch whose event for the target was lost: the record check
+    # alone finds the edit, before the update would return with nothing to do.
+    repo = _jsonc_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "base.jsonc", JSONC_OTHER)
+        result = _update(repo, store, "watch", [])
+
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert result["config_changes"] == ["base.jsonc"]
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_target_no_config_extends_any_more_leaves_the_record(tmp_path, parsed):
+    repo = _jsonc_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        _update(repo, store, "watch", ["tsconfig.json"])
+        assert "base.jsonc" not in js_config_scope.load_record(store)
+
+        # An edit to it now moves nothing, and looks up no config.
+        _write(repo, "base.jsonc", JSONC_OTHER + " ")
+        parsed.clear()
+        result = _update(repo, store, "watch", ["base.jsonc"])
+        assert parsed.sources == set()
+        assert result["config_changes"] == []
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_failed_reparse_of_a_reached_file_is_retried(tmp_path, parsed, monkeypatch):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        spy = CodeParser.parse_bytes
+
+        def fails_on_main(self, path, source):
+            if Path(path).name == "main.ts":
+                raise RuntimeError("parser crashed")
+            return spy(self, path, source)
+
+        monkeypatch.setattr(CodeParser, "parse_bytes", fails_on_main)
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        result = incremental_update(repo, store, changed_files=["tsconfig.json"],
+                                    reconcile_stale=False)
+
+        assert [error["file"] for error in result["errors"]] == ["src/app/main.ts"]
+        # The old edges stay until the file parses; it is kept to try again.
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        assert json.loads(store.get_metadata("dependents_reparse_pending")) == [
+            "src/app/main.ts",
+        ]
+
+        monkeypatch.setattr(CodeParser, "parse_bytes", spy)
+        parsed.clear()
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        assert "src/app/main.ts" in parsed.sources
+        assert json.loads(store.get_metadata("dependents_reparse_pending")) == []
         _assert_matches_full_build(repo, store)
     finally:
         store.close()
@@ -521,21 +663,13 @@ def test_watch_handler_passes_an_extends_target_on(tmp_path, parsed, event):
     watchdog_events = pytest.importorskip("watchdog.events")
     from code_review_graph.incremental import _create_watch_handler
 
-    repo = _repo(tmp_path, {
-        "base.jsonc": '{"compilerOptions": {"baseUrl": ".", '
-                      '"paths": {"@lib/*": ["src/lib/*"]}}}\n',
-        "tsconfig.json": {"extends": "./base.jsonc"},
-        "src/lib/util.ts": UTIL,
-        "src/other/util.ts": OTHER_UTIL,
-        "src/app/main.ts": IMPORTER,
-    })
+    repo = _jsonc_repo(tmp_path)
     store = _build(repo, parsed)
     try:
         handler = _create_watch_handler(repo, store, None)
         target = repo / "base.jsonc"
         if event == "modified":
-            _write(repo, "base.jsonc", '{"compilerOptions": {"baseUrl": ".", '
-                                       '"paths": {"@lib/*": ["src/other/*"]}}}\n')
+            _write(repo, "base.jsonc", JSONC_OTHER)
             handler.process([watchdog_events.FileModifiedEvent(str(target))])
             expected = {"src/other/util.ts"}
         else:
@@ -563,7 +697,10 @@ def test_graph_without_a_record_still_follows_the_change(tmp_path, parsed, mode)
         _update(repo, store, mode, ["tsconfig.json"])
 
         assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
-        assert "tsconfig.json" in js_config_scope.load_record(store)
+        # Started again from the settings the graph holds.
+        assert set(js_config_scope.load_record(store)) == {
+            "tsconfig.json", "tools/tsconfig.json", "package.json",
+        }
         _assert_matches_full_build(repo, store)
     finally:
         store.close()
