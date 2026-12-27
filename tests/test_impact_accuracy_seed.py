@@ -11,6 +11,8 @@ the graph.
 The seed is now the first changed file that holds code, then the first that
 holds any node. A commit where no changed file has a node is reported as
 ``status="no_seed"`` and counted, never scored.
+
+Added in PR #1348.
 """
 
 from __future__ import annotations
