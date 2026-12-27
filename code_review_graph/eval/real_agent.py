@@ -1259,7 +1259,8 @@ def render_summary(
             "## Graph build",
             "",
             "The with-crg arm needs the graph built once for each checkout; the "
-            "without-crg arm does not. That time is not in the seconds above.",
+            "without-crg arm does not. That time is not in the seconds above. "
+            "It leaves out the clone or fetch, which both arms need.",
             "",
         ]
         lines += [f"- {repo}: {secs:.1f} seconds" for repo, secs in build_seconds.items()]
@@ -1375,7 +1376,7 @@ def run_real_agent_eval(
     Writes ``<repo>_real_agent_<day>.csv`` (one row per question and arm),
     ``<repo>_real_agent_<day>.jsonl`` (each question, answer and tool call)
     and ``real_agent_summary_<day>.md``, which also gives how long each graph
-    took to clone and build.
+    took to build. The clone or fetch is left out: both arms need it.
     """
     from . import runner
 
@@ -1396,9 +1397,11 @@ def run_real_agent_eval(
     for repo_name, repo_questions in by_repo.items():
         logger.info("Real-agent evaluation of %s...", repo_name)
         config = runner.load_config(repo_name)
+        # Both arms need the checkout, so only the graph build is timed.
+        repo_path = runner.clone_or_update(config).resolve()
         started = time.perf_counter()
-        repo_path, store = runner.prepare_graph(
-            config,
+        store = runner.build_graph(
+            repo_path,
             embed=embed,
             embedding_provider=embedding_provider,
             embedding_model=embedding_model,

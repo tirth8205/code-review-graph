@@ -276,8 +276,6 @@ def prepare_graph(
     """Clone or update one config's repository and build its graph.
 
     Returns ``(repo_path, store)`` with the store open; the caller closes it.
-    Shared by :func:`run_eval` and the opt-in real-agent evaluation, so both
-    measure the same graph.
     """
     # Resolve the repo path to an absolute Path before handing it to
     # full_build / get_db_path so the stored qualified_names match what
@@ -287,7 +285,31 @@ def prepare_graph(
     # function under a new absolute-prefixed qualified_name, leaving the
     # graph with duplicate nodes for the same source location.
     repo_path = clone_or_update(config).resolve()
+    store = build_graph(
+        repo_path,
+        embed=embed,
+        embedding_provider=embedding_provider,
+        embedding_model=embedding_model,
+        benchmark_names=benchmark_names,
+    )
+    return repo_path, store
 
+
+def build_graph(
+    repo_path: Path,
+    *,
+    embed: bool = False,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
+    benchmark_names: list[str] | None = None,
+):
+    """Build the graph of a checkout that is already in place.
+
+    Returns the store open; the caller closes it. Shared by :func:`run_eval`
+    and the opt-in real-agent evaluation, so both measure the same graph. The
+    real-agent run times this step alone, as the clone is a cost both of its
+    arms share.
+    """
     from code_review_graph.graph import GraphStore
     from code_review_graph.incremental import full_build, get_db_path
     from code_review_graph.postprocessing import run_post_processing
@@ -320,7 +342,7 @@ def prepare_graph(
     except BaseException:
         store.close()
         raise
-    return repo_path, store
+    return store
 
 
 def run_eval(

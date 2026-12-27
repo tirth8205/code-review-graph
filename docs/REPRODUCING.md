@@ -480,10 +480,10 @@ It writes to `evaluate/results/`:
 - `<repo>_real_agent_<date>.jsonl`: each question, answer and tool call, so you can check a
   score by hand.
 - `real_agent_summary_<date>.md`: totals for each arm, each question side by side, how
-  long each graph took to clone and build (a cost only the crg arm has), and a **Losses**
-  section. The outcome comes from the score alone: a loss is a question where crg scored
-  lower, and the same score is a tie whatever the tokens. Tokens and cost are shown beside
-  it. Losses are listed, never dropped.
+  long each graph took to build (a cost only the crg arm has; the clone is left out, as
+  both arms need it), and a **Losses** section. The outcome comes from the score alone: a
+  loss is a question where crg scored lower, and the same score is a tie whatever the
+  tokens. Tokens and cost are shown beside it. Losses are listed, never dropped.
 
 A session that hits the turn limit, is refused, or runs out of output tokens is scored on
 what it said (most often 0) and still compared. A session that never reached the API is not

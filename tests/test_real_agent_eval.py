@@ -212,7 +212,8 @@ def test_without_a_client_the_gate_runs_before_anything_is_cloned(monkeypatch):
         raise AssertionError("nothing may be cloned or built before the opt-in check")
 
     monkeypatch.setattr(runner, "load_config", _never)
-    monkeypatch.setattr(runner, "prepare_graph", _never)
+    monkeypatch.setattr(runner, "clone_or_update", _never)
+    monkeypatch.setattr(runner, "build_graph", _never)
     with pytest.raises(RealAgentEvalError, match="ANTHROPIC_API_KEY"):
         real_agent.run_real_agent_eval(repos=["flask"], env={})
     with pytest.raises(RealAgentEvalError, match="CI"):
@@ -226,7 +227,8 @@ def _cli(monkeypatch, capsys, *argv: str, env: dict[str, str] | None = None):
     from code_review_graph import cli
     from code_review_graph.eval import runner
 
-    monkeypatch.setattr(runner, "prepare_graph", lambda *a, **k: pytest.fail("built a graph"))
+    monkeypatch.setattr(runner, "clone_or_update", lambda *a, **k: pytest.fail("cloned"))
+    monkeypatch.setattr(runner, "build_graph", lambda *a, **k: pytest.fail("built a graph"))
     for name in ("ANTHROPIC_API_KEY", "CI", "GITHUB_ACTIONS"):
         monkeypatch.delenv(name, raising=False)
     for name, value in (env or {}).items():
@@ -801,10 +803,10 @@ def demo_eval(built_repo, tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setattr(runner, "load_config", lambda name: {"name": name})
-    def _prepare(config, **_kwargs):
-        return built_repo, GraphStore(get_db_path(built_repo))
-
-    monkeypatch.setattr(runner, "prepare_graph", _prepare)
+    monkeypatch.setattr(runner, "clone_or_update", lambda _config: built_repo)
+    monkeypatch.setattr(
+        runner, "build_graph", lambda repo_path, **_kwargs: GraphStore(get_db_path(repo_path)),
+    )
     out_dir = tmp_path / "results"
 
     def _eval(client: ScriptedClient):
@@ -844,6 +846,30 @@ def test_full_run_writes_csv_transcript_and_summary(demo_eval):
     from code_review_graph.eval.reporter import generate_full_report
 
     assert "## Real Agent" in generate_full_report(out_dir)
+
+
+def test_build_time_leaves_out_the_clone(demo_eval, monkeypatch):
+    """Both arms need the checkout, so a slow clone is not charged to crg."""
+    from code_review_graph.eval import runner
+
+    run_eval, _ = demo_eval
+    now = [0.0]
+    monkeypatch.setattr(real_agent, "time", types.SimpleNamespace(perf_counter=lambda: now[0]))
+    clone, build = runner.clone_or_update, runner.build_graph
+
+    def _clone(config):
+        now[0] += 1000.0
+        return clone(config)
+
+    def _build(repo_path, **kwargs):
+        now[0] += 2.0
+        return build(repo_path, **kwargs)
+
+    monkeypatch.setattr(runner, "clone_or_update", _clone)
+    monkeypatch.setattr(runner, "build_graph", _build)
+    result = run_eval(ScriptedClient(_good_scripts()))
+    assert result["build_seconds"] == {"demo": 2.0}
+    assert "- demo: 2.0 seconds" in result["summary_path"].read_text(encoding="utf-8")
 
 
 def test_an_aborted_run_still_writes_what_it_has(demo_eval):
