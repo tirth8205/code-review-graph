@@ -5,6 +5,8 @@ the exact ``.code-review-graphignore`` line that skips each, and says when a
 repository is too small for the graph to add much. These tests pin what it
 says, that each ignore line really skips its file, that the CLI and the MCP
 tool show it, and that collecting it reads no file twice.
+
+Added in PR #1344.
 """
 
 from __future__ import annotations
