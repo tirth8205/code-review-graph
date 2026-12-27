@@ -471,6 +471,18 @@ def _terse_row(path: str | None, line: Any, name: str, root: Path) -> str:
     return f"{_terse_path(path, root)}:{line}  {name}"
 
 
+#: Ends the name on a row that names no node, such as a call to ``len`` or an
+#: import of an outside module. Such a row shows where the name is used, and
+#: without the mark ``<path>::<name>`` from it could select a different symbol
+#: of the same name in that file.
+_TERSE_UNRESOLVED = " (unresolved)"
+
+
+def _terse_unresolved_row(path: str | None, line: Any, name: str, root: Path) -> str:
+    """The row for a name the graph holds no node for, at the line it is used."""
+    return _terse_row(path, line, f"{name}{_TERSE_UNRESOLVED}", root)
+
+
 def _terse_node_row(node: GraphNode, root: Path) -> str:
     """A node's terse row: where it is defined, and its short qualified name."""
     return _terse_row(
@@ -554,20 +566,20 @@ def _terse_query_row(
     For callees_of and imports_of it names the node called or imported, at
     the line where that node starts. A name the graph holds no node for, such
     as a call to ``len``, has no file of its own, so its row shows where it
-    is used.
+    is used and its name ends in ``(unresolved)``.
     """
     if spot is not None and pattern in _TERSE_WRITER_PATTERNS:
         writer = store.get_node(spot.source)
         if writer is not None:
             return _terse_writer_row(writer, spot.file_path, spot.line, root)
-        return _terse_row(
+        return _terse_unresolved_row(
             spot.file_path, spot.line, _terse_name(spot.source, spot.file_path, root), root,
         )
     if spot is not None and pattern in _TERSE_REACHED_PATTERNS:
         reached = store.get_node(spot.target)
         if reached is not None:
             return _terse_node_row(reached, root)
-        return _terse_row(
+        return _terse_unresolved_row(
             spot.file_path, spot.line, _terse_name(spot.target, None, root), root,
         )
     return _terse_hit_row(store, row, root)
@@ -987,7 +999,7 @@ def _query_route(
         leaving = graph.node(source)
         if leaving is None:
             # A route walks only nodes the graph holds, so this is defensive.
-            return _terse_row(
+            return _terse_unresolved_row(
                 edge.file_path, edge.line, _terse_name(source, edge.file_path, root), root,
             )
         return _terse_writer_row(leaving, edge.file_path, edge.line, root)

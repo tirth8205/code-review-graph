@@ -10,10 +10,12 @@
   path from the repository root, the line, and the name without its file
   part, such as `pkg/core.py:9  entry`. The path is always the file of the
   node the row names, so `<path>::<name>` from a row (or the path alone, for
-  a file's row) can be sent back as a target. For `callers_of` and
-  `references_to` the line is the call site. An ambiguous target lists its
-  candidates the same way. The command prints only the rows on stdout and its
-  notes on stderr. With `--detail-level terse`, `query` exits 3 when the
+  a file's row) can be sent back as a target. A name with no node, such as
+  a call to `len`, shows where it is used and ends in `(unresolved)`, so it
+  is never taken for a symbol of the same name in that file. For
+  `callers_of` and `references_to` the line is the call site. An ambiguous
+  target lists its candidates the same way. The command prints only the rows
+  on stdout and its notes on stderr. With `--detail-level terse`, `query` exits 3 when the
   target means more than one symbol, `query` and `search` exit 4 when nothing
   matched, and an error answer exits 1. `minimal` and `standard` answers, and
   their exit codes, do not change.

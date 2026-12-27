@@ -5,7 +5,9 @@
 ``--detail-level terse``. Each hit is one text row: the file's path from the
 repository root, the line, two spaces, and the qualified name without its
 file part. The path is always the file of the node the row names, so
-``<path>::<name>`` from any row selects that node again.
+``<path>::<name>`` from any row selects that node again. A row for a name
+with no node, such as a call to ``len``, shows where it is used and ends in
+``(unresolved)``, so it cannot be read as a node in that file.
 
 With ``--detail-level terse`` the ``query`` and ``search`` commands also exit
 3 when the target means more than one symbol and 4 when nothing matched, so a
@@ -150,7 +152,7 @@ class TestRowFormat:
     def test_callee_with_no_node_shows_its_name_at_the_call(self, repo):
         result = _terse("callees_of", "pkg/util.py::run", repo)
 
-        assert result["results"] == ["pkg/util.py:9  len"]
+        assert result["results"] == ["pkg/util.py:9  len (unresolved)"]
         # Saying a row is a guess stays the job of the confidence note.
         assert "resolution='direct'" in result["confidence"]
 
@@ -543,7 +545,7 @@ class TestSanitisedNames:
         )
 
         assert _terse("imports_of", "a.py", root)["results"] == [
-            "a.py:2  mod\\u{202E}name",
+            "a.py:2  mod\\u{202E}name (unresolved)",
         ]
 
 
@@ -594,7 +596,7 @@ class TestRowsAreInTheNodesOwnFile:
     def test_an_import_with_no_node_shows_the_import_line(self, linked):
         assert _terse("imports_of", "a.py", linked)["results"] == [
             "b.py:1  b.py",
-            "a.py:2  os",
+            "a.py:2  os (unresolved)",
         ]
 
     @pytest.mark.parametrize("pattern, target", [
@@ -611,6 +613,78 @@ class TestRowsAreInTheNodesOwnFile:
             answer = _terse("children_of", again, linked)
             assert answer["status"] == "ok", (row, answer)
             assert answer["target"] == again, row
+
+
+class TestRowsWithNoNodeAreMarked:
+    """A row for a name the graph holds no node for ends in ``(unresolved)``.
+
+    Such a row shows where the name is used. Without the mark,
+    ``<path>::<name>`` from it would select a symbol of the same name in that
+    file: a node the call or import was never tied to.
+    """
+
+    @pytest.fixture()
+    def same_name(self, tmp_path) -> Path:
+        """``go`` calls ``obj.run()``, and its own file also defines ``run``."""
+        root = tmp_path / "same-name"
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "pkg" / "core.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        (root / "pkg" / "util.py").write_text(
+            "import os\n"  # 1
+            "\n"
+            "\n"
+            "def run():\n"  # 4
+            "    return 2\n"
+            "\n"
+            "\n"
+            "def go(obj):\n"  # 8
+            "    return obj.run()\n",  # 9
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        store = GraphStore(get_db_path(root))
+        try:
+            full_build(root, store)
+        finally:
+            store.close()
+        return root
+
+    def test_an_unresolved_callee_is_marked(self, same_name):
+        assert _terse("callees_of", "pkg/util.py::go", same_name)["results"] == [
+            "pkg/util.py:9  run (unresolved)",
+        ]
+
+    def test_an_outside_import_is_marked(self, same_name):
+        assert _terse("imports_of", "pkg/util.py", same_name)["results"] == [
+            "pkg/util.py:1  os (unresolved)",
+        ]
+
+    @pytest.mark.parametrize("pattern, target", [
+        ("callees_of", "pkg/util.py::go"),
+        ("imports_of", "pkg/util.py"),
+    ])
+    def test_a_marked_row_sent_back_selects_no_node(self, pattern, target, same_name):
+        """``pkg/util.py::run`` is a node, but not the one ``obj.run()`` calls."""
+        (row,) = _terse(pattern, target, same_name)["results"]
+        for query in ("children_of", "callers_of"):
+            answer = _terse(query, _sent_back(row), same_name)
+            assert answer["status"] == "not_found", (row, answer)
+
+    def test_an_importer_with_no_node_is_marked(self, tmp_path):
+        root = tmp_path / "hand"
+        a, b = str(root / "a.py"), str(root / "b.py")
+        root = _hand_built_repo(
+            tmp_path,
+            [NodeInfo(kind="File", name=b, file_path=b, line_start=1, line_end=4,
+                      language="python")],
+            [EdgeInfo(kind="IMPORTS_FROM", source=a, target=b, file_path=a, line=1)],
+        )
+
+        assert _terse("importers_of", "b.py", root)["results"] == [
+            "a.py:1  a.py (unresolved)",
+        ]
 
 
 # ---------------------------------------------------------------------------

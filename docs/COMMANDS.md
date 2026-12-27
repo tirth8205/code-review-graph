@@ -314,7 +314,9 @@ query ran, as before.
   ```
 
   Send `<path>::<name>` from a line back as the target, such as
-  `pkg/core.py::Widget.render`, or the path alone for a file's line.
+  `pkg/core.py::Widget.render`, or the path alone for a file's line. A line
+  whose name ends in `(unresolved)`, such as a call to `len`, names no
+  symbol, so it cannot be sent back.
 - `status`, `detect-changes`, `visualize`, `wiki`, `watch`, `forget`,
   `dead-code` and the read-only graph queries (`query` to `refactor` above)
   exit 1 when no graph exists and do not create one. `status`,
@@ -689,11 +691,14 @@ is written in, and the line is the call, so each row is still one call.
 `imports_of`, the row names the node called or imported, at the line where it
 starts. A name the graph holds no node for, such as a call to `len` or an
 import of an outside module, has no file of its own, so its row shows where
-it is used. For `path_to`, each row is one hop: the node it leaves, at the
-line where the hop is written. An ambiguous target lists its candidates as
-rows too. Names are made safe the same way as in the other modes, and a tab
-or line break is written as `\u{0009}` or `\u{000A}`, so a row is always one
-line. A name is cut at 256 characters, escapes included.
+it is used, and the name ends in `(unresolved)`:
+`pkg/util.py:9  len (unresolved)`. Do not send such a row back: it names no
+node, and that file may hold a different symbol of the same name. For
+`path_to`, each row is one hop: the node it leaves, at the line where the hop
+is written. An ambiguous target lists its candidates as rows too. Names are
+made safe the same way as in the other modes, and a tab or line break is
+written as `\u{0009}` or `\u{000A}`, so a row is always one line. A name is
+cut at 256 characters, escapes included.
 
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the

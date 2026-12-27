@@ -651,7 +651,9 @@ async def query_graph_tool(
             "terse" for one "<path>:<line>  <name>" row per hit, path from the
             repo root (for callers_of and references_to, the line is the call
             site). Send <path>::<name> from a row back as a target, or the path
-            alone for a file's row. Default: standard.
+            alone for a file's row. A row whose name ends in "(unresolved)",
+            such as a call to len, names no node: it shows where the name is
+            used and cannot be sent back. Default: standard.
         max_results: Maximum results to return. Default: 100. At most 5 with
             "minimal" and 200 with "terse".
         resolution: "all" (default), "direct" for only calls bound to an indexed
