@@ -1,0 +1,31 @@
+# Code Review Graph for @APP@
+
+Ask @APP@ where code is defined, what calls it, which tests cover it and what a change could
+break. Answers come from an index of your repository that is built and kept on your Mac.
+
+## Requirements
+
+- A Mac with Apple silicon (M1 or later).
+- Git. If it is missing, run `xcode-select --install` in Terminal.
+
+Python and every other part are included. There is no account, server or command to run.
+
+## First use
+
+Ask: "Use Code Review Graph to find where `build_report` is defined."
+
+A window asks which repository @APP@ may read. Nothing is read until you allow it, and you can
+take it back at any time: "Remove this repository from Code Review Graph."
+
+## What stays on your Mac
+
+The index, your choices and the logs are in
+`~/Library/Application Support/code-review-graph-plugin/@CLIENT@`. Your repository is not changed.
+The plugin makes no network requests. The code that answers a question is shown to @APP@, so
+@COMPANY@ receives those parts as it receives the rest of your chat.
+
+Files that usually hold secrets, such as `.env` and private keys, are never returned.
+
+To delete everything, remove the plugin and that folder.
+
+Version @VERSION@. MIT licence. https://code-review-graph.com

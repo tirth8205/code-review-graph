@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Local plugins that add Code Review Graph to an AI app, for Macs with Apple
+  silicon. Python is included and there is no account. The index stays on your
+  Mac, the plugin makes no network requests, and a macOS window asks which
+  repositories the app may read. Files that usually hold secrets, such as
+  `.env`, are left out of its answers. Each app's plugin is listed on its own.
+- The MCP server sends the project's logo, for clients that show one.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

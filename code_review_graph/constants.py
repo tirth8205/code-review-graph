@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import math
 import os
 from pathlib import Path, PurePath
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,23 @@ def read_only_requested() -> bool:
         "yes",
         "on",
     }
+
+
+def server_icons() -> list[Any]:
+    """The logo an MCP client may show for this server.
+
+    The image is inside the reply, so showing it never contacts a website.
+    """
+    from mcp.types import Icon
+
+    try:
+        image = (Path(__file__).parent / "assets" / "logo.png").read_bytes()
+    except OSError as exc:
+        logger.warning("Could not read the logo: %s", exc)
+        return []
+    source = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+    # The field is mimeType in mcp 1.x and mime_type in 2.x. Both read this spelling.
+    return [Icon.model_validate({"src": source, "mimeType": "image/png", "sizes": ["128x128"]})]
 
 
 # ---------------------------------------------------------------------------

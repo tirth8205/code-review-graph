@@ -1,0 +1,32 @@
+:root{--ink:#111822;--text:#4B5A6C;--line:#DAE0E7;--bg:#F8FAFB;--card:#fff;--brand:#0B7F8F;--tint:#E8F5F7;
+  --head:Sora,"Plus Jakarta Sans",Inter,system-ui,sans-serif;--body:Manrope,Inter,system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 var(--body)}
+main,header,footer{max-width:760px;margin:0 auto;padding:0 24px}
+header{display:flex;align-items:center;gap:10px;padding-top:28px;padding-bottom:28px}
+header a{display:flex;align-items:center;gap:10px;color:var(--ink);font:600 16px var(--head);text-decoration:none}
+h1,h2,h3{font-family:var(--head);color:var(--ink);line-height:1.2;text-wrap:balance}
+h1{font-size:clamp(32px,6vw,46px);letter-spacing:-.02em;margin:28px 0 16px}
+h2{font-size:26px;letter-spacing:-.01em;margin:64px 0 12px}
+h3{font-size:18px;margin:0}
+a{color:var(--brand)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--brand);outline-offset:3px;border-radius:4px}
+.lead{font-size:19px;max-width:60ch}
+.apps{border-top:1px solid var(--line);margin-top:24px}
+.apps section{border-bottom:1px solid var(--line);padding:26px 0}
+.name{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.tag{font-size:13px;color:var(--brand);background:var(--tint);border-radius:6px;padding:1px 8px}
+ol,ul{padding-left:22px}
+li{margin:6px 0}
+pre{background:var(--ink);color:#E6EDF3;border-radius:10px;padding:16px 18px;overflow-x:auto;font:13.5px/1.7 var(--mono)}
+code{font-family:var(--mono);font-size:.9em;color:var(--ink)}
+pre code{color:inherit;font-size:inherit}
+.get{display:inline-block;background:var(--brand);color:#fff;font-weight:600;text-decoration:none;
+  border-radius:10px;padding:10px 18px;margin:6px 0}
+.sum{font-size:13px;overflow-wrap:anywhere}
+dl{display:grid;grid-template-columns:minmax(130px,1fr) 3fr;gap:12px 24px}
+dt{font-weight:700;color:var(--ink)}
+dd{margin:0}
+footer{border-top:1px solid var(--line);margin-top:72px;padding-top:20px;padding-bottom:48px;font-size:14px}
+@media(max-width:560px){dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:14px}}
