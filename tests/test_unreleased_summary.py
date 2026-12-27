@@ -3,6 +3,7 @@
 It feeds the release rhythm in docs/RELEASING.md: a patch release every 1 to 2
 weeks when fixes have merged. Each test builds a small git repository in a
 temporary folder, with its own empty git config, and runs the script on it.
+Added in PR #1346.
 """
 
 from __future__ import annotations
