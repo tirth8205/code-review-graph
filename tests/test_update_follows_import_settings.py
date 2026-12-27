@@ -403,14 +403,36 @@ def test_deleted_tsconfig_drops_the_alias_edge(tmp_path, parsed, mode):
         assert _imports(store, repo, "src/app/main.ts") == {"@lib/util"}
         assert "tools/use.ts" not in parsed.sources
         assert result["config_changes"] == ["tsconfig.json"]
-        # Gone from the record too: not listed means not on disk.
-        assert "tsconfig.json" not in js_config_scope.load_record(store)
+        # Kept in the record as gone, so putting it back is noticed.
+        assert js_config_scope.load_record(store)["tsconfig.json"] == {}
         _assert_matches_full_build(repo, store)
 
         # Still deleted on the next update: nothing more to do.
         parsed.clear()
         _update(repo, store, mode, ["tsconfig.json"])
         assert parsed.sources == set()
+    finally:
+        store.close()
+
+
+def test_tsconfig_put_back_by_git_checkout_is_followed(tmp_path, parsed):
+    repo = _alias_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "tsconfig.json").unlink()
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "src/app/main.ts") == {"@lib/util"}
+
+        # Back as committed: git lists nothing, so only the record can tell.
+        _git(repo, "checkout", "--", "tsconfig.json")
+        parsed.clear()
+        result = _update(repo, store, "git", [])
+
+        assert result["config_changes"] == ["tsconfig.json"]
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        assert _calls(store, repo, "src/app/main.ts") == {"src/lib/util.ts::helper"}
+        assert "tools/use.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
     finally:
         store.close()
 
@@ -802,6 +824,94 @@ def test_deleted_member_manifest_drops_the_edge(tmp_path, parsed, mode):
 
         assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
         assert "apps/docs/src/page.ts" not in parsed.sources
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_member_manifest_put_back_by_git_checkout_is_followed(tmp_path, parsed):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "packages/shared/package.json").unlink()
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
+
+        _git(repo, "checkout", "--", "packages/shared/package.json")
+        result = _update(repo, store, "git", [])
+        assert result["config_changes"] == ["packages/shared/package.json"]
+        assert _imports(store, repo, "apps/web/src/route.ts") == {
+            "packages/shared/src/index.ts",
+        }
+        _assert_matches_full_build(repo, store)
+
+        # A git update does not store the put-back file again, so only the
+        # record knows its name: another member taking it must still reach
+        # the files that import it.
+        _write(repo, "packages/common/package.json", {
+            "name": "@acme/shared", "main": "./src/index.ts",
+        })
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "apps/web/src/route.ts") == {"@acme/shared"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _alias_target_repo(tmp_path: Path) -> Path:
+    # No workspaces: the npm alias alone leads ``b-lib`` to packages/b.
+    return _repo(tmp_path, {
+        "package.json": {"name": "root", "private": True},
+        "packages/a/package.json": {
+            "name": "@acme/a", "dependencies": {"b-lib": "npm:@acme/b@^1.0.0"},
+        },
+        "packages/a/src/x.ts": (
+            "import { b } from 'b-lib'\nexport function x(): number { return b() }\n"
+        ),
+        "packages/b/package.json": {
+            "name": "@acme/b", "version": "1.0.0", "main": "./src/index.ts",
+        },
+        "packages/b/src/index.ts": "export function b(): number { return 1 }\n",
+    })
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_deleted_alias_target_is_found_by_its_last_name(tmp_path, parsed, mode):
+    repo = _alias_target_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _imports(store, repo, "packages/a/src/x.ts") == {"packages/b/src/index.ts"}
+
+        # In one batch: the alias goes, and so does the manifest it named.
+        # Neither file on disk names @acme/b now; the record still does.
+        _write(repo, "packages/a/package.json", {"name": "@acme/a"})
+        (repo / "packages/b/package.json").unlink()
+        _update(repo, store, mode, ["packages/a/package.json", "packages/b/package.json"])
+
+        assert _imports(store, repo, "packages/a/src/x.ts") == {"b-lib"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def test_alias_in_a_manifest_put_back_by_git_checkout_still_counts(tmp_path, parsed):
+    repo = _alias_target_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        (repo / "packages/a/package.json").unlink()
+        _update(repo, store, "git", [])
+        _git(repo, "checkout", "--", "packages/a/package.json")
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "packages/a/src/x.ts") == {"packages/b/src/index.ts"}
+        _assert_matches_full_build(repo, store)
+
+        # Out of the alias's range now. The graph no longer stores
+        # packages/a/package.json, so only the record finds the alias.
+        _write(repo, "packages/b/package.json", {
+            "name": "@acme/b", "version": "2.0.0", "main": "./src/index.ts",
+        })
+        _update(repo, store, "git", [])
+        assert _imports(store, repo, "packages/a/src/x.ts") == {"b-lib"}
         _assert_matches_full_build(repo, store)
     finally:
         store.close()

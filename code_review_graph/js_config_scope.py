@@ -15,7 +15,9 @@ The work stays bounded two ways:
   a tsconfig ``extends``, is kept in graph metadata, so an edit is acted on
   once, however many updates later see it in a diff. Every update also
   checks those files on disk: an edit undone before a commit leaves no diff,
-  and the graph holds no hash of a target such as ``base.jsonc``.
+  and the graph holds no hash of a target such as ``base.jsonc``. A deleted
+  file stays in the record as gone, so a ``git checkout`` that puts it back
+  is seen too.
 * Only files the setting can reach are re-parsed: those under its folder,
   those whose ``extends`` chain reads it, and those that import the package
   it describes. Never the whole repository unless the setting covers it.
@@ -280,7 +282,8 @@ def load_record(store: GraphStore) -> dict[str, dict[str, Any]]:
 def _load_record(store: GraphStore) -> Optional[dict[str, dict[str, Any]]]:
     """The saved record, or None when there is none or it cannot be read.
 
-    In a saved record, a setting file that is not listed is not on disk.
+    A file the record does not list counts as gone. A file seen and then
+    deleted stays listed as gone (an empty dict) until the next full build.
     """
     raw = store.get_metadata(FINGERPRINTS_KEY)
     if not raw:
@@ -329,8 +332,8 @@ def _initial_record(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict
 def _refresh_extends_targets(record: dict[str, dict[str, Any]], repo_root: Path) -> None:
     """Make the record hold the files its configs' ``extends`` chains read.
 
-    A missing target stays in as gone, so creating it is noticed. A file no
-    chain reads any more is dropped.
+    A missing target stays in as gone, so creating it is noticed. A file
+    with no setting name that no chain reads any more is dropped.
     """
     resolver = TsconfigResolver()
     targets: set[str] = set()
@@ -348,12 +351,7 @@ def _refresh_extends_targets(record: dict[str, dict[str, Any]], repo_root: Path)
         if setting_kind(path) is None and path not in targets:
             del record[path]
     for path in targets - record.keys():
-        kind = setting_kind(path)
-        shape = fingerprint(repo_root / path, kind or "tsconfig")
-        # Only a file with no setting name is kept as gone: for a named
-        # setting, not being listed already means that.
-        if shape or kind is None:
-            record[path] = shape
+        record[path] = fingerprint(repo_root / path, setting_kind(path) or "tsconfig")
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +498,10 @@ class _Scope:
         self.graph = _Graph(store, repo_root)
         self._chains: Optional[tuple[dict[str, set[str]], dict[str, Optional[str]]]] = None
         self._manifests: Optional[list[tuple[Path, dict]]] = None
+        #: Manifests the graph may not store: the record's and this batch's.
         self.extra_manifests: set[Path] = set()
+        #: Manifest folder -> the package name the record last saw there.
+        self.recorded_names: dict[Path, str] = {}
 
     # -- tsconfig ----------------------------------------------------------
 
@@ -569,6 +570,11 @@ class _Scope:
     # -- package.json ------------------------------------------------------
 
     def manifests(self) -> list[tuple[Path, dict]]:
+        """(folder, manifest) for each ``package.json`` the graph or record names.
+
+        The record counts too: a git update does not store a tracked file
+        again when ``git checkout`` puts it back.
+        """
         if self._manifests is None:
             paths = {Path(path) for path in self.graph.manifest_paths()}
             paths |= self.extra_manifests
@@ -583,11 +589,19 @@ class _Scope:
         return self._manifests
 
     def package_dirs(self, names: set[str]) -> set[Path]:
-        """Folders whose manifest is named one of *names*."""
-        return {
+        """Folders whose manifest is named one of *names*, now or when last seen.
+
+        The last seen name counts too: a manifest deleted in this batch can
+        still have importers that reach its folder.
+        """
+        found = {
             directory for directory, manifest in self.manifests()
             if manifest.get("name") in names
         }
+        found |= {
+            directory for directory, name in self.recorded_names.items() if name in names
+        }
+        return found
 
     def alias_targets(self, alias: str) -> set[str]:
         """Package names any manifest maps *alias* to with ``npm:``."""
@@ -750,6 +764,12 @@ def _affected_files(
         # from the settings the graph holds. The paths in this batch count as
         # unknown, so they are acted on.
         record = _initial_record(repo_root, scope.graph.setting_paths())
+    for path, shape in record.items():
+        if setting_kind(path) == "package":
+            manifest = repo_root / path
+            scope.extra_manifests.add(manifest)
+            if isinstance(shape.get("name"), str):
+                scope.recorded_names[manifest.parent] = shape["name"]
     updates: dict[str, dict[str, Any]] = {}
     work: list[tuple[str, str, Optional[dict[str, Any]], dict[str, Any]]] = []
 
@@ -788,11 +808,9 @@ def _affected_files(
         rel_path = _repo_relative(repo_root, path)
         if rel_path is not None:
             scope_result.files.add(rel_path)
-    for rel_path, new in updates.items():
-        if new or setting_kind(rel_path) is None:
-            record[rel_path] = new
-        else:
-            record.pop(rel_path, None)
+    # A deleted file stays in as gone ({}): every update checks the record,
+    # and git lists nothing when the file is put back.
+    record.update(updates)
     if any(kind == "tsconfig" for _rel_path, kind, _old, _new in work):
         _refresh_extends_targets(record, repo_root)
     scope_result.record = record

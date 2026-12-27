@@ -22,7 +22,8 @@
   script or `strict`, re-parses nothing. The graph keeps what it last saw of
   each setting, and of each file a `tsconfig.json` extends, in the new
   `js_import_settings` metadata key; the schema stays at 15. Every update
-  checks those files, so an edit undone before a commit is followed too.
+  checks those files, so an edit undone before a commit, or a deleted file
+  put back with `git checkout`, is followed too.
   On a graph built before this release, the first update that sees a
   setting change re-parses all it reaches once (every JS and TS file for the
   root `package.json`); run `build` to skip that.
