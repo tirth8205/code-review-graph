@@ -190,7 +190,7 @@ questions:
         patterns: ['\bpool\.(?:Get|Put)\b|\bsync\.Pool\b|\bengine\.pool\b|`pool`']
       - id: reset
         weight: 1
-        patterns: ['\.reset\(|\breset\(\)|`reset\b']
+        patterns: ['\b(?:c|ctx|Context)\)?\.reset\b|\.reset\(|\breset\(\)|`reset\b']
 
   # --- express ---
   - id: express-create-application

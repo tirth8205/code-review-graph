@@ -373,6 +373,11 @@ def test_rubric_patterns_match_code_not_plain_english():
     code = "Client.get, `head`, options() and def delete(self) call self.request."
     assert real_agent.score_answer(code, httpx.points).points_hit == ["get", "delete", "head",
                                                                       "options"]
+    # A dotted name with no brackets is code too.
+    [gin] = [q for q in real_agent.load_rubric() if q.id == "gin-serve-http"]
+    for answer in ("It calls Context.reset.", "It calls c.reset.", "It calls `c.reset`."):
+        assert "reset" in real_agent.score_answer(answer, gin.points).points_hit, answer
+    assert real_agent.score_answer("It calls reset.", gin.points).points_hit == []
 
 
 def _rubric(*question_lines: str) -> str:
