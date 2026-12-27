@@ -575,6 +575,29 @@ def test_update_does_not_bring_back_forgotten_files(repo, monkeypatch, capsys):
     assert "'forget'" in (check.message or "")
 
 
+def test_a_forgotten_file_on_the_pending_list_stays_out(repo, monkeypatch, capsys):
+    """A file another copy wrote goes on the pending list. ``forget`` takes it
+    off, and an update does not parse it back in, even when the list still
+    names it (a release that knows nothing of the list ran ``forget``)."""
+    with monkeypatch.context() as older:
+        older.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH - 1)
+        _commit(repo, "a.py", "def a():\n    return 10\n")
+        build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "a.py" in json.loads(_metadata(repo)[parser_epoch.PENDING_KEY])
+
+    assert _cli(monkeypatch, "forget", "a.py", "--repo", str(repo)) == 0
+    capsys.readouterr()
+    assert "a.py" not in json.loads(_metadata(repo)[parser_epoch.PENDING_KEY])
+
+    _set(repo, **{parser_epoch.PENDING_KEY: json.dumps(["a.py"])})
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "a.py" not in result["changed_files"]
+    with GraphStore(get_db_path(repo)) as store:
+        assert not store.get_nodes_by_file(str(repo / "a.py"))
+    assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == []
+    assert _metadata(repo)["intentionally_incomplete"] == "1"
+
+
 def test_a_graph_from_a_newer_copy_is_not_re_parsed(repo):
     newer = str(parser_epoch.PARSER_EPOCH + 1)
     _set(repo, **{parser_epoch.EPOCH_KEY: newer})

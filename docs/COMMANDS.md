@@ -293,7 +293,7 @@ A hook or CI job can tell these apart without reading the message. `75` is
   parses them again. `failed_files` counts files the recorded parser could
   not parse, which keep older rows; each is parsed again when it changes.
   `update` never parses every file by itself when `forget` dropped files, as
-  a full build brings them back.
+  a full build brings them back, and `forget` takes its files off both lists.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large

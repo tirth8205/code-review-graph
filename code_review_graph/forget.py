@@ -24,6 +24,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from . import parser_epoch
 from .graph import GraphStore
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,15 @@ def forget_files(
     for file_path in targets:
         store.remove_file_data(file_path)
     store.set_metadata("intentionally_incomplete", "1")
+    #    A dropped file has no rows left, so it comes off the parser record's
+    #    lists too: ``update`` must not parse it again.
+    relative: list[str] = []
+    for file_path in targets:
+        try:
+            relative.append(Path(file_path).relative_to(repo_root).as_posix())
+        except ValueError:
+            continue
+    parser_epoch.drop_from_file_lists(store, relative)
     # Persist deletions before store_file_nodes_edges() opens its own
     # explicit transaction (BEGIN IMMEDIATE) during the re-parse below.
     store.commit()

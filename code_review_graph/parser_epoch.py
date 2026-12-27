@@ -29,7 +29,9 @@ keys in one transaction:
 ``parser_pending_files``
     Files whose rows another copy, with another parser, wrote since. Each
     update by a copy with the recorded parser parses them again, whatever
-    their hash, and drops them from the list.
+    their hash, and drops them from the list. A file the graph no longer
+    holds is not parsed again: ``forget`` takes its files off both lists,
+    and a file ``forget`` dropped must stay out.
 ``parser_failed_files``
     Files the recorded parser could not parse, which keep older rows. The
     same parser fails the same bytes again, so they are not forced: each is
@@ -513,6 +515,19 @@ def _paths_json(files: Iterable[str]) -> str:
 def store_file_lists(store: Any, *, pending: Iterable[str], failed: Iterable[str]) -> None:
     """Replace the pending and failed lists together."""
     store.set_metadata_many({PENDING_KEY: _paths_json(pending), FAILED_KEY: _paths_json(failed)})
+
+
+def drop_from_file_lists(store: Any, files: Iterable[str]) -> None:
+    """Take repository-relative *files* off the pending and failed lists.
+
+    For ``forget``: a dropped file holds no rows, so nothing of it is out of
+    date, and ``update`` must not parse it again.
+    """
+    drop = {Path(path).as_posix() for path in files}
+    pending = set(_pending(store.get_metadata(PENDING_KEY)))
+    failed = set(_pending(store.get_metadata(FAILED_KEY)))
+    if drop & (pending | failed):
+        store_file_lists(store, pending=pending - drop, failed=failed - drop)
 
 
 def clear_record(store: Any) -> None:

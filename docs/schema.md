@@ -379,7 +379,7 @@ CREATE TABLE embeddings (
 | `parser_epoch`, `parser_grammar_version`, `parser_crg_version` | Full builds: the parser that wrote the graph's rows (`PARSER_EPOCH` in `parser_epoch.py`, the tree-sitter-language-pack version, and the code-review-graph version, which is never compared). When the epoch or the grammars differ from the running copy, `update` parses every file again once, or leaves it and `status` asks for `build` (always when `forget` dropped files, as a full build brings them back). A graph without them was built by an older release |
 | `parser_last_updated` | Builds and updates: the `last_updated` time a copy that knows the parser record last wrote. Older releases write `last_updated` but not this, so when the two differ, an older release built or updated the graph since, the record no longer holds, and the graph reads as unknown |
 | `parser_parse_seconds`, `parser_parse_files` | Full builds: how long the last full build took and how many files it held, so `update` can tell whether parsing every file again is quick (`CRG_REPARSE_MAX_SECONDS`, default 15) |
-| `parser_pending_files` | Updates: files a copy with another parser updated. An update by a copy with the recorded parser parses them again, whatever their hash; a full build clears the list |
+| `parser_pending_files` | Updates: files a copy with another parser updated. An update by a copy with the recorded parser parses them again, whatever their hash, if the graph still holds them; `forget` takes its files off, and a full build clears the list |
 | `parser_failed_files` | Builds and updates: files the recorded parser could not parse, which keep older rows. Each is parsed again when it changes and leaves the list once it parses |
 
 ### Indexes

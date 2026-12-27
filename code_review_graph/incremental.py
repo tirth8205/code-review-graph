@@ -3569,7 +3569,12 @@ def incremental_update(
     # their hash. Files this parser failed on are not: the same bytes fail
     # again, so they wait for a change like any other file.
     current_parser = parser_check.state == parser_epoch.CURRENT
-    pending_parser = set(parser_check.pending_files) if current_parser else set()
+    listed_pending = set(parser_check.pending_files) if current_parser else set()
+    # Only a file the graph still holds: one ``forget`` dropped must not come
+    # back, and one that is gone or now ignored has nothing to parse again.
+    pending_parser = {
+        path for path in listed_pending if store.get_nodes_by_file(str(repo_root / path))
+    }
     failed_parser = set(parser_check.failed_files) if current_parser else set()
 
     identity_pending = _load_cpp_identity_pending(store)
@@ -3960,10 +3965,10 @@ def incremental_update(
         removed_files = store.remove_files_permanently(
             to_remove, stored_paths=True,
         )
-    if pending_parser or failed_parser:
+    if listed_pending or failed_parser:
         # A file whose whole rows were just stored comes off both lists. A
         # forced file that failed again joins the failed list. A file with no
-        # rows left (gone, or now ignored) has nothing out of date.
+        # rows left (gone, forgotten or now ignored) has nothing out of date.
         rows_stored = {
             Path(path).as_posix() for path in to_parse if path not in edges_only
         } - error_files
@@ -3971,7 +3976,7 @@ def incremental_update(
             path for path in (failed_parser | (pending_parser & error_files)) - rows_stored
             if store.get_nodes_by_file(str(repo_root / path))
         }
-        if pending_parser or failed_now != failed_parser:
+        if listed_pending or failed_now != failed_parser:
             parser_epoch.store_file_lists(store, pending=(), failed=failed_now)
 
     # Remap surviving community IDs onto replacement nodes, drop orphan flow
