@@ -1185,6 +1185,10 @@ def _answer_exit_code(result: dict) -> int:
         # callers_of on a common builtin such as ``map`` searched nothing, so
         # it must not say nothing matched; the note on stderr says why.
         return 0
+    if result.get("search_incomplete") is True:
+        # path_to stopped at its visit limit, so a route may still exist: that
+        # is not "nothing matched". The note on stderr says so.
+        return 0
     if result.get("pattern") == "path_to" and result.get("target") == result.get("to"):
         # A node reaches itself in no hops: an answer, not a miss.
         return 0

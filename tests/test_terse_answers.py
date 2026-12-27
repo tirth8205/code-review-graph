@@ -754,6 +754,20 @@ class TestCli:
         assert out == ""
         assert "common builtin" in err
 
+    def test_a_route_search_that_stopped_early_does_not_claim_no_route(
+        self, repo, monkeypatch, capsys,
+    ):
+        # With no visits allowed, the search stops before it can rule a route out.
+        monkeypatch.setattr(query_module, "_MAX_ROUTE_VISITS", 0)
+        code = _cli(
+            ["query", "path_to", "helper", "--to", "double_all", *TERSE], repo, monkeypatch,
+        )
+        out, err = capsys.readouterr()
+
+        assert code == 0
+        assert out == ""
+        assert "a route may still exist" in err
+
     @pytest.mark.parametrize("argv", [
         ["query", "callers_of", "no_such_symbol"],
         # The target exists; nothing calls it.

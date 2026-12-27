@@ -253,7 +253,9 @@ A hook or CI job can tell these apart without reading the message. `75` is
 something, `4` when nothing matched, and `1` for an answer that is an error,
 such as `path_to` with no `--to`, so a script can branch on the code alone.
 `callers_of` on a common builtin such as `map` searches nothing: it exits `0`
-and says so on stderr. Without `--detail-level terse` they exit `0` once the
+and says so on stderr. A `path_to` search on a very large graph can stop
+before it finishes: it also exits `0` and says on stderr that a route may
+still exist. Without `--detail-level terse` they exit `0` once the
 query ran, as before.
 
 ### Notes
