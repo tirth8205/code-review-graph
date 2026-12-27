@@ -88,6 +88,9 @@ _REMOVE = {**_CHOOSE, "destructiveHint": True}
 _INDEX_WAIT_SECONDS = 25.0
 _DIALOG_SECONDS = 240
 _GIT_SECONDS = 30
+#: The engine leaves out every file of a language whose grammar takes over five
+#: seconds to load. The first start can be slower, as macOS checks new libraries.
+_GRAMMAR_SECONDS = 60
 _MAX_FETCH_LINES = 400
 _MAX_FETCH_CHARS = 40_000
 _MAX_FETCH_BYTES = 5 * 1024 * 1024
@@ -992,6 +995,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if data_dir:
             os.environ["CRG_DATA_DIR"] = data_dir
+        os.environ["CRG_PARSER_LOAD_TIMEOUT_SECONDS"] = str(_GRAMMAR_SECONDS)
         return build_index(root, approvals.graphs / repository_id)
     if args.approve:
         try:

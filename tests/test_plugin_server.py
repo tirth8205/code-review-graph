@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -23,6 +24,7 @@ if sys.platform == "win32":
 from fastmcp import Client
 
 from code_review_graph import plugin_server
+from code_review_graph.parser import _parser_load_timeout_seconds
 from code_review_graph.plugin_server import (
     Approvals,
     Asker,
@@ -442,6 +444,17 @@ class TestIndexing:
     def test_the_index_process_refuses_a_repository_nobody_allowed(self, plugin, beta, capsys):
         assert main(["--state", str(plugin.state), "--index", str(beta)]) == 1
         assert "not allowed" in capsys.readouterr().err
+
+    def test_a_slow_first_start_does_not_leave_out_a_language(self, plugin, alpha, monkeypatch):
+        plugin.allow(alpha)
+        limits = []
+        monkeypatch.setattr(
+            plugin_server, "build_index",
+            lambda *_: limits.append(_parser_load_timeout_seconds()) or 0,
+        )
+        with patch.dict(os.environ):
+            assert main(["--state", str(plugin.state), "--index", str(alpha)]) == 0
+        assert limits == [plugin_server._GRAMMAR_SECONDS]
 
     def test_working_state_changes_with_each_edit(self, alpha):
         seen = {working_state(alpha)["fingerprint"]}
