@@ -649,8 +649,9 @@ async def query_graph_tool(
         repo_root: Repository root path. Auto-detected if omitted.
         detail_level: "standard" for full output, "minimal" for compact summary,
             "terse" for one "<path>:<line>  <name>" row per hit, path from the
-            repo root (for callers_of, callees_of and references_to, the call
-            site). Send <path>::<name> back as a target. Default: standard.
+            repo root (for callers_of and references_to, the line is the call
+            site). Send <path>::<name> from a row back as a target, or the path
+            alone for a file's row. Default: standard.
         max_results: Maximum results to return. Default: 100. At most 5 with
             "minimal" and 200 with "terse".
         resolution: "all" (default), "direct" for only calls bound to an indexed

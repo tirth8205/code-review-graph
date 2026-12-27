@@ -997,14 +997,15 @@ _GRAPH_TOOL_COMMANDS = {
     "refactor",
 }
 
-#: ``query`` and ``search`` answer with hits, so their exit code says whether
-#: there were any: a script can branch on it without reading the output.
+#: ``query`` and ``search`` answer with hits. With ``--detail-level terse``
+#: their exit code says whether there were any, so a script can branch on it
+#: without reading the output. The other levels keep exit 0 once the query ran.
 _HIT_COMMANDS = frozenset({"query", "search"})
 
-#: Exit code for ``query`` when the target name means more than one node.
+#: Exit code for a terse ``query`` when the target name means more than one node.
 EXIT_AMBIGUOUS = 3
 
-#: Exit code for ``query`` and ``search`` when nothing matched.
+#: Exit code for a terse ``query`` or ``search`` when nothing matched.
 EXIT_NOT_FOUND = 4
 
 _QUERY_DETAIL_LEVELS = ("standard", "minimal", "terse")
@@ -1013,8 +1014,9 @@ _QUERY_DETAIL_HELP = (
     "'<path>:<line>  <name>' line per hit, the path from the repository root"
 )
 _HIT_EXIT_CODES_HELP = (
-    "Exit codes: 0 hits; 1 error; 2 bad usage; 3 the query target means more "
-    "than one symbol; 4 nothing matched."
+    "Exit codes with --detail-level terse: 0 hits; 1 error; 2 bad usage; 3 the "
+    "query target means more than one symbol; 4 nothing matched. Other levels "
+    "exit 0 once the query ran, as before."
 )
 
 
@@ -1167,7 +1169,7 @@ def _handle_context_history(args) -> None:
 
 
 def _answer_exit_code(result: dict) -> int:
-    """The exit code for a ``query`` or ``search`` answer.
+    """The exit code for a terse ``query`` or ``search`` answer.
 
     0 for hits, 3 for a target that means more than one node, 4 when
     nothing matched, and 1 for an answer that is an error.
@@ -1179,6 +1181,10 @@ def _answer_exit_code(result: dict) -> int:
         return EXIT_NOT_FOUND
     if status == "error":
         return 1
+    if result.get("skipped") is True:
+        # callers_of on a common builtin such as ``map`` searched nothing, so
+        # it must not say nothing matched; the note on stderr says why.
+        return 0
     if result.get("pattern") == "path_to" and result.get("target") == result.get("to"):
         # A node reaches itself in no hops: an answer, not a miss.
         return 0
@@ -1214,8 +1220,8 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
     """Run one graph-tool CLI wrapper and emit its answer.
 
     Every command prints exactly one JSON value, except ``query`` and
-    ``search`` with ``--detail-level terse``, which print one row per line.
-    ``query`` and ``search`` then exit with :func:`_answer_exit_code`.
+    ``search`` with ``--detail-level terse``, which print one row per line
+    and exit with :func:`_answer_exit_code`.
     """
     from . import tools
 
@@ -1296,16 +1302,11 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             file_pattern=args.path,
             repo_root=root,
         )
-    if args.command not in _HIT_COMMANDS:
+    if detail != "terse":
+        # The JSON levels keep their exit code: 0 once the query ran.
         print(json.dumps(result, indent=2, default=str))
         return
-    if detail == "terse":
-        _print_terse_answer(result)
-    else:
-        print(json.dumps(result, indent=2, default=str))
-        if result.get("status") == "error":
-            message = result.get("error") or result.get("summary") or "the query failed"
-            print(f"Error: {message}", file=sys.stderr)
+    _print_terse_answer(result)
     code = _answer_exit_code(result)
     if code:
         sys.stdout.flush()

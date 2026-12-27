@@ -408,12 +408,20 @@ def _terse_text(text: str, max_len: int | None = _SANITIZED_NAME_MAX) -> str:
 
     ``_sanitize_name`` keeps tabs and newlines, which are harmless inside a
     JSON string but would split a row in two, so they are written as the
-    same visible escapes it uses for the characters that draw nothing.
+    same visible escapes it uses for the characters that draw nothing. The
+    cap comes after the escapes, so it counts them, and like
+    ``_sanitize_name`` it never cuts an escape in two.
     """
-    shown = _sanitize_name(text, max_len=max_len)
+    shown = _sanitize_name(text, max_len=None)
     if "\n" in shown or "\t" in shown:
         shown = shown.replace("\n", "\\u{000A}").replace("\t", "\\u{0009}")
-    return shown
+    if max_len is None or len(shown) <= max_len:
+        return shown
+    cut = shown[:max_len]
+    escape = cut.rfind("\\u{")
+    if escape != -1 and "}" not in cut[escape:]:
+        cut = cut[:escape]
+    return cut
 
 
 def _terse_path(path: str | None, root: Path) -> str:
@@ -508,6 +516,29 @@ class _EdgeSpot(NamedTuple):
         return cls(edge.file_path, edge.line, edge.source_qualified, edge.target_qualified)
 
 
+#: query_graph patterns whose terse rows name the node an edge is written in:
+#: the caller, the node that refers, or the file that imports.
+_TERSE_WRITER_PATTERNS = frozenset({"callers_of", "references_to", "importers_of"})
+
+#: query_graph patterns whose terse rows name the node at the other end: the
+#: node called, or the file or module imported.
+_TERSE_REACHED_PATTERNS = frozenset({"callees_of", "imports_of"})
+
+
+def _terse_writer_row(node: GraphNode, file_path: str, line: int, root: Path) -> str:
+    """*node*'s row at the line of an edge it writes, such as a call.
+
+    The path is always the node's own file, so ``<path>::<name>`` from the
+    row selects it again. The line is the edge's when the edge is written in
+    that file, as it almost always is, and else where the node starts.
+    """
+    if not file_path or normalize_file_path(file_path) != normalize_file_path(node.file_path):
+        return _terse_node_row(node, root)
+    return _terse_row(
+        node.file_path, line, _terse_name(node.qualified_name, node.file_path, root), root,
+    )
+
+
 def _terse_query_row(
     store: GraphStore,
     root: Path,
@@ -517,24 +548,27 @@ def _terse_query_row(
 ) -> str:
     """The terse row for one ``query_graph`` result.
 
-    For the call-site patterns the path and line are the call site, so each
-    row is still one call. The import patterns have no node, so their row is
-    the import line and the module or file on the other end.
+    Every row is in the file of the node it names, so ``<path>::<name>`` from
+    it selects that node again. For callers_of, references_to and importers_of
+    the row names the node the call or import is written in, at that line.
+    For callees_of and imports_of it names the node called or imported, at
+    the line where that node starts. A name the graph holds no node for, such
+    as a call to ``len``, has no file of its own, so its row shows where it
+    is used.
     """
-    if spot is not None and pattern in _CALL_SITE_PATTERNS:
-        if "file_path" in row:
-            name = _terse_hit_name(store, row, root)
-        else:
-            # A callee the graph holds no node for: only its name is known.
-            name = _terse_name(spot.target, None, root)
-        return _terse_row(spot.file_path, spot.line, name, root)
-    if spot is not None and pattern == "imports_of":
-        return _terse_row(
-            spot.file_path, spot.line, _terse_name(spot.target, None, root), root,
-        )
-    if spot is not None and pattern == "importers_of":
+    if spot is not None and pattern in _TERSE_WRITER_PATTERNS:
+        writer = store.get_node(spot.source)
+        if writer is not None:
+            return _terse_writer_row(writer, spot.file_path, spot.line, root)
         return _terse_row(
             spot.file_path, spot.line, _terse_name(spot.source, spot.file_path, root), root,
+        )
+    if spot is not None and pattern in _TERSE_REACHED_PATTERNS:
+        reached = store.get_node(spot.target)
+        if reached is not None:
+            return _terse_node_row(reached, root)
+        return _terse_row(
+            spot.file_path, spot.line, _terse_name(spot.target, None, root), root,
         )
     return _terse_hit_row(store, row, root)
 
@@ -883,8 +917,9 @@ def _query_route(
 ) -> dict[str, Any]:
     """Answer ``path_to``: how *target* reaches *to*, and how sure that is.
 
-    A terse answer has one row per hop: where the hop is written, and the
-    node it reaches, so the rows read from *target* down to *to*.
+    A terse answer has one row per hop: the node the hop leaves, at the line
+    where the hop is written, so the rows read from *target* down to the node
+    just before *to*.
     """
     graph = _RouteGraph(store, root)
     ends: list[GraphNode] = []
@@ -949,9 +984,13 @@ def _query_route(
         return response
 
     def terse_hop(source: str, destination: str, certainty: int, edge: GraphEdge) -> str:
-        reached = graph.node(destination)
-        name = _terse_name(destination, reached.file_path if reached else None, root)
-        return _terse_row(edge.file_path, edge.line, name, root)
+        leaving = graph.node(source)
+        if leaving is None:
+            # A route walks only nodes the graph holds, so this is defensive.
+            return _terse_row(
+                edge.file_path, edge.line, _terse_name(source, edge.file_path, root), root,
+            )
+        return _terse_writer_row(leaving, edge.file_path, edge.line, root)
 
     def hop_row(source: str, destination: str, certainty: int, edge: GraphEdge) -> dict[str, Any]:
         if minimal:
@@ -1297,8 +1336,8 @@ def query_graph(
         repo_root: Repository root path. Auto-detected if omitted.
         detail_level: "standard" (full output), "minimal" (summary only) or
             "terse" (one ``<path>:<line>  <name>`` text row per hit, the path
-            from the repository root; for call-site patterns the path and line
-            are the call site).
+            from the repository root and always the file of the node the row
+            names; for callers_of and references_to the line is the call site).
         max_results: Maximum results to return. Minimal mode additionally caps
             visible results at five, and terse mode at 200, and both report
             the exact omitted count.
@@ -1422,6 +1461,9 @@ def query_graph(
             }
             if terse:
                 del skipped["description"], skipped["edges"]
+                # Not a miss: nothing was searched, so the command can tell
+                # this apart from "nothing matched".
+                skipped["skipped"] = True
             return skipped
 
         # Resolve target - try as-is, then as absolute path, then search.
@@ -2437,9 +2479,11 @@ def semantic_search_nodes(
         if terse:
             # The same shape as a terse query_graph answer: ``total`` and
             # ``truncated`` only repeat result_count and results_omitted.
+            # ``search_mode`` stays, since it says how the hits were found.
             terse_response: dict[str, Any] = {
                 "status": "ok",
                 "query": query,
+                "search_mode": search_mode,
                 "summary": summary,
                 "result_count": total,
                 "results_omitted": bounds["results_omitted"],

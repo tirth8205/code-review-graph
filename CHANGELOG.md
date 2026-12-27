@@ -8,19 +8,18 @@
   `semantic_search_nodes_tool`, and `--detail-level terse` for the `query` and
   `search` commands. Each hit is one row, `<path>:<line>  <name>`: the file's
   path from the repository root, the line, and the name without its file
-  part, such as `pkg/core.py:9  entry`. For `callers_of`, `callees_of` and
-  `references_to` the path and line are the call site. Send `<path>::<name>`
-  from a row back as a target. An ambiguous target lists its candidates the
-  same way. The command prints only the rows on stdout and its notes on
-  stderr. `minimal` and `standard` answers do not change.
+  part, such as `pkg/core.py:9  entry`. The path is always the file of the
+  node the row names, so `<path>::<name>` from a row (or the path alone, for
+  a file's row) can be sent back as a target. For `callers_of` and
+  `references_to` the line is the call site. An ambiguous target lists its
+  candidates the same way. The command prints only the rows on stdout and its
+  notes on stderr. With `--detail-level terse`, `query` exits 3 when the
+  target means more than one symbol, `query` and `search` exit 4 when nothing
+  matched, and an error answer exits 1. `minimal` and `standard` answers, and
+  their exit codes, do not change.
 
 ### Changed
 
-- `query` exits 3 when the target means more than one symbol, and `query` and
-  `search` exit 4 when nothing matched, so a script can tell these from hits
-  (still 0) without reading the output. An answer that is an error, such as
-  `path_to` with no `--to`, now exits 1 instead of 0. Other exit codes do not
-  change.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on

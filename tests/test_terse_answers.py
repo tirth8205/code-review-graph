@@ -4,15 +4,18 @@
 ``detail_level="terse"``, and the ``query`` and ``search`` commands take
 ``--detail-level terse``. Each hit is one text row: the file's path from the
 repository root, the line, two spaces, and the qualified name without its
-file part. ``<path>::<name>`` from a row selects the node again.
+file part. The path is always the file of the node the row names, so
+``<path>::<name>`` from any row selects that node again.
 
-The ``query`` and ``search`` commands also exit 3 when the target means more
-than one symbol and 4 when nothing matched, so a script can tell those from
-hits without reading the output.
+With ``--detail-level terse`` the ``query`` and ``search`` commands also exit
+3 when the target means more than one symbol and 4 when nothing matched, so a
+script can tell those from hits without reading the output. The other levels
+keep their old exit codes.
 
-This pins the row format, that paths are from the root (also for Windows
-spellings), that names are made safe and stay on one line, the exit codes,
-and that the ``minimal`` and ``standard`` answers did not change.
+This pins the row format, that rows of every pattern can be sent back, that
+paths are from the root (also for Windows spellings), that names are made
+safe and stay on one line, the exit codes, and that the ``minimal`` and
+``standard`` answers did not change.
 """
 
 from __future__ import annotations
@@ -108,6 +111,13 @@ def _terse(pattern: str, target: str, repo: Path, **kwargs) -> dict:
     return query_graph(pattern, target, str(repo), detail_level="terse", **kwargs)
 
 
+def _sent_back(row: str) -> str:
+    """The target a row stands for: ``<path>::<name>``, or a file row's path."""
+    match = ROW.match(row)
+    assert match, row
+    return match["path"] if match["name"] == match["path"] else f"{match['path']}::{match['name']}"
+
+
 def _assert_rows(rows: list[str]) -> None:
     for row in rows:
         assert isinstance(row, str), row
@@ -156,9 +166,16 @@ class TestRowFormat:
             "pkg/core.py:17  run",
         ]
 
-    def test_import_rows_are_the_import_lines(self, repo):
+    def test_callee_rows_are_where_the_callee_is_defined(self, repo):
+        """The callee lives in another file, so the row is in that file."""
+        assert _terse("callees_of", "double_all", repo)["results"] == [
+            "pkg/core.py:4  helper",
+        ]
+
+    def test_import_rows(self, repo):
+        # imports_of names the file imported; importers_of the import line.
         assert _terse("imports_of", "pkg/util.py", repo)["results"] == [
-            "pkg/util.py:1  pkg/core.py",
+            "pkg/core.py:1  pkg/core.py",
         ]
         assert _terse("importers_of", "pkg/core.py", repo)["results"] == [
             "pkg/util.py:1  pkg/util.py",
@@ -178,20 +195,41 @@ class TestRowFormat:
 
         assert result["target"] == "pkg/core.py::Widget.render"
         assert result["to"] == "pkg/core.py::helper"
-        assert result["results"] == ["pkg/core.py:14  helper"]
-        assert result["weakest_hop"] == "pkg/core.py:14  helper"
+        # The node the hop leaves, at the line where the hop is written.
+        assert result["results"] == ["pkg/core.py:14  Widget.render"]
+        assert result["weakest_hop"] == "pkg/core.py:14  Widget.render"
         assert result["certainty"] == "direct"
         assert "description" not in result
 
-    def test_a_row_sent_back_selects_its_node(self, repo):
-        """``<path>::<name>`` from any row is a target that resolves."""
-        rows = _terse("file_summary", "pkg/core.py", repo)["results"]
-        for row in rows[1:]:
-            match = ROW.match(row)
-            target = f"{match['path']}::{match['name']}"
-            answer = _terse("callers_of", target, repo)
+    def test_path_to_across_files(self, repo):
+        result = _terse("path_to", "double_all", repo, to="helper")
+
+        assert result["to"] == "pkg/core.py::helper"
+        assert result["results"] == ["pkg/util.py:5  double_all"]
+
+    @pytest.mark.parametrize("pattern, target, extra", [
+        ("callers_of", "helper", {}),
+        # Both callees live in other nodes; double_all's is in another file.
+        ("callees_of", "double_all", {}),
+        ("callees_of", "pkg/core.py::Widget.render", {}),
+        ("imports_of", "pkg/util.py", {}),
+        ("importers_of", "pkg/core.py", {}),
+        ("tests_for", "entry", {}),
+        ("children_of", "pkg/core.py::Widget", {}),
+        ("file_summary", "pkg/core.py", {}),
+        ("path_to", "double_all", {"to": "helper"}),
+        ("path_to", "pkg/core.py::Widget.render", {"to": "helper"}),
+    ])
+    def test_every_row_sent_back_selects_its_node(self, pattern, target, extra, repo):
+        """``<path>::<name>`` from any row, or a file row's path, resolves."""
+        rows = _terse(pattern, target, repo, **extra)["results"]
+        assert rows, (pattern, target)
+        for row in rows:
+            again = _sent_back(row)
+            answer = _terse("children_of", again, repo)
             assert answer["status"] == "ok", (row, answer)
-            assert answer["target"] == target
+            # The node it resolved to is spelled the same way as the row.
+            assert answer["target"] == again, row
 
     def test_ambiguous_target_lists_candidates_as_rows(self, repo):
         result = _terse("callers_of", "run", repo)
@@ -231,6 +269,7 @@ class TestRowFormat:
         result = _terse("callers_of", "map", repo)
 
         assert result["results"] == []
+        assert result["skipped"] is True
         assert "edges" not in result and "description" not in result
 
     def test_search_rows(self, repo):
@@ -240,7 +279,8 @@ class TestRowFormat:
         assert result["results"][0] == "pkg/util.py:4  double_all"
         _assert_rows(result["results"])
         assert result["result_count"] >= 1
-        assert not {"total", "truncated", "search_mode", "_hints"} & set(result)
+        assert result["search_mode"] == "keyword"
+        assert not {"total", "truncated", "_hints"} & set(result)
 
     def test_search_ignores_include_source(self, repo):
         result = semantic_search_nodes(
@@ -466,6 +506,27 @@ class TestSanitisedNames:
         (row,) = _terse("file_summary", "a.py", root)["results"]
         assert row == "a.py:1  " + "n" * 256
 
+    def test_escapes_count_towards_the_cap(self, tmp_path):
+        """A line break is escaped before the cap, so a name stays at 256."""
+        root = tmp_path / "hand"
+        root = _hand_built_repo(tmp_path, [
+            NodeInfo(
+                kind="Function", name="n" * 250 + "\n" + "x" * 10,
+                file_path=str(root / "a.py"), line_start=1, line_end=1, language="python",
+            ),
+            NodeInfo(
+                kind="Function", name="m" * 240 + "\t" + "y" * 20,
+                file_path=str(root / "a.py"), line_start=2, line_end=2, language="python",
+            ),
+        ])
+
+        rows = _terse("file_summary", "a.py", root)["results"]
+        names = [ROW.match(row)["name"] for row in rows]
+        # The escape would pass 256, so it is left out whole, not cut in two.
+        assert names[0] == "n" * 250
+        assert names[1] == "m" * 240 + "\\u{0009}" + "y" * 8
+        assert all(len(name) <= 256 for name in names)
+
     def test_import_target_names_are_escaped(self, tmp_path):
         root = tmp_path / "hand"
         source = str(root / "a.py")
@@ -486,9 +547,78 @@ class TestSanitisedNames:
         ]
 
 
+class TestRowsAreInTheNodesOwnFile:
+    """A row's path is the file of the node it names, whatever the edge says."""
+
+    @pytest.fixture()
+    def linked(self, tmp_path) -> Path:
+        root = tmp_path / "hand"
+        a, b = str(root / "a.py"), str(root / "b.py")
+        return _hand_built_repo(
+            tmp_path,
+            [
+                NodeInfo(kind="File", name=a, file_path=a, line_start=1, line_end=9,
+                         language="python"),
+                NodeInfo(kind="File", name=b, file_path=b, line_start=1, line_end=4,
+                         language="python"),
+                NodeInfo(kind="Function", name="use_it", file_path=a, line_start=3,
+                         line_end=8, language="python"),
+                NodeInfo(kind="Function", name="thing", file_path=b, line_start=2,
+                         line_end=3, language="python"),
+            ],
+            [
+                EdgeInfo(kind="REFERENCES", source=f"{a}::use_it", target=f"{b}::thing",
+                         file_path=a, line=5),
+                # A call a resolver linked from another file: the row stays in
+                # the caller's own file, at the line where the caller starts.
+                EdgeInfo(kind="CALLS", source=f"{a}::use_it", target=f"{b}::thing",
+                         file_path=str(root / "gen" / "glue.py"), line=40),
+                EdgeInfo(kind="IMPORTS_FROM", source=a, target=b, file_path=a, line=1),
+                EdgeInfo(kind="IMPORTS_FROM", source=a, target="os", file_path=a, line=2),
+            ],
+        )
+
+    def test_references_row_is_where_the_reference_is_written(self, linked):
+        assert _terse("references_to", "b.py::thing", linked)["results"] == [
+            "a.py:5  use_it",
+        ]
+
+    def test_a_call_written_in_another_file_keeps_the_callers_file(self, linked):
+        assert _terse("callers_of", "b.py::thing", linked)["results"] == [
+            "a.py:3  use_it",
+        ]
+        assert _terse("callees_of", "a.py::use_it", linked)["results"] == [
+            "b.py:2  thing",
+        ]
+
+    def test_an_import_with_no_node_shows_the_import_line(self, linked):
+        assert _terse("imports_of", "a.py", linked)["results"] == [
+            "b.py:1  b.py",
+            "a.py:2  os",
+        ]
+
+    @pytest.mark.parametrize("pattern, target", [
+        ("references_to", "b.py::thing"),
+        ("callers_of", "b.py::thing"),
+        ("callees_of", "a.py::use_it"),
+        ("importers_of", "b.py"),
+    ])
+    def test_rows_sent_back_select_their_node(self, pattern, target, linked):
+        rows = _terse(pattern, target, linked)["results"]
+        assert rows
+        for row in rows:
+            again = _sent_back(row)
+            answer = _terse("children_of", again, linked)
+            assert answer["status"] == "ok", (row, answer)
+            assert answer["target"] == again, row
+
+
 # ---------------------------------------------------------------------------
 # The CLI: rows on stdout, notes on stderr, exit codes
 # ---------------------------------------------------------------------------
+
+
+TERSE = ["--detail-level", "terse"]
 
 
 def _cli(argv: list[str], repo: Path, monkeypatch) -> int:
@@ -515,31 +645,40 @@ class TestCli:
         ]
         assert "Found 3 call site(s)" in err
 
-    @pytest.mark.parametrize("level", [None, "minimal", "standard", "terse"])
-    def test_ambiguous_target_exits_3(self, level, repo, monkeypatch, capsys):
-        extra = ["--detail-level", level] if level else []
-        code = _cli(["query", "callers_of", "run", *extra], repo, monkeypatch)
+    def test_ambiguous_target_exits_3(self, repo, monkeypatch, capsys):
+        code = _cli(["query", "callers_of", "run", *TERSE], repo, monkeypatch)
         out, err = capsys.readouterr()
 
         assert code == cli.EXIT_AMBIGUOUS == 3
-        if level == "terse":
-            assert out.splitlines() == ["pkg/core.py:17  run", "pkg/util.py:8  run"]
-            assert "matches 2 node(s)" in err
-        else:
-            assert json.loads(out)["status"] == "ambiguous"
+        assert out.splitlines() == ["pkg/core.py:17  run", "pkg/util.py:8  run"]
+        assert "matches 2 node(s)" in err
 
     def test_ambiguous_route_end_exits_3(self, repo, monkeypatch, capsys):
-        code = _cli(["query", "path_to", "run", "--to", "helper"], repo, monkeypatch)
+        code = _cli(["query", "path_to", "run", "--to", "helper", *TERSE], repo, monkeypatch)
         assert code == 3
-        assert json.loads(capsys.readouterr().out)["endpoint"] == "target"
+        assert capsys.readouterr().out.splitlines() == [
+            "pkg/core.py:17  run", "pkg/util.py:8  run",
+        ]
 
     def test_route_exit_codes(self, repo, monkeypatch, capsys):
         route = ["query", "path_to", "pkg/core.py::Widget.render", "--to"]
         # A route: 0. No route: 4. A node to itself is no hops, still an answer.
-        assert _cli([*route, "helper"], repo, monkeypatch) == 0
-        assert _cli(["query", "path_to", "helper", "--to", "double_all"], repo, monkeypatch) == 4
-        assert _cli([*route, "pkg/core.py::Widget.render"], repo, monkeypatch) == 0
+        assert _cli([*route, "helper", *TERSE], repo, monkeypatch) == 0
+        assert _cli(
+            ["query", "path_to", "helper", "--to", "double_all", *TERSE], repo, monkeypatch,
+        ) == 4
+        assert _cli([*route, "pkg/core.py::Widget.render", *TERSE], repo, monkeypatch) == 0
         capsys.readouterr()
+
+    def test_a_skipped_builtin_does_not_claim_nothing_matched(
+        self, repo, monkeypatch, capsys,
+    ):
+        code = _cli(["query", "callers_of", "map", *TERSE], repo, monkeypatch)
+        out, err = capsys.readouterr()
+
+        assert code == 0
+        assert out == ""
+        assert "common builtin" in err
 
     @pytest.mark.parametrize("argv", [
         ["query", "callers_of", "no_such_symbol"],
@@ -547,18 +686,33 @@ class TestCli:
         ["query", "callers_of", "test_entry"],
         ["search", "zzzqqq_nothing"],
     ])
-    @pytest.mark.parametrize("level", [None, "terse"])
-    def test_nothing_found_exits_4(self, argv, level, repo, monkeypatch, capsys):
+    def test_nothing_found_exits_4(self, argv, repo, monkeypatch, capsys):
+        code = _cli([*argv, *TERSE], repo, monkeypatch)
+        out, err = capsys.readouterr()
+
+        assert code == cli.EXIT_NOT_FOUND == 4
+        assert out == ""
+        assert err.strip()
+
+    @pytest.mark.parametrize("argv, status", [
+        (["query", "callers_of", "run"], "ambiguous"),
+        (["query", "path_to", "run", "--to", "helper"], "ambiguous"),
+        (["query", "callers_of", "no_such_symbol"], "not_found"),
+        (["query", "callers_of", "test_entry"], "ok"),
+        (["query", "path_to", "helper", "--to", "double_all"], "ok"),
+        (["search", "zzzqqq_nothing"], "ok"),
+        (["query", "path_to", "helper"], "error"),
+    ])
+    @pytest.mark.parametrize("level", [None, "standard", "minimal"])
+    def test_json_levels_keep_exit_0(self, argv, status, level, repo, monkeypatch, capsys):
+        """Only terse has the new exit codes, so old scripts see no change."""
         extra = ["--detail-level", level] if level else []
         code = _cli([*argv, *extra], repo, monkeypatch)
         out, err = capsys.readouterr()
 
-        assert code == cli.EXIT_NOT_FOUND == 4
-        if level == "terse":
-            assert out == ""
-            assert err.strip()
-        else:
-            assert json.loads(out)["status"] in ("ok", "not_found")
+        assert code == 0
+        assert json.loads(out)["status"] == status
+        assert "Error:" not in err
 
     @pytest.mark.parametrize("argv", [
         ["query", "callers_of", "helper"],
@@ -571,7 +725,7 @@ class TestCli:
         assert capsys.readouterr().out.strip()
 
     def test_an_error_answer_exits_1(self, repo, monkeypatch, capsys):
-        code = _cli(["query", "path_to", "helper", "--detail-level", "terse"], repo, monkeypatch)
+        code = _cli(["query", "path_to", "helper", *TERSE], repo, monkeypatch)
         out, err = capsys.readouterr()
 
         assert code == 1

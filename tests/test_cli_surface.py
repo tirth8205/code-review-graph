@@ -1003,22 +1003,21 @@ def test_dangling_symlink_does_not_crash_build(tmp_path, cli_env):
 
 
 @pytest.mark.parametrize(
-    "argv, code",
+    "argv",
     [
-        pytest.param(["forget", "{long}.py"], 0, id="forget"),
-        # query and search exit 4 when nothing matched, which is the answer here.
-        pytest.param(["query", "callers_of", "{long}"], 4, id="query"),
-        pytest.param(["impact", "--files", "{long}.py"], 0, id="impact"),
-        pytest.param(["search", "{long}"], 4, id="search"),
+        pytest.param(["forget", "{long}.py"], id="forget"),
+        pytest.param(["query", "callers_of", "{long}"], id="query"),
+        pytest.param(["impact", "--files", "{long}.py"], id="impact"),
+        pytest.param(["search", "{long}"], id="search"),
     ],
 )
-def test_path_longer_than_the_filename_limit(argv, code, built_repo, cli_env):
+def test_path_longer_than_the_filename_limit(argv, built_repo, cli_env):
     """NAME_MAX is 255 on every filesystem this ships on; 4096 chars must not crash."""
     long_name = "x" * 4096
     expanded = [part.format(long=long_name) for part in argv]
     result = run_cli(*expanded, cwd=built_repo, env=cli_env)
     assert not result.traceback, result.describe()
-    assert result.returncode == code, result.describe()
+    assert result.returncode == 0, result.describe()
 
 
 def test_missing_matplotlib_for_svg_export(built_repo, cli_env, blocked_imports):

@@ -242,15 +242,19 @@ is stdio only and cannot be combined with `--http`.
 | `0` | Done, including when there was nothing to do. | `No changes detected.`; `uninstall` answered no (`Aborted.`) |
 | `1` | It failed, and one `Error:` line (or a line saying what is missing) on stderr says why. | no graph yet; an unusable `graph.db`; git missing or too slow; a `--base` Git does not know; `--repo` that is not a project root; `doctor` found a problem |
 | `2` | The command line is wrong, so nothing ran. | an unknown command (with "Did you mean ...?"); an unknown flag; flags that cannot go together, such as `detect-changes --details all --brief`; a `visualize` seed it cannot find |
-| `3` | `query` only: the target name means more than one symbol. The answer lists them. | `query callers_of run` when two files define `run` |
-| `4` | `query` and `search` only: nothing matched. | a name the graph does not hold; a function nothing calls; a search with no hits |
+| `3` | `query --detail-level terse` only: the target name means more than one symbol. The answer lists them. | `query callers_of run --detail-level terse` when two files define `run` |
+| `4` | `query` and `search` with `--detail-level terse` only: nothing matched. | a name the graph does not hold; a function nothing calls; a search with no hits |
 | `75` | Another write to this repository's graph is running, so this one did nothing. | `build`, `update`, `postprocess`, `forget` or `embed` without `--wait` |
 | `130` | Stopped with Ctrl-C. | Ctrl-C at `install`'s question; nothing was written |
 
 A hook or CI job can tell these apart without reading the message. `75` is
-"skipped", not "failed": the running write covers the same work. `query` and
-`search` exit `0` only when they found something, so a script can branch on
-the code alone.
+"skipped", not "failed": the running write covers the same work. With
+`--detail-level terse`, `query` and `search` exit `0` when they found
+something, `4` when nothing matched, and `1` for an answer that is an error,
+such as `path_to` with no `--to`, so a script can branch on the code alone.
+`callers_of` on a common builtin such as `map` searches nothing: it exits `0`
+and says so on stderr. Without `--detail-level terse` they exit `0` once the
+query ran, as before.
 
 ### Notes
 
@@ -310,7 +314,7 @@ the code alone.
   ```
 
   Send `<path>::<name>` from a line back as the target, such as
-  `pkg/core.py::Widget.render`.
+  `pkg/core.py::Widget.render`, or the path alone for a file's line.
 - `status`, `detect-changes`, `visualize`, `wiki`, `watch`, `forget`,
   `dead-code` and the read-only graph queries (`query` to `refactor` above)
   exit 1 when no graph exists and do not create one. `status`,
@@ -676,15 +680,20 @@ to: str | None                   # path_to only: the node or file to reach
 `<path>:<line>  <name>`. The path is from the repository root, with forward
 slashes on every system; a file outside the repository keeps its full path.
 The name is the qualified name without its file part, such as
-`Widget.render`, so `<path>::<name>` from a row selects that node again. A
-file's own row shows its path as the name. Line `0` means the graph holds no
-line. For `callers_of`, `callees_of` and `references_to`, the path and line
-are the call site, so each row is still one call. For `imports_of` and
-`importers_of`, they are the import line. For `path_to`, each row is one hop:
-where it is written and the node it reaches. An ambiguous target lists its
-candidates as rows too. Names are made safe the same way as in the other
-modes, and a tab or line break is written as `\u{0009}` or `\u{000A}`, so
-a row is always one line.
+`Widget.render`. The path is always the file of the node the row names, so
+`<path>::<name>` from a row selects that node again. A file's own row shows
+its path as the name; send the path alone. Line `0` means the graph holds no
+line. For `callers_of` and `references_to`, the row names the node the call
+is written in, and the line is the call, so each row is still one call.
+`importers_of` works the same way, with the import line. For `callees_of` and
+`imports_of`, the row names the node called or imported, at the line where it
+starts. A name the graph holds no node for, such as a call to `len` or an
+import of an outside module, has no file of its own, so its row shows where
+it is used. For `path_to`, each row is one hop: the node it leaves, at the
+line where the hop is written. An ambiguous target lists its candidates as
+rows too. Names are made safe the same way as in the other modes, and a tab
+or line break is written as `\u{0009}` or `\u{000A}`, so a row is always one
+line. A name is cut at 256 characters, escapes included.
 
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the
@@ -796,7 +805,7 @@ Search ranks three times what it shows. `total` and `result_count` count the
 matches it ranked, `results_omitted` those not shown, and `total_is_lower_bound`
 says there may be more. A terse answer has the same shape as a terse
 `query_graph_tool` answer: it keeps `result_count`, `results_omitted` and
-`total_is_lower_bound`, and drops `total`, `truncated` and `search_mode`.
+`total_is_lower_bound`, and `search_mode`, and drops `total` and `truncated`.
 
 `include_source=True` lets you answer from the reply instead of opening the
 files. All snippets share one budget of 240 lines, or 700 with

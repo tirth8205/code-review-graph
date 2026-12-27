@@ -50,7 +50,7 @@ python3 <skill-root>/scripts/crg_readonly.py impact --repo "<repo-root>"
 python3 <skill-root>/scripts/crg_readonly.py detect-changes --brief --repo "<repo-root>"
 ```
 
-Add `--detail-level terse` to `search` or `query` for one `<path>:<line>  <name>` line per hit, the path from the repository root; send `<path>::<name>` back as a target. `query` exits 3 when the target means more than one symbol (the lines list them); `query` and `search` exit 4 when nothing matched.
+Add `--detail-level terse` to `search` or `query` for one `<path>:<line>  <name>` line per hit, the path from the repository root; send `<path>::<name>` back as a target, or the path alone for a file's line. With it, `query` exits 3 when the target means more than one symbol (the lines list them), and `query` and `search` exit 4 when nothing matched.
 
 The wrapper resolves/validates the repository, passes arguments without shell interpolation, and exposes only read-only commands. Set `CRG_BIN` to the executable path only when it has a non-standard name/path. Preserve and report its errors; do not turn a failed fallback into permission to build.
 
