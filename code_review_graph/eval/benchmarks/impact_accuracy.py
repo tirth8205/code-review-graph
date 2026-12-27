@@ -11,6 +11,15 @@ Two ground-truth modes are emitted side by side (``ground_truth_mode`` column):
   the author actually touched in the same commit. The ground truth comes from
   git history, not from the graph.
 
+The seed is the first changed file, in sorted order, that the graph holds
+code for (falling back to one it holds any node for). Sorted order alone
+picked a changelog, a docs page or ``requirements.txt`` on 6 of the 11 graded
+pinned commits in the 2026-08-02 capture: a file with no nodes, so the
+predictor had nothing to start from and the commit scored 0 for a reason that
+had nothing to do with the graph. A commit where no changed file has a node
+gets ``status="no_seed"``; it stays in the CSV, is counted in
+``aggregate()["no_seed_rows"]`` and never adds to a mean.
+
 Failure semantics: if ``analyze_changes`` throws, the row is recorded with
 ``status="error"`` and empty metric fields — it stays in the CSV but is
 excluded from aggregates. (Previously a failure silently set
@@ -30,6 +39,14 @@ logger = logging.getLogger(__name__)
 
 MODE_GRAPH_DERIVED = "graph-derived (circular — upper bound)"
 MODE_CO_CHANGE = "co-change (same commit, seed excluded)"
+
+#: Row status for a commit where no changed file has a node in the graph, so
+#: the co-change predictor has nothing to be seeded with.
+STATUS_NO_SEED = "no_seed"
+
+#: Node kinds that mark a file as code worth seeding from. YAML and JSON keys
+#: are nodes too, but a ``mkdocs.yml`` that sorts first is a poor seed.
+_CODE_KINDS = frozenset({"Function", "Class", "Type", "Test"})
 
 
 def _get_changed_files(repo_path: Path, sha: str) -> list[str]:
@@ -84,6 +101,26 @@ def _graph_neighbor_files(store, files: list[str]) -> set[str]:
                     if "/" in src_file:
                         out.add(src_file)
     return out
+
+
+def _pick_seed(store, changed_abs: set[str]) -> str | None:
+    """Return the changed file to seed the co-change predictor with.
+
+    The first file in sorted order that holds code (a function, class, type
+    or test node) wins; failing that, the first with any node at all, such as
+    a YAML or JSON key or only its File node. ``None`` when the graph holds no
+    node for any changed file: docs, lock files and files deleted before the
+    pinned snapshot are all like that, and seeding with one of them predicts
+    nothing whatever the graph knows.
+    """
+    fallback: str | None = None
+    for path in sorted(changed_abs):
+        kinds = {node.kind for node in store.get_nodes_by_file(path)}
+        if kinds & _CODE_KINDS:
+            return path
+        if kinds and fallback is None:
+            fallback = path
+    return fallback
 
 
 def _base_row(repo: str, sha: str, mode: str, seed: str) -> dict:
@@ -184,15 +221,23 @@ def run(repo_path: Path, store, config: dict) -> list[dict]:
         # analysis deliberately gets no repo_root/diff: it must only see the
         # seed file, never the full commit diff. The seed path is passed in
         # the stored absolute form so the fallback node lookup matches.
-        seed = sorted(changed_abs)[0]
-        seed_rel = rel_of[seed]
-        co_actual = changed_abs - {seed}
-        if not co_actual:
-            row = _base_row(repo, sha, MODE_CO_CHANGE, seed_rel)
+        # A single-file commit has nothing to grade against whatever the seed,
+        # so that reason is checked, and reported, first.
+        if len(changed_abs) < 2:
+            row = _base_row(repo, sha, MODE_CO_CHANGE, rel_of[next(iter(changed_abs))])
             row["status"] = "skipped"
             row["error"] = "single-file commit: no co-changed files to grade against"
             results.append(row)
             continue
+        seed = _pick_seed(store, changed_abs)
+        if seed is None:
+            row = _base_row(repo, sha, MODE_CO_CHANGE, "")
+            row["status"] = STATUS_NO_SEED
+            row["error"] = "no changed file has a node in the graph to seed from"
+            results.append(row)
+            continue
+        seed_rel = rel_of[seed]
+        co_actual = changed_abs - {seed}
 
         try:
             seed_analysis = analyze_changes(store, [seed])
@@ -214,12 +259,14 @@ def run(repo_path: Path, store, config: dict) -> list[dict]:
 def aggregate(results: list[dict]) -> dict:
     """Per-mode means over successful rows only.
 
-    Error/skipped rows stay in the CSV but never contribute to a number.
+    Error, skipped and no-seed rows stay in the CSV but never contribute to a
+    number; each kind is counted so a run cannot hide how many it dropped.
     """
     out: dict = {
         "total_rows": len(results),
         "error_rows": sum(1 for r in results if r.get("status") == "error"),
         "skipped_rows": sum(1 for r in results if r.get("status") == "skipped"),
+        "no_seed_rows": sum(1 for r in results if r.get("status") == STATUS_NO_SEED),
     }
     for key, mode in (
         ("graph_derived", MODE_GRAPH_DERIVED),

@@ -245,6 +245,14 @@ real neighbour files too, so both tables will change when the benchmark is run a
 co-change number is quoted until then. The two single-file commits (express) are recorded
 with `status=skipped` because there is nothing independent to grade against.
 
+The seed had a second fault. It was the first changed file by name, and on 6 of the 11
+graded commits in this capture that was a changelog, a docs page or `requirements.txt`: a
+file with no nodes, so the predictor had nothing to start from. The seed is now the first
+changed file the graph holds code for (a function, class, type or test), then the first it
+holds any node for. A commit where no changed file has a node gets `status=no_seed`. It
+stays in the CSV, is counted in `no_seed_rows` and adds to no mean. Tests:
+`tests/test_impact_accuracy_seed.py`.
+
 ### Multi-hop retrieval (`code_review_graph/eval/benchmarks/multi_hop_retrieval.py`)
 
 11 hand-written tasks across the 6 repos, in
