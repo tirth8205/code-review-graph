@@ -376,6 +376,9 @@ CREATE TABLE embeddings (
 | `dependents_reparse_pending` | Incremental updates; importers whose re-parse failed, to retry. A full build clears it |
 | `cpp_identity_version`, `cpp_identity_pending`, `csharp_identity_version`, `csharp_identity_pending_files`, `nested_scope_identity_version`, `nested_scope_identity_pending_files`, `java_record_identity_version` | Builds and updates; force one re-parse when node names change shape |
 | `csharp_flows_dirty` | C# call resolution sets `1`; rebuilding flows clears it |
+| `parser_epoch`, `parser_grammar_version`, `parser_crg_version` | Full builds: the parser that wrote the graph's rows (`PARSER_EPOCH` in `parser_epoch.py`, the tree-sitter-language-pack version, and the code-review-graph version, which is never compared). When the epoch or the grammars differ from the running copy, `update` parses every file again once, or asks for `build` (always when `forget` dropped files, as a full build brings them back). A graph without them was built by an older release |
+| `parser_parse_seconds`, `parser_parse_files` | Full builds: how long the last full build took and how many files it held, so `update` can tell whether parsing every file again is quick (`CRG_REPARSE_MAX_SECONDS`, default 15) |
+| `parser_pending_files` | Builds and updates: files whose rows the recorded parser did not write, because they failed to parse in the last full build or a copy with another parser updated them. An update by a copy with the recorded parser parses them again; a full build clears the list |
 
 ### Indexes
 

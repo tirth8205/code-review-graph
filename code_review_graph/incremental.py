@@ -41,7 +41,7 @@ from typing import (
     Optional,
 )
 
-from . import install_plan
+from . import install_plan, parser_epoch
 from .build_state import advance_to_postprocess_pending
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
@@ -3297,6 +3297,7 @@ def full_build(
             under paths inside the repository. When *None*, falls back to the
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
+    started = time.perf_counter()
     repo_root = _canonical_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     files, followed, followed_dirs = _collect_files(
@@ -3419,6 +3420,17 @@ def full_build(
     _relink_stored_edges(store, repo_root, followed_dirs)
     _refresh_target_resolution(store)
     store.set_metadata(_DEPENDENTS_PENDING_KEY, "[]")
+    # Every file was parsed by this copy, so the graph's rows are its parser's,
+    # except a failed file's that are left from before: those go on the
+    # pending list. A failed file with no rows has nothing out of date.
+    parser_epoch.record_full_parse(
+        store,
+        seconds=time.perf_counter() - started,
+        failed=[
+            error["file"] for error in errors
+            if store.get_nodes_by_file(str(repo_root / error["file"]))
+        ],
+    )
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
     # here on leaves a graph that ``postprocess`` can genuinely finish, told
@@ -3505,6 +3517,39 @@ def incremental_update(
         changed_files is None
         and bool(stored_git_sha)
         and base == stored_git_sha
+    )
+
+    # ``build_or_update_graph`` makes this choice before it gets here; this is
+    # for callers that come straight here, such as the watcher.
+    parser_check = parser_epoch.check_store(store)
+    if parser_check.reparse_on_update:
+        logger.info("%s Re-parsing every file now.", parser_check.problem)
+        rebuilt = full_build(repo_root, store, enrich=enrich, follow_symlinks=follow)
+        return {
+            "files_updated": rebuilt["files_parsed"],
+            "files_parsed": rebuilt["files_parsed"],
+            "total_nodes": rebuilt["total_nodes"],
+            "total_edges": rebuilt["total_edges"],
+            "changed_files": list(changed_files or []),
+            "dependent_files": [],
+            "stale_files_removed": rebuilt["stale_files_removed"],
+            "errors": rebuilt["errors"],
+            "identity_rebuild": True,
+            "parser_reparse": True,
+            "python_resolution": rebuilt["python_resolution"],
+            "rescript_resolution": rebuilt["rescript_resolution"],
+            "spring_resolution": rebuilt["spring_resolution"],
+            "event_resolution": rebuilt["event_resolution"],
+            "temporal_resolution": rebuilt["temporal_resolution"],
+            "hcl_resolution": rebuilt["hcl_resolution"],
+        }
+    if parser_check.state != parser_epoch.CURRENT:
+        logger.debug("Parser record is %s: %s", parser_check.state, parser_check.message)
+    # Files whose rows another parser wrote (they failed in the last full
+    # build, or another copy updated them): parsed again, whatever their hash.
+    pending_parser = (
+        set(parser_check.pending_files)
+        if parser_check.state == parser_epoch.CURRENT else set()
     )
 
     identity_pending = _load_cpp_identity_pending(store)
@@ -3618,6 +3663,7 @@ def incremental_update(
                 for p in [
                     *changed_files, *content_mismatches,
                     *sorted(pending_csharp), *sorted(pending_nested), *followed_new,
+                    *sorted(pending_parser),
                 ]
             ]
         )
@@ -3672,8 +3718,9 @@ def incremental_update(
         # file the graph never indexes, so it is not read here.
         existing = store.get_nodes_by_file(full_path)
         # A nested-scope upgrade renames this file's members, so whoever
-        # resolved a call to the old names must be re-resolved too.
-        if existing and rel_path not in pending_nested:
+        # resolved a call to the old names must be re-resolved too. So may a
+        # pending file's: this parser can name its members differently.
+        if existing and rel_path not in pending_nested and rel_path not in pending_parser:
             try:
                 current_hash = current_hashes.get(normalize_file_path(rel_path))
                 if current_hash is None:
@@ -3750,6 +3797,7 @@ def incremental_update(
             if (
                 rel_path not in pending_csharp
                 and rel_path not in pending_nested
+                and rel_path not in pending_parser
                 and rel_path not in remaining_identity
                 and fhash is not None
                 and existing_nodes
@@ -3865,6 +3913,21 @@ def incremental_update(
     failed_dependents = dependent_files & {error["file"] for error in errors}
     if failed_dependents != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
+    if pending_parser:
+        # Parsed, gone or now ignored: off the list. Failed again: kept.
+        still_failing = pending_parser & {error["file"] for error in errors}
+        if still_failing != pending_parser:
+            parser_epoch.store_pending_files(store, still_failing)
+    elif parser_check.parses_differently:
+        # Not the recorded parser, so the rows just stored are not the ones it
+        # would store. Listed, the copy with that parser parses them again;
+        # a build clears the list.
+        already = set(parser_check.pending_files)
+        stored_here = {
+            Path(path).as_posix() for path in to_parse
+        } - {Path(error["file"]).as_posix() for error in errors}
+        if not stored_here <= already:
+            parser_epoch.store_pending_files(store, already | stored_here)
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))

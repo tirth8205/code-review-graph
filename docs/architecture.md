@@ -65,6 +65,7 @@ All modules live in `code_review_graph/`.
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
 | `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `parser_epoch.py` | Which parser built the graph (`PARSER_EPOCH`, the tree-sitter-language-pack and code-review-graph versions), and whether `update` parses every file again or asks for `build` |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
@@ -172,6 +173,15 @@ migration history are in [schema.md](schema.md).
 
 Nodes are identified by qualified name: the file path for File nodes, `path::name` for
 top-level symbols and `path::Class.method` for members.
+
+Each full build also records which parser wrote the rows, in `metadata`:
+`PARSER_EPOCH` from `parser_epoch.py`, the tree-sitter-language-pack version and the
+code-review-graph version. A parser change that alters what unchanged source stores
+bumps the epoch by hand. When the epoch or the grammars differ, `update` parses every
+file again once, or, when the last full build says that would take more than
+`CRG_REPARSE_MAX_SECONDS`, warns and asks for `build`. A new code-review-graph version
+alone changes nothing. A graph with no record (built by an older release) is reported
+as unknown and left as it is until `build`.
 
 ## Parsing
 

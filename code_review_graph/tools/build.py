@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .. import parser_epoch
 from ..build_state import (
     BUILD_COMPLETE,
     BUILD_IN_PROGRESS,
@@ -575,6 +576,15 @@ def build_or_update_graph(
             )
             full_rebuild = True
 
+        # The parser changed since the last full build: re-parse every file
+        # once, when that is quick enough to do here. Otherwise the result
+        # warns and asks for ``build`` (see parser_epoch).
+        parser_before = parser_epoch.check_store(store)
+        if not full_rebuild and parser_before.reparse_on_update:
+            logger.info("%s Re-parsing every file.", parser_before.problem)
+            full_rebuild = True
+            recovery_reason = "parser_changed"
+
         # An automatic (base is None) incremental update resolves its diff base
         # to the last-synced commit. When no usable anchor exists, fall back to
         # a full rebuild rather than a wrong HEAD~1 diff that could report the
@@ -641,6 +651,12 @@ def build_or_update_graph(
                     "postprocess_level": postprocess,
                 }
             failed = [str(item.get("file", "?")) for item in result["errors"]]
+            if result.get("parser_reparse"):
+                # ``incremental_update`` re-parsed every file itself, which
+                # only happens if the check above and its own disagree. Treat
+                # it as the full build it was, so derived data is redone whole.
+                full_rebuild = True
+                recovery_reason = "parser_changed"
             if result["files_updated"] == 0 and not failed and not (
                 postprocess == "full" and store.get_metadata("csharp_flows_dirty") == "1"
             ):
@@ -672,6 +688,7 @@ def build_or_update_graph(
                             noop_warnings: list[str] = []
                             _report_refresh_skipped(noop_result, noop_warnings)
                             noop_result["warnings"] = noop_warnings
+                    _report_parser(store, noop_result)
                     return noop_result
 
                 # Older builds could leave FTS drift behind a complete marker.
@@ -719,6 +736,7 @@ def build_or_update_graph(
                         _report_refresh_skipped(build_result, embedding_warnings)
                         build_result.setdefault("warnings", []).extend(embedding_warnings)
                 build_result["postprocess_level"] = postprocess_level
+                _report_parser(store, build_result)
                 return build_result
             summary = (
                 f"Incremental update: {result['files_updated']} files re-parsed, "
@@ -735,10 +753,12 @@ def build_or_update_graph(
             build_result = {
                 **result,
                 "status": "partial" if failed else "ok",
-                "build_type": "incremental",
-                "base_resolved": base_resolved,
+                "build_type": "full" if full_rebuild else "incremental",
+                "base_resolved": None if full_rebuild else base_resolved,
                 "summary": summary,
             }
+            if recovery_reason is not None:
+                build_result["recovery_reason"] = recovery_reason
 
         # Every file that could be stored is stored, so what is still
         # outstanding is derived data alone. Recording that distinction here is
@@ -799,6 +819,7 @@ def build_or_update_graph(
                 POSTPROCESS_PENDING if rows_changed else (previous_state or ""),
             )
         build_result["repaired_interrupted_build"] = interrupted
+        _report_parser(store, build_result)
         return build_result
     finally:
         try:
@@ -806,6 +827,22 @@ def build_or_update_graph(
                 store.close()
         finally:
             lock.release()
+
+
+def _report_parser(store: Any, build_result: dict[str, Any]) -> None:
+    """Say which parser the graph's rows now come from, and warn when it is not this one.
+
+    Read after the build, so a re-parse reports the record it just wrote.
+    """
+    check = parser_epoch.check_store(store)
+    build_result["parser"] = check.to_json()
+    if build_result.get("recovery_reason") == "parser_changed":
+        build_result["summary"] = (
+            "The parser changed since the last full build, so every file was "
+            f"re-parsed. {build_result.get('summary', '')}"
+        ).strip()
+    if check.message:
+        build_result.setdefault("warnings", []).append(check.message)
 
 
 def _lock_or_skip(

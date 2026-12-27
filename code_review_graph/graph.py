@@ -2325,9 +2325,36 @@ class GraphStore:
         )
         self._conn.commit()
 
+    def set_metadata_many(self, items: dict[str, str]) -> None:
+        """Write several metadata keys at once, so no reader sees some without the rest."""
+        rows = list(items.items())
+        if self._conn.in_transaction:
+            # As set_metadata does: join what is open, and commit it all.
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def get_metadata(self, key: str) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def count_file_nodes(self) -> int:
+        """How many files the graph holds (its ``File`` nodes)."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE kind = ?", ("File",)
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_repo_root(self) -> Optional[str]:
         """Absolute root of the repository this graph describes, if known.

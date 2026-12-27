@@ -46,6 +46,7 @@ IGNORED: dict[str, str] = {
     "communities.created_at": "wall-clock time the row was written",
     "metadata.last_updated": "wall-clock time of the build",
     "metadata.last_postprocessed_at": "wall-clock time of post-processing",
+    "metadata.parser_parse_seconds": "wall-clock time the last full parse took",
     "sqlite_sequence": "SQLite's own autoincrement bookkeeping for the ignored id columns",
     "nodes_fts_data/idx/docsize/config": (
         "FTS5 shadow tables; the index is compared through the "
@@ -307,7 +308,9 @@ def dump_database(db_path: Path, repo_root: Path) -> dict[str, list[str]]:
         sections["metadata"] = sorted(
             _canon([r["key"], r["value"]], roots)
             for r in _rows(conn, "SELECT key, value FROM metadata")
-            if r["key"] not in ("last_updated", "last_postprocessed_at")
+            if r["key"] not in (
+                "last_updated", "last_postprocessed_at", "parser_parse_seconds",
+            )
         )
 
         sections["flows"] = sorted(flows.values())

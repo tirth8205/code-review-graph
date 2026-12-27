@@ -33,6 +33,11 @@ and call dispatch name against its bundled Tree-sitter grammar. When updating a 
 or adding dispatch entries, use the grammar's actual named node types. This contract
 checks configured dispatch names; language fixtures still verify extraction behaviour.
 
+If your parser change makes the same source store different nodes or edges (a new kind,
+a respelled qualified name, other line spans), add one to `PARSER_EPOCH` in
+`code_review_graph/parser_epoch.py` in the same pull request. The next `update` on every
+existing graph then parses each file again once, so old and new rows do not mix.
+
 ## Linting and Type Checking
 
 ```bash
