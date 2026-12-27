@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
 from . import install_manifest, install_plan
-from .errors import CodeReviewGraphError, is_lock_error
+from .errors import CodeReviewGraphError, is_damage_error, is_lock_error
 
 if TYPE_CHECKING:
     from .install_gitignore import Plan as _GitignorePlan
@@ -1628,8 +1628,7 @@ def main() -> None:
         raise SystemExit(1) from None
     except sqlite3.DatabaseError as exc:
         # The graph opened, and a page this command needed is damaged.
-        code = getattr(exc, "sqlite_errorcode", None) or 0
-        if code & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        if not is_damage_error(exc):
             raise
         print(
             f"Error: the graph database is damaged ({exc}). Run "

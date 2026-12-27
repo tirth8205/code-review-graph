@@ -682,19 +682,36 @@ def damaged_repo(tmp_path, monkeypatch):
     with contextlib.closing(sqlite3.connect(db)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-    def damage(where: float) -> Path:
+    def damage(where: float | str) -> Path:
+        """Ruin three pages that far into the file, or one table's first page."""
         size = 4096
         data = bytearray(db.read_bytes())
-        # Never page one: without it the file does not open at all.
-        start = size * max(1, int(where * (len(data) // size - 3)))
-        data[start:start + 3 * size] = b"\xff" * (3 * size)
+        if isinstance(where, str):
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                (page,) = conn.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE name = ?", (where,)
+                ).fetchone()
+            first, count = page - 1, 1
+        else:
+            # Never page one: without it the file does not open at all.
+            first, count = max(1, int(where * (len(data) // size - 3))), 3
+        data[first * size:(first + count) * size] = b"\xff" * (count * size)
         db.write_bytes(data)
         return db
 
     return root, damage
 
 
-@pytest.mark.parametrize("where", [0.25, 0.35, 0.5, 0.67, 0.95])
+# Which page a fraction hits depends on the platform. The names do not, and
+# SQLite words damage to ``nodes_fts_config`` differently from the rest.
+@pytest.mark.parametrize(
+    "where",
+    [
+        0.25, 0.35, 0.5, 0.67, 0.95,
+        "nodes", "edges", "metadata",
+        "nodes_fts_config", "nodes_fts_data", "nodes_fts_docsize", "nodes_fts_idx",
+    ],
+)
 def test_build_replaces_a_graph_that_is_damaged_further_in(damaged_repo, where):
     root, damage = damaged_repo
     db = damage(where)
@@ -719,6 +736,16 @@ def test_update_reports_damage_further_in_and_keeps_the_file(damaged_repo):
             db.write_bytes(sound)
     else:
         pytest.fail("no damage left the file openable")
+    inode = db.stat().st_ino
+    (root / "m0.py").write_text("def f0():\n    return 5\n")
+    with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):
+        build_or_update_graph(repo_root=str(root))
+    assert db.stat().st_ino == inode
+
+
+def test_update_reports_a_damaged_search_index_and_keeps_the_file(damaged_repo):
+    root, damage = damaged_repo
+    db = damage("nodes_fts_config")
     inode = db.stat().st_ino
     (root / "m0.py").write_text("def f0():\n    return 5\n")
     with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):

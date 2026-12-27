@@ -52,7 +52,7 @@ from .constants import (
     read_only_requested,
     release_os_memory,
 )
-from .errors import GraphStoreError, is_lock_error
+from .errors import GraphStoreError, is_damage_error, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -1159,9 +1159,11 @@ def _is_unreadable_database(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
 
     A missing directory or a permission error also raises
     ``sqlite3.DatabaseError``; deleting the file would be wrong there, so
-    only SQLite's own corruption messages, or a file that does not carry the
-    SQLite header, count as corruption.
+    only SQLite's own corruption code or messages, or a file that does not
+    carry the SQLite header, count as corruption.
     """
+    if is_damage_error(exc):
+        return True
     message = str(exc).lower()
     if any(known in message for known in _CORRUPTION_MESSAGES):
         return True
