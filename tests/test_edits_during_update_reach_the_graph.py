@@ -434,6 +434,27 @@ def test_a_skipped_shell_command_asks_for_a_rescan(repo, monkeypatch):
 
 
 @flock_only
+def test_a_skipped_edit_to_the_ignore_file_asks_for_a_rescan(repo, monkeypatch):
+    """A pass over the named file alone would keep a newly ignored file."""
+    ignore = repo / ".code-review-graphignore"
+
+    def edit_ignore(call: int) -> None:
+        if call == 1:
+            ignore.write_text("gamma.py\n", encoding="utf-8")
+            assert _hook(repo, ignore)["pending_noted"] is True
+
+    counting = _CountingUpdate(monkeypatch, edit_ignore)
+    _touch_beta(repo)
+
+    result = build_or_update_graph(repo_root=str(repo), postprocess="none")
+
+    assert counting.calls == [None, None]
+    assert result["pending_passes"] == 1
+    assert _names(repo, "gamma.py") == set()
+    assert _notes(repo) == []
+
+
+@flock_only
 def test_notes_left_after_the_bound_go_to_an_update_in_the_background(repo, monkeypatch):
     """Every pass is met by a new edit. The holder stops at the bound, and as
     a hook or an MCP call has no one to warn, an update in the background

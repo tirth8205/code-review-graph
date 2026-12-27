@@ -724,6 +724,22 @@ NESTED_OUTPUT_DIR_MARKERS: dict[str, frozenset[str]] = {
     ".nuxt": frozenset({"nuxt.config.js", "nuxt.config.mjs", "nuxt.config.ts"}),
 }
 
+_RULE_FILE_NAMES = frozenset({".code-review-graphignore", ".gitignore"}).union(
+    *NESTED_OUTPUT_DIR_MARKERS.values()
+)
+
+
+def changes_file_rules(path: str) -> bool:
+    """True when a change to *path* can change which files the graph holds.
+
+    That is an ignore file, a manifest that marks a nested build-output
+    folder, or a gemspec. A pass over named files cannot apply such a change,
+    so it needs a rescan.
+    """
+    name = PurePosixPath(path.replace("\\", "/")).name
+    return name in _RULE_FILE_NAMES or name.endswith(".gemspec")
+
+
 # Bounds for the nested build-output scan.  The scan only lists directories
 # (no file stats), stops at ``CRG_MODULE_SCAN_DEPTH`` levels, never descends
 # into an already-ignored tree, and its result is cached per repository so
@@ -5338,12 +5354,7 @@ def _create_watch_handler(
                         if follow:
                             return None
                         continue
-                    name = Path(relative).name
-                    if (
-                        name in (".code-review-graphignore", ".gitignore")
-                        or name in manifest_names
-                        or name.endswith(".gemspec")
-                    ):
+                    if changes_file_rules(relative):
                         return None
                     if _should_ignore(relative, ignore_patterns):
                         continue

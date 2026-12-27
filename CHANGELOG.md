@@ -15,14 +15,16 @@
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
-  changed files, or asking for a rescan. Before the running write lets go of
-  the lock it runs one more update for all the notes at once, up to three
-  times, then starts one `update` in the background for any still waiting. A
-  note is deleted only after its update, so one left by a killed process is
-  read next time. At most 100 notes are kept, and a note older than an hour
-  counts as a rescan. `postprocess`, `embed` and `forget` run that update once
-  they finish. The skip message now says `left a note`, and MCP results carry
-  `pending_noted`, `pending_passes`, `pending_background` and `pending_left`.
+  changed files, or asking for a rescan. An edit to an ignore file or a
+  manifest always asks for a rescan, so the new rules apply. Before the
+  running write lets go of the lock it runs one more update for all the notes
+  at once, up to three times, then starts one `update` in the background for
+  any still waiting. A note is deleted only after its update, so one left by
+  a killed process is read next time. At most 100 notes are kept, and a note
+  older than an hour counts as a rescan. `postprocess`, `embed` and `forget`
+  run that update once they finish. The skip message now says `left a note`,
+  and MCP results carry `pending_noted`, `pending_passes`,
+  `pending_background` and `pending_left`.
 
 ## [2.4.0.1] - 2026-12-15
 

@@ -24,6 +24,7 @@ from ..errors import CodeReviewGraphError
 from ..incremental import (
     VERIFIED_FILE_COUNT_KEY,
     _prepare_db_path,
+    changes_file_rules,
     collect_all_files,
     detect_vcs,
     full_build,
@@ -994,17 +995,21 @@ def _lock_or_leave_note(
 ) -> tuple[WriteLock | None, dict[str, Any] | None]:
     """:func:`_lock_or_skip` for ``build`` and ``update``: stand down with a note.
 
-    The note names *edited_files* (relative to *root*), or asks for a rescan
-    when there are none. The lock is tried once more after the note is written:
-    if the holder let go between the first try and the note, no one else would
-    read it, so this run does the work itself.
+    The note names *edited_files* (relative to *root*). It asks for a rescan
+    when there are none, or when one is an ignore file or a manifest (see
+    :func:`changes_file_rules`). The lock is tried once more after the note is
+    written: if the holder let go between the first try and the note, no one
+    else would read it, so this run does the work itself.
     """
     lock = WriteLock(db_path)
     if lock.acquire(blocking=wait_for_lock):
         return lock, None
     note = None
     if leave_note:
-        note = record_pending_update(db_path, relative_files(root, edited_files))
+        files = relative_files(root, edited_files)
+        if files is not None and any(changes_file_rules(path) for path in files):
+            files = None
+        note = record_pending_update(db_path, files)
         if note is not None and lock.acquire():
             # This run now does the work itself: its own note would only cost
             # a second pass.
