@@ -597,7 +597,8 @@ async def get_impact_radius_tool(
         targets: Up to 50 symbols to start from, by qualified name or plain
             name. A class brings its methods. A symbol that is all of its file
             gives the same radius as that file. Taken together with
-            changed_files when both are given.
+            changed_files when both are given. An empty list counts as not
+            given.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -654,8 +655,8 @@ async def query_graph_tool(
 
     callers_of and callees_of take ``depth`` to walk more than one hop:
     depth=2 adds callers of callers. Rows past the first hop carry ``depth``
-    and ``via`` (the node one hop nearer the target). Each node is listed once,
-    at its nearest hop, so a cycle stops instead of repeating. A row counts as
+    and ``via`` (the node one hop nearer the target), one row per node, at its
+    nearest hop, so a cycle stops instead of repeating. A row counts as
     a guess when any hop on its way is one. For "what breaks if X changes",
     get_impact_radius_tool(targets=[X]) also follows imports, inheritance and
     tests.

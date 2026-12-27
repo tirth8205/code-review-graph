@@ -12,8 +12,8 @@
   candidates for it, with a short `confidence` note, and works out no radius.
   `query_graph_tool` `callers_of` and `callees_of` (and `query --depth`) take
   `depth`, from 1 (the default, as before) to 5, to list callers of callers.
-  Each node is listed once, at its nearest hop, so a cycle ends the walk, and
-  past the first hop at most 100 rows are shown. The server instructions and
+  Past the first hop each node gets one row, at its nearest hop, so a cycle
+  ends the walk, and at most 100 rows are shown. The server instructions and
   hints now send "what breaks if X changes" to `targets`.
 
 ### Changed

@@ -340,11 +340,82 @@ class TestUnclearTargetsAreNotGuessed:
         assert "‮" not in result["unresolved_targets"][0]["target"]
 
 
+@pytest.fixture(scope="module")
+def shadowed(tmp_path_factory) -> Path:
+    """A real ``compute`` and a test helper of the same name."""
+    root = tmp_path_factory.mktemp("impact-shadowed").resolve()
+    files = {
+        "src/__init__.py": "",
+        "src/core.py": "def compute():\n    return 1\n",
+        "src/use.py": (
+            "from src.core import compute\n\n\ndef use():\n    return compute()\n"
+        ),
+        "tests/__init__.py": "",
+        "tests/test_core.py": (
+            "def compute():\n    return 0\n\n\n"
+            "def test_compute():\n    assert compute() == 0\n"
+        ),
+    }
+    written = time.time() - 3600
+    for relative, text in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (written, written))
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    store = GraphStore(get_db_path(root))
+    try:
+        full_build(root, store)
+    finally:
+        store.close()
+    return root
+
+
+class TestSameNamedTests:
+    @pytest.mark.parametrize("detail_level", ["standard", "minimal", "compact"])
+    def test_every_mode_says_tests_were_skipped(self, shadowed, detail_level):
+        result = query.get_impact_radius(
+            targets=["compute"], repo_root=str(shadowed), detail_level=detail_level,
+        )
+
+        assert result["status"] == "ok"
+        assert result["targets"][0].endswith("src/core.py::compute")
+        assert "Skipped 1 same-named test symbol(s) for the targets" in result["summary"]
+
+
 class TestValidation:
-    @pytest.mark.parametrize("targets", [[], ["  "], [""], "only", [3]])
+    @pytest.mark.parametrize("targets", [["  "], [""], "only", [3], {"only": 1}])
     def test_bad_targets_are_refused(self, repo, targets):
         with pytest.raises(ValueError, match="targets"):
             query.get_impact_radius(targets=targets, repo_root=str(repo))
+
+    @pytest.mark.parametrize("empty", [[], ()])
+    def test_an_empty_list_counts_as_not_given(self, repo, empty):
+        """MCP clients often send [] for a list they do not use."""
+        by_file = query.get_impact_radius(changed_files=["pkg/one.py"], repo_root=str(repo))
+        with_empty = query.get_impact_radius(
+            changed_files=["pkg/one.py"], targets=empty, repo_root=str(repo),
+        )
+
+        assert with_empty["status"] == "ok"
+        assert "targets" not in with_empty
+        assert with_empty["summary"] == by_file["summary"]
+        assert _qns(with_empty["impacted_nodes"]) == _qns(by_file["impacted_nodes"])
+
+    def test_an_empty_list_alone_looks_for_changed_files(self, repo, monkeypatch):
+        asked: list[str] = []
+
+        def discover(root, base):
+            asked.append(base)
+            return ["pkg/one.py"], base
+
+        monkeypatch.setattr(query, "discover_review_changes", discover)
+        result = query.get_impact_radius(targets=[], repo_root=str(repo))
+
+        assert asked == ["HEAD~1"]
+        assert result["status"] == "ok"
+        assert result["changed_files"] == ["pkg/one.py"]
 
     def test_too_many_targets_are_refused(self, repo):
         names = [f"name_{i}" for i in range(query._MAX_IMPACT_TARGETS + 1)]

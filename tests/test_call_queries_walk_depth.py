@@ -1,7 +1,7 @@
 """``callers_of`` and ``callees_of`` walk more than one hop when given ``depth``.
 
 ``depth=1`` (the default) answers exactly as before. Past it, each row carries
-``depth`` and ``via``, each node is listed once at its nearest hop so a cycle
+``depth`` and ``via``, each node gets one row at its nearest hop so a cycle
 ends the walk, a row is a guess when any hop on its way is one, and the walk
 stops at ``_MAX_CALL_DEPTH`` hops, ``_MAX_CALL_DEPTH_NODES`` expanded nodes and
 ``_MAX_CALL_DEPTH_RESULTS`` rows shown.
@@ -148,15 +148,18 @@ class TestDepthTwoAndThree:
         assert depths == sorted(depths)
         assert set(_names(result)) == {"f1", "f2", "f3", "g1", "g2"}
 
-    def test_one_row_per_call_site_and_each_node_at_one_hop(self, repo):
+    def test_one_row_per_node_past_the_first_hop(self, repo):
         result = query_graph("callers_of", "hub", repo, depth=2)
 
         rows = [(row["name"], row.get("depth", 1)) for row in result["results"]]
-        # g1 calls f1 and f2, g2 calls f2 and f3: one row per call site.
+        # g1 calls f1 and f2, g2 calls f2 and f3, but each is listed once.
         assert Counter(rows) == Counter({
-            ("f1", 1): 1, ("f2", 1): 1, ("f3", 1): 1, ("g1", 2): 2, ("g2", 2): 2,
+            ("f1", 1): 1, ("f2", 1): 1, ("f3", 1): 1, ("g1", 2): 1, ("g2", 2): 1,
         })
-        assert result["distinct_nodes"] == 5
+        by_name = _by_name(result)
+        assert by_name["g1"]["via"].rsplit("::", 1)[1] in {"f1", "f2"}
+        assert by_name["g2"]["via"].rsplit("::", 1)[1] in {"f2", "f3"}
+        assert result["result_count"] == result["distinct_nodes"] == 5
         assert result["nodes_by_depth"] == {"1": 3, "2": 2}
 
     def test_minimal_rows_keep_depth_and_via(self, repo):
@@ -230,8 +233,8 @@ class TestTheCap:
         result = query_graph("callers_of", "hub", repo, depth=2, max_results=500)
 
         assert len(result["results"]) == 2
-        assert result["result_count"] == 7
-        assert result["results_omitted"] == 5
+        assert result["result_count"] == 5
+        assert result["results_omitted"] == 3
         # The nearest rows are the ones kept.
         assert all("depth" not in row for row in result["results"])
 
@@ -317,6 +320,127 @@ class TestGuessedHops:
 
         assert sorted(_names(result)) == ["guess", "outer"]
         assert result["nodes_by_depth"] == {"1": 1, "2": 1}
+
+
+def _store_graph(
+    root, names: list[tuple[str, str]], calls: list[tuple[str, str, str]],
+) -> str:
+    """Write a graph by hand: functions as (name, file), calls as (source, target, file).
+
+    A target with ``::`` is bound to that node; a plain one is a bare name.
+    """
+    (root / ".git").mkdir()
+
+    def qualified(name: str) -> str:
+        file = dict(names)[name]
+        return f"{(root / file).as_posix()}::{name}"
+
+    store = GraphStore(get_db_path(root))
+    try:
+        for name, file in names:
+            store.upsert_node(NodeInfo(
+                kind="Function", name=name, file_path=(root / file).as_posix(),
+                line_start=1, line_end=5, language="python",
+            ))
+        for line, (source, target, file) in enumerate(calls, start=2):
+            store.upsert_edge(EdgeInfo(
+                kind="CALLS", source=qualified(source),
+                target=qualified(target.removesuffix("::")) if target.endswith("::")
+                else target,
+                file_path=(root / file).as_posix(), line=line,
+            ))
+        store.commit()
+    finally:
+        store.close()
+    return str(root)
+
+
+class TestOneRowPerNode:
+    """Past hop one a node gets one row, and a certain route beats a guess."""
+
+    def test_a_certain_route_is_kept_over_a_guess(self, tmp_path):
+        # leaf <- alpha, leaf <- gamma; top calls alpha by bare name only, and
+        # gamma through a bound call. alpha is walked first, so the guess is
+        # found first.
+        repo = _store_graph(
+            tmp_path.resolve(),
+            [("leaf", "a.py"), ("alpha", "b.py"), ("gamma", "c.py"), ("top", "d.py")],
+            [
+                ("alpha", "leaf::", "b.py"),
+                ("gamma", "leaf::", "c.py"),
+                ("top", "alpha", "d.py"),
+                ("top", "gamma::", "d.py"),
+            ],
+        )
+
+        # The guessed route is real: one hop from alpha finds top by name.
+        alpha = query_graph("callers_of", f"{repo}/b.py::alpha", repo)
+        assert [row["target_resolution"] for row in alpha["results"]] == ["unresolved"]
+
+        result = query_graph("callers_of", "leaf", repo, depth=2)
+
+        rows = [row for row in result["results"] if row["name"] == "top"]
+        assert len(rows) == 1
+        assert rows[0]["via"].endswith("::gamma")
+        assert "target_resolution" not in rows[0]
+        assert result["resolution_split"] == {"direct": 3, "unresolved": 0}
+
+    def test_repeated_calls_past_hop_one_are_one_row(self, tmp_path):
+        repo = _store_graph(
+            tmp_path.resolve(),
+            [("leaf", "a.py"), ("mid", "b.py"), ("top", "c.py")],
+            [
+                ("mid", "leaf::", "b.py"),
+                ("top", "mid::", "c.py"),
+                ("top", "mid::", "c.py"),
+            ],
+        )
+
+        result = query_graph("callers_of", "leaf", repo, depth=2)
+
+        assert _names(result) == ["mid", "top"]
+
+
+class TestBuiltinNamesPastHopOne:
+    """A hop through ``get`` must not fill the answer with every bare ``get()``."""
+
+    @pytest.fixture
+    def through_get(self, tmp_path) -> str:
+        noise = [(f"noise{i}", f"n{i}.py") for i in range(3)]
+        return _store_graph(
+            tmp_path.resolve(),
+            [("leaf", "a.py"), ("get", "b.py"), ("user", "c.py"), *noise],
+            [
+                ("get", "leaf::", "b.py"),
+                ("user", "get::", "c.py"),
+                *[(name, "get", file) for name, file in noise],
+            ],
+        )
+
+    def test_bare_name_matches_are_not_walked(self, through_get):
+        result = query_graph("callers_of", "leaf", through_get, depth=2)
+
+        assert sorted(_names(result)) == ["get", "user"]
+        assert result["resolution_split"] == {"direct": 2, "unresolved": 0}
+
+    def test_hop_one_is_unchanged_for_a_qualified_builtin(self, through_get):
+        target = f"{through_get}/b.py::get"
+
+        result = query_graph("callers_of", target, through_get)
+
+        assert sorted(_names(result)) == ["noise0", "noise1", "noise2", "user"]
+
+    def test_other_names_still_walk_by_name(self, tmp_path):
+        repo = _store_graph(
+            tmp_path.resolve(),
+            [("leaf", "a.py"), ("lookup", "b.py"), ("other", "c.py")],
+            [("lookup", "leaf::", "b.py"), ("other", "lookup", "c.py")],
+        )
+
+        result = query_graph("callers_of", "leaf", repo, depth=2)
+
+        assert sorted(_names(result)) == ["lookup", "other"]
+        assert _by_name(result)["other"]["target_resolution"] == "unresolved"
 
 
 class TestCli:

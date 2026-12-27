@@ -619,7 +619,7 @@ its methods with it. A symbol seeds only itself, so the files that import its
 file are not counted, as they may import something else from it. A symbol
 that is everything in its file gives the same radius as the file. With
 `targets` and no `changed_files`, nothing is read from Git; with both, both
-are seeded. The answer lists the qualified names used in `targets`
+are seeded. An empty `targets` list counts as not given. The answer lists the qualified names used in `targets`
 (repository-relative in compact mode).
 
 A plain name is never guessed. When several symbols share it, the answer is
@@ -692,15 +692,18 @@ before bare-name guesses.
 each caller. The default, 1, answers exactly as before. More than 5 is cut to 5,
 and `depth_capped` says so. Rows past the first hop carry `depth` and `via`, the
 qualified name of the node one hop nearer the target, and come after the nearer
-rows. Each node is listed once, at the nearest hop it is found, so a cycle (or a
-call back to the target) ends the walk rather than going round again. A row
-counts as a guess when its own call or any hop before it is a bare-name match;
-`resolution="direct"` does not walk past a guess. The response adds `depth` and
-`nodes_by_depth`. Past the first hop, at most 100 rows are shown whatever
-`max_results` asks, and the walk expands at most 1,000 nodes; when that limit
-stops it, `depth_incomplete` is set. `depth` on another pattern is an error. For
-"what breaks if X changes", `get_impact_radius_tool(targets=[X])` also follows
-imports, inheritance and tests.
+rows. Past the first hop each node gets one row, at the nearest hop it is found,
+so a cycle (or a call back to the target) ends the walk rather than going round
+again; a certain route to it is shown before a guessed one. A row counts as a
+guess when its own call or any hop before it is a bare-name match;
+`resolution="direct"` does not walk past a guess. Past the first hop, a node
+with a common builtin name such as `get` is walked through its bound calls
+only. The response adds `depth` and `nodes_by_depth`. Past the first hop, at
+most 100 rows are shown whatever `max_results` asks, and the walk expands at
+most 1,000 nodes; when that limit stops it, `depth_incomplete` is set. `depth`
+on another pattern is an error. For "what breaks if X changes",
+`get_impact_radius_tool(targets=[X])` also follows imports, inheritance and
+tests.
 
 A full name that one real symbol has resolves to it, even when tests or test
 helpers share the name; the summary says how many it skipped. When two real

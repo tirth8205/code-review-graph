@@ -811,20 +811,20 @@ def _query_route(
 
 
 def _validated_targets(targets: Any) -> list[str] | None:
-    """Check the ``targets`` argument and drop repeats, keeping the order."""
-    if targets is None:
-        return None
-    if isinstance(targets, (str, bytes)) or not isinstance(targets, (list, tuple)):
+    """Check the ``targets`` argument and drop repeats, keeping the order.
+
+    An empty list counts as not given: MCP clients often send ``[]`` for a
+    list they do not use.
+    """
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, (list, tuple, type(None))):
         raise ValueError("targets must be a list of symbol names")
+    if not targets:
+        return None
     names: list[str] = []
     for target in targets:
         if not isinstance(target, str) or not target.strip():
             raise ValueError("targets must hold symbol names, not empty values")
         names.append(target.strip())
-    if not names:
-        raise ValueError(
-            "targets must name at least one symbol; leave it out to use changed_files"
-        )
     unique = list(dict.fromkeys(names))
     if len(unique) > _MAX_IMPACT_TARGETS:
         raise ValueError(
@@ -1119,6 +1119,10 @@ def get_impact_radius(
                     _sanitize_name(node.qualified_name.removeprefix(root_prefix))
                     for node in target_nodes
                 ]
+            if skipped_tests:
+                compact_response["summary"] += (
+                    f" Skipped {skipped_tests} same-named test symbol(s) for the targets."
+                )
             if not result["impacted_nodes"]:
                 language = next(
                     (n.language for n in result["changed_nodes"] if n.language), None,
@@ -1338,9 +1342,13 @@ _CallHop = tuple[str, dict[str, Any], GraphEdge, bool, GraphNode | None]
 
 
 def _caller_hops(
-    store: GraphStore, node: GraphNode, lookup_node: Any,
+    store: GraphStore, node: GraphNode, lookup_node: Any, by_name: bool = True,
 ) -> list[_CallHop]:
-    """Every call site that calls *node*, bound ones first."""
+    """Every call site that calls *node*, bound ones first.
+
+    With *by_name* false, only calls bound to *node* are listed, not the
+    bare-name matches.
+    """
     hops: list[_CallHop] = []
     # Sources reached through the qualified target. A source found here is
     # proven, so the bare-name fallback below must not also claim it; repeated
@@ -1352,6 +1360,8 @@ def _caller_hops(
             if caller:
                 seen_sources.add(e.source_qualified)
                 hops.append((e.source_qualified, node_to_dict(caller), e, True, caller))
+    if not by_name:
+        return hops
     # Fallback: CALLS edges store unqualified target names
     # (e.g. "generateTestCode") while qn is fully qualified
     # (e.g. "file.ts::generateTestCode"). Search by plain name too.
@@ -1476,12 +1486,16 @@ def _walk_call_sites(
 ) -> _CallWalk:
     """Walk callers or callees out to *depth* hops from *node*.
 
-    Hop one is exactly the one-hop answer. Past it, each node is listed only at
+    Hop one is exactly the one-hop answer. Past it, each node gets one row, at
     the nearest hop it is found, so a cycle back to a node already listed, or
-    to *node* itself, ends there rather than going round again. A row is a
-    guess when its own call is one or when any hop on its way was. With
-    ``resolution="direct"`` a guessed hop is not walked past, and at most
-    ``_MAX_CALL_DEPTH_NODES`` nodes are expanded in all.
+    to *node* itself, ends there rather than going round again. Of the routes
+    to a node at one hop, a certain one is kept before a guess, then the first
+    found. A row is a guess when its own call is one or when any hop on its
+    way was. Past hop one, a node with a common builtin name (``get``) is
+    walked through its bound calls only, as its bare-name matches are mostly
+    other ``get`` methods. With ``resolution="direct"`` a guessed hop is not
+    walked past, and at most ``_MAX_CALL_DEPTH_NODES`` nodes are expanded in
+    all.
     """
     walk = _CallWalk()
     described_targets: set[str] = set()
@@ -1491,20 +1505,33 @@ def _walk_call_sites(
     expanded = 0
     for level in range(1, depth + 1):
         level_hops: list[_CallHop] = []
+        # Past hop one: where each node's single row sits in level_hops.
+        row_index: dict[str, int] = {}
         for current, chain_certain in frontier:
             hops = (
-                _caller_hops(store, current, lookup_node)
+                _caller_hops(
+                    store, current, lookup_node,
+                    by_name=level == 1 or current.name not in _BUILTIN_CALL_NAMES,
+                )
                 if pattern == "callers_of"
                 else _callee_hops(store, current, lookup_node, described_targets)
             )
             for key, row, edge, certain, reached in hops:
-                if level > 1:
-                    first = found_at.get(key)
-                    if first is not None and first < level:
-                        continue
-                    row["depth"] = level
-                    row["via"] = _sanitize_name(current.qualified_name)
-                level_hops.append((key, row, edge, certain and chain_certain, reached))
+                hop = (key, row, edge, certain and chain_certain, reached)
+                if level == 1:
+                    level_hops.append(hop)
+                    continue
+                first = found_at.get(key)
+                if first is not None and first < level:
+                    continue
+                row["depth"] = level
+                row["via"] = _sanitize_name(current.qualified_name)
+                index = row_index.get(key)
+                if index is None:
+                    row_index[key] = len(level_hops)
+                    level_hops.append(hop)
+                elif hop[3] and not level_hops[index][3]:
+                    level_hops[index] = hop
 
         next_frontier: dict[str, tuple[GraphNode, bool]] = {}
         for key, row, edge, certain, reached in level_hops:
@@ -1562,8 +1589,8 @@ def query_graph(
             answer, so max_results and the minimal cap do not cut it.
         depth: For callers_of and callees_of, how many hops to walk (default 1,
             at most 5; a larger value is cut to 5 and ``depth_capped`` says so).
-            Each node is listed once, at the nearest hop it is found, so a
-            cycle ends the walk instead of repeating it.
+            Past the first hop each node gets one row, at the nearest hop
+            it is found, so a cycle ends the walk instead of repeating it.
 
     Returns:
         Matching nodes and their aligned edges, with total and omitted counts.
