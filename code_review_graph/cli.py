@@ -2421,8 +2421,8 @@ def build_parser() -> argparse.ArgumentParser:
         "hook-sync",
         description="Hook command, for the Git post-checkout, post-merge, "
                     "post-rewrite and pre-commit hooks: update the graph in the "
-                    "background at low priority (with --skip-flows unless --flows) "
-                    "and return at once, or after --max-wait seconds at most. One "
+                    "background at low priority, flows included, and return at "
+                    "once, or after --max-wait seconds at most. One "
                     "update runs at a time and at most one more waits; the rest "
                     "are not needed. It logs to hook-sync.log in the graph's data "
                     "folder. Set CRG_HOOK_TIMEOUT to stop an update that runs "
@@ -2434,12 +2434,8 @@ def build_parser() -> argparse.ArgumentParser:
     hook_sync_cmd.add_argument(
         "--foreground",
         action="store_true",
-        help="Run the update here and wait for it, instead of in the background.",
-    )
-    hook_sync_cmd.add_argument(
-        "--flows",
-        action="store_true",
-        help="Refresh flows and communities too, as a plain update does.",
+        help="Run the update here and wait for it, instead of in the background. "
+             "Exits 75 when an update already waiting will do the work.",
     )
     hook_sync_cmd.add_argument(
         "--max-wait",
@@ -2857,7 +2853,7 @@ def _dispatch() -> None:
                 datefmt="%Y-%m-%d %H:%M:%S",
             )
         sys.exit(hook_update.run_sync_hook(
-            args.repo, foreground=args.foreground, flows=args.flows, max_wait=args.max_wait,
+            args.repo, foreground=args.foreground, max_wait=args.max_wait,
         ))
 
     if args.command in {"hook-update", "hook-status"}:

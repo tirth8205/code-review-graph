@@ -8,16 +8,18 @@ the update in a detached, low-priority process. That process logs to
 seconds when that is set, and queues at most one more update behind the one
 that runs, so hooks that fire back to back never start a pile of updates.
 
-The sync hooks return at once and skip flows. The pre-commit hook asks for
-flows too and waits a few seconds at most, so its risk summary reads a fresh
-graph when the update is quick, and a commit never waits long. Before it ends,
-an update runs again when HEAD or the changed files moved while it ran, as an
-edit hook skips while it holds the write lock.
+Every update works out flows and communities too, as ``update`` did. The
+sync hooks return at once. The pre-commit hook waits a few seconds at most, so
+its risk summary reads a fresh graph when the update is quick, a commit never
+waits long, and the hook says so when the summary may be behind. Before it
+ends, an update runs again when HEAD or the changed files moved while it ran,
+as an edit hook skips while it holds the write lock.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import doctor, hook_update, skills, uninstall
+from code_review_graph.flows import get_flows
 from code_review_graph.graph import GraphStore
 from code_review_graph.locking import WriteLock
 from code_review_graph.tools.build import build_or_update_graph
@@ -112,6 +115,42 @@ def _wait_for(condition, what: str, seconds: float = _WAIT_SECONDS) -> None:
         time.sleep(0.1)
 
 
+def _all_pids(repo: Path) -> set[int]:
+    """Every process that wrote to the log."""
+    return {int(pid) for pid in re.findall(r"\[pid (\d+)\]", _log(repo))}
+
+
+def _settle(repo: Path, before: set[int]) -> None:
+    """Wait until the update a hook just started has ended, and any it queued behind.
+
+    That update writes a line soon after it starts (``wait``, ``skip`` or
+    ``start``). From then until it ends it holds the wait slot or the run slot,
+    and it takes the run slot before it lets the wait slot go. So once a new
+    process has logged, and the wait slot and then the run slot are free,
+    nothing is left to run. Counting ``done`` lines is not enough: an update
+    runs again when a commit lands while it runs.
+    """
+
+    def ended() -> bool:
+        if not _all_pids(repo) - before:
+            return False
+        for name in (hook_update._SYNC_WAIT_LOCK, hook_update._SYNC_RUN_LOCK):
+            slot = _slot(repo, name)
+            if not slot.try_acquire():
+                return False
+            slot.release()
+        return True
+
+    _wait_for(ended, "the background update to end")
+
+
+def _git_and_settle(repo: Path, *args: str) -> None:
+    """Run a git command that fires a sync hook, and wait for its update to end."""
+    before = _all_pids(repo)
+    _git(repo, *args)
+    _settle(repo, before)
+
+
 def _graph_files(repo: Path) -> set[str]:
     with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
         return {Path(path).name for path in store.get_all_files()}
@@ -120,6 +159,27 @@ def _graph_files(repo: Path) -> set[str]:
 def _recorded_head(repo: Path) -> str:
     with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
         return store.get_metadata("git_head_sha") or ""
+
+
+def _postprocess_level(repo: Path) -> str:
+    """The level of the last update that worked out flows and communities."""
+    with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
+        return store.get_metadata("postprocess_level") or ""
+
+
+def _flow_names(repo: Path) -> set[str]:
+    with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
+        return {flow["name"] for flow in get_flows(store)}
+
+
+def _grouped_functions(repo: Path, name: str) -> set[str]:
+    """The functions in the file called ``name`` that belong to a community."""
+    with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
+        return {
+            node.name for node in store.get_all_nodes()
+            if Path(node.file_path).name == name and node.kind == "Function"
+            and store.get_node_community_id(node.id) is not None
+        }
 
 
 def _slot(repo: Path, name: str) -> hook_update.SlotLock:
@@ -151,7 +211,7 @@ def test_each_sync_hook_starts_the_background_update(name: str) -> None:
 
 def test_pre_commit_waits_a_few_seconds_at_most_then_shows_the_summary() -> None:
     block = skills._git_hook_block(skills._PATH_HOOK_PROGRAM)
-    start = 'crg_hook_cli hook-sync --flows --max-wait 5 --repo "$crg_hook_root" || true'
+    start = 'crg_hook_cli hook-sync --max-wait 5 --repo "$crg_hook_root" || true'
     summary = 'crg_hook_cli detect-changes --brief --repo "$crg_hook_root" || true'
     assert start in block
     assert block.index(start) < block.index(summary)
@@ -202,10 +262,6 @@ def test_worker_command_runs_this_copy_in_the_foreground(tmp_path: Path) -> None
         sys.executable, "-P", "-m", "code_review_graph",
         "hook-sync", "--foreground", "--repo", str(tmp_path),
     ]
-    assert hook_update.sync_worker_argv(tmp_path, flows=True) == [
-        sys.executable, "-P", "-m", "code_review_graph",
-        "hook-sync", "--foreground", "--flows", "--repo", str(tmp_path),
-    ]
 
 
 def test_worker_reads_the_repository_index_not_a_temporary_one() -> None:
@@ -226,17 +282,18 @@ def test_worker_env_names_the_log_its_output_goes_to(tmp_path: Path) -> None:
 
 
 class _FakeProcess:
-    """A started update that ends after ``runs_for`` seconds, or never."""
+    """A started update that ends with ``code`` after ``runs_for`` seconds, or never."""
 
-    def __init__(self, runs_for: float | None = 0.0) -> None:
+    def __init__(self, runs_for: float | None = 0.0, code: int = 0) -> None:
         self.runs_for = runs_for
+        self.code = code
         self.waits: list[float | None] = []
 
     def wait(self, timeout: float | None = None) -> int:
         self.waits.append(timeout)
         if self.runs_for is None or (timeout is not None and self.runs_for > timeout):
             raise subprocess.TimeoutExpired("hook-sync", timeout or 0)
-        return 0
+        return self.code
 
 
 def _fake_popen(
@@ -302,7 +359,7 @@ def test_when_nothing_can_start_it_updates_in_the_foreground(
     _fake_popen(monkeypatch, refuse=lambda kw: True)
     ran: list[tuple[Path, bool]] = []
 
-    def worker(root: Path, *, lower_priority: bool = True, flows: bool = False) -> int:
+    def worker(root: Path, *, lower_priority: bool = True) -> int:
         ran.append((root, lower_priority))
         return 0
 
@@ -321,10 +378,10 @@ def test_pre_commit_waits_for_a_quick_update(
     process = _FakeProcess(runs_for=1.0)
     calls = _fake_popen(monkeypatch, process=process)
 
-    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+    assert hook_update.start_sync_update(tmp_path, max_wait=5) == 0
 
     [(argv, _kwargs)] = calls
-    assert "--flows" in argv
+    assert argv == hook_update.sync_worker_argv(tmp_path)
     assert process.waits == [5]
     assert capsys.readouterr().err == ""
 
@@ -336,10 +393,32 @@ def test_pre_commit_leaves_a_slow_update_running(
     process = _FakeProcess(runs_for=None)
     _fake_popen(monkeypatch, process=process)
 
-    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+    assert hook_update.start_sync_update(tmp_path, max_wait=5) == 0
 
     assert process.waits == [5]
     assert "the graph update goes on in the background" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("code", "says"),
+    [
+        (hook_update.SYNC_SKIPPED_EXIT, "the graph update goes on in the background"),
+        (1, "the graph update did not finish (see hook-sync.log)"),
+        (hook_update.SYNC_TIMEOUT_EXIT, "the graph update did not finish (see hook-sync.log)"),
+    ],
+)
+def test_pre_commit_says_so_when_its_update_did_not_finish(
+    code: int, says: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An update that stopped at once, as one already waiting does the work, or failed."""
+    _fake_popen(monkeypatch, process=_FakeProcess(runs_for=0.1, code=code))
+
+    assert hook_update.start_sync_update(tmp_path, max_wait=5) == 0
+
+    err = capsys.readouterr().err
+    assert says in err
+    assert "so the risk summary may miss your newest changes" in err
 
 
 def test_pre_commit_never_updates_in_the_foreground(
@@ -351,7 +430,7 @@ def test_pre_commit_never_updates_in_the_foreground(
         hook_update, "run_sync_worker", lambda *a, **k: pytest.fail("updated in the foreground")
     )
 
-    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+    assert hook_update.start_sync_update(tmp_path, max_wait=5) == 0
 
     assert "the risk summary uses the graph as it is" in capsys.readouterr().err
 
@@ -518,7 +597,10 @@ def test_worker_skips_when_an_update_is_already_waiting(repo: Path, capsys) -> N
     waiting = _slot(repo, hook_update._SYNC_WAIT_LOCK)
     assert waiting.try_acquire()
     try:
-        assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
+        assert (
+            hook_update.run_sync_worker(repo, lower_priority=False)
+            == hook_update.SYNC_SKIPPED_EXIT
+        )
     finally:
         waiting.release()
     err = capsys.readouterr().err
@@ -564,7 +646,7 @@ def test_worker_builds_nothing_once_the_graph_folder_is_gone(
 
     monkeypatch.setattr(hook_update, "_head", removed_meanwhile)
     monkeypatch.setattr(
-        hook_update, "_sync_once", lambda root, postprocess: pytest.fail("updated")
+        hook_update, "_sync_once", lambda root: pytest.fail("updated")
     )
 
     assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
@@ -578,7 +660,7 @@ def test_worker_builds_nothing_once_the_graph_folder_is_gone(
 def test_worker_logs_a_failed_update(
     failure: str, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    def broken(root: Path, postprocess: str) -> dict:
+    def broken(root: Path) -> dict:
         if failure == "raises":
             raise RuntimeError("git went away")
         return {"status": "error", "summary": "Incremental update failed: git went away"}
@@ -598,7 +680,7 @@ def test_worker_logs_any_error_as_a_fail_line(
 ) -> None:
     """``doctor`` reads the fail line, whatever the error was."""
 
-    def broken(root: Path, postprocess: str) -> dict:
+    def broken(root: Path) -> dict:
         raise ValueError("an error nobody expected")
 
     monkeypatch.setattr(hook_update, "_sync_once", broken)
@@ -617,7 +699,7 @@ def test_worker_logs_any_error_as_a_fail_line(
 def test_worker_lets_a_stop_through(
     stop: type[BaseException], repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def stopped(root: Path, postprocess: str) -> dict:
+    def stopped(root: Path) -> dict:
         raise stop()
 
     monkeypatch.setattr(hook_update, "_sync_once", stopped)
@@ -630,20 +712,19 @@ def test_worker_lets_a_stop_through(
 
 
 @needs_git
-@pytest.mark.parametrize(("flows", "postprocess"), [(False, "minimal"), (True, "full")])
-def test_flows_ask_for_a_full_update(
-    flows: bool, postprocess: str, repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_every_update_works_out_flows_too(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_review_graph.tools import build
+
     asked: list[str] = []
 
-    def record(root: Path, level: str) -> dict:
-        asked.append(level)
+    def record(**kwargs) -> dict:
+        asked.append(kwargs["postprocess"])
         return {"status": "ok", "summary": "ok"}
 
-    monkeypatch.setattr(hook_update, "_sync_once", record)
+    monkeypatch.setattr(build, "build_or_update_graph", record)
 
-    assert hook_update.run_sync_worker(repo, lower_priority=False, flows=flows) == 0
-    assert asked == [postprocess]
+    assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
+    assert asked == ["full"]
 
 
 @needs_git
@@ -654,8 +735,8 @@ def test_worker_runs_again_when_files_change_under_it(
     real = hook_update._sync_once
     runs: list[int] = []
 
-    def edit_while_running(root: Path, postprocess: str) -> dict:
-        result = real(root, postprocess)
+    def edit_while_running(root: Path) -> dict:
+        result = real(root)
         runs.append(1)
         if len(runs) == 1:
             (repo / "a.py").write_text("def alpha():\n    return 10\n", encoding="utf-8")
@@ -701,7 +782,7 @@ def test_a_long_summary_is_cut_short_in_the_log(
 ) -> None:
     monkeypatch.setattr(
         hook_update, "_sync_once",
-        lambda root, postprocess: {"status": "ok", "summary": "x" * 10_000},
+        lambda root: {"status": "ok", "summary": "x" * 10_000},
     )
 
     assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
@@ -774,17 +855,17 @@ def test_commit_never_waits_for_the_write_lock_and_its_update_lands_later(repo: 
 @posix_only
 @pytest.mark.parametrize("hook", ["post-merge", "post-rewrite"])
 def test_merge_and_rebase_update_in_the_background(repo: Path, hook: str) -> None:
-    _git(repo, "checkout", "-q", "-b", "side")
-    _wait_for(lambda: _outcomes(repo, "done"), "the checkout update")
+    _git_and_settle(repo, "checkout", "-q", "-b", "side")
     _commit_without_hooks(repo, "side.py", "def side():\n    return 3\n")
-    _git(repo, "checkout", "-q", "main")
-    _wait_for(lambda: len(_outcomes(repo, "done")) == 2, "the second checkout update")
+    _git_and_settle(repo, "checkout", "-q", "main")
     _commit_without_hooks(repo, "main.py", "def main_side():\n    return 4\n")
+    if hook == "post-rewrite":
+        _git_and_settle(repo, "checkout", "-q", "side")
+    # No update runs now, so only the hook below can bring main.py in.
+    assert "main.py" not in _graph_files(repo)
     if hook == "post-merge":
         _git(repo, "merge", "-q", "--no-edit", "side")
     else:
-        _git(repo, "checkout", "-q", "side")
-        _wait_for(lambda: len(_outcomes(repo, "done")) == 3, "the third checkout update")
         _git(repo, "rebase", "-q", "main")
 
     _wait_for(lambda: {"side.py", "main.py"} <= _graph_files(repo), "the graph to follow")
@@ -792,6 +873,72 @@ def test_merge_and_rebase_update_in_the_background(repo: Path, hook: str) -> Non
         lambda: _recorded_head(repo) == _git(repo, "rev-parse", "HEAD").stdout.strip(),
         "the graph to record HEAD",
     )
+
+
+_APP = "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n"
+_EXTRA = (
+    "from app import helper\n\n\ndef deep():\n    return helper()\n\n\n"
+    "def run_job():\n    return deep()\n"
+)
+
+
+@needs_git
+@posix_only
+def test_a_checkout_brings_in_the_flows_of_the_new_code(repo: Path) -> None:
+    """The sync hooks work out flows and communities, as the ``update`` they ran did.
+
+    An update without them left the flows of the files a checkout brought in
+    missing, and a later update saw those files as unchanged, so they stayed
+    missing until a full build.
+    """
+    _commit_without_hooks(repo, "app.py", _APP)
+    _commit_without_hooks(repo, "extra.py", _EXTRA)
+    _git(repo, "branch", "feature")
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")  # runs no hook
+    result = build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="full")
+    assert result["status"] == "ok", result
+    assert "main" in _flow_names(repo)
+    assert "run_job" not in _flow_names(repo)
+
+    _git_and_settle(repo, "checkout", "-q", "feature")
+
+    assert "extra.py" in _graph_files(repo)
+    assert "run_job" in _flow_names(repo)
+    assert _grouped_functions(repo, "extra.py") == {"deep", "run_job"}
+
+
+@needs_git
+def test_pre_commit_says_so_when_an_update_already_waits(repo: Path) -> None:
+    """Its update stops at once: the one waiting does the work, flows included.
+
+    The risk summary then reads the graph as it is, so the hook says so.
+    """
+    assert _postprocess_level(repo) != "full"
+    running = _slot(repo, hook_update._SYNC_RUN_LOCK)
+    assert running.try_acquire()  # an update that never ends, until released
+    try:
+        _start(repo)  # a sync hook's update, which queues behind it
+        _wait_for(lambda: _outcomes(repo, "wait"), "the update to queue")
+        (repo / "b.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+        _git(repo, "add", "b.py")
+        started = time.monotonic()
+        pre_commit = subprocess.run(
+            [sys.executable, "-P", "-m", "code_review_graph", "hook-sync",
+             "--max-wait", "30", "--repo", str(repo)],
+            cwd=str(repo), check=True, capture_output=True, text=True, timeout=60,
+        )
+        took = time.monotonic() - started
+        assert took < 30, "it stopped at once rather than wait"
+        assert "the graph update goes on in the background" in pre_commit.stderr
+        assert "so the risk summary may miss your newest changes" in pre_commit.stderr
+        assert len(_outcomes(repo, "skip")) == 1
+        assert not _outcomes(repo, "start")
+    finally:
+        running.release()
+
+    _wait_for(lambda: _outcomes(repo, "done"), "the queued update")
+    assert "b.py" in _graph_files(repo)
+    assert _postprocess_level(repo) == "full"
 
 
 @needs_git
@@ -821,7 +968,7 @@ def test_hooks_fired_back_to_back_run_one_update(repo: Path) -> None:
     assert "b.py" in _graph_files(repo)
     # The next hook finds the queue empty again.
     _start(repo)
-    _wait_for(lambda: len(_outcomes(repo, "done")) == 2, "a later update")
+    _wait_for(lambda: len(_outcomes(repo, "done")) >= 2, "a later update")
 
 
 @needs_git
@@ -883,7 +1030,7 @@ def test_update_waits_for_the_graph_write_lock_and_follows_head(repo: Path) -> N
     finally:
         writer.release()
 
-    _wait_for(lambda: len(_outcomes(repo, "done")) == 2, "a second run for the new HEAD")
+    _wait_for(lambda: len(_outcomes(repo, "done")) >= 2, "a second run for the new HEAD")
     assert "late.py" in _graph_files(repo)
     assert _recorded_head(repo) == _git(repo, "rev-parse", "HEAD").stdout.strip()
     assert "Skipped" not in _log(repo)
@@ -963,7 +1110,7 @@ def test_doctor_says_an_older_pre_commit_hook_makes_git_wait(repo: Path) -> None
     text = hook.read_text(encoding="utf-8")
     hook.write_text(
         text.replace(
-            "crg_hook_cli hook-sync --flows --max-wait 5 --repo",
+            "crg_hook_cli hook-sync --max-wait 5 --repo",
             "crg_hook_cli update --quiet --repo",
         ),
         encoding="utf-8",

@@ -179,7 +179,7 @@ code-review-graph hook-update --existing-only  # The same, but never build a new
 code-review-graph hook-status                  # Graph status for the event's cwd
 code-review-graph enrich                       # Graph context for a search or read (the --steering hook)
 code-review-graph hook-sync [--repo PATH]      # Update in the background and return at once (the git post-checkout, post-merge and post-rewrite hooks)
-code-review-graph hook-sync --flows --max-wait 5  # Flows too, and wait 5 seconds at most (the git pre-commit hook)
+code-review-graph hook-sync --max-wait 5       # The same, but wait 5 seconds at most (the git pre-commit hook)
 code-review-graph hook-sync --foreground       # The same update, but here, and wait for it
 
 # Server
@@ -403,7 +403,7 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `--mode community` or `--mode file` with a seed (they aggregate, which is
   the opposite of a neighbourhood); and a `--render-depth` above `--depth`.
 - `install` (with `--platform all`, the default, or `claude-code`, `codex` or
-  `qoder`) appends a Git `pre-commit` hook that runs `hook-sync --flows
+  `qoder`) appends a Git `pre-commit` hook that runs `hook-sync
   --max-wait 5` and then `detect-changes --brief` before each commit, so a
   commit shows only the risk summary. The update runs in the background and
   the commit waits 5 seconds at most for it. The hook skips linked worktrees unless

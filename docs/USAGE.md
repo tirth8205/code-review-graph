@@ -102,7 +102,7 @@ plugins folder, under `$XDG_CONFIG_HOME` when it is set.
 `install` (with no `--platform`, or with `claude-code`, `codex` or `qoder`) also
 appends a `pre-commit` hook in the repository's hooks directory (found with
 `git rev-parse --git-path hooks`, so `core.hooksPath` setups work). The hook
-runs `hook-sync --flows --max-wait 5` and `detect-changes --brief` before each
+runs `hook-sync --max-wait 5` and `detect-changes --brief` before each
 commit, so a commit shows only the risk summary. The update runs in the
 background, and the commit waits 5 seconds at most for it. It skips linked worktrees, so an
 implicit update does not build a second graph for another branch; set
@@ -112,7 +112,7 @@ The same `install` also appends `post-checkout`, `post-merge` and
 `post-rewrite` hooks that run `hook-sync` after a branch switch, a merge or a
 rebase, including `git pull` in either mode, so the graph follows the checked
 out code between commits. `hook-sync` updates the graph in the background, so
-Git returns at once: at low priority, with `--skip-flows`, and one update at a
+Git returns at once: at low priority, flows included, and one update at a
 time. It writes what it did to `.code-review-graph/hook-sync.log`. `commit --amend` updates too, even with
 `--no-verify`. A file checkout does not trigger an update, and the checkout a rebase makes before replaying local commits is
 skipped in favour of a single update when the rebase finishes; a rebase with

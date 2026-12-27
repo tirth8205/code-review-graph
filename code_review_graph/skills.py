@@ -2232,9 +2232,9 @@ _PRE_COMMIT_MAX_WAIT_SECONDS = 5
 def _git_hook_body(program: _HookProgram | None = None) -> str:
     """Return the pre-commit body: start the graph update, then show the risk summary.
 
-    ``hook-sync`` updates the graph in the background, flows included, and
-    waits ``_PRE_COMMIT_MAX_WAIT_SECONDS`` at most for it, so the summary reads
-    a fresh graph when the update is quick and the commit never waits long.
+    ``hook-sync`` updates the graph in the background and waits
+    ``_PRE_COMMIT_MAX_WAIT_SECONDS`` at most for it, so the summary reads a
+    fresh graph when the update is quick and the commit never waits long.
 
     It runs ``program``, by default the copy running now (see ``_hook_program``),
     or the copy on PATH when that one is gone.
@@ -2254,7 +2254,7 @@ def _git_hook_body(program: _HookProgram | None = None) -> str:
         echo "code-review-graph: skipping automatic checks in a linked worktree;" \\
             "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2
     else
-        crg_hook_cli hook-sync --flows --max-wait {wait} --repo "$crg_hook_root" || true
+        crg_hook_cli hook-sync --max-wait {wait} --repo "$crg_hook_root" || true
         crg_hook_cli detect-changes --brief --repo "$crg_hook_root" || true
     fi
 fi
