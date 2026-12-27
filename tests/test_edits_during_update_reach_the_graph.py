@@ -455,6 +455,34 @@ def test_a_skipped_edit_to_the_ignore_file_asks_for_a_rescan(repo, monkeypatch):
 
 
 @flock_only
+def test_a_pass_for_named_files_keeps_the_commit_the_graph_was_built_at(repo, monkeypatch):
+    """A cherry-pick runs no crg hook. If the pass for the edited file moved
+    the stored commit to the new HEAD, no later update would find the file
+    the cherry-pick added."""
+    _git(repo, "checkout", "-q", "-b", "side")
+    (repo / "delta.py").write_text("def deltaHelper():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "delta.py")
+    _git(repo, "commit", "-q", "-m", "delta")
+    _git(repo, "checkout", "-q", "-")
+
+    def edit_then_cherry_pick(call: int) -> None:
+        if call == 1:
+            assert _hook(repo, _edit(repo, "alpha.py", "alphaLate"))["pending_noted"] is True
+            _git(repo, "cherry-pick", "side")
+
+    counting = _CountingUpdate(monkeypatch, edit_then_cherry_pick)
+    _touch_beta(repo)
+
+    build_or_update_graph(repo_root=str(repo), postprocess="none")
+
+    assert counting.calls == [None, ["alpha.py"]]
+    assert "alphaLate" in _names(repo, "alpha.py")
+    later = build_or_update_graph(repo_root=str(repo), postprocess="none")
+    assert "delta.py" in later["changed_files"]
+    assert "deltaHelper" in _names(repo, "delta.py")
+
+
+@flock_only
 def test_notes_left_after_the_bound_go_to_an_update_in_the_background(repo, monkeypatch):
     """Every pass is met by a new edit. The holder stops at the bound, and as
     a hook or an MCP call has no one to warn, an update in the background

@@ -708,7 +708,9 @@ def _build_or_update_locked(
     """One build or update, for a caller that holds the write lock.
 
     *changed_files* limits an update to those files (an extra pass for notes
-    that named them), the way a watch batch is limited to its events.
+    that named them), the way a watch batch is limited to its events. Such a
+    pass keeps the stored commit, so a commit that landed meanwhile is still
+    found by the next update.
     """
     store = None
     try:
@@ -779,6 +781,7 @@ def _build_or_update_locked(
                     follow_symlinks=follow_symlinks,
                     changed_files=changed_files,
                     reconcile_stale=changed_files is None,
+                    keep_anchor=changed_files is not None,
                 )
             except RuntimeError as exc:
                 # Change discovery or root validation failed before anything was

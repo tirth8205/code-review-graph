@@ -19,8 +19,10 @@
   manifest always asks for a rescan, so the new rules apply. Before the
   running write lets go of the lock it runs one more update for all the notes
   at once, up to three times, then starts one `update` in the background for
-  any still waiting. A note is deleted only after its update, so one left by
-  a killed process is read next time. At most 100 notes are kept, and a note
+  any still waiting. An update for named files keeps the commit the graph was
+  built at, so a commit that lands meanwhile is still found by the next
+  update. A note is deleted only after its update, so one left by a killed
+  process is read next time. At most 100 notes are kept, and a note
   older than an hour counts as a rescan. `postprocess`, `embed` and `forget`
   run that update once they finish. The skip message now says `left a note`,
   and MCP results carry `pending_noted`, `pending_passes`,

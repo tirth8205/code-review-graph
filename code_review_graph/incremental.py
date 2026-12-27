@@ -3497,6 +3497,7 @@ def incremental_update(
     follow_symlinks: bool | None = None,
     *,
     reconcile_followed: bool = False,
+    keep_anchor: bool = False,
 ) -> dict:
     """Incremental update: re-parse changed + dependent files only.
 
@@ -3514,6 +3515,11 @@ def incremental_update(
     A path that leaves the repository or goes through a symlink is parsed
     only when it is a file the followed folders reach; any other such path
     is treated as gone.
+
+    *keep_anchor* leaves the stored commit (``git_head_sha``) as it is. A pass
+    over files a skipped run named uses it: it reads only those files, so if
+    HEAD moved meanwhile, moving the anchor would hide that commit's files from
+    every later update.
     """
     repo_root = _canonical_repo_root(repo_root)
     follow = follow_symlinks_enabled(follow_symlinks)
@@ -4006,7 +4012,8 @@ def incremental_update(
         # Same point as in ``full_build``: the changed files are stored, so a
         # kill from here leaves only derived data to rebuild.
         advance_to_postprocess_pending(store)
-        freshness_advanced = _store_vcs_metadata(repo_root, store)
+        if not keep_anchor:
+            freshness_advanced = _store_vcs_metadata(repo_root, store)
         store.commit()
 
     if parsed_files >= 20 and hasattr(parser, "clear_caches"):
@@ -5416,7 +5423,7 @@ def _create_watch_handler(
             else:
                 result = incremental_update(
                     repo_root, store, changed_files=list(batch.files),
-                    reconcile_stale=False, follow_symlinks=follow,
+                    reconcile_stale=False, follow_symlinks=follow, keep_anchor=True,
                 )
             if result.get("errors"):
                 logger.warning(
