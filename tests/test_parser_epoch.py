@@ -10,6 +10,8 @@ code-review-graph version alone changes nothing, a graph with no record is
 "unknown" (never rebuilt by ``update``), and a graph a newer copy built is left
 alone so two copies cannot take turns re-parsing everything. ``update`` never
 warns about any of this, as hooks run it; ``status`` and ``doctor`` do.
+
+Added in PR #1349.
 """
 
 from __future__ import annotations
