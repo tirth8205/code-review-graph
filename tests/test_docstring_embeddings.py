@@ -174,6 +174,23 @@ class TestDocumentationSummaryExtraction:
 
         assert node.extra["docstring"] == "Parse a rate sheet."
 
+    def test_csharp_line_docs_keep_every_line_and_the_blank_line_boundary(self):
+        multiline = "/// Parse a rate\n  /// sheet.\n  ///\n  /// Details.\n"
+        for before, expected in (
+            (multiline, "Parse a rate sheet."),
+            (multiline.replace("\n", "\r\n"), "Parse a rate sheet."),
+            ("// Note.\n  /// Parse a sheet.\n", "Parse a sheet."),
+            ("/// Old.\n\n  /// Parse a sheet.\n", "Parse a sheet."),
+            ("/// Parse a sheet.\n#if NET\n  [Obsolete]\n#endif\n", "Parse a sheet."),
+            ("/// Parse a sheet.\n\n#if NET\n  [Obsolete]\n#endif\n", None),
+            ("/// Parse a sheet.\n\n", None),
+            ("/// Parse a sheet.\r\n\r\n", None),
+            ("/// Parse a sheet.\n  // Note.\n", None),
+        ):
+            source = f"class Parser {{\n  {before}  public void Parse() {{}}\n}}\n"
+            node = _parsed_node("Parser.cs", source.encode(), "Parse")
+            assert node.extra.get("docstring") == expected, before
+
     def test_doxygen_comment_attaches_to_cpp_template_function(self):
         node = _parsed_node(
             "parser.cpp",

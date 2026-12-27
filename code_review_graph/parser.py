@@ -2853,7 +2853,14 @@ _DOC_COMMENT_NODE_TYPES = frozenset({
     "line_comment",
     "doc_comment",
 })
+# tree-sitter-c-sharp 0.25 reads adjacent ``///`` lines as one node of this type,
+# which also holds the line break after the last of them. Earlier versions give
+# one ``comment`` per line.
+_CSHARP_DOC_COMMENT_TYPE = "documentation_comment"
 _DOC_COMMENT_SKIP_TYPES = frozenset({"attribute_item", "decorator"})
+# The same version puts an ``#if`` around an attribute beside the definition,
+# as a ``#`` and a ``preproc_if``. Earlier versions put it inside.
+_CSHARP_DOC_COMMENT_SKIP_TYPES = frozenset({"#", "preproc_if"})
 _DOC_COMMENT_WRAPPER_TYPES = frozenset({
     "export_statement",
     "template_declaration",
@@ -17308,13 +17315,19 @@ class CodeParser:
         current_line = anchor.start_point[0]
         sibling = anchor.prev_sibling
         while sibling is not None:
-            if sibling.end_point[0] < current_line - 1:
+            csharp_doc = language == "csharp" and sibling.type == _CSHARP_DOC_COMMENT_TYPE
+            end_line, end_column = sibling.end_point
+            if csharp_doc and end_column == 0:
+                end_line -= 1
+            if end_line < current_line - 1:
                 break
-            if sibling.type in _DOC_COMMENT_SKIP_TYPES:
+            if sibling.type in _DOC_COMMENT_SKIP_TYPES or (
+                language == "csharp" and sibling.type in _CSHARP_DOC_COMMENT_SKIP_TYPES
+            ):
                 current_line = sibling.start_point[0]
                 sibling = sibling.prev_sibling
                 continue
-            if sibling.type not in _DOC_COMMENT_NODE_TYPES:
+            if sibling.type not in _DOC_COMMENT_NODE_TYPES and not csharp_doc:
                 break
             siblings.append(sibling)
             current_line = sibling.start_point[0]
@@ -17333,9 +17346,15 @@ class CodeParser:
         # Work from the definition upward and stop at the first adjacent
         # ordinary comment.  This attaches only the nearest documentation
         # block and avoids hoovering unrelated implementation notes into it.
-        payloads: list[str] = []
+        texts: list[str] = []
         for comment in siblings:
             text = comment.text.decode("utf-8", errors="replace")
+            if language == "csharp" and comment.type == _CSHARP_DOC_COMMENT_TYPE:
+                texts.extend(reversed(re.split(r"\r\n?|\n", text.rstrip("\r\n"))))
+            else:
+                texts.append(text)
+        payloads: list[str] = []
+        for text in texts:
             payload = self._line_doc_payload(text, language)
             if payload is None:
                 break
@@ -18728,20 +18747,38 @@ class CodeParser:
                 return _csharp_name(receiver_node), method
             return None, method
 
-        if callee.type == "conditional_access_expression":
-            bindings = [
-                child for child in callee.children
-                if child.type == "member_binding_expression"
-            ]
-            if not bindings:
-                return None, None
-            name_node = bindings[-1].child_by_field_name("name")
+        if callee.type in ("conditional_access_expression", "member_binding_expression"):
+            if callee.type == "conditional_access_expression":
+                access = callee
+                bindings = [
+                    child for child in callee.children
+                    if child.type == "member_binding_expression"
+                ]
+                if not bindings:
+                    return None, None
+                binding = bindings[-1]
+            else:
+                # tree-sitter-c-sharp 0.25 puts the call inside the conditional
+                # access instead of around it. The binding belongs to the nearest
+                # access that holds it after the ``?``: in ``a?.B()?.C()`` the
+                # call to ``B`` is the condition of the inner access, so its
+                # receiver is ``a``.
+                binding = callee
+                part, access = callee, callee.parent
+                while access is not None and (
+                    access.type != "conditional_access_expression"
+                    or access.child_by_field_name("condition") == part
+                ):
+                    part, access = access, access.parent
+            name_node = binding.child_by_field_name("name")
             if name_node is None:
                 return None, None
             method = _csharp_name(name_node)
-            receiver_node = callee.child_by_field_name("condition")
+            if access is None:
+                return None, method
+            receiver_node = access.child_by_field_name("condition")
             named_children = [
-                child for child in callee.children if child.is_named
+                child for child in access.children if child.is_named
             ]
             if (
                 receiver_node is not None
@@ -26514,7 +26551,7 @@ class CodeParser:
             "attribute", "member_expression",
             "field_expression", "selector_expression",
             "navigation_expression", "member_access_expression",
-            "conditional_access_expression",
+            "conditional_access_expression", "member_binding_expression",
         )
         if first.type in member_types:
             # Get the rightmost identifier (the method name)
