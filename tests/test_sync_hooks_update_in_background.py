@@ -1,16 +1,18 @@
-"""The post-checkout, post-merge and post-rewrite hooks update the graph in the background.
+"""The git hooks update the graph in the background.
 
-They used to run ``update`` while Git waited, so a branch switch or a pull on a
-large repository paused for as long as the parse took. They now run
-``hook-sync``, which starts the update in a detached, low-priority process with
-``--skip-flows`` and returns at once. That process logs to ``hook-sync.log`` in
-the graph's data folder, stops after ``CRG_HOOK_TIMEOUT`` seconds when that is
-set, and queues at most one more update behind the one that runs, so hooks that
-fire back to back never start a pile of updates.
+post-checkout, post-merge, post-rewrite and pre-commit used to run ``update``
+while Git waited, so a branch switch, a pull or a commit on a large repository
+paused for as long as the parse took. They now run ``hook-sync``, which starts
+the update in a detached, low-priority process. That process logs to
+``hook-sync.log`` in the graph's data folder, stops after ``CRG_HOOK_TIMEOUT``
+seconds when that is set, and queues at most one more update behind the one
+that runs, so hooks that fire back to back never start a pile of updates.
 
-The pre-commit hook still updates in the foreground: the commit's risk summary
-and the graph's freshness right after a commit
-(``test_graph_fresh_after_hooked_commit.py``) depend on it.
+The sync hooks return at once and skip flows. The pre-commit hook asks for
+flows too and waits a few seconds at most, so its risk summary reads a fresh
+graph when the update is quick, and a commit never waits long. Before it ends,
+an update runs again when HEAD or the changed files moved while it ran, as an
+edit hook skips while it holds the write lock.
 """
 
 from __future__ import annotations
@@ -147,11 +149,14 @@ def test_each_sync_hook_starts_the_background_update(name: str) -> None:
     assert "update --quiet" not in block
 
 
-def test_pre_commit_still_updates_in_the_foreground() -> None:
-    """A commit's freshness depends on the update finishing before it."""
+def test_pre_commit_waits_a_few_seconds_at_most_then_shows_the_summary() -> None:
     block = skills._git_hook_block(skills._PATH_HOOK_PROGRAM)
-    assert 'crg_hook_cli update --quiet --repo "$crg_hook_root" || true' in block
-    assert "hook-sync" not in block
+    start = 'crg_hook_cli hook-sync --flows --max-wait 5 --repo "$crg_hook_root" || true'
+    summary = 'crg_hook_cli detect-changes --brief --repo "$crg_hook_root" || true'
+    assert start in block
+    assert block.index(start) < block.index(summary)
+    assert "update --quiet" not in block
+    assert skills._PRE_COMMIT_MAX_WAIT_SECONDS == 5
 
 
 @needs_git
@@ -197,25 +202,53 @@ def test_worker_command_runs_this_copy_in_the_foreground(tmp_path: Path) -> None
         sys.executable, "-P", "-m", "code_review_graph",
         "hook-sync", "--foreground", "--repo", str(tmp_path),
     ]
+    assert hook_update.sync_worker_argv(tmp_path, flows=True) == [
+        sys.executable, "-P", "-m", "code_review_graph",
+        "hook-sync", "--foreground", "--flows", "--repo", str(tmp_path),
+    ]
 
 
 def test_worker_reads_the_repository_index_not_a_temporary_one() -> None:
     env = hook_update.sync_worker_env(
-        {"GIT_INDEX_FILE": "/repo/.git/next-index-1.lock", "KEEP": "1"}
+        {"GIT_INDEX_FILE": "/repo/.git/next-index-1.lock", "KEEP": "1",
+         hook_update._SYNC_LOG_ENV: "/elsewhere.log"}
     )
     assert "GIT_INDEX_FILE" not in env
+    assert hook_update._SYNC_LOG_ENV not in env
     assert env["KEEP"] == "1"
     assert env["PYTHONIOENCODING"] == "utf-8"
 
 
-def _fake_popen(monkeypatch: pytest.MonkeyPatch, refuse=None) -> list[tuple[list[str], dict]]:
+def test_worker_env_names_the_log_its_output_goes_to(tmp_path: Path) -> None:
+    log = tmp_path / "hook-sync.log"
+    env = hook_update.sync_worker_env({}, log=log)
+    assert env[hook_update._SYNC_LOG_ENV] == str(log)
+
+
+class _FakeProcess:
+    """A started update that ends after ``runs_for`` seconds, or never."""
+
+    def __init__(self, runs_for: float | None = 0.0) -> None:
+        self.runs_for = runs_for
+        self.waits: list[float | None] = []
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if self.runs_for is None or (timeout is not None and self.runs_for > timeout):
+            raise subprocess.TimeoutExpired("hook-sync", timeout or 0)
+        return 0
+
+
+def _fake_popen(
+    monkeypatch: pytest.MonkeyPatch, refuse=None, process: _FakeProcess | None = None
+) -> list[tuple[list[str], dict]]:
     calls: list[tuple[list[str], dict]] = []
 
     def popen(argv, **kwargs):
         calls.append((argv, kwargs))
         if refuse is not None and refuse(kwargs):
             raise PermissionError(5, "Access is denied")
-        return object()
+        return process if process is not None else _FakeProcess()
 
     monkeypatch.setattr(hook_update.subprocess, "Popen", popen)
     return calls
@@ -244,6 +277,7 @@ def test_windows_retries_without_breakaway_when_the_job_forbids_it(
     assert "start_new_session" not in kwargs
     log = tmp_path / ".code-review-graph" / hook_update.SYNC_LOG_NAME
     assert log.is_file()
+    assert kwargs["env"][hook_update._SYNC_LOG_ENV] == str(log)
 
 
 def test_posix_start_hands_git_nothing_to_wait_for(
@@ -268,7 +302,7 @@ def test_when_nothing_can_start_it_updates_in_the_foreground(
     _fake_popen(monkeypatch, refuse=lambda kw: True)
     ran: list[tuple[Path, bool]] = []
 
-    def worker(root: Path, *, lower_priority: bool = True) -> int:
+    def worker(root: Path, *, lower_priority: bool = True, flows: bool = False) -> int:
         ran.append((root, lower_priority))
         return 0
 
@@ -279,6 +313,65 @@ def test_when_nothing_can_start_it_updates_in_the_foreground(
     # Git waits for this one, so it keeps its normal priority.
     assert ran == [(tmp_path, False)]
     assert "cannot start the graph update in the background" in capsys.readouterr().err
+
+
+def test_pre_commit_waits_for_a_quick_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    process = _FakeProcess(runs_for=1.0)
+    calls = _fake_popen(monkeypatch, process=process)
+
+    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+
+    [(argv, _kwargs)] = calls
+    assert "--flows" in argv
+    assert process.waits == [5]
+    assert capsys.readouterr().err == ""
+
+
+def test_pre_commit_leaves_a_slow_update_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The commit goes on after ``max_wait``; the update finishes in the background."""
+    process = _FakeProcess(runs_for=None)
+    _fake_popen(monkeypatch, process=process)
+
+    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+
+    assert process.waits == [5]
+    assert "the graph update goes on in the background" in capsys.readouterr().err
+
+
+def test_pre_commit_never_updates_in_the_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """That update would wait for the write lock with no limit."""
+    _fake_popen(monkeypatch, refuse=lambda kw: True)
+    monkeypatch.setattr(
+        hook_update, "run_sync_worker", lambda *a, **k: pytest.fail("updated in the foreground")
+    )
+
+    assert hook_update.start_sync_update(tmp_path, flows=True, max_wait=5) == 0
+
+    assert "the risk summary uses the graph as it is" in capsys.readouterr().err
+
+
+def test_sync_hooks_do_not_wait_at_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = _FakeProcess(runs_for=None)
+    _fake_popen(monkeypatch, process=process)
+
+    assert hook_update.start_sync_update(tmp_path) == 0
+
+    assert process.waits == []
+
+
+@pytest.mark.parametrize("raw", ["-1", "soon", "nan", "inf"])
+def test_max_wait_must_be_a_number_of_seconds(raw: str) -> None:
+    from code_review_graph import cli
+
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["hook-sync", "--max-wait", raw])
+    assert cli.build_parser().parse_args(["hook-sync", "--max-wait", "2.5"]).max_wait == 2.5
 
 
 def test_a_full_log_moves_aside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -309,6 +402,67 @@ def test_timeout_setting(raw: str | None, seconds: float | None, monkeypatch) ->
     else:
         monkeypatch.setenv(hook_update.SYNC_TIMEOUT_ENV, raw)
     assert hook_update.sync_timeout_seconds() == seconds
+
+
+def test_each_log_line_is_one_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lines from updates that log at the same time must not mix."""
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.writes: list[str] = []
+
+        def write(self, text: str) -> int:
+            self.writes.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    recorder = Recorder()
+    monkeypatch.setattr(hook_update.sys, "stderr", recorder)
+
+    hook_update._note("done", "in 0.1s: ok")
+
+    [line] = recorder.writes
+    assert line.endswith("] done: in 0.1s: ok\n")
+    assert line.count("\n") == 1
+
+
+_LOG_ONE_LINE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from code_review_graph import hook_update
+hook_update._write_output_at_log_end()
+hook_update._note("done", "second")
+"""
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_update_output_goes_to_the_end_of_the_log(tmp_path: Path, named: bool) -> None:
+    """A log handle passed down writes where it stands, as on Windows; the update appends.
+
+    The handle here is opened at the start of the log without append, as the
+    handle Windows hands a child writes: at its own position. Without the log's
+    name the line lands on top of the one already there.
+    """
+    log = tmp_path / "hook-sync.log"
+    log.write_bytes(b"0000-00-00 00:00:00 [pid 1] done: first\n")
+    env = {**os.environ}
+    env.pop(hook_update._SYNC_LOG_ENV, None)
+    if named:
+        env[hook_update._SYNC_LOG_ENV] = str(log)
+    with open(log, "r+b") as stale:
+        subprocess.run(
+            [sys.executable, "-c", _LOG_ONE_LINE, str(Path(hook_update.__file__).parents[1])],
+            stdin=subprocess.DEVNULL, stdout=stale, stderr=stale, env=env,
+            check=True, timeout=60,
+        )
+    lines = log.read_text(encoding="utf-8").splitlines()
+    if named:
+        assert lines[0].endswith("] done: first")
+        assert lines[1].endswith("] done: second")
+    else:
+        assert not any(line.endswith("] done: first") for line in lines)
 
 
 def test_watchdog_stops_the_process(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -352,8 +506,8 @@ def test_worker_updates_once_and_logs_it(repo: Path, capsys) -> None:
     assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
 
     err = capsys.readouterr().err
-    assert "] start: updating the graph of" in err
-    assert "] done: in " in err
+    assert err.count("] start: updating the graph of") == 1
+    assert err.count("] done: in ") == 1, "nothing changed while it ran, so one run"
     assert "b.py" in _graph_files(repo)
     assert _recorded_head(repo) == _git(repo, "rev-parse", "HEAD").stdout.strip()
     assert "CRG_PARSE_EXECUTOR" not in os.environ
@@ -409,7 +563,9 @@ def test_worker_builds_nothing_once_the_graph_folder_is_gone(
         return "head"
 
     monkeypatch.setattr(hook_update, "_head", removed_meanwhile)
-    monkeypatch.setattr(hook_update, "_sync_once", lambda root: pytest.fail("updated"))
+    monkeypatch.setattr(
+        hook_update, "_sync_once", lambda root, postprocess: pytest.fail("updated")
+    )
 
     assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
 
@@ -422,7 +578,7 @@ def test_worker_builds_nothing_once_the_graph_folder_is_gone(
 def test_worker_logs_a_failed_update(
     failure: str, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    def broken(root: Path) -> dict:
+    def broken(root: Path, postprocess: str) -> dict:
         if failure == "raises":
             raise RuntimeError("git went away")
         return {"status": "error", "summary": "Incremental update failed: git went away"}
@@ -437,11 +593,115 @@ def test_worker_logs_a_failed_update(
 
 
 @needs_git
+def test_worker_logs_any_error_as_a_fail_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """``doctor`` reads the fail line, whatever the error was."""
+
+    def broken(root: Path, postprocess: str) -> dict:
+        raise ValueError("an error nobody expected")
+
+    monkeypatch.setattr(hook_update, "_sync_once", broken)
+
+    assert hook_update.run_sync_worker(repo, lower_priority=False) == 1
+
+    [fail] = [line for line in capsys.readouterr().err.splitlines() if "] fail: " in line]
+    assert fail.endswith("ValueError: an error nobody expected")
+    running = _slot(repo, hook_update._SYNC_RUN_LOCK)
+    assert running.try_acquire(), "the run slot was let go"
+    running.release()
+
+
+@needs_git
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_worker_lets_a_stop_through(
+    stop: type[BaseException], repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stopped(root: Path, postprocess: str) -> dict:
+        raise stop()
+
+    monkeypatch.setattr(hook_update, "_sync_once", stopped)
+
+    with pytest.raises(stop):
+        hook_update.run_sync_worker(repo, lower_priority=False)
+    running = _slot(repo, hook_update._SYNC_RUN_LOCK)
+    assert running.try_acquire(), "the run slot was let go"
+    running.release()
+
+
+@needs_git
+@pytest.mark.parametrize(("flows", "postprocess"), [(False, "minimal"), (True, "full")])
+def test_flows_ask_for_a_full_update(
+    flows: bool, postprocess: str, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    def record(root: Path, level: str) -> dict:
+        asked.append(level)
+        return {"status": "ok", "summary": "ok"}
+
+    monkeypatch.setattr(hook_update, "_sync_once", record)
+
+    assert hook_update.run_sync_worker(repo, lower_priority=False, flows=flows) == 0
+    assert asked == [postprocess]
+
+
+@needs_git
+def test_worker_runs_again_when_files_change_under_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """An edit made while it runs is picked up: the edit hook skipped it."""
+    real = hook_update._sync_once
+    runs: list[int] = []
+
+    def edit_while_running(root: Path, postprocess: str) -> dict:
+        result = real(root, postprocess)
+        runs.append(1)
+        if len(runs) == 1:
+            (repo / "a.py").write_text("def alpha():\n    return 10\n", encoding="utf-8")
+            (repo / "late.py").write_text("def late():\n    return 5\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(hook_update, "_sync_once", edit_while_running)
+
+    assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
+
+    err = capsys.readouterr().err
+    assert err.count("] done: ") == 2
+    assert "] start: updating again: files changed while the last update ran" in err
+    assert "late.py" in _graph_files(repo)
+
+
+@needs_git
+def test_a_second_edit_to_a_changed_file_counts_as_a_change(repo: Path) -> None:
+    (repo / "a.py").write_text("def alpha():\n    return 10\n", encoding="utf-8")
+    first = hook_update._tree_state(repo)
+    assert hook_update._tree_state(repo) == first, "nothing moved"
+
+    # The same status, the same size: only the time tells them apart.
+    (repo / "a.py").write_text("def alpha():\n    return 20\n", encoding="utf-8")
+    info = (repo / "a.py").stat()
+    os.utime(repo / "a.py", ns=(info.st_atime_ns, info.st_mtime_ns + 10_000_000))
+    second = hook_update._tree_state(repo)
+    assert second[0] == first[0]
+    assert second != first
+
+
+@needs_git
+def test_files_git_ignores_are_not_a_change(repo: Path) -> None:
+    """The graph's own folder changes with every update."""
+    before = hook_update._tree_state(repo)
+    (repo / ".code-review-graph" / "scratch.txt").write_text("x\n", encoding="utf-8")
+    assert hook_update._tree_state(repo) == before
+
+
+@needs_git
 def test_a_long_summary_is_cut_short_in_the_log(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     monkeypatch.setattr(
-        hook_update, "_sync_once", lambda root: {"status": "ok", "summary": "x" * 10_000}
+        hook_update, "_sync_once",
+        lambda root, postprocess: {"status": "ok", "summary": "x" * 10_000},
     )
 
     assert hook_update.run_sync_worker(repo, lower_priority=False) == 0
@@ -481,6 +741,37 @@ def test_git_returns_at_once_and_the_update_finishes_later(repo: Path) -> None:
 
 @needs_git
 @posix_only
+def test_commit_never_waits_for_the_write_lock_and_its_update_lands_later(repo: Path) -> None:
+    """The pre-commit hook waits a few seconds at most, then the commit goes on.
+
+    The update it started finishes once the write lock is free, and the graph
+    then records the commit that landed while it waited.
+    """
+    assert skills.install_git_hook(repo) is not None
+    (repo / "b.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "b.py")
+    writer = WriteLock(repo / ".code-review-graph" / "graph.db")
+    assert writer.acquire()  # the update cannot finish while this holds it
+    try:
+        started = time.monotonic()
+        commit = _git(repo, "commit", "-q", "-m", "add b")
+        took = time.monotonic() - started
+        assert "the graph update goes on in the background" in commit.stderr
+        assert took < 60, f"git waited {took:.1f}s for the pre-commit hook"
+        assert not _outcomes(repo, "done")
+        assert "b.py" not in _graph_files(repo)
+    finally:
+        writer.release()
+
+    _wait_for(lambda: "b.py" in _graph_files(repo), "the update to land")
+    _wait_for(
+        lambda: _recorded_head(repo) == _git(repo, "rev-parse", "HEAD").stdout.strip(),
+        "the graph to record the commit",
+    )
+
+
+@needs_git
+@posix_only
 @pytest.mark.parametrize("hook", ["post-merge", "post-rewrite"])
 def test_merge_and_rebase_update_in_the_background(repo: Path, hook: str) -> None:
     _git(repo, "checkout", "-q", "-b", "side")
@@ -512,8 +803,10 @@ def test_hooks_fired_back_to_back_run_one_update(repo: Path) -> None:
     try:
         for _ in range(4):
             assert _start(repo) < 30
+        # Every update writes its line at the end of the log, on Windows too,
+        # so none is lost to another written at the same time.
         _wait_for(
-            lambda: len(_outcomes(repo, "wait")) + len(_outcomes(repo, "skip")) == 4,
+            lambda: len(_outcomes(repo, "wait")) + len(_outcomes(repo, "skip")) >= 4,
             "every hook-sync to queue or skip",
         )
         assert len(_outcomes(repo, "wait")) == 1
@@ -658,6 +951,28 @@ def test_doctor_says_older_hooks_make_git_wait(
         f"The {which} the graph while Git waits. Run "
         "code-review-graph install again to update it in the background instead.",
     ) in _git_findings(report)
+
+
+@needs_git
+def test_doctor_says_an_older_pre_commit_hook_makes_git_wait(repo: Path) -> None:
+    hook = skills.install_git_hook(repo)
+    assert hook is not None
+    assert not any(
+        "while Git waits" in message for _s, message in _git_findings(doctor.diagnose(repo))
+    )
+    text = hook.read_text(encoding="utf-8")
+    hook.write_text(
+        text.replace(
+            "crg_hook_cli hook-sync --flows --max-wait 5 --repo",
+            "crg_hook_cli update --quiet --repo",
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        doctor.INFO,
+        "The git pre-commit hook updates the graph while Git waits. Run "
+        "code-review-graph install again to update it in the background instead.",
+    ) in _git_findings(doctor.diagnose(repo))
 
 
 @needs_git

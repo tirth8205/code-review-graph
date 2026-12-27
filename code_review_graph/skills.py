@@ -2222,8 +2222,19 @@ def _hook_cli_function(name: str, program: _HookProgram, indent: str) -> str:
     return _shell_cli_function(name, program, indent)
 
 
+# The most seconds the pre-commit hook waits for its graph update before it
+# shows the risk summary. The update goes on in the background after that, so a
+# commit never waits long; up to 2.4.0.1 it ran ``update --quiet`` and waited
+# for all of it.
+_PRE_COMMIT_MAX_WAIT_SECONDS = 5
+
+
 def _git_hook_body(program: _HookProgram | None = None) -> str:
-    """Return the pre-commit body: update the graph quietly, then show the risk summary.
+    """Return the pre-commit body: start the graph update, then show the risk summary.
+
+    ``hook-sync`` updates the graph in the background, flows included, and
+    waits ``_PRE_COMMIT_MAX_WAIT_SECONDS`` at most for it, so the summary reads
+    a fresh graph when the update is quick and the commit never waits long.
 
     It runs ``program``, by default the copy running now (see ``_hook_program``),
     or the copy on PATH when that one is gone.
@@ -2243,11 +2254,11 @@ def _git_hook_body(program: _HookProgram | None = None) -> str:
         echo "code-review-graph: skipping automatic checks in a linked worktree;" \\
             "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2
     else
-        crg_hook_cli update --quiet --repo "$crg_hook_root" || true
+        crg_hook_cli hook-sync --flows --max-wait {wait} --repo "$crg_hook_root" || true
         crg_hook_cli detect-changes --brief --repo "$crg_hook_root" || true
     fi
 fi
-"""
+""".replace("{wait}", str(_PRE_COMMIT_MAX_WAIT_SECONDS))
     )
 
 
@@ -2590,8 +2601,8 @@ def install_git_hook(repo_root: Path) -> Path | None:
 # at once, so Git never waits for a parse (see ``hook_update.start_sync_update``).
 # Up to 2.4.0.1 they ran ``update --quiet`` and Git waited; the markers still
 # find those blocks, so ``install`` upgrades them and ``uninstall`` removes them.
-# ``pre-commit`` still updates in the foreground: the commit's risk summary and
-# the graph's freshness right after a commit depend on it.
+# ``pre-commit`` runs ``hook-sync`` too, but waits a few seconds at most for it,
+# so its risk summary reads a fresh graph when the update is quick.
 #
 # They share the pre-commit block's rules: explicit begin/end markers, appended
 # to an existing hook rather than overwriting it, and skipped in linked

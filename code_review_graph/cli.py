@@ -46,6 +46,7 @@ import fnmatch
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 from functools import partial
@@ -953,6 +954,17 @@ def _non_negative_int(value: str) -> int:
         raise argparse.ArgumentTypeError("must be an integer") from exc
     if parsed < 0:
         raise argparse.ArgumentTypeError("must be zero or greater")
+    return parsed
+
+
+def _non_negative_seconds(value: str) -> float:
+    """Parse a finite number of seconds, zero or more."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be zero or more seconds")
     return parsed
 
 
@@ -2407,9 +2419,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hook_sync_cmd = sub.add_parser(
         "hook-sync",
-        description="Hook command, for the Git post-checkout, post-merge and "
-                    "post-rewrite hooks: update the graph in the background at "
-                    "low priority (with --skip-flows) and return at once. One "
+        description="Hook command, for the Git post-checkout, post-merge, "
+                    "post-rewrite and pre-commit hooks: update the graph in the "
+                    "background at low priority (with --skip-flows unless --flows) "
+                    "and return at once, or after --max-wait seconds at most. One "
                     "update runs at a time and at most one more waits; the rest "
                     "are not needed. It logs to hook-sync.log in the graph's data "
                     "folder. Set CRG_HOOK_TIMEOUT to stop an update that runs "
@@ -2422,6 +2435,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--foreground",
         action="store_true",
         help="Run the update here and wait for it, instead of in the background.",
+    )
+    hook_sync_cmd.add_argument(
+        "--flows",
+        action="store_true",
+        help="Refresh flows and communities too, as a plain update does.",
+    )
+    hook_sync_cmd.add_argument(
+        "--max-wait",
+        type=_non_negative_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="Wait this long at most for the background update, then return "
+             "and leave it running (the pre-commit hook uses this).",
     )
 
     # dead-code
@@ -2830,7 +2856,9 @@ def _dispatch() -> None:
                 format="%(asctime)s [pid %(process)d] %(levelname)s %(name)s: %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
             )
-        sys.exit(hook_update.run_sync_hook(args.repo, foreground=args.foreground))
+        sys.exit(hook_update.run_sync_hook(
+            args.repo, foreground=args.foreground, flows=args.flows, max_wait=args.max_wait,
+        ))
 
     if args.command in {"hook-update", "hook-status"}:
         from . import hook_update

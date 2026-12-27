@@ -374,14 +374,18 @@ database, so it counts only as the graph of the repository it was built for.
 `install` writes a `pre-commit` hook to the directory reported by
 `git rev-parse --git-path hooks`: usually `.git/hooks`, but `core.hooksPath`
 (for example `.husky`) and submodules are covered too. It runs
-`update --quiet` and then `detect-changes --brief`, so a commit shows only the
-risk summary. An existing shell hook is appended to, not overwritten. A hook in
+`hook-sync --flows --max-wait 5` and then `detect-changes --brief`, so a commit
+shows only the risk summary. `hook-sync` starts the graph update in the
+background (see below) and waits 5 seconds at most for it. A quick update is in
+the summary. A slow one goes on after the commit, and the summary reads the
+graph as it is; the hook then says so. The hook never waits for another update
+of the graph. An existing shell hook is appended to, not overwritten. A hook in
 another language, such as Python or Node, is left unchanged with a warning, so
 call the two commands below from it yourself. If husky or pre-commit manages
 your hooks, you can add the two commands there instead:
 
 ```sh
-code-review-graph update --quiet
+code-review-graph hook-sync --flows --max-wait 5
 code-review-graph detect-changes --brief
 ```
 
@@ -394,16 +398,20 @@ existing hook written in a language other than shell, which `install` leaves
 unchanged.
 
 `hook-sync` starts the update in the background and returns at once, so Git
-does not wait for it. The update:
+does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
 
 - runs on its own, so closing the terminal does not stop it;
 - runs at low priority (`nice` on Linux and macOS, below normal on Windows);
-- skips flows and communities (`--skip-flows`), which the next full `update`
-  brings back;
-- runs one at a time. Hooks that fire back to back start at most one more
-  update, which waits for the first; the rest are not needed and stop at once;
-- waits for any other update of the graph to finish (on Windows, only for
-  other background updates), and runs again when a commit lands while it runs;
+- skips flows and communities (`--skip-flows`) after a checkout, merge or
+  rebase. The next commit or full `update` brings them back;
+- runs one at a time, on Windows too. Hooks that fire back to back start at
+  most one more update, which waits for the first; the rest are not needed and
+  stop at once;
+- waits for any other update of the graph to finish. On Windows the graph has
+  no such lock, so an edit hook, `watch` or an `update` you run can write at
+  the same time;
+- runs again when a commit lands or your files change while it runs, since an
+  edit hook skips while it writes;
 - stops after `CRG_HOOK_TIMEOUT` seconds when you set it. The next update
   finishes the work;
 - writes one line per step to `hook-sync.log` in the graph's folder
@@ -761,10 +769,9 @@ on first use. Nothing else is needed.
 
 - With hooks installed, `hook-update` updates the edited file's repository
   after each Edit/Write (see *How the hooks work* for which repositories it
-  touches), the pre-commit hook runs `update --quiet` before each commit, and
-  the post-checkout, post-merge and post-rewrite hooks update it in the
-  background after a branch switch, a merge, a rebase and an amend (not in
-  linked worktrees). A background update can take a moment to finish; see
+  touches), and the git hooks update it in the background before each commit
+  and after a branch switch, a merge, a rebase and an amend (not in linked
+  worktrees). A background update can take a moment to finish; see
   `.code-review-graph/hook-sync.log` for what it did.
 - `code-review-graph doctor` says whether the graph was built at HEAD, whether
   the last build finished, and which hooks are installed.

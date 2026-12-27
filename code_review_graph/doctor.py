@@ -93,8 +93,8 @@ _UVX_HOOK_RE = re.compile(r"(?:^|[\s;&|({])uvx\s+code-review-graph\b", re.MULTIL
 _GIT_HOOK_NAMES = ("pre-commit", "post-checkout", "post-merge", "post-rewrite")
 _GIT_SYNC_HOOK_NAMES = ("post-checkout", "post-merge", "post-rewrite")
 _HOOK_MARKERS = ("code-review-graph", "code_review_graph", "crg-")
-# A sync block up to 2.4.0.1 ran ``update --quiet`` while Git waited; one
-# written since runs ``hook-sync``, which updates in the background.
+# A sync or pre-commit block up to 2.4.0.1 ran ``update --quiet`` while Git
+# waited; one written since runs ``hook-sync``, which updates in the background.
 _FOREGROUND_SYNC_RE = re.compile(r"\bupdate\s+--quiet\b")
 # An outcome line in the background update's log (see ``hook_update._note``).
 _SYNC_OUTCOME_RE = re.compile(r"^\S+ \S+ \[pid \d+\] (done|fail|timeout): (.*)$")
@@ -744,15 +744,21 @@ def _runners(text: str) -> set[str]:
     return named or {"PATH"}
 
 
-def _sync_block_waits(text: str) -> bool:
-    """True when ``text`` holds a sync block that updates while Git waits."""
+def _sync_block_waits(text: str, pre_commit: bool = False) -> bool:
+    """True when ``text`` holds a sync (or pre-commit) block that updates while Git waits."""
     from .skills import (
+        _GIT_HOOK_BEGIN_MARKER,
+        _GIT_HOOK_END_MARKER,
         _GIT_SYNC_HOOK_BEGIN_MARKER,
         _GIT_SYNC_HOOK_END_MARKER,
         _git_hook_block_span,
     )
 
-    span = _git_hook_block_span(text, 0, _GIT_SYNC_HOOK_BEGIN_MARKER, _GIT_SYNC_HOOK_END_MARKER)
+    begin, end = (
+        (_GIT_HOOK_BEGIN_MARKER, _GIT_HOOK_END_MARKER) if pre_commit
+        else (_GIT_SYNC_HOOK_BEGIN_MARKER, _GIT_SYNC_HOOK_END_MARKER)
+    )
+    span = _git_hook_block_span(text, 0, begin, end)
     if span is None:
         return False
     block = text[span[0]:span[1]]
@@ -802,15 +808,13 @@ def _check_background_updates(root: Path, waits: list[str]) -> list[Finding]:
     if outcome == "timeout":
         findings.append(Finding(
             WARN,
-            f"The last background graph update, after a git checkout, merge or rebase, "
-            f"was stopped: {message}",
+            f"The last background graph update a git hook started was stopped: {message}",
             f"Raise or unset CRG_HOOK_TIMEOUT, or run: code-review-graph update. Log: {log}",
         ))
     else:
         findings.append(Finding(
             WARN,
-            f"The last background graph update, after a git checkout, merge or rebase, "
-            f"failed: {message}",
+            f"The last background graph update a git hook started failed: {message}",
             f"See {log}, then run: code-review-graph update",
         ))
     return findings
@@ -905,10 +909,10 @@ def check_hooks(
                 runners.update(_runners(text))
                 plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
                 py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
-                if name in _GIT_SYNC_HOOK_NAMES:
+                if name in _GIT_SYNC_HOOK_NAMES or "hook-sync" in text:
                     sync_hooks.append(name)
-                    if _sync_block_waits(text):
-                        sync_hooks_wait.append(name)
+                if _sync_block_waits(text, pre_commit=name == "pre-commit"):
+                    sync_hooks_wait.append(name)
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -934,7 +938,7 @@ def check_hooks(
 
     listed = "; ".join(f"{h['where']} {', '.join(h['events'])}" for h in hooks)
     findings.append(Finding(OK, f"Hooks: {listed}."))
-    if sync_hooks:
+    if sync_hooks or sync_hooks_wait:
         findings.extend(_check_background_updates(root, sync_hooks_wait))
     if plain_module_run:
         findings.append(Finding(

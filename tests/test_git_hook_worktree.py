@@ -83,9 +83,9 @@ def test_main_tree_hook_still_runs_with_explicit_root(tmp_path, monkeypatch):
     repo, commands = hook_repo(tmp_path, monkeypatch)
     install_git_hook(repo)
     commit_change(repo)
-    # The update runs quietly, so a commit shows only the risk summary.
+    # The update runs in the background, so a commit shows only the risk summary.
     assert commands.read_text().splitlines() == [
-        f"update --quiet --repo {repo}",
+        f"hook-sync --flows --max-wait 5 --repo {repo}",
         f"detect-changes --brief --repo {repo}",
     ]
 
@@ -134,6 +134,6 @@ def test_hook_opt_in_runs_in_linked_worktree(tmp_path, monkeypatch):
     monkeypatch.setenv("CRG_HOOK_WORKTREES", "1")
     commit_change(linked)
     assert commands.read_text().splitlines() == [
-        f"update --quiet --repo {linked}",
+        f"hook-sync --flows --max-wait 5 --repo {linked}",
         f"detect-changes --brief --repo {linked}",
     ]
