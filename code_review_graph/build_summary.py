@@ -19,11 +19,15 @@ with ``detail_level="minimal"`` it is cut to one ``text`` string.
 from __future__ import annotations
 
 import heapq
+import logging
+import sqlite3
 import time
 from collections import Counter
 from typing import Any, Callable, Mapping
 
 from .graph import _UNSAFE_NAME_CHARS, _sanitize_name
+
+logger = logging.getLogger(__name__)
 
 #: The file whose lines keep paths out of the graph, at the repository root.
 IGNORE_FILE_NAME = ".code-review-graphignore"
@@ -266,7 +270,9 @@ def small_graph_size(store: Any) -> tuple[int, int] | None:
             "SELECT COUNT(*) FROM (SELECT 1 FROM nodes LIMIT ?)",
             (SMALL_REPO_MAX_NODES,),
         ).fetchone()[0]
-    except Exception:  # noqa: BLE001 - a summary must never fail a build
+    except sqlite3.Error as exc:
+        # The graph is already written; a summary must never fail the build.
+        logger.warning("Could not count the graph for the build summary: %s", exc)
         return None
     if nodes >= SMALL_REPO_MAX_NODES:
         return None
@@ -375,7 +381,7 @@ def render_lines(summary: Mapping[str, Any] | None) -> list[str]:
     slow = summary.get("slow_files") or []
     if slow:
         ignore_file = summary.get("ignore_file", IGNORE_FILE_NAME)
-        lines.append(f"Slow files. To skip one, add its line to {ignore_file}:")
+        lines.append(f"Slow or large files. To skip one, add its line to {ignore_file}:")
         for entry in slow:
             lines.append(
                 f"  {format_seconds(float(entry['seconds'])):>7}  "
@@ -403,7 +409,9 @@ def render_text(summary: Mapping[str, Any] | None) -> str:
             f"{format_bytes(int(entry['bytes']))})"
             for entry in slow
         )
-        sentences.append(f"Slow files; to skip one, add its line to {ignore_file}: {listed}.")
+        sentences.append(
+            f"Slow or large files; to skip one, add its line to {ignore_file}: {listed}."
+        )
     small = summary.get("small_repo")
     if small:
         sentences.append(str(small.get("note") or _small_repo_sentence(int(small["files"]))))

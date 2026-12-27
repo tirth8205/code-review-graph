@@ -1039,37 +1039,45 @@ def test_dfs_expands_a_node_reached_again_by_a_shorter_path(tmp_path):
     assert len(names) == len(set(names))
 
 
-def _summary_flood_repo(root: Path) -> None:
-    """Every part of ``build_summary`` full, with paths long enough to cost.
+def _summary_flood_repo(root: Path) -> list[str]:
+    """Every part of ``build_summary`` full, at its most costly.
 
-    Twelve kinds of file no parser reads (only three are named), twelve
-    Python files under long folders (only five are named) and few enough
-    files for the small-repository note. Paths stay under Windows' limit.
+    Twelve kinds of file no parser reads (only three are named), nine Python
+    files (only five are named, and nine is few enough for the small-repository
+    note). Each Python path is over 256 characters and holds ``[``, so its row
+    carries both a ``file`` and an ``ignore_line``, each cut at 256: the
+    largest row the summary can hold. Returns the Python paths.
     """
     (root / ".code-review-graph").mkdir(parents=True, exist_ok=True)
-    folder = root / ("long-folder-name-" * 3).rstrip("-") / ("nested-part-" * 3).rstrip("-")
-    folder.mkdir(parents=True)
-    for index in range(12):
-        (folder / f"module_with_a_long_name_{index:02d}.py").write_text(
-            f"def f{index}():\n    return {index}\n", encoding="utf-8",
-        )
+    rel_paths = []
+    for index in range(9):
+        folders = [f"gen-[{index}]"] + ["[x]-long-folder-name-" * 4] * 3
+        rel_path = "/".join(folders) + f"/module_with_a_long_name_{index:02d}.py"
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"def f{index}():\n    return {index}\n", encoding="utf-8")
+        rel_paths.append(rel_path)
     for ext in (".groovy", ".hs", ".pyi", ".mm", ".fs", ".ml", ".erl", ".clj",
                 ".proto", ".cmake", ".nim", ".hx"):
         (root / f"unparsed{ext}").write_text("x\n", encoding="utf-8")
+    return rel_paths
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths stop at 260 characters")
 def test_a_full_build_summary_stays_in_the_build_budget(tmp_path, monkeypatch):
     """``build_summary`` at its fullest still fits the build tool's budget.
 
-    The lists it holds are capped (five files, three extensions), so its
-    size does not grow with the repository; ``minimal`` is smaller still.
+    The lists it holds are capped (five files, three extensions) and so is
+    each path in them (256 characters), so its size does not grow with the
+    repository; ``minimal`` is smaller still.
     """
     from code_review_graph import build_summary
 
     monkeypatch.setattr(build_summary, "SLOW_FILE_SECONDS", 0.0)
     monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
     root = tmp_path / "token-budget-repo0"
-    _summary_flood_repo(root)
+    rel_paths = _summary_flood_repo(root)
+    assert all(len(rel_path) > build_summary.MAX_LINE_CHARS for rel_path in rel_paths)
     spec = BUDGETS["build_or_update_graph_tool"]
 
     standard = _invoke(
@@ -1083,18 +1091,24 @@ def test_a_full_build_summary_stays_in_the_build_budget(tmp_path, monkeypatch):
 
     summary = standard["build_summary"]
     assert len(summary["slow_files"]) == build_summary.MAX_LISTED_FILES
+    cap = build_summary.MAX_LINE_CHARS
+    for row in summary["slow_files"]:
+        # The line is cut between whole escapes, so it can stop a few short.
+        assert len(row["file"]) == cap and cap - 4 <= len(row["ignore_line"]) <= cap
     assert len(summary["no_parser"]["by_extension"]) == build_summary.MAX_LISTED_EXTENSIONS
     assert summary["no_parser"]["other"] == 9
-    assert "small_repo" not in summary  # twelve files is not small
+    assert summary["small_repo"]["files"] == 9
     standard_tokens = count_tokens(standard, str(root))
     minimal_tokens = count_tokens(minimal, str(root))
+    summary_tokens = count_tokens(summary, str(root))
     assert standard_tokens <= spec["worst_max"], (
         f"build_or_update_graph_tool returned {standard_tokens} tokens with a full "
         f"build_summary, over its {spec['worst_max']} ceiling."
     )
     assert minimal_tokens < standard_tokens
-    summary_tokens = count_tokens(summary, str(root))
-    assert summary_tokens <= 600, f"build_summary alone costs {summary_tokens} tokens"
+    # Five rows of two 256-character strings: about 800 tokens by len / 4 and
+    # 1,000 by tiktoken, which splits paths finer.
+    assert summary_tokens <= 1_100, f"build_summary alone costs {summary_tokens} tokens"
 
 
 class TestTruncationContract:

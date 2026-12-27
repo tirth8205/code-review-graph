@@ -10,8 +10,10 @@ tool show it, and that collecting it reads no file twice.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import random
+import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
@@ -183,6 +185,37 @@ def test_a_large_file_is_named_even_when_it_parsed_quickly():
     profile.record("slow.py", bs.SLOW_FILE_SECONDS, 100)
 
     assert [path for path, _s, _b in profile.notable()] == ["slow.py", "bundle.js"]
+
+
+def test_a_large_quick_file_is_not_called_slow():
+    profile = bs.ParseProfile()
+    profile.record("bundle.js", 0.01, bs.LARGE_FILE_BYTES)
+
+    summary = bs.summarize(scope="repo", with_parser=1, no_parser={}, profile=profile, small=None)
+
+    assert bs.render_lines(summary)[0] == (
+        f"Slow or large files. To skip one, add its line to {bs.IGNORE_FILE_NAME}:"
+    )
+    assert bs.render_text(summary).startswith("Slow or large files; to skip one")
+
+
+def test_a_serial_build_times_only_the_parse_as_a_pool_worker_does(tmp_path, monkeypatch):
+    """A pool worker stops its clock before edges are relinked; serial must too."""
+    _modules(tmp_path, 2)
+    clock = [0.0]
+    monkeypatch.setattr(incremental_module, "parse_clock", lambda: clock[0])
+    real_relink = incremental_module._relink_edges
+
+    def slow_relink(*args):  # noqa: ANN002
+        clock[0] += 5.0
+        return real_relink(*args)
+
+    monkeypatch.setattr(incremental_module, "_relink_edges", slow_relink)
+
+    summary = _build(tmp_path).get("build_summary", {})
+
+    assert clock[0] == 10.0  # relinking ran for both files
+    assert "slow_files" not in summary
 
 
 def test_a_test_double_without_timings_is_ignored():
@@ -383,6 +416,24 @@ def test_an_empty_repo_gets_no_small_note(tmp_path):
     assert "build_summary" not in _build(tmp_path)
 
 
+def test_a_failed_size_check_logs_a_warning_and_adds_no_note(caplog):
+    store = MagicMock()
+    store._conn.execute.side_effect = sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.WARNING, logger="code_review_graph.build_summary"):
+        assert bs.small_graph_size(store) is None
+
+    assert "database is locked" in caplog.text
+
+
+def test_the_size_check_does_not_hide_a_bug():
+    store = MagicMock()
+    store._conn.execute.side_effect = TypeError("not a database error")
+
+    with pytest.raises(TypeError):
+        bs.small_graph_size(store)
+
+
 def test_the_size_check_reads_a_bounded_number_of_rows(tmp_path):
     _modules(tmp_path, 40)
     _build(tmp_path)
@@ -489,7 +540,7 @@ class TestCli:
         assert lines[1:4] == [
             "No parser for 2 of 10 source files (20%), so the graph leaves them out: "
             ".groovy 2.",
-            f"Slow files. To skip one, add its line to {bs.IGNORE_FILE_NAME}:",
+            f"Slow or large files. To skip one, add its line to {bs.IGNORE_FILE_NAME}:",
             "   1.23 s    2.0 MB  gen/[[]big].py",
         ]
         assert lines[-1].startswith("Next: ")

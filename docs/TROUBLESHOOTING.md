@@ -581,7 +581,7 @@ exit `75` (`EX_TEMPFAIL`).
   a leading `#` is written so it still means only that file.
 
   ```
-  Slow files. To skip one, add its line to .code-review-graphignore:
+  Slow or large files. To skip one, add its line to .code-review-graphignore:
      2.41 s    1.3 MB  web/static/bundle.min.js
   ```
 

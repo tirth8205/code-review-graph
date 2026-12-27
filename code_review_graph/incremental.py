@@ -3381,12 +3381,16 @@ def full_build(
             full_path = repo_root / rel_path
             parsed: tuple[list, list, str] | None = None
             started = parse_clock()
+            parse_seconds: float | None = None
             size = 0
             try:
                 source = full_path.read_bytes()
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(full_path, source)
+                # Stop the clock here, as a pool worker does: relinking runs
+                # after the worker returns, so it is not the file's parse time.
+                parse_seconds = parse_clock() - started
                 _relink_edges(edges, repo_root, followed_dirs)
                 parsed = (nodes, edges, fhash)
             except (OSError, PermissionError) as e:
@@ -3398,7 +3402,9 @@ def full_build(
                 errors.append({"file": rel_path, "error": str(e)})
                 if parser.detect_language(full_path) == "cpp":
                     cpp_errors.add(str(rel_path))
-            profile.record(rel_path, parse_clock() - started, size)
+            if parse_seconds is None:
+                parse_seconds = parse_clock() - started
+            profile.record(rel_path, parse_seconds, size)
             if parsed is not None:
                 # Deliberately outside the handlers above. A file this loop
                 # could not *parse* is reported and keeps no rows; a file it

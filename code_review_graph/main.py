@@ -439,9 +439,9 @@ async def build_or_update_graph_tool(
             refresh. Must be supplied with embedding_provider. Default: disabled.
             For "local", only the CRG_EMBEDDING_MODEL name is accepted.
         detail_level: "standard" (default) returns ``build_summary`` as
-            fields: files no parser reads, slow files with the line that skips
-            each in .code-review-graphignore, and a small-repo note. "minimal"
-            returns it as one ``text`` string.
+            fields: files no parser reads, slow or large files with the line
+            that skips each in .code-review-graphignore, and a small-repo
+            note. "minimal" returns it as one ``text`` string.
     """
     # The blocking full_build / incremental_update work runs on a worker
     # thread via _offload so the stdio event loop stays responsive. Without

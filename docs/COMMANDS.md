@@ -262,18 +262,18 @@ A hook or CI job can tell these apart without reading the message. `75` is
 
   ```
   No parser for 12 of 240 source files (5%), so the graph leaves them out: .groovy 9, .pyi 3.
-  Slow files. To skip one, add its line to .code-review-graphignore:
+  Slow or large files. To skip one, add its line to .code-review-graphignore:
      2.41 s    1.3 MB  web/static/bundle.min.js
   Small repository (6 files): the graph adds little over reading the files.
   ```
 
   The first line counts files whose extension is source code that no parser
   reads (`.groovy`, `.pyi`, `.mm`, `.proto` and so on), not docs or data; after
-  `update`, only the changed files. The slow files are up to five that took
-  half a second or more to parse, or are 512 KB or more; each row ends with
-  the exact line for `.code-review-graphignore`. The last line shows when the
-  graph has fewer than 10 files and 200 nodes; after `update`, only when it
-  parsed something.
+  `update`, only the changed files. The slow or large files are up to five
+  that took half a second or more to parse, or are 512 KB or more; each row
+  ends with the exact line for `.code-review-graphignore`. The last line shows
+  when the graph has fewer than 10 files and 200 nodes; after `update`, only
+  when it parsed something.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
