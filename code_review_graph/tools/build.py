@@ -579,8 +579,13 @@ def build_or_update_graph(
         # The parser changed since the last full build: re-parse every file
         # once, when that is quick enough to do here. Otherwise the update
         # runs as usual, and ``status`` and ``doctor`` ask for ``build``.
+        # Only at the full level: a full parse gives every node a new id, and
+        # a lighter level (``--skip-flows``, the editor hooks) would leave
+        # flows and communities pointing at nodes that are gone. The next
+        # plain update does it.
+        parser_reparse = postprocess == "full"
         parser_before = parser_epoch.check_store(store)
-        if not full_rebuild and parser_before.reparse_on_update:
+        if not full_rebuild and parser_reparse and parser_before.reparse_on_update:
             logger.info("%s Re-parsing every file.", parser_before.problem)
             full_rebuild = True
             recovery_reason = "parser_changed"
@@ -632,6 +637,7 @@ def build_or_update_graph(
                 result = incremental_update(
                     root, store, base=base_resolved, enrich=enrich,
                     follow_symlinks=follow_symlinks, recurse_submodules=recurse_submodules,
+                    parser_reparse=parser_reparse,
                 )
             except RuntimeError as exc:
                 # Change discovery or root validation failed before anything was

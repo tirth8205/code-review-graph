@@ -632,15 +632,17 @@ is never a cause.
 **Fix.**
 
 - `OUTDATED` and the message says the next update re-parses every file: run
-  `code-review-graph update`, or wait for a hook to run it. It happens once.
+  `code-review-graph update`, or wait for the git hook to run it. It happens
+  once. Editor hooks run `update --skip-flows`, which leaves it, as flows and
+  communities must be rebuilt after it.
 - `OUTDATED` and the message names `build`: parsing every file again would take
   longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
-  seconds, so an editor hook has time to finish), or `forget` dropped files
+  seconds, so a commit hook does not wait long), or `forget` dropped files
   that a full build would bring back. Run `code-review-graph build` once. Set
   the variable higher to let `update` do it.
-- `UNKNOWN`: an older release built the graph, or rebuilt it since. `update`
-  keeps working and leaves it; run `code-review-graph build` once to record
-  the parser.
+- `UNKNOWN`: an older release built the graph, or built or updated it
+  since. `update` keeps working and leaves it; run `code-review-graph build`
+  once to record the parser.
 - `NEWER`: another copy, newer than this one, built the graph. This copy does
   not parse everything again, or the two copies would take turns doing so on
   every update. Upgrade this copy (`doctor` shows which copies you have), or

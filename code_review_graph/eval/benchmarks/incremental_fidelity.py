@@ -48,9 +48,9 @@ from typing import Any, Callable, Optional
 
 from ...git_runner import run_git
 from ...parser_epoch import (
-    BUILT_AT_KEY,
     FAILED_KEY,
     FILES_KEY,
+    LAST_WRITE_KEY,
     PENDING_KEY,
     SECONDS_KEY,
 )
@@ -100,13 +100,13 @@ COMPARED_TABLES: tuple[str, ...] = (
 )
 
 #: Metadata keys that legitimately differ between a full build and an
-#: incremental update: build provenance, not graph content. The parser record's
-#: time, file count and file lists describe the last full build.
+#: incremental update: build provenance, not graph content. So are the parser
+#: record's times, file count and file lists.
 _VOLATILE_METADATA_KEYS = frozenset({
     "last_updated",
     "last_build_type",
     "last_postprocessed_at",
-    BUILT_AT_KEY,
+    LAST_WRITE_KEY,
     SECONDS_KEY,
     FILES_KEY,
     PENDING_KEY,

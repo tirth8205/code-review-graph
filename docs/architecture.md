@@ -177,12 +177,13 @@ top-level symbols and `path::Class.method` for members.
 Each full build also records which parser wrote the rows, in `metadata`:
 `PARSER_EPOCH` from `parser_epoch.py`, the tree-sitter-language-pack version and the
 code-review-graph version. A parser change that alters what unchanged source stores
-bumps the epoch by hand. When the epoch or the grammars differ, `update` parses every
-file again once, or, when the last full build says that would take more than
-`CRG_REPARSE_MAX_SECONDS`, leaves it for `build`. A new code-review-graph version
-alone changes nothing. A graph with no record (built, or rebuilt since, by an older
-release) is reported as unknown and left as it is until `build`. `update` never warns
-about any of this, as hooks run it; `status` and `doctor` report it.
+bumps the epoch by hand. When the epoch or the grammars differ, a plain `update` (one
+that rebuilds flows and communities) parses every file again once, or, when the last
+full build says that would take more than `CRG_REPARSE_MAX_SECONDS`, leaves it for
+`build`. A new code-review-graph version alone changes nothing. A graph with no record
+(built, or built or updated since, by an older release) is reported as unknown and left
+as it is until `build`. `update` never warns about any of this, as hooks run it;
+`status` and `doctor` report it.
 
 ## Parsing
 

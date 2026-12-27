@@ -16,11 +16,13 @@ keys in one transaction:
     The code-review-graph version, for people to read. It is never compared:
     a release with the same epoch and grammars stores the same rows, so a new
     version alone must not cost a rebuild.
-``parser_built_at``
-    The ``last_updated`` time that build wrote. A release from before the
-    record leaves the record in place when it runs a full build, so when
-    ``last_build_type`` is ``full`` and ``last_updated`` is another time, an
-    older copy rebuilt the graph and the record no longer holds.
+``parser_last_updated``
+    The ``last_updated`` time a copy that knows the record last wrote, in a
+    build or an update. A release from before the record writes
+    ``last_updated`` but not this, and leaves the record in place. So when
+    the two differ, such a release built or updated the graph since, and the
+    record no longer holds. (Both are to the second, so a write by such a
+    release in the same second goes unseen.)
 ``parser_parse_seconds`` and ``parser_parse_files``
     How long that build took and how many files it held, so ``update`` can
     guess how long re-parsing every file again would take.
@@ -42,20 +44,27 @@ How a graph compares with the running copy (:func:`check_parser_record`):
     once when the guess says it takes at most ``CRG_REPARSE_MAX_SECONDS``
     (default 15 seconds). The guess is the last full build's time to collect,
     parse and resolve files, scaled to the graph's size now. It leaves out
-    post-processing and any wait for the write lock, so the default is half
-    the 30 seconds an editor hook gets, to leave room for those. Otherwise
+    post-processing and any wait for the write lock, so the default is kept
+    short: the pre-commit hook and MCP clients wait for ``update``. Otherwise
     ``update`` leaves the graph as it is, and ``status`` and ``doctor`` ask
     for ``build``: a hook killed half way through a long re-parse would leave
     the graph half built, and every later hook would start the same long
     build again. They also ask for ``build`` when ``forget`` dropped files,
     as a full build brings them back.
+
+    Only an update that rebuilds flows and communities re-parses: a plain
+    ``update``, the MCP build tool's default and the watcher. A full parse
+    gives every node a new id, so ``update --skip-flows`` (which the editor
+    hooks run) or ``--skip-postprocess`` would leave flows and communities
+    pointing at nodes that are gone. Those leave it to the next plain update.
 ``newer``
     A newer copy parsed it. This copy leaves it alone: re-parsing here would
     only be undone by that copy, and two copies taking turns would re-parse
     everything on every update.
 ``unknown``
-    No record, because an older release built the graph (or rebuilt it after
-    the record was written). Never rebuilt by ``update``. ``build`` records it.
+    No record, because an older release built the graph (or built or updated
+    it after the record was written). Never rebuilt by ``update``. ``build``
+    records it.
 
 ``update`` never warns about any of this, as hooks run it and must stay
 quiet. ``status``, ``doctor`` and ``list_graph_stats_tool`` report it.
@@ -95,23 +104,22 @@ PARSER_EPOCH = 1
 EPOCH_KEY = "parser_epoch"
 GRAMMAR_KEY = "parser_grammar_version"
 CRG_VERSION_KEY = "parser_crg_version"
-BUILT_AT_KEY = "parser_built_at"
+LAST_WRITE_KEY = "parser_last_updated"
 SECONDS_KEY = "parser_parse_seconds"
 FILES_KEY = "parser_parse_files"
 PENDING_KEY = "parser_pending_files"
 FAILED_KEY = "parser_failed_files"
 RECORD_KEYS = (
-    EPOCH_KEY, GRAMMAR_KEY, CRG_VERSION_KEY, BUILT_AT_KEY, SECONDS_KEY, FILES_KEY,
+    EPOCH_KEY, GRAMMAR_KEY, CRG_VERSION_KEY, LAST_WRITE_KEY, SECONDS_KEY, FILES_KEY,
     PENDING_KEY, FAILED_KEY,
 )
 #: ``forget`` sets it to ``1``. A full build brings forgotten files back, so
 #: ``update`` must not start one on its own.
 FORGOTTEN_KEY = "intentionally_incomplete"
-#: Written by every build and update, by every release.
-BUILD_TYPE_KEY = "last_build_type"
+#: Written by every build and update that stores rows, by every release.
 LAST_UPDATED_KEY = "last_updated"
 #: Every key :func:`check_parser_record` reads.
-CHECK_KEYS = (*RECORD_KEYS, FORGOTTEN_KEY, BUILD_TYPE_KEY, LAST_UPDATED_KEY)
+CHECK_KEYS = (*RECORD_KEYS, FORGOTTEN_KEY, LAST_UPDATED_KEY)
 
 GRAMMAR_PACKAGE = "tree-sitter-language-pack"
 DEFAULT_REPARSE_MAX_SECONDS = 15.0
@@ -245,7 +253,7 @@ class ParserCheck:
     max_seconds: float
     has_forgotten_files: bool = False
     failed_files: tuple[str, ...] = ()
-    #: A record is there, but an older copy ran a full build after it.
+    #: A record is there, but a copy that knows nothing of it wrote rows since.
     record_replaced: bool = False
 
     @property
@@ -407,11 +415,11 @@ def check_parser_record(
     recorded_epoch = _int(get_metadata(EPOCH_KEY))
     recorded_grammar = _clean(get_metadata(GRAMMAR_KEY))
     recorded_version = _clean(get_metadata(CRG_VERSION_KEY))
-    # An older release's full build leaves the record but replaces the rows.
+    # An older release's build or update leaves the record but writes rows
+    # with its own parser, and a new ``last_updated`` without this key.
     replaced = (
         recorded_epoch is not None
-        and get_metadata(BUILD_TYPE_KEY) == "full"
-        and get_metadata(LAST_UPDATED_KEY) != get_metadata(BUILT_AT_KEY)
+        and get_metadata(LAST_UPDATED_KEY) != get_metadata(LAST_WRITE_KEY)
     )
     if replaced:
         recorded_epoch = recorded_grammar = recorded_version = None
@@ -508,8 +516,9 @@ def store_file_lists(store: Any, *, pending: Iterable[str], failed: Iterable[str
 def clear_record(store: Any) -> None:
     """Blank the record, so the graph reads ``unknown`` until the next build.
 
-    For a record an older copy's full build replaced: the check spots that
-    only while ``last_build_type`` is ``full``, and the next update changes it.
+    For a record an older copy wrote past: the next update writes
+    ``last_updated`` and :data:`LAST_WRITE_KEY` together, which would make
+    the record look whole again.
     """
     store.set_metadata_many({key: "" for key in RECORD_KEYS})
 
@@ -534,7 +543,7 @@ def record_full_parse(
         CRG_VERSION_KEY: __version__,
         SECONDS_KEY: f"{max(0.0, seconds):.3f}",
         FILES_KEY: str(max(0, int(store.count_file_nodes()))),
-        BUILT_AT_KEY: built_at,
+        LAST_WRITE_KEY: built_at,
         PENDING_KEY: "[]",
         FAILED_KEY: _paths_json(failed),
     })

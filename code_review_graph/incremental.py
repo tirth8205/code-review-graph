@@ -3490,11 +3490,16 @@ def incremental_update(
     *,
     reconcile_followed: bool = False,
     recurse_submodules: bool | None = None,
+    parser_reparse: bool = True,
 ) -> dict:
     """Incremental update: re-parse changed + dependent files only.
 
     *enrich* and *recurse_submodules* are as for :func:`full_build`; the
     second is used only when this update has to parse every file.
+
+    *parser_reparse* lets this update parse every file when the parser changed
+    since the last full build. A full parse gives every node a new id, so a
+    caller that will not rebuild flows and communities after it passes False.
 
     *follow_symlinks* matches :func:`full_build`: when on (or when the graph
     holds files a followed folder brought in), a reconciling update also
@@ -3527,10 +3532,11 @@ def incremental_update(
     # for callers that come straight here, such as the watcher.
     parser_check = parser_epoch.check_store(store)
     if parser_check.record_replaced:
-        # Seen only while ``last_build_type`` is ``full``, and this update is
-        # about to change it: blank the record so the graph stays unknown.
+        # An older copy wrote rows since the record. This update writes the
+        # key the check compares, which would make the record look whole
+        # again, so blank it: the graph stays unknown until a build.
         parser_epoch.clear_record(store)
-    if parser_check.reparse_on_update:
+    if parser_reparse and parser_check.reparse_on_update:
         logger.info("%s Re-parsing every file now.", parser_check.problem)
         rebuilt = full_build(
             repo_root, store, recurse_submodules, enrich=enrich, follow_symlinks=follow,
@@ -4061,8 +4067,14 @@ def incremental_update(
     # the graph matches HEAD, so it keeps the old anchor.
     freshness_advanced = False
     if files_updated or authoritative_git_sync:
-        store.set_metadata("last_updated", time.strftime("%Y-%m-%dT%H:%M:%S"))
-        store.set_metadata("last_build_type", "incremental")
+        updated_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        store.set_metadata_many({
+            "last_updated": updated_at,
+            "last_build_type": "incremental",
+            # Older releases write the two keys above but not this one, so
+            # the parser record can tell when one of them wrote rows since.
+            parser_epoch.LAST_WRITE_KEY: updated_at,
+        })
         if not remaining_identity:
             store.set_metadata(_CPP_IDENTITY_METADATA_KEY, CPP_IDENTITY_VERSION)
         # Same point as in ``full_build``: the changed files are stored, so a

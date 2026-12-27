@@ -2,8 +2,10 @@
 
 Every full build writes ``parser_epoch``, the tree-sitter-language-pack
 version and the code-review-graph version to the graph's metadata. When the
-epoch or the grammars differ from the running copy's, ``update`` re-parses
-every file once, or leaves it for ``build`` when that would be slow. A new
+epoch or the grammars differ from the running copy's, a plain ``update``
+re-parses every file once (one that skips flows leaves it, as flows and
+communities must be rebuilt after it), or leaves it for ``build`` when that
+would be slow. A new
 code-review-graph version alone changes nothing, a graph with no record is
 "unknown" (never rebuilt by ``update``), and a graph a newer copy built is left
 alone so two copies cannot take turns re-parsing everything. ``update`` never
@@ -338,23 +340,17 @@ def test_files_that_failed_are_reported_but_not_forced():
     assert "parsed again when it changes" in (check.message or "")
 
 
-def test_a_full_build_by_a_release_without_the_record_makes_it_unknown():
-    """Such a release writes ``last_updated`` and ``last_build_type`` but
-    leaves the record, so a full build at another time means its rows."""
-    built = {
-        parser_epoch.BUILT_AT_KEY: "2026-01-01T00:00:00",
+def test_a_write_by_a_release_without_the_record_makes_it_unknown():
+    """Such a release writes ``last_updated`` in every build and update that
+    stores rows, but leaves the record. A ``last_updated`` that no copy which
+    knows the record wrote means rows another parser stored."""
+    written = {
+        parser_epoch.LAST_WRITE_KEY: "2026-01-01T00:00:00",
         parser_epoch.LAST_UPDATED_KEY: "2026-01-01T00:00:00",
-        parser_epoch.BUILD_TYPE_KEY: "full",
     }
-    assert _check(**built).state == CURRENT
-    # Any update since, by any release, writes "incremental": not a rebuild.
-    assert _check(**{
-        **built,
-        parser_epoch.LAST_UPDATED_KEY: "2026-02-01T00:00:00",
-        parser_epoch.BUILD_TYPE_KEY: "incremental",
-    }).state == CURRENT
+    assert _check(**written).state == CURRENT
 
-    check = _check(**{**built, parser_epoch.LAST_UPDATED_KEY: "2026-02-01T00:00:00"})
+    check = _check(**{**written, parser_epoch.LAST_UPDATED_KEY: "2026-02-01T00:00:00"})
     assert (check.state, check.action, check.record_replaced) == (UNKNOWN, "build", True)
     assert (check.recorded_epoch, check.recorded_grammar, check.recorded_crg_version) == (
         None, None, None,
@@ -394,7 +390,7 @@ def test_a_full_build_records_the_parser(repo):
     assert meta[parser_epoch.CRG_VERSION_KEY] == __version__
     assert float(meta[parser_epoch.SECONDS_KEY]) >= 0
     assert meta[parser_epoch.FILES_KEY] == "2"
-    assert meta[parser_epoch.BUILT_AT_KEY] == meta["last_updated"]
+    assert meta[parser_epoch.LAST_WRITE_KEY] == meta["last_updated"]
     assert json.loads(meta[parser_epoch.PENDING_KEY]) == []
     assert json.loads(meta[parser_epoch.FAILED_KEY]) == []
 
@@ -432,11 +428,19 @@ def test_set_metadata_many_writes_every_key(tmp_path):
 
 
 def test_update_on_a_current_graph_stays_incremental(repo):
+    # Built at a known earlier second, so the update's time is another.
+    old = "2026-01-01T00:00:00"
+    _set(repo, last_updated=old, **{parser_epoch.LAST_WRITE_KEY: old})
     _commit(repo, "c.py", "def c():\n    return 3\n")
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
     assert result["changed_files"] == ["c.py"]
     assert "warnings" not in result
+    # The update writes both times together, so the record still holds.
+    meta = _metadata(repo)
+    assert meta["last_updated"] != old
+    assert meta[parser_epoch.LAST_WRITE_KEY] == meta["last_updated"]
+    assert _state(repo) == CURRENT
 
 
 def test_a_new_crg_version_alone_keeps_update_incremental(repo):
@@ -453,7 +457,7 @@ def test_a_new_epoch_re_parses_every_file_once(repo, monkeypatch):
     monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
     _commit(repo, "c.py", "def c():\n    return 3\n")
 
-    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="minimal")
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="full")
 
     assert result["status"] == "ok", result
     assert result["build_type"] == "full"
@@ -470,7 +474,7 @@ def test_a_new_epoch_re_parses_every_file_once(repo, monkeypatch):
 
 def test_new_grammars_re_parse_every_file_once(repo, monkeypatch):
     monkeypatch.setattr(parser_epoch, "running_grammar_version", lambda: "999.0.0")
-    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="full")
     assert (result["build_type"], result["recovery_reason"]) == ("full", "parser_changed")
     assert _metadata(repo)[parser_epoch.GRAMMAR_KEY] == "999.0.0"
 
@@ -487,7 +491,7 @@ def test_a_file_that_keeps_failing_waits_for_a_change(repo, monkeypatch):
     with monkeypatch.context() as broken:
         _fail_parsing(broken, "a.py")
         result = build_or_update_graph(
-            full_rebuild=False, repo_root=str(repo), postprocess="none",
+            full_rebuild=False, repo_root=str(repo), postprocess="full",
         )
         assert result["recovery_reason"] == "parser_changed"
         assert [e["file"] for e in result["errors"]] == ["a.py"]
@@ -627,6 +631,68 @@ def test_watch_and_other_direct_callers_re_parse_too(repo, monkeypatch):
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(parser_epoch.PARSER_EPOCH)
 
 
+def _flows_and_communities(repo: Path) -> dict[str, object]:
+    conn = sqlite3.connect(get_db_path(repo))
+    try:
+        return {
+            "flows": sorted(r[0] for r in conn.execute("SELECT name FROM flows")),
+            "memberships": conn.execute("SELECT COUNT(*) FROM flow_memberships").fetchone()[0],
+            "lost_members": conn.execute(
+                "SELECT COUNT(*) FROM flow_memberships m "
+                "LEFT JOIN nodes n ON n.id = m.node_id WHERE n.id IS NULL"
+            ).fetchone()[0],
+            "nodes_in_a_community": conn.execute(
+                "SELECT COUNT(*) FROM nodes WHERE community_id IS NOT NULL"
+            ).fetchone()[0],
+        }
+    finally:
+        conn.close()
+
+
+def test_only_an_update_that_rebuilds_flows_re_parses(tmp_path, monkeypatch, capsys):
+    """Editor hooks run ``update --skip-flows``. A full parse gives every node
+    a new id, and that level rebuilds neither flows nor communities, so a
+    re-parse there would leave them pointing at nodes that are gone. It is
+    left to the next plain update, which ends as a fresh build would."""
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    monkeypatch.delenv("CRG_REPARSE_MAX_SECONDS", raising=False)
+    root = tmp_path / "flows"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "a.py").write_text(
+        "def a():\n    return b()\n\n\ndef b():\n    return c()\n\n\n"
+        "def c():\n    return 1\n\n\ndef main():\n    a()\n",
+        encoding="utf-8",
+    )
+    _commit(root, "m.py", "from a import main\n\n\ndef run():\n    main()\n")
+    assert build_or_update_graph(full_rebuild=True, repo_root=str(root))["status"] == "ok"
+    built = _flows_and_communities(root)
+    assert built["flows"] and built["nodes_in_a_community"]
+
+    monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
+    _commit(root, "a.py", (root / "a.py").read_text(encoding="utf-8") + "\n# edit\n")
+    capsys.readouterr()
+    assert _cli(monkeypatch, "update", "--skip-flows", "--repo", str(root)) == 0
+    assert "Full rebuild" not in capsys.readouterr().out
+    assert _state(root) == OUTDATED
+    assert _flows_and_communities(root) == built
+    # The Codex hook's level, and a direct caller that will not rebuild them.
+    hook = build_or_update_graph(full_rebuild=False, repo_root=str(root), postprocess="minimal")
+    assert hook["build_type"] == "incremental" and "recovery_reason" not in hook
+    with GraphStore(get_db_path(root)) as store:
+        direct = incremental_update(root, store, changed_files=[], parser_reparse=False)
+    assert "parser_reparse" not in direct
+    assert _state(root) == OUTDATED
+
+    assert _cli(monkeypatch, "update", "--repo", str(root)) == 0
+    assert "Full rebuild (the parser changed" in capsys.readouterr().out
+    assert _state(root) == CURRENT
+    after = _flows_and_communities(root)
+    assert after["lost_members"] == 0
+    build_or_update_graph(full_rebuild=True, repo_root=str(root))
+    assert after == _flows_and_communities(root) == built
+
+
 # ---------------------------------------------------------------------------
 # A graph an older release built (no record)
 # ---------------------------------------------------------------------------
@@ -693,15 +759,15 @@ def test_a_hook_update_on_an_older_graph_prints_nothing(repo, monkeypatch, capsy
     assert not [r for r in caplog.records if "parser" in r.getMessage().lower()]
 
 
-def test_a_full_build_by_an_older_release_is_not_read_as_current(repo, monkeypatch):
+def test_a_build_by_an_older_release_is_not_read_as_current(repo, monkeypatch):
     """An older release's ``build`` replaces every row but knows nothing of the
-    record. The graph reads unknown, and stays so after this copy's updates."""
+    record. The graph reads unknown, and stays so after that release's next
+    update and after this copy's updates."""
     from code_review_graph import incremental
 
     # Built at a known earlier second, so the next build's time is another.
-    _set(repo, last_updated="2026-01-01T00:00:00", **{
-        parser_epoch.BUILT_AT_KEY: "2026-01-01T00:00:00",
-    })
+    old = "2026-01-01T00:00:00"
+    _set(repo, last_updated=old, **{parser_epoch.LAST_WRITE_KEY: old})
     assert _state(repo) == CURRENT
     with monkeypatch.context() as older:
         older.setattr(incremental.parser_epoch, "record_full_parse", lambda *a, **k: None)
@@ -710,7 +776,12 @@ def test_a_full_build_by_an_older_release_is_not_read_as_current(repo, monkeypat
     assert _metadata(repo)["last_build_type"] == "full"
     assert _state(repo) == UNKNOWN
 
-    # This copy's update writes "incremental", and the graph still reads unknown.
+    # That release's next update (its own hook) writes only these two keys.
+    _set(repo, last_updated="2026-02-01T00:00:00", last_build_type="incremental")
+    assert _state(repo) == UNKNOWN
+
+    # This copy's update writes the record's time too, and the graph still
+    # reads unknown.
     _commit(repo, "c.py", "def c():\n    return 3\n")
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
@@ -719,6 +790,14 @@ def test_a_full_build_by_an_older_release_is_not_read_as_current(repo, monkeypat
 
     build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
     assert _state(repo) == CURRENT
+
+
+def test_an_update_by_an_older_release_is_not_read_as_current(repo):
+    """Its rows come from its own parser too, and it writes ``last_updated``
+    without the record's time."""
+    assert _state(repo) == CURRENT
+    _set(repo, last_updated="2099-01-01T00:00:00", last_build_type="incremental")
+    assert _state(repo) == UNKNOWN
 
 
 def test_a_re_parse_inside_update_keeps_the_submodule_setting(repo, monkeypatch):
@@ -744,7 +823,7 @@ def test_a_re_parse_inside_update_keeps_the_submodule_setting(repo, monkeypatch)
     monkeypatch.setattr(incremental, "full_build", spy_full_build)
     monkeypatch.setattr(build_tool, "incremental_update", update_after_the_check)
     result = build_or_update_graph(
-        full_rebuild=False, repo_root=str(repo), postprocess="none", recurse_submodules=True,
+        full_rebuild=False, repo_root=str(repo), postprocess="full", recurse_submodules=True,
     )
     assert result["recovery_reason"] == "parser_changed"
     assert seen == [True]

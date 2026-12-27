@@ -258,16 +258,18 @@ A hook or CI job can tell these apart without reading the message. `75` is
 - `update` prints a `Warning:` line on stderr naming files that failed to
   parse. Those files keep their previous graph rows.
 - A full build records which parser built the graph. When this copy's parser
-  epoch or tree-sitter-language-pack version differs, `update` parses every
-  file again once and prints `Full rebuild (the parser changed since the last
-  full build)`. If the last full build says that would take more than
-  `CRG_REPARSE_MAX_SECONDS` (default 15), it updates as usual. A new
+  epoch or tree-sitter-language-pack version differs, a plain `update` parses
+  every file again once and prints `Full rebuild (the parser changed since
+  the last full build)`. `--skip-flows` and `--skip-postprocess` leave it to
+  the next plain `update`, as flows and communities must be rebuilt after it.
+  If the last full build says it would take more than
+  `CRG_REPARSE_MAX_SECONDS` (default 15), `update` updates as usual. A new
   code-review-graph version alone changes nothing. A graph built by an older
-  release, or rebuilt since by one, has no record: `update` leaves it, and one
-  `build` records it. `update` never warns about the parser, as hooks run it.
-  `status` prints a `Parser:` line whenever the record is not this copy's, or
-  files hold rows another parser wrote, and `status --json` always has a
-  `parser` object:
+  release, or built or updated since by one, has no record: `update` leaves
+  it, and one `build` records it. `update` never warns about the parser, as
+  hooks run it. `status` prints a `Parser:` line whenever the record is not
+  this copy's, or files hold rows another parser wrote, and `status --json`
+  always has a `parser` object:
 
   ```json
   "parser": {
@@ -598,10 +600,11 @@ error. The CLI's `--embedding-model` takes any model.
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
 
-When the parser changed since the last full build, an update parses every
-file again and sets `build_type: "full"` and `recovery_reason:
-"parser_changed"`. When that would be slow, or the graph has no record, the
-update runs as usual and says nothing about it; `list_graph_stats_tool`
+When the parser changed since the last full build, an update with
+`postprocess: "full"` (the default) parses every file again and sets
+`build_type: "full"` and `recovery_reason: "parser_changed"`. At a lighter
+level, when that would be slow, or when the graph has no record, the update
+runs as usual and says nothing about it; `list_graph_stats_tool`
 reports it (see the CLI notes above).
 
 One write runs per repository at a time. When another write to the graph is
