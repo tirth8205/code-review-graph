@@ -135,9 +135,10 @@ The running write may have read a file before the edit that started the second r
 `build`, `update` or watch batch that stands down leaves a note (`pending_updates.py`):
 `<data dir>/pending-update.<pid>.<random>.json`, naming the changed files or asking for a
 rescan. Before the lock holder lets go, it runs one more incremental pass for all the notes
-at once, up to three times, and it looks again just after letting go. A note is deleted only
-after its pass, so one left by a killed process is read by the next update. `postprocess`,
-`embed` and `forget` run that update once they let go.
+at once, up to three times, and it looks again just after letting go. Notes still waiting go
+to one `update` it starts in the background. A note is deleted only after its pass, so one
+left by a killed process is read by the next update. `postprocess`, `embed` and `forget` run
+that update once they let go.
 
 ### Review context (`tools/review.py: get_review_context()`)
 1. Changed files come from a git diff or an explicit list.

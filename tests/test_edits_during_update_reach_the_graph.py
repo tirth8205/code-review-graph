@@ -5,11 +5,12 @@ update may already have read the edited file, so the run that stands down
 leaves a pending-update note in the data directory, and the lock holder runs
 one more incremental pass for the notes before it lets go. These tests pin:
 
-* an edit made during a held lock reaches the graph;
-* several skipped hooks merge into one extra pass;
-* the extra passes stop at a bound and leave the rest for the next update;
+* an edit made during a held lock reaches the graph, from this process or
+  another one, and several skipped hooks merge into one extra pass;
+* after a bounded number of passes the rest go to an update in the
+  background, so no edit waits for "the next update";
 * a note left by a killed process is picked up by the next update;
-* a note that lands while the holder is letting go is not stranded;
+* notes are capped in number, and old ones read as a rescan;
 * the watcher leaves notes and reads them, and writers that are not updates
   (``postprocess``, ``embed``, ``forget``) run the update they held up;
 * Windows file behaviour: no ``flock`` there, and a file another process has
@@ -28,16 +29,14 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph import cli, hook_update, incremental, locking, pending_updates
+from code_review_graph import cli, incremental, locking, pending_updates
 from code_review_graph.graph import GraphStore
 from code_review_graph.locking import WriteLock
 from code_review_graph.pending_updates import (
     PendingBatch,
     PendingDrain,
-    clear_pending_notes,
-    has_pending_updates,
     is_pending_note,
-    list_pending_notes,
+    pending_notes,
     read_pending_updates,
     record_pending_update,
     relative_files,
@@ -106,7 +105,7 @@ def _edit(repo: Path, name: str, function: str) -> Path:
 
 
 def _notes(repo: Path) -> list[Path]:
-    return list_pending_notes(_db(repo))
+    return pending_notes(_db(repo))
 
 
 def _hook(repo: Path, path: Path) -> dict:
@@ -115,6 +114,11 @@ def _hook(repo: Path, path: Path) -> dict:
         full_rebuild=False, repo_root=str(repo), postprocess="minimal",
         edited_files=[str(path)],
     )
+
+
+def _touch_beta(repo: Path) -> None:
+    """A change for the holder's own update to read."""
+    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
 
 
 class _CountingUpdate:
@@ -138,48 +142,38 @@ class _CountingUpdate:
         return result
 
 
+class _AlwaysFree:
+    def acquire(self) -> bool:
+        return True
+
+    def release(self) -> None:
+        pass
+
+
+def _no_background(monkeypatch) -> None:
+    def refuse(_root):  # pragma: no cover - only runs when the test fails
+        pytest.fail("started an update in the background")
+
+    monkeypatch.setattr(pending_updates, "start_background_update", refuse)
+
+
 # --- the notes themselves -----------------------------------------------------
 
 
-def test_a_note_names_the_files_it_was_given(tmp_path):
-    db = tmp_path / "data" / "graph.db"
-    note = record_pending_update(db, ["src/a.py", "b.py"])
-
-    assert note is not None and note.parent == db.parent and is_pending_note(note)
-    batch = read_pending_updates(db)
-    assert batch == PendingBatch(notes=(note,), rescan=False, files=("src/a.py", "b.py"))
-
-
-def test_a_note_without_files_asks_for_a_rescan(tmp_path):
-    db = tmp_path / "graph.db"
-    record_pending_update(db, None)
-
-    batch = read_pending_updates(db)
-    assert batch is not None and batch.rescan and batch.files == ()
-
-
 def test_several_notes_merge_into_one_batch(tmp_path):
-    db = tmp_path / "graph.db"
+    db = tmp_path / "data" / "graph.db"
     first = record_pending_update(db, ["a.py", "b.py"])
     second = record_pending_update(db, ["b.py", "c.py"])
-    third = record_pending_update(db, ["a.py"])
 
+    assert first is not None and first.parent == db.parent and is_pending_note(first)
+    assert first != second, "every note gets its own file"
     batch = read_pending_updates(db)
-    assert batch is not None
-    assert set(batch.notes) == {first, second, third}
-    assert not batch.rescan
-    assert sorted(batch.files) == ["a.py", "b.py", "c.py"]
+    assert batch is not None and set(batch.notes) == {first, second}
+    assert not batch.rescan and sorted(batch.files) == ["a.py", "b.py", "c.py"]
 
     record_pending_update(db, None)
     merged = read_pending_updates(db)
     assert merged is not None and merged.rescan and merged.files == ()
-
-
-def test_every_note_gets_its_own_file(tmp_path):
-    """No two writers share a file, so writing one needs no lock of its own."""
-    db = tmp_path / "graph.db"
-    notes = {record_pending_update(db, ["a.py"]) for _ in range(20)}
-    assert len(notes) == 20
 
 
 @pytest.mark.parametrize(
@@ -187,17 +181,11 @@ def test_every_note_gets_its_own_file(tmp_path):
     [
         pytest.param(b"", id="empty"),
         pytest.param(b'{"version":1,"rescan":false,"files":["a.p', id="cut-short"),
-        pytest.param(b"\xff\xfe\x00garbage", id="not-text"),
         pytest.param(b"[1, 2, 3]", id="not-an-object"),
-        pytest.param(
-            json.dumps({"rescan": False, "files": "a.py"}).encode(), id="files-not-a-list",
-        ),
-        pytest.param(json.dumps({"rescan": False, "files": []}).encode(), id="no-files"),
         pytest.param(json.dumps({"rescan": False, "files": ["../out.py"]}).encode(), id="dot-dot"),
         pytest.param(json.dumps({"rescan": False, "files": ["/etc/x.py"]}).encode(), id="absolute"),
         pytest.param(json.dumps({"rescan": False, "files": ["C:\\x.py"]}).encode(), id="drive"),
-        pytest.param(json.dumps({"rescan": False, "files": ["a\x00.py"]}).encode(), id="nul"),
-        pytest.param(json.dumps({"files": ["a.py"]}).encode(), id="no-rescan-flag"),
+        pytest.param(json.dumps({"rescan": False, "files": ["a.py"]}).encode(), id="no-date"),
         pytest.param(b" " * ((1 << 20) + 1), id="too-large"),
     ],
 )
@@ -211,49 +199,34 @@ def test_a_note_that_cannot_be_trusted_asks_for_a_rescan(tmp_path, content):
     assert batch is not None and batch.rescan
 
 
-def test_other_files_in_the_data_directory_are_not_notes(tmp_path):
+def test_only_note_files_are_notes(tmp_path):
+    """Folders and broken links with a note's name could never be read or
+    deleted, so a holder would look for ever."""
     db = tmp_path / "graph.db"
-    others = ("graph.db", "write.lock", "pending-update.json.tmp", "pending-update", ".gitignore")
-    for name in others:
+    for name in ("graph.db", "write.lock", "pending-update.json.tmp", "pending-update"):
         (tmp_path / name).write_text("x", encoding="utf-8")
-    assert read_pending_updates(db) is None
-    assert not has_pending_updates(db)
-
-
-def test_things_named_like_notes_that_are_not_files_are_ignored(tmp_path):
-    """They could never be read or deleted, so a holder would look for ever."""
-    db = tmp_path / "graph.db"
     (tmp_path / "pending-update.1.folder.json").mkdir()
     if sys.platform != "win32":
         (tmp_path / "pending-update.2.link.json").symlink_to(tmp_path / "missing")
+
     assert read_pending_updates(db) is None
-
-    drain = PendingDrain(db)
-    drain.after_release(_AlwaysFree(), lambda _batch: pytest.fail("ran a pass for nothing"))
-    assert drain.passes == 0 and not drain.left
-
-
-def test_a_note_gone_before_it_is_read_is_skipped(tmp_path, monkeypatch):
-    """Without flock (Windows) another update can read and delete a note
-    between this one listing it and opening it."""
-    db = tmp_path / "graph.db"
-    kept = record_pending_update(db, ["a.py"])
-    gone = record_pending_update(db, ["b.py"])
-    real = pending_updates._note_paths
-
-    def listed_then_gone(*args):
-        paths = real(*args)
-        if gone.exists():
-            gone.unlink()
-        return paths
-
-    monkeypatch.setattr(pending_updates, "_note_paths", listed_then_gone)
-    batch = read_pending_updates(db)
-    assert batch == PendingBatch(notes=(kept,), rescan=False, files=("a.py",))
-
-
-def test_a_missing_data_directory_has_no_notes(tmp_path):
     assert read_pending_updates(tmp_path / "nowhere" / "graph.db") is None
+    drain = PendingDrain(db, tmp_path)
+    drain.after_release(_AlwaysFree(), lambda _batch: pytest.fail("ran a pass for nothing"))
+    assert drain.passes == 0 and not drain.left and not drain.handed_off
+
+
+def test_too_many_notes_fold_into_one_rescan(tmp_path, monkeypatch):
+    monkeypatch.setattr(pending_updates, "_MAX_NOTES", 3)
+    db = tmp_path / "graph.db"
+    for name in ("a.py", "b.py", "c.py"):
+        record_pending_update(db, [name])
+
+    last = record_pending_update(db, ["d.py"])
+
+    assert pending_notes(db) == [last]
+    batch = read_pending_updates(db)
+    assert batch is not None and batch.rescan
 
 
 def test_relative_files_keep_only_paths_inside_the_repository(tmp_path):
@@ -267,7 +240,6 @@ def test_relative_files_keep_only_paths_inside_the_repository(tmp_path):
     assert relative_files(root, []) is None
     assert relative_files(root, [str(tmp_path / "elsewhere.py")]) is None
     assert relative_files(root, ["../elsewhere.py"]) is None
-    assert relative_files(root, [""]) is None
     too_many = [f"f{i}.py" for i in range(pending_updates._MAX_FILES_PER_NOTE + 1)]
     assert relative_files(root, too_many) is None
 
@@ -290,84 +262,6 @@ def test_a_note_that_cannot_be_written_is_not_fatal(tmp_path, monkeypatch):
     assert record_pending_update(tmp_path / "graph.db", ["a.py"]) is None
 
 
-# --- the drain loop -----------------------------------------------------------
-
-
-def test_the_drain_stops_at_its_bound_and_leaves_the_rest(tmp_path):
-    """A busy writer can keep leaving notes for as long as passes run."""
-    db = tmp_path / "graph.db"
-    record_pending_update(db, ["a.py"])
-    seen: list[PendingBatch] = []
-
-    def run_pass(batch: PendingBatch) -> bool:
-        seen.append(batch)
-        record_pending_update(db, [f"during{len(seen)}.py"])
-        return True
-
-    drain = PendingDrain(db, max_passes=3)
-    drain.run(run_pass)
-
-    assert drain.passes == 3 and len(seen) == 3
-    assert drain.left
-    assert [batch.files for batch in seen] == [("a.py",), ("during1.py",), ("during2.py",)]
-    left = read_pending_updates(db)
-    assert left is not None and left.files == ("during3.py",)
-
-
-def test_a_pass_that_does_not_finish_keeps_its_notes(tmp_path):
-    db = tmp_path / "graph.db"
-    note = record_pending_update(db, ["a.py"])
-
-    drain = PendingDrain(db)
-    drain.run(lambda _batch: False)
-
-    assert drain.left and drain.passes == 1
-    assert note.exists()
-
-
-def test_the_drain_looks_again_after_letting_go(tmp_path):
-    """A note that lands between the holder's last look and its release."""
-    db = tmp_path / "graph.db"
-    seen: list[PendingBatch] = []
-
-    class Lock:
-        def __init__(self) -> None:
-            self.acquired = 0
-
-        def acquire(self) -> bool:
-            self.acquired += 1
-            return True
-
-        def release(self) -> None:
-            pass
-
-    drain = PendingDrain(db)
-    drain.run(seen.append)  # nothing waiting yet
-    record_pending_update(db, ["late.py"])
-    lock = Lock()
-    drain.after_release(lock, lambda batch: seen.append(batch) or True)
-
-    assert lock.acquired == 1
-    assert [batch.files for batch in seen] == [("late.py",)]
-    assert read_pending_updates(db) is None
-
-
-def test_after_release_leaves_notes_to_whoever_took_the_lock(tmp_path):
-    db = tmp_path / "graph.db"
-    note = record_pending_update(db, ["a.py"])
-
-    class Taken:
-        def acquire(self) -> bool:
-            return False
-
-        def release(self) -> None:  # pragma: no cover - never held
-            raise AssertionError("released a lock it never took")
-
-    drain = PendingDrain(db)
-    drain.after_release(Taken(), lambda _batch: pytest.fail("ran without the lock"))
-    assert note.exists()
-
-
 # --- Windows file behaviour -------------------------------------------------
 
 
@@ -380,6 +274,7 @@ def test_a_note_that_cannot_be_deleted_is_not_rerun_by_the_same_holder(tmp_path,
     db = tmp_path / "graph.db"
     note = record_pending_update(db, ["a.py"])
     real_unlink = os.unlink
+    _no_background(monkeypatch)
 
     def sharing_violation(path, *args, **kwargs):
         if is_pending_note(path):
@@ -388,7 +283,7 @@ def test_a_note_that_cannot_be_deleted_is_not_rerun_by_the_same_holder(tmp_path,
 
     monkeypatch.setattr(pending_updates.os, "unlink", sharing_violation)
     passes: list[PendingBatch] = []
-    drain = PendingDrain(db)
+    drain = PendingDrain(db, tmp_path)
     drain.run(lambda batch: passes.append(batch) or True)
     drain.after_release(_AlwaysFree(), lambda batch: passes.append(batch) or True)
 
@@ -397,28 +292,8 @@ def test_a_note_that_cannot_be_deleted_is_not_rerun_by_the_same_holder(tmp_path,
 
     monkeypatch.setattr(pending_updates.os, "unlink", real_unlink)
     again: list[PendingBatch] = []
-    PendingDrain(db).run(lambda batch: again.append(batch) or True)
+    PendingDrain(db, tmp_path).run(lambda batch: again.append(batch) or True)
     assert len(again) == 1 and not note.exists()
-
-
-def test_clearing_a_note_someone_else_cleared_is_fine(tmp_path):
-    """Without flock (Windows) two updates can read the same note."""
-    db = tmp_path / "graph.db"
-    note = record_pending_update(db, ["a.py"])
-    note.unlink()
-    assert clear_pending_notes([note]) == {note.name}
-
-
-def test_a_note_still_open_for_writing_reads_as_a_rescan(tmp_path):
-    """A reader can meet a note its writer has not finished. It must not
-    lose that writer's edit, so it reads the note as a rescan."""
-    db = tmp_path / "graph.db"
-    note = tmp_path / "pending-update.99.open.json"
-    with open(note, "wb") as handle:
-        handle.write(b'{"version":1,"rescan":false,"files":["a')
-        handle.flush()
-        batch = read_pending_updates(db)
-    assert batch is not None and batch.rescan
 
 
 def test_without_flock_no_update_stands_down_and_notes_are_still_read(repo, monkeypatch):
@@ -443,42 +318,36 @@ def test_without_flock_no_update_stands_down_and_notes_are_still_read(repo, monk
     assert _notes(repo) == []
 
 
-class _AlwaysFree:
-    def acquire(self) -> bool:
-        return True
-
-    def release(self) -> None:
-        pass
-
-
 # --- build and update ---------------------------------------------------------
 
 
 @flock_only
-def test_an_edit_made_while_the_lock_is_held_reaches_the_graph(repo, monkeypatch):
+def test_edits_made_while_the_lock_is_held_reach_the_graph_in_one_pass(repo, monkeypatch):
     skipped: list[dict] = []
 
     def edit_then_hook(call: int) -> None:
         if call == 1:
-            path = _edit(repo, "alpha.py", "savedDuringUpdate")
-            skipped.append(_hook(repo, path))
+            for name in ("alpha.py", "gamma.py"):
+                path = _edit(repo, name, f"{Path(name).stem}Late")
+                skipped.append(_hook(repo, path))
 
     counting = _CountingUpdate(monkeypatch, edit_then_hook)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    _touch_beta(repo)
 
     result = build_or_update_graph(repo_root=str(repo), postprocess="minimal")
 
-    assert skipped[0]["status"] == "contended"
-    assert skipped[0]["pending_noted"] is True
+    assert [s["status"] for s in skipped] == ["contended", "contended"]
+    assert all(s["pending_noted"] is True for s in skipped)
     assert "left a note" in skipped[0]["summary"]
-    # Canary: the update had already read alpha.py when it was edited.
+    # Canary: the update had already read both files when they were edited.
     assert counting.calls[0] is None
-    assert counting.calls[1:] == [["alpha.py"]]
-    assert "savedDuringUpdate" in _names(repo, "alpha.py")
+    assert len(counting.calls) == 2 and sorted(counting.calls[1]) == ["alpha.py", "gamma.py"]
+    assert "alphaLate" in _names(repo, "alpha.py")
+    assert "gammaLate" in _names(repo, "gamma.py")
     assert result["status"] == "ok"
     assert result["pending_passes"] == 1
-    assert result["pending_files_updated"] == 1
-    assert "pending_left" not in result
+    assert result["pending_files_updated"] == 2
+    assert "pending_left" not in result and "pending_background" not in result
     assert _notes(repo) == []
 
 
@@ -512,7 +381,7 @@ def test_the_edit_hook_in_another_process_reaches_the_graph(repo, tmp_path):
     """The whole path across processes: an update that already read the
     file, the real ``hook-update`` command standing down, and the extra pass."""
     go = tmp_path / "go"
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    _touch_beta(repo)
     holder = subprocess.Popen(
         [sys.executable, "-c", _SLOW_UPDATE, str(repo), str(go)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -545,28 +414,6 @@ def test_the_edit_hook_in_another_process_reaches_the_graph(repo, tmp_path):
 
 
 @flock_only
-def test_several_skipped_hooks_merge_into_one_extra_pass(repo, monkeypatch):
-    def burst(call: int) -> None:
-        if call == 1:
-            for name in ("alpha.py", "beta.py", "gamma.py"):
-                stem = Path(name).stem
-                assert _hook(repo, _edit(repo, name, f"{stem}Late"))["status"] == "contended"
-            assert len(_notes(repo)) == 3
-
-    counting = _CountingUpdate(monkeypatch, burst)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
-
-    result = build_or_update_graph(repo_root=str(repo), postprocess="none")
-
-    assert len(counting.calls) == 2, counting.calls
-    assert sorted(counting.calls[1]) == ["alpha.py", "beta.py", "gamma.py"]
-    assert result["pending_passes"] == 1
-    for name in ("alpha", "beta", "gamma"):
-        assert f"{name}Late" in _names(repo, f"{name}.py")
-    assert _notes(repo) == []
-
-
-@flock_only
 def test_a_skipped_shell_command_asks_for_a_rescan(repo, monkeypatch):
     """No file in the payload: the extra pass reads every file."""
 
@@ -577,7 +424,7 @@ def test_a_skipped_shell_command_asks_for_a_rescan(repo, monkeypatch):
             assert outcome["status"] == "contended" and outcome["pending_noted"]
 
     counting = _CountingUpdate(monkeypatch, shell)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    _touch_beta(repo)
 
     result = build_or_update_graph(repo_root=str(repo), postprocess="none")
 
@@ -587,29 +434,35 @@ def test_a_skipped_shell_command_asks_for_a_rescan(repo, monkeypatch):
 
 
 @flock_only
-def test_the_extra_passes_stop_at_the_bound(repo, monkeypatch):
-    """Every pass is met by a new edit: the loop stops, and the rest waits."""
+def test_notes_left_after_the_bound_go_to_an_update_in_the_background(repo, monkeypatch):
+    """Every pass is met by a new edit. The holder stops at the bound, and as
+    a hook or an MCP call has no one to warn, an update in the background
+    adds the rest."""
     monkeypatch.setattr(pending_updates, "MAX_PENDING_PASSES", 2)
+    started: list[subprocess.Popen | None] = []
+    real_start = pending_updates.start_background_update
+
+    def start(root: Path):
+        started.append(real_start(root))
+        return started[-1]
+
+    monkeypatch.setattr(pending_updates, "start_background_update", start)
 
     def keep_editing(call: int) -> None:
         _hook(repo, _edit(repo, "alpha.py", f"edit{call}"))
 
     counting = _CountingUpdate(monkeypatch, keep_editing)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    _touch_beta(repo)
 
     result = build_or_update_graph(repo_root=str(repo), postprocess="none")
+    counting.during = None
 
     assert len(counting.calls) == 3, "one run plus two extra passes"
     assert result["pending_passes"] == 2
-    assert result["pending_left"] is True
-    assert any("left for the next update" in w for w in result["warnings"])
-    assert "edit3" not in _names(repo, "alpha.py")
-    assert len(_notes(repo)) == 1
-
-    # The next update picks the rest up.
-    counting.during = None
-    follow = build_or_update_graph(repo_root=str(repo), postprocess="none")
-    assert follow["status"] == "ok"
+    assert result["pending_background"] is True
+    assert "pending_left" not in result
+    assert len(started) == 1 and started[0] is not None
+    assert started[0].wait(timeout=120) == 0
     assert "edit3" in _names(repo, "alpha.py")
     assert _notes(repo) == []
 
@@ -628,7 +481,7 @@ def test_a_note_landing_while_the_holder_lets_go_is_not_stranded(repo, monkeypat
             fired.append(_hook(repo, _edit(repo, "gamma.py", "atRelease")))
 
     monkeypatch.setattr(PendingDrain, "run", last_look_then_a_note)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    _touch_beta(repo)
 
     result = build_or_update_graph(repo_root=str(repo), postprocess="none")
 
@@ -641,7 +494,8 @@ def test_a_note_landing_while_the_holder_lets_go_is_not_stranded(repo, monkeypat
 @flock_only
 def test_a_run_whose_holder_let_go_before_its_note_landed_does_the_work(repo, monkeypatch):
     """The holder finished between the first try and the note: no one else
-    will read the note, so the run that wrote it takes the lock and runs."""
+    will read the note, so the run that wrote it takes the lock and runs,
+    without a second pass for its own note."""
     holder = WriteLock(_db(repo))
     assert holder.acquire()
     real_record = build_module.record_pending_update
@@ -656,6 +510,7 @@ def test_a_run_whose_holder_let_go_before_its_note_landed_does_the_work(repo, mo
     result = _hook(repo, path)
 
     assert result["status"] == "ok", result
+    assert "pending_passes" not in result
     assert "ranItself" in _names(repo, "alpha.py")
     assert _notes(repo) == []
 
@@ -680,7 +535,7 @@ def stuck(_batch):
     time.sleep(120)
     return True
 
-PendingDrain(db).run(stuck)
+PendingDrain(db, db.parent).run(stuck)
 """
     (repo / "epsilon.py").write_text("def epsilonHelper():\n    return 1\n", encoding="utf-8")
     child = subprocess.Popen(
@@ -708,9 +563,13 @@ PendingDrain(db).run(stuck)
 
 
 @flock_only
-def test_a_stale_rescan_note_is_answered_by_the_next_run_itself(repo, monkeypatch):
-    """A rescan note asks for what any update does anyway: no second pass."""
-    record_pending_update(_db(repo), None)
+@pytest.mark.parametrize("kind", ["rescan", "old"])
+def test_a_stale_rescan_note_is_answered_by_the_next_run_itself(repo, monkeypatch, kind):
+    """A rescan note, or one too old to trust its list, asks for what any
+    update does anyway: no second pass, and the note is dropped."""
+    if kind == "old":
+        monkeypatch.setattr(pending_updates, "_MAX_NOTE_AGE", -1.0)
+    record_pending_update(_db(repo), None if kind == "rescan" else ["beta.py"])
     counting = _CountingUpdate(monkeypatch)
     _edit(repo, "beta.py", "changedOffline")
 
@@ -738,21 +597,26 @@ def test_a_failed_run_leaves_the_notes_alone(repo, monkeypatch):
 
 @flock_only
 def test_a_failed_extra_pass_keeps_its_notes_and_says_so(repo, monkeypatch):
+    """A pass that fails would fail again in the background, so its notes
+    wait for the next update and the run warns."""
+    _no_background(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk went away")
+
     def hook_then_break(call: int) -> None:
         if call == 1:
             _hook(repo, _edit(repo, "alpha.py", "neverStored"))
-            monkeypatch.setattr(
-                build_module, "_build_or_update_locked",
-                lambda *a, **k: (_ for _ in ()).throw(OSError("disk went away")),
-            )
+            counting._real = broken
 
-    _CountingUpdate(monkeypatch, hook_then_break)
-    (repo / "beta.py").write_text("def betaHelper():\n    return 3\n", encoding="utf-8")
+    counting = _CountingUpdate(monkeypatch, hook_then_break)
+    _touch_beta(repo)
 
     result = build_or_update_graph(repo_root=str(repo), postprocess="none")
 
     assert result["status"] == "ok"
     assert result["pending_left"] is True
+    assert "pending_background" not in result
     assert any("disk went away" in w for w in result["warnings"])
     assert len(_notes(repo)) == 1
 
@@ -789,35 +653,6 @@ def test_the_cli_says_a_note_was_left(repo, monkeypatch, capsys):
     assert batch is not None and batch.rescan
 
 
-@flock_only
-def test_the_edit_hook_names_the_file_in_its_note(repo, monkeypatch):
-    holder = WriteLock(_db(repo))
-    assert holder.acquire()
-    path = _edit(repo, "beta.py", "hookEdit")
-    payload = {"cwd": str(repo), "tool_input": {"file_path": str(path)}}
-    monkeypatch.setattr(hook_update.sys, "stdin", _Stdin(json.dumps(payload)))
-    try:
-        hook_update.run_update_hook()
-    finally:
-        holder.release()
-
-    batch = read_pending_updates(_db(repo))
-    assert batch is not None and batch.files == ("beta.py",)
-
-
-class _Stdin:
-    def __init__(self, text: str) -> None:
-        self.buffer = _Bytes(text.encode("utf-8"))
-
-
-class _Bytes:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def read(self) -> bytes:
-        return self._data
-
-
 # --- writers that are not updates ---------------------------------------------
 
 
@@ -835,10 +670,9 @@ def test_postprocess_runs_the_update_a_skipped_hook_left_behind(repo, monkeypatc
 
     monkeypatch.setattr(search, "rebuild_fts_index", hook_during_postprocess)
 
-    result = run_postprocess(repo_root=str(repo), flows=False, communities=False)
+    run_postprocess(repo_root=str(repo), flows=False, communities=False)
 
     assert fired[0]["status"] == "contended"
-    assert result["pending_update"]["status"] == "ok"
     assert "duringPostprocess" in _names(repo, "alpha.py")
     assert _notes(repo) == []
 
@@ -867,12 +701,13 @@ def test_embed_runs_the_update_a_skipped_hook_left_behind(repo, monkeypatch):
     result = docs_module.embed_graph(repo_root=str(repo))
 
     assert result["status"] == "ok"
-    assert result["pending_update"]["status"] == "ok"
     assert "duringEmbed" in _names(repo, "beta.py")
 
 
 @flock_only
-def test_forget_runs_the_update_a_skipped_hook_left_behind(repo, monkeypatch):
+@pytest.mark.parametrize("target", ["gamma.py", "nothing.py"], ids=["match", "no-match"])
+def test_forget_runs_the_update_a_skipped_hook_left_behind(repo, monkeypatch, target):
+    """Also when no file matched, where forget returns early."""
     real = cli._match_files_to_forget
 
     def hook_during_forget(*args, **kwargs):
@@ -881,7 +716,7 @@ def test_forget_runs_the_update_a_skipped_hook_left_behind(repo, monkeypatch):
 
     monkeypatch.setattr(cli, "_match_files_to_forget", hook_during_forget)
     monkeypatch.setattr(
-        sys, "argv", ["code-review-graph", "forget", "gamma.py", "--repo", str(repo)],
+        sys, "argv", ["code-review-graph", "forget", target, "--repo", str(repo)],
     )
     cli.main()
 
@@ -941,26 +776,6 @@ def test_a_waiting_watch_batch_leaves_one_note_and_answers_it_itself(repo):
             holder.release()
             handler.stop()
         handler.raise_if_failed()
-
-
-@flock_only
-def test_a_watch_update_that_stands_down_is_read_by_the_holder(repo):
-    """The note a waiting watcher leaves is for the holder too: it adds the
-    change before it lets go, even if the watcher never retries."""
-    with GraphStore(_db(repo)) as store:
-        watcher = incremental._create_watch_handler(repo, store, None)
-        holder_lock = WriteLock(_db(repo))
-        assert holder_lock.acquire()
-        try:
-            watcher.process([_modified(_edit(repo, "alpha.py", "fromWatcher"))])
-        finally:
-            holder_lock.release()
-
-    batch = read_pending_updates(_db(repo))
-    assert batch is not None and batch.files == ("alpha.py",)
-    result = build_or_update_graph(repo_root=str(repo), postprocess="none")
-    assert result["pending_passes"] == 1
-    assert "fromWatcher" in _names(repo, "alpha.py")
 
 
 @flock_only

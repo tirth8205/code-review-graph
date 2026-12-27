@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import sqlite3
 import time
@@ -36,8 +37,8 @@ from ..pending_updates import (
     PendingBatch,
     PendingDrain,
     asks_for_rescan,
-    has_pending_updates,
-    list_pending_notes,
+    clear_pending_notes,
+    pending_notes,
     record_pending_update,
     relative_files,
 )
@@ -521,8 +522,9 @@ def build_or_update_graph(
     second call was saved, so the second call leaves a pending-update note in
     the data directory (see :mod:`code_review_graph.pending_updates`). Before
     this function lets go of the lock it runs one more incremental pass for
-    any notes, up to ``MAX_PENDING_PASSES`` times, so an edit made during a
-    write still reaches the graph.
+    any notes, up to ``MAX_PENDING_PASSES`` times, and starts an update in the
+    background for any still waiting, so an edit made during a write still
+    reaches the graph.
 
     Args:
         full_rebuild: If True, re-parse every file. If False (default),
@@ -575,42 +577,24 @@ def build_or_update_graph(
         that stood down because another build held the lock returns
         ``status: contended``, ``skipped: True`` and ``holder_pid``, and
         ``pending_noted: True`` when it left a note for the running write.
-        A run that did extra passes for notes reports ``pending_passes``, and
-        ``pending_left: True`` when some notes are left for the next update.
+        A run that did extra passes for notes reports ``pending_passes``,
+        ``pending_background: True`` when it started an update in the
+        background for the rest, and ``pending_left: True`` when a pass failed
+        and its notes wait for the next update.
     """
     root = _resolve_root(repo_root)
     db_path = get_db_path(root, read_only=True)
-    lock, contended = _lock_or_leave_note(
-        db_path, wait_for_lock, root, edited_files if leave_note else None, leave_note,
-    )
+    lock, contended = _lock_or_leave_note(db_path, wait_for_lock, root, edited_files, leave_note)
     if contended is not None:
         return contended
 
-    def run(
-        *,
-        full: bool,
-        base_ref: str | None,
-        recover: bool,
-        provider: str | None,
-        model: str | None,
-        changed: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return _build_or_update_locked(
-            root,
-            db_path,
-            full_rebuild=full,
-            base=base_ref,
-            postprocess=postprocess,
-            recurse_submodules=recurse_submodules,
-            embedding_provider=provider,
-            embedding_model=model,
-            recover_corrupt=recover,
-            enrich=enrich,
-            follow_symlinks=follow_symlinks,
-            changed_files=changed,
-        )
+    # One build or update under the lock: this run's own, then a pass per batch.
+    locked = functools.partial(
+        _build_or_update_locked, root, db_path, postprocess=postprocess,
+        recurse_submodules=recurse_submodules, enrich=enrich, follow_symlinks=follow_symlinks,
+    )
 
-    drain = PendingDrain(db_path)
+    drain = PendingDrain(db_path, root)
     pass_results: list[dict[str, Any]] = []
     pass_failures: list[str] = []
 
@@ -618,9 +602,9 @@ def build_or_update_graph(
         # A pass serves edits other callers made. Its own failure is reported
         # as a warning on this run, and its notes stay for the next update.
         try:
-            outcome = run(
-                full=False, base_ref=None, recover=False, provider=None, model=None,
-                changed=None if batch.rescan else list(batch.files),
+            outcome = locked(
+                full_rebuild=False, base=None, embedding_provider=None, embedding_model=None,
+                recover_corrupt=False, changed_files=None if batch.rescan else list(batch.files),
             )
         except (CodeReviewGraphError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
             logger.warning("Extra update pass for changes made meanwhile failed: %s", exc)
@@ -638,13 +622,10 @@ def build_or_update_graph(
         # about to do: read every file that can have changed. A note naming
         # files still gets its own pass below, which costs a hash check per
         # file, because a file can be one this run does not look for.
-        waiting = [note for note in list_pending_notes(db_path) if asks_for_rescan(note)]
-        result = run(
-            full=full_rebuild,
-            base_ref=base,
-            recover=recover_corrupt,
-            provider=embedding_provider,
-            model=embedding_model,
+        waiting = [note for note in pending_notes(db_path) if asks_for_rescan(note)]
+        result = locked(
+            full_rebuild=full_rebuild, base=base, embedding_provider=embedding_provider,
+            embedding_model=embedding_model, recover_corrupt=recover_corrupt,
         )
         if result.get("status") != "error":
             drain.covered(waiting)
@@ -667,7 +648,7 @@ def _report_pending_passes(
 
     Kept out of the common response so a hook's usual answer does not grow.
     """
-    if not drain.passes and not drain.left:
+    if not drain.passes and not drain.left and not drain.handed_off:
         return
     if drain.passes:
         updated = sum(
@@ -690,6 +671,12 @@ def _report_pending_passes(
                 result["status"] = "partial"
         if failed:
             result["errors"] = list(failed.values())
+    if drain.handed_off:
+        result["pending_background"] = True
+        result["summary"] = (
+            f"{result.get('summary', '')} An update in the background adds the "
+            "changes made since."
+        ).strip()
     warnings = list(result.get("warnings") or [])
     warnings.extend(f"Extra update pass failed: {failure}" for failure in pass_failures)
     if drain.left:
@@ -1019,6 +1006,9 @@ def _lock_or_leave_note(
     if leave_note:
         note = record_pending_update(db_path, relative_files(root, edited_files))
         if note is not None and lock.acquire():
+            # This run now does the work itself: its own note would only cost
+            # a second pass.
+            clear_pending_notes([note])
             return lock, None
     outcome = _NOTED_OUTCOME if note is not None else "skipped instead of repeating the work"
     response = _write_skipped_response(db_path, lock.holder_pid(), outcome)
@@ -1035,16 +1025,18 @@ def run_pending_updates(root: Path, db_path: Path) -> dict[str, Any] | None:
     the update's result, or None when no note was waiting. A failed update is
     logged, not raised: its notes stay for the next update.
     """
-    if not has_pending_updates(db_path):
+    if not pending_notes(db_path):
         return None
     try:
-        return build_or_update_graph(
+        update = build_or_update_graph(
             full_rebuild=False, repo_root=str(root), postprocess="minimal",
             leave_note=False,
         )
     except (CodeReviewGraphError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
         logger.warning("Could not run the update a skipped run left a note for: %s", exc)
         return None
+    logger.info("Updated the graph for changes made meanwhile: %s", update.get("summary"))
+    return update
 
 
 def _write_skipped_response(
@@ -1116,9 +1108,7 @@ def run_postprocess(
 
     Returns:
         Summary of what was computed, or ``status: contended`` when another
-        writer held the lock. ``pending_update`` holds the status and summary
-        of the update this run ran once it let go, for an update that stood
-        down meanwhile and left a note.
+        writer held the lock.
     """
     root = _resolve_root(repo_root)
     db_path = get_db_path(root, read_only=True)
@@ -1275,21 +1265,12 @@ def run_postprocess(
             result["summary"] = "Post-processing complete."
         if warnings:
             result["warnings"] = warnings
+        return result
     finally:
         try:
             if store is not None:
                 store.close()
         finally:
             lock.release()
-    _note_pending_update(result, run_pending_updates(root, db_path))
-    return result
-
-
-def _note_pending_update(result: dict[str, Any], update: dict[str, Any] | None) -> None:
-    """Say, briefly, that a write ran the update a skipped run left behind."""
-    if update is None:
-        return
-    result["pending_update"] = {
-        "status": update.get("status"),
-        "summary": update.get("summary"),
-    }
+            # An update that started meanwhile stood down and left a note.
+            run_pending_updates(root, db_path)

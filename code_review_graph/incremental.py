@@ -60,7 +60,6 @@ from .pending_updates import (
     PendingBatch,
     PendingDrain,
     is_pending_note,
-    pending_dir,
     record_pending_update,
 )
 
@@ -5433,7 +5432,7 @@ def _create_watch_handler(
                         logger.warning("Cannot note a waiting watch batch: %s", exc)
                     debouncer.requeue(events)
                     return
-                drain = PendingDrain(store.db_path)
+                drain = PendingDrain(store.db_path, repo_root)
                 # Recorded before the work so a stalled watcher is distinguishable
                 # from a watcher whose repository is simply quiet.
                 self.last_event_at = time.time()
@@ -5491,7 +5490,7 @@ def _create_watch_handler(
     processor = WatchBatchProcessor()
     debouncer = _WatchDebouncer(_DEBOUNCE_SECONDS, processor.process)
     write_lock_file = write_lock_path(store.db_path)
-    notes_dir = pending_dir(store.db_path)
+    notes_dir = store.db_path.parent
 
     class GraphUpdateHandler(FileSystemEventHandler):
         def dispatch(self, event: FileSystemEvent) -> None:
@@ -5718,7 +5717,7 @@ def watch(
             observer_started = True
             write_lock = WriteLock(store.db_path)
             if _wait_for_watch_write_lock(write_lock, supervisor, stop_event):
-                drain = PendingDrain(store.db_path)
+                drain = PendingDrain(store.db_path, repo_root)
                 try:
                     initial = incremental_update(
                         repo_root, store, changed_files=[], follow_symlinks=follow_symlinks,

@@ -1259,6 +1259,8 @@ def _report_pending_passes(result: dict, quiet: bool) -> None:
     passes = result.get("pending_passes")
     if passes and not quiet:
         print(f"Also ran {passes} more pass(es) for changes made during the run.")
+    if result.get("pending_background") and not quiet:
+        print("Started an update in the background for changes made since.")
     if result.get("pending_left"):
         print(
             "Warning: some changes made during the run are left for the next "
@@ -1488,7 +1490,9 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                             store.close()
                     finally:
                         brief_lock.release()
-                _run_pending_updates(repo_root, db_path)
+                from .tools.build import run_pending_updates
+
+                run_pending_updates(repo_root, db_path)
 
 
 def _print_savings_panel(
@@ -1599,17 +1603,11 @@ def _handle_forget(args, repo_root: Path, db_path: Path, *, legacy: bool = False
         finally:
             if lock is not None:
                 lock.release()
-    if lock is not None:
-        _run_pending_updates(repo_root, db_path)
+                # Also after an early return: an update that started
+                # meanwhile stood down and left a note.
+                from .tools.build import run_pending_updates
 
-
-def _run_pending_updates(repo_root: Path, db_path: Path) -> None:
-    """Run the update a skipped run left a note for while this command wrote."""
-    from .tools.build import run_pending_updates
-
-    update = run_pending_updates(repo_root, db_path)
-    if update is not None:
-        logger.info("Updated the graph for changes made meanwhile: %s", update.get("summary"))
+                run_pending_updates(repo_root, db_path)
 
 
 def main() -> None:

@@ -543,13 +543,16 @@ exit `75` (`EX_TEMPFAIL`).
   one more update for all the notes at once, so an edit saved during a write
   still reaches the graph. `postprocess`, `embed` and `forget` run that update
   once they finish. The message then says `left a note`.
-- After three extra passes the rest wait for the next update, and `update`
-  prints `Warning: some changes made during the run are left for the next
-  update`. Run `code-review-graph update` to add them now.
+- After three extra passes the write starts one `update` in the background
+  for the rest. Only when an extra pass fails does `update` print `Warning:
+  some changes made during the run are left for the next update`. Run
+  `code-review-graph update` to add them now.
 - A note is deleted only after its update finished, so a write that is killed
-  leaves its notes, and the next update reads them. A note that cannot be read
-  is treated as a rescan. Deleting a note by hand is safe: the next update
-  still checks every file the graph holds and asks Git for new ones.
+  leaves its notes, and the next update reads them. A note that cannot be read,
+  or is older than an hour, is treated as a rescan. Past 100 notes, the next
+  one asks for a rescan and replaces them all. Deleting a note by hand is safe:
+  the next update still checks every file the graph holds and asks Git for new
+  ones.
 - Two different repositories never block each other, and a graph stored
   outside the working tree (`CRG_DATA_DIR`, `--data-dir`) keeps its lock with
   it.

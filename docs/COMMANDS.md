@@ -573,10 +573,11 @@ running, this tool, `run_postprocess_tool` and `embed_graph_tool`
 return at once with `status: "contended"`, `skipped: true` and the `holder_pid`.
 This tool also sets `pending_noted: true`: it left a note, and the running write
 updates the graph again for it, so there is no need to retry. A run that did such
-extra passes reports `pending_passes`, and `pending_left: true` if some are left
-for the next update. An embedding refresh on a graph with no embeddings yet embeds
-nothing and sets `embeddings_refresh_skipped: true`; run `embed_graph_tool` once
-first.
+extra passes reports `pending_passes`, `pending_background: true` if it started an
+update in the background for the rest, and `pending_left: true` if a pass failed and
+its notes wait for the next update. An embedding refresh on a graph with no
+embeddings yet embeds nothing and sets `embeddings_refresh_skipped: true`; run
+`embed_graph_tool` once first.
 
 #### `run_postprocess_tool`
 ```
