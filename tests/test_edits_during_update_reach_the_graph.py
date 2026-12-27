@@ -17,6 +17,8 @@ one more incremental pass for the notes before it lets go. These tests pin:
   (``postprocess``, ``embed``, ``forget``) run the update they held up;
 * Windows file behaviour: no ``flock`` there, and a file another process has
   open cannot be deleted.
+
+Added in PR #1351.
 """
 
 from __future__ import annotations
