@@ -44,7 +44,7 @@ from ..incremental import (
     path_within_repo,
 )
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
-from ..parser_epoch import CURRENT, check_store
+from ..parser_epoch import check_store
 from ..search import hybrid_search
 from ..uncertainty import (
     NOT_LOOKED_UP,
@@ -2235,7 +2235,7 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
             f"  Last updated: {stats.last_updated or 'never'}",
             "  Parser: " + (
                 parser_check.description
-                if parser_check.state == CURRENT and not parser_check.pending_files
+                if parser_check.problem is None
                 else f"{parser_check.state} - {parser_check.message}"
             ),
             "",

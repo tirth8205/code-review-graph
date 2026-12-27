@@ -7,17 +7,18 @@
 - The graph now records which parser built it: a parser epoch, the
   tree-sitter-language-pack version and the code-review-graph version, in the
   metadata table (no schema change). When the epoch or the grammars change,
-  the next `update` parses every file again, once. It warns and asks you to
-  run `build` instead when the last full build says that would take more than
-  15 seconds (`CRG_REPARSE_MAX_SECONDS`), so a hook is never stopped half way
-  through, or when `forget` dropped files that a full build would bring back.
-  A new code-review-graph version alone never causes a re-parse. A file that
-  fails to parse keeps its rows and is tried again on each `update`, and so is
-  a file that another copy, with another parser, updated. A graph built before
-  this has no record: `status`, `doctor` and the MCP tools warn and ask for one
-  `build`, and `update` leaves it as it is. `status --json`, `doctor --json`,
-  `list_graph_stats_tool` and `build_or_update_graph_tool` have a new `parser`
-  object.
+  the next `update` parses every file again, once. It leaves that to `build`
+  when the last full build says it would take more than 15 seconds
+  (`CRG_REPARSE_MAX_SECONDS`), so a hook has time to finish, or when `forget`
+  dropped files that a full build would bring back. A new code-review-graph
+  version alone never causes a re-parse. A file that another copy, with
+  another parser, updated is parsed again on the next `update`. A file that
+  fails to parse keeps its rows and is parsed again when it changes. A graph
+  built before this, or rebuilt since by an older release, has no record:
+  `update` leaves it as it is, and `status`, `doctor` and
+  `list_graph_stats_tool` ask for one `build`. `update` never warns about any
+  of this, so hooks stay quiet. `status --json`, `doctor --json` and
+  `list_graph_stats_tool` have a new `parser` object.
 
 ### Changed
 

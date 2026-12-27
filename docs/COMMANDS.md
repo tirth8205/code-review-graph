@@ -261,12 +261,13 @@ A hook or CI job can tell these apart without reading the message. `75` is
   epoch or tree-sitter-language-pack version differs, `update` parses every
   file again once and prints `Full rebuild (the parser changed since the last
   full build)`. If the last full build says that would take more than
-  `CRG_REPARSE_MAX_SECONDS` (default 15), it updates as usual and prints a
-  `Warning:` line asking for `build`. A new code-review-graph version alone
-  changes nothing. A graph built by an older release has no record: `update`
-  warns and leaves it, and one `build` records it. `status` prints a
-  `Parser:` line whenever the record is not this copy's, and `status --json`
-  always has a `parser` object:
+  `CRG_REPARSE_MAX_SECONDS` (default 15), it updates as usual. A new
+  code-review-graph version alone changes nothing. A graph built by an older
+  release, or rebuilt since by one, has no record: `update` leaves it, and one
+  `build` records it. `update` never warns about the parser, as hooks run it.
+  `status` prints a `Parser:` line whenever the record is not this copy's, or
+  files hold rows another parser wrote, and `status --json` always has a
+  `parser` object:
 
   ```json
   "parser": {
@@ -276,6 +277,7 @@ A hook or CI job can tell these apart without reading the message. `75` is
     "recorded": {"epoch": 1, "grammar_version": "0.13.0", "crg_version": "2.4.0"},
     "running": {"epoch": 2, "grammar_version": "0.13.0", "crg_version": "2.4.0.1"},
     "pending_files": 0,
+    "failed_files": 0,
     "estimated_reparse_seconds": 4.2,
     "message": "The parser changed since the graph was built (...). The next 'code-review-graph update' re-parses every file once."
   }
@@ -283,11 +285,12 @@ A hook or CI job can tell these apart without reading the message. `75` is
 
   `state` is `current`, `outdated`, `newer` (a newer copy built it; this copy
   leaves it alone) or `unknown` (no record). `action` is what to run: `none`,
-  `update`, `build` or `upgrade`. `pending_files` counts files whose rows
-  another parser wrote (they failed to parse in the last full build, or
-  another copy updated them); an update by a copy with the recorded parser
-  parses them again. `update` never parses every file by itself when `forget`
-  dropped files, as a full build brings them back.
+  `update`, `build` or `upgrade`. `pending_files` counts files another copy,
+  with another parser, updated; an update by a copy with the recorded parser
+  parses them again. `failed_files` counts files the recorded parser could
+  not parse, which keep older rows; each is parsed again when it changes.
+  `update` never parses every file by itself when `forget` dropped files, as
+  a full build brings them back.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
@@ -595,11 +598,11 @@ error. The CLI's `--embedding-model` takes any model.
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
 
-The result has a `parser` object, the same as `status --json` has (see the
-CLI notes above). When the parser changed since the last full build, an
-update parses every file again and sets `build_type: "full"` and
-`recovery_reason: "parser_changed"`; when that would be slow, or the graph has
-no record, the update runs as usual and `warnings` says to run a full build.
+When the parser changed since the last full build, an update parses every
+file again and sets `build_type: "full"` and `recovery_reason:
+"parser_changed"`. When that would be slow, or the graph has no record, the
+update runs as usual and says nothing about it; `list_graph_stats_tool`
+reports it (see the CLI notes above).
 
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`

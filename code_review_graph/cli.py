@@ -1419,10 +1419,6 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                     f" (postprocess={pp})"
                 )
         _warn_failed_files(result)
-        parser_message = (result.get("parser") or {}).get("message")
-        if parser_message and not args.quiet:
-            sys.stdout.flush()
-            print(f"Warning: {parser_message}", file=sys.stderr)
 
         # --brief: append a one-line change-impact summary with the same
         # estimated context-savings approximation that detect-changes uses.

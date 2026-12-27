@@ -16,14 +16,22 @@ keys in one transaction:
     The code-review-graph version, for people to read. It is never compared:
     a release with the same epoch and grammars stores the same rows, so a new
     version alone must not cost a rebuild.
+``parser_built_at``
+    The ``last_updated`` time that build wrote. A release from before the
+    record leaves the record in place when it runs a full build, so when
+    ``last_build_type`` is ``full`` and ``last_updated`` is another time, an
+    older copy rebuilt the graph and the record no longer holds.
 ``parser_parse_seconds`` and ``parser_parse_files``
     How long that build took and how many files it held, so ``update`` can
     guess how long re-parsing every file again would take.
 ``parser_pending_files``
-    Files whose rows the recorded parser did not write: files that failed to
-    parse in that build and keep older rows, and files another copy, with
-    another parser, updated since. Each update by a copy with the recorded
-    parser parses them again, and drops the ones that parse.
+    Files whose rows another copy, with another parser, wrote since. Each
+    update by a copy with the recorded parser parses them again, whatever
+    their hash, and drops them from the list.
+``parser_failed_files``
+    Files the recorded parser could not parse, which keep older rows. The
+    same parser fails the same bytes again, so they are not forced: each is
+    parsed again when it changes, and leaves the list once it parses.
 
 How a graph compares with the running copy (:func:`check_parser_record`):
 
@@ -32,18 +40,25 @@ How a graph compares with the running copy (:func:`check_parser_record`):
 ``outdated``
     The graph's epoch or grammars are older. ``update`` re-parses every file
     once when the guess says it takes at most ``CRG_REPARSE_MAX_SECONDS``
-    (default 15 seconds, well inside the 30 seconds an editor hook gets);
-    otherwise it warns and asks for ``build``. A hook killed half way through
-    a long re-parse would leave the graph half built, and every later hook
-    would start the same long build again. It also asks for ``build`` when
-    ``forget`` dropped files, as a full build brings them back.
+    (default 15 seconds). The guess is the last full build's time to collect,
+    parse and resolve files, scaled to the graph's size now. It leaves out
+    post-processing and any wait for the write lock, so the default is half
+    the 30 seconds an editor hook gets, to leave room for those. Otherwise
+    ``update`` leaves the graph as it is, and ``status`` and ``doctor`` ask
+    for ``build``: a hook killed half way through a long re-parse would leave
+    the graph half built, and every later hook would start the same long
+    build again. They also ask for ``build`` when ``forget`` dropped files,
+    as a full build brings them back.
 ``newer``
-    A newer copy parsed it. This copy warns and leaves it alone: re-parsing
-    here would only be undone by that copy, and two copies taking turns would
-    re-parse everything on every update.
+    A newer copy parsed it. This copy leaves it alone: re-parsing here would
+    only be undone by that copy, and two copies taking turns would re-parse
+    everything on every update.
 ``unknown``
-    No record, because an older release built the graph. Warned about, never
-    rebuilt by ``update``. ``build`` records it.
+    No record, because an older release built the graph (or rebuilt it after
+    the record was written). Never rebuilt by ``update``. ``build`` records it.
+
+``update`` never warns about any of this, as hooks run it and must stay
+quiet. ``status``, ``doctor`` and ``list_graph_stats_tool`` report it.
 
 Versions are put in one fixed order (see :func:`_order_key`), so two copies
 can never each see the other's record as older.
@@ -68,24 +83,35 @@ from .graph import _sanitize_name
 #: Bump by one, by hand, in the same change as any parser change that makes
 #: unchanged source store different nodes or edges: a new node or edge kind,
 #: a respelled qualified name, other line spans. The next ``update`` then
-#: re-parses every file once (or asks for ``build`` on a large graph).
-#: A change that only touches files of one language can use one of the
-#: narrower per-language versions in ``incremental.py`` instead, which
-#: re-parse only those files.
+#: re-parses every file once (or ``status`` asks for ``build`` on a large
+#: graph). A change that only respells member names can bump one of the
+#: identity versions in ``incremental.py`` instead: ``CSHARP_IDENTITY_VERSION``
+#: (C# files), ``NESTED_SCOPE_IDENTITY_VERSION`` (files with nested classes)
+#: and ``JAVA_RECORD_IDENTITY_VERSION`` (Java files that may declare a record)
+#: re-parse only those files; ``CPP_IDENTITY_VERSION`` rebuilds a graph that
+#: holds C++.
 PARSER_EPOCH = 1
 
 EPOCH_KEY = "parser_epoch"
 GRAMMAR_KEY = "parser_grammar_version"
 CRG_VERSION_KEY = "parser_crg_version"
+BUILT_AT_KEY = "parser_built_at"
 SECONDS_KEY = "parser_parse_seconds"
 FILES_KEY = "parser_parse_files"
 PENDING_KEY = "parser_pending_files"
-RECORD_KEYS = (EPOCH_KEY, GRAMMAR_KEY, CRG_VERSION_KEY, SECONDS_KEY, FILES_KEY, PENDING_KEY)
+FAILED_KEY = "parser_failed_files"
+RECORD_KEYS = (
+    EPOCH_KEY, GRAMMAR_KEY, CRG_VERSION_KEY, BUILT_AT_KEY, SECONDS_KEY, FILES_KEY,
+    PENDING_KEY, FAILED_KEY,
+)
 #: ``forget`` sets it to ``1``. A full build brings forgotten files back, so
 #: ``update`` must not start one on its own.
 FORGOTTEN_KEY = "intentionally_incomplete"
+#: Written by every build and update, by every release.
+BUILD_TYPE_KEY = "last_build_type"
+LAST_UPDATED_KEY = "last_updated"
 #: Every key :func:`check_parser_record` reads.
-CHECK_KEYS = (*RECORD_KEYS, FORGOTTEN_KEY)
+CHECK_KEYS = (*RECORD_KEYS, FORGOTTEN_KEY, BUILD_TYPE_KEY, LAST_UPDATED_KEY)
 
 GRAMMAR_PACKAGE = "tree-sitter-language-pack"
 DEFAULT_REPARSE_MAX_SECONDS = 15.0
@@ -218,6 +244,9 @@ class ParserCheck:
     estimated_seconds: Optional[float]
     max_seconds: float
     has_forgotten_files: bool = False
+    failed_files: tuple[str, ...] = ()
+    #: A record is there, but an older copy ran a full build after it.
+    record_replaced: bool = False
 
     @property
     def reparse_on_update(self) -> bool:
@@ -251,7 +280,7 @@ class ParserCheck:
 
     @property
     def problem(self) -> Optional[str]:
-        """What is wrong, in one sentence, or None when nothing is."""
+        """What is wrong, in a sentence or two, or None when nothing is."""
         if self.state == UNKNOWN:
             return (
                 "The graph does not record which parser built it (an older copy "
@@ -261,13 +290,17 @@ class ParserCheck:
             return f"The parser changed since the graph was built ({self._differences()})."
         if self.state == NEWER:
             return f"A newer copy of code-review-graph built this graph ({self._differences()})."
+        parts = []
         if self.pending_files:
-            return (
-                f"{len(self.pending_files)} file(s) hold rows another parser wrote: "
-                "they failed to parse in the last full build, or another copy "
-                "updated them."
+            parts.append(
+                f"{len(self.pending_files)} file(s) hold rows another copy's parser wrote."
             )
-        return None
+        if self.failed_files:
+            parts.append(
+                f"{len(self.failed_files)} file(s) failed to parse with this parser "
+                "and keep older rows."
+            )
+        return " ".join(parts) or None
 
     @property
     def note(self) -> Optional[str]:
@@ -305,9 +338,16 @@ class ParserCheck:
                 "Upgrade this copy, or run 'code-review-graph build' to re-parse "
                 "every file with it."
             )
+        parts = []
         if self.pending_files:
-            return "The next 'code-review-graph update' parses them again."
-        return None
+            parts.append(
+                "The next 'code-review-graph update' parses the files another copy wrote again."
+            )
+        if self.failed_files:
+            parts.append(
+                "Fix or ignore the files that failed; each is parsed again when it changes."
+            )
+        return " ".join(parts) or None
 
     @property
     def message(self) -> Optional[str]:
@@ -345,6 +385,7 @@ class ParserCheck:
                 "crg_version": self.running_crg_version,
             },
             "pending_files": len(self.pending_files),
+            "failed_files": len(self.failed_files),
             "estimated_reparse_seconds": (
                 None if self.estimated_seconds is None else round(self.estimated_seconds, 1)
             ),
@@ -366,6 +407,14 @@ def check_parser_record(
     recorded_epoch = _int(get_metadata(EPOCH_KEY))
     recorded_grammar = _clean(get_metadata(GRAMMAR_KEY))
     recorded_version = _clean(get_metadata(CRG_VERSION_KEY))
+    # An older release's full build leaves the record but replaces the rows.
+    replaced = (
+        recorded_epoch is not None
+        and get_metadata(BUILD_TYPE_KEY) == "full"
+        and get_metadata(LAST_UPDATED_KEY) != get_metadata(BUILT_AT_KEY)
+    )
+    if replaced:
+        recorded_epoch = recorded_grammar = recorded_version = None
     running_grammar = running_grammar_version()
     max_seconds = reparse_max_seconds()
     forgotten = get_metadata(FORGOTTEN_KEY) == "1"
@@ -376,6 +425,7 @@ def check_parser_record(
         changed: tuple[str, ...] = (),
         pending: tuple[str, ...] = (),
         estimate: Optional[float] = None,
+        failed: tuple[str, ...] = (),
     ) -> ParserCheck:
         return ParserCheck(
             state=state,
@@ -391,6 +441,8 @@ def check_parser_record(
             estimated_seconds=estimate,
             max_seconds=max_seconds,
             has_forgotten_files=forgotten,
+            failed_files=failed,
+            record_replaced=replaced,
         )
 
     if recorded_epoch is None:
@@ -402,9 +454,10 @@ def check_parser_record(
         name for name, order in (("epoch", epoch_order), ("grammar", grammar_order)) if order
     )
     pending = _pending(get_metadata(PENDING_KEY))
+    failed = tuple(path for path in _pending(get_metadata(FAILED_KEY)) if path not in pending)
     if epoch_order > 0 or grammar_order > 0:
         # Any part newer: leave it, so two copies cannot take turns.
-        return make(NEWER, ACTION_UPGRADE, changed, pending)
+        return make(NEWER, ACTION_UPGRADE, changed, pending, failed=failed)
     if changed:
         estimate = _estimate_seconds(get_metadata, count_files)
         allowed = (
@@ -415,8 +468,9 @@ def check_parser_record(
         )
         return make(
             OUTDATED, ACTION_UPDATE if allowed else ACTION_BUILD, changed, pending, estimate,
+            failed,
         )
-    return make(CURRENT, ACTION_NONE, pending=pending)
+    return make(CURRENT, ACTION_NONE, pending=pending, failed=failed)
 
 
 def _estimate_seconds(
@@ -442,9 +496,22 @@ def check_store(store: Any) -> ParserCheck:
     return check_parser_record(store.get_metadata, store.count_file_nodes)
 
 
-def store_pending_files(store: Any, files: Iterable[str]) -> None:
-    """Replace the pending list; the files that still fail stay on it."""
-    store.set_metadata(PENDING_KEY, json.dumps(sorted({Path(f).as_posix() for f in files})))
+def _paths_json(files: Iterable[str]) -> str:
+    return json.dumps(sorted({Path(path).as_posix() for path in files}))
+
+
+def store_file_lists(store: Any, *, pending: Iterable[str], failed: Iterable[str]) -> None:
+    """Replace the pending and failed lists together."""
+    store.set_metadata_many({PENDING_KEY: _paths_json(pending), FAILED_KEY: _paths_json(failed)})
+
+
+def clear_record(store: Any) -> None:
+    """Blank the record, so the graph reads ``unknown`` until the next build.
+
+    For a record an older copy's full build replaced: the check spots that
+    only while ``last_build_type`` is ``full``, and the next update changes it.
+    """
+    store.set_metadata_many({key: "" for key in RECORD_KEYS})
 
 
 def record_full_parse(
@@ -452,13 +519,14 @@ def record_full_parse(
     *,
     seconds: float,
     failed: Iterable[str],
+    built_at: str,
 ) -> None:
     """Record that every file was just parsed by this copy.
 
     *failed* are the repository-relative files that did not parse; they keep
-    older rows, so they go on the pending list rather than block the record.
+    older rows, so they go on the failed list rather than block the record.
     Holding the whole record back for one bad file would re-parse everything
-    on every update.
+    on every update. *built_at* is the ``last_updated`` time the build wrote.
     """
     store.set_metadata_many({
         EPOCH_KEY: str(PARSER_EPOCH),
@@ -466,5 +534,7 @@ def record_full_parse(
         CRG_VERSION_KEY: __version__,
         SECONDS_KEY: f"{max(0.0, seconds):.3f}",
         FILES_KEY: str(max(0, int(store.count_file_nodes()))),
-        PENDING_KEY: json.dumps(sorted({Path(path).as_posix() for path in failed})),
+        BUILT_AT_KEY: built_at,
+        PENDING_KEY: "[]",
+        FAILED_KEY: _paths_json(failed),
     })

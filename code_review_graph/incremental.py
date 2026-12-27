@@ -3388,7 +3388,8 @@ def full_build(
                     if i % 200 == 0 or i == file_count:
                         logger.info("Progress: %d/%d files parsed", i, file_count)
 
-    store.set_metadata("last_updated", time.strftime("%Y-%m-%dT%H:%M:%S"))
+    built_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+    store.set_metadata("last_updated", built_at)
     store.set_metadata("last_build_type", "full")
     store.set_metadata("intentionally_incomplete", "0")
     store.set_metadata(
@@ -3422,7 +3423,7 @@ def full_build(
     store.set_metadata(_DEPENDENTS_PENDING_KEY, "[]")
     # Every file was parsed by this copy, so the graph's rows are its parser's,
     # except a failed file's that are left from before: those go on the
-    # pending list. A failed file with no rows has nothing out of date.
+    # failed list. A failed file with no rows has nothing out of date.
     parser_epoch.record_full_parse(
         store,
         seconds=time.perf_counter() - started,
@@ -3430,6 +3431,7 @@ def full_build(
             error["file"] for error in errors
             if store.get_nodes_by_file(str(repo_root / error["file"]))
         ],
+        built_at=built_at,
     )
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
@@ -3487,10 +3489,12 @@ def incremental_update(
     follow_symlinks: bool | None = None,
     *,
     reconcile_followed: bool = False,
+    recurse_submodules: bool | None = None,
 ) -> dict:
     """Incremental update: re-parse changed + dependent files only.
 
-    *enrich* is as for :func:`full_build`.
+    *enrich* and *recurse_submodules* are as for :func:`full_build`; the
+    second is used only when this update has to parse every file.
 
     *follow_symlinks* matches :func:`full_build`: when on (or when the graph
     holds files a followed folder brought in), a reconciling update also
@@ -3522,9 +3526,15 @@ def incremental_update(
     # ``build_or_update_graph`` makes this choice before it gets here; this is
     # for callers that come straight here, such as the watcher.
     parser_check = parser_epoch.check_store(store)
+    if parser_check.record_replaced:
+        # Seen only while ``last_build_type`` is ``full``, and this update is
+        # about to change it: blank the record so the graph stays unknown.
+        parser_epoch.clear_record(store)
     if parser_check.reparse_on_update:
         logger.info("%s Re-parsing every file now.", parser_check.problem)
-        rebuilt = full_build(repo_root, store, enrich=enrich, follow_symlinks=follow)
+        rebuilt = full_build(
+            repo_root, store, recurse_submodules, enrich=enrich, follow_symlinks=follow,
+        )
         return {
             "files_updated": rebuilt["files_parsed"],
             "files_parsed": rebuilt["files_parsed"],
@@ -3545,12 +3555,12 @@ def incremental_update(
         }
     if parser_check.state != parser_epoch.CURRENT:
         logger.debug("Parser record is %s: %s", parser_check.state, parser_check.message)
-    # Files whose rows another parser wrote (they failed in the last full
-    # build, or another copy updated them): parsed again, whatever their hash.
-    pending_parser = (
-        set(parser_check.pending_files)
-        if parser_check.state == parser_epoch.CURRENT else set()
-    )
+    # Files whose rows another copy's parser wrote: parsed again, whatever
+    # their hash. Files this parser failed on are not: the same bytes fail
+    # again, so they wait for a change like any other file.
+    current_parser = parser_check.state == parser_epoch.CURRENT
+    pending_parser = set(parser_check.pending_files) if current_parser else set()
+    failed_parser = set(parser_check.failed_files) if current_parser else set()
 
     identity_pending = _load_cpp_identity_pending(store)
     if (
@@ -3561,7 +3571,9 @@ def incremental_update(
         logger.info(
             "C++ identity format changed; rebuilding the graph before incremental update",
         )
-        rebuilt = full_build(repo_root, store, enrich=enrich, follow_symlinks=follow)
+        rebuilt = full_build(
+            repo_root, store, recurse_submodules, enrich=enrich, follow_symlinks=follow,
+        )
         return {
             "files_updated": rebuilt["files_parsed"],
             "total_nodes": rebuilt["total_nodes"],
@@ -3913,21 +3925,17 @@ def incremental_update(
     failed_dependents = dependent_files & {error["file"] for error in errors}
     if failed_dependents != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
-    if pending_parser:
-        # Parsed, gone or now ignored: off the list. Failed again: kept.
-        still_failing = pending_parser & {error["file"] for error in errors}
-        if still_failing != pending_parser:
-            parser_epoch.store_pending_files(store, still_failing)
-    elif parser_check.parses_differently:
+    error_files = {Path(error["file"]).as_posix() for error in errors}
+    if parser_check.parses_differently:
         # Not the recorded parser, so the rows just stored are not the ones it
         # would store. Listed, the copy with that parser parses them again;
         # a build clears the list.
         already = set(parser_check.pending_files)
-        stored_here = {
-            Path(path).as_posix() for path in to_parse
-        } - {Path(error["file"]).as_posix() for error in errors}
+        stored_here = {Path(path).as_posix() for path in to_parse} - error_files
         if not stored_here <= already:
-            parser_epoch.store_pending_files(store, already | stored_here)
+            parser_epoch.store_file_lists(
+                store, pending=already | stored_here, failed=parser_check.failed_files,
+            )
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
@@ -3942,6 +3950,19 @@ def incremental_update(
         removed_files = store.remove_files_permanently(
             to_remove, stored_paths=True,
         )
+    if pending_parser or failed_parser:
+        # A file whose whole rows were just stored comes off both lists. A
+        # forced file that failed again joins the failed list. A file with no
+        # rows left (gone, or now ignored) has nothing out of date.
+        rows_stored = {
+            Path(path).as_posix() for path in to_parse if path not in edges_only
+        } - error_files
+        failed_now = {
+            path for path in (failed_parser | (pending_parser & error_files)) - rows_stored
+            if store.get_nodes_by_file(str(repo_root / path))
+        }
+        if pending_parser or failed_now != failed_parser:
+            parser_epoch.store_file_lists(store, pending=(), failed=failed_now)
 
     # Remap surviving community IDs onto replacement nodes, drop orphan flow
     # rows, and remove community rows that no longer have any members.

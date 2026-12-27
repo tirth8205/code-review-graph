@@ -618,9 +618,9 @@ again.
 
 ## `Parser: OUTDATED`, `Parser: UNKNOWN` or `Parser: NEWER`
 
-**Symptom.** `status`, `update` or `doctor` says the parser changed since the
-graph was built, that the graph does not record which parser built it, or that
-a newer copy built it.
+**Symptom.** `status` or `doctor` says the parser changed since the graph was
+built, that the graph does not record which parser built it, or that a newer
+copy built it.
 
 **Cause.** A full build records which parser built the graph: a parser epoch,
 the tree-sitter-language-pack version and the code-review-graph version. A
@@ -635,19 +635,22 @@ is never a cause.
   `code-review-graph update`, or wait for a hook to run it. It happens once.
 - `OUTDATED` and the message names `build`: parsing every file again would take
   longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
-  seconds, so an editor hook is never stopped half way through), or `forget`
-  dropped files that a full build would bring back. Run
-  `code-review-graph build` once. Set the variable higher to let `update` do it.
-- `UNKNOWN`: an older release built the graph. `update` keeps working and
-  leaves it; run `code-review-graph build` once to record the parser.
+  seconds, so an editor hook has time to finish), or `forget` dropped files
+  that a full build would bring back. Run `code-review-graph build` once. Set
+  the variable higher to let `update` do it.
+- `UNKNOWN`: an older release built the graph, or rebuilt it since. `update`
+  keeps working and leaves it; run `code-review-graph build` once to record
+  the parser.
 - `NEWER`: another copy, newer than this one, built the graph. This copy does
   not parse everything again, or the two copies would take turns doing so on
   every update. Upgrade this copy (`doctor` shows which copies you have), or
   run `build` to parse every file with this one.
-- `N file(s) hold rows another parser wrote`: they failed to parse in the last
-  full build and keep older rows, or another copy with another parser updated
-  them. The next `update` by this copy parses them again. A file that keeps
-  failing stays on the list; fix or ignore it.
+- `N file(s) hold rows another copy's parser wrote`: another copy, with
+  another parser, updated them. The next `update` by this copy parses them
+  again.
+- `N file(s) failed to parse with this parser and keep older rows`: fix or
+  ignore them. Each is parsed again when it changes, and leaves the list once
+  it parses.
 
 ## Empty or incomplete graph (poisoned `graph.db`)
 

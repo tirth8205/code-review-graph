@@ -633,7 +633,9 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
         conn = sqlite3.connect(_read_only_uri(db_path), uri=True, timeout=2)
         try:
             schema = get_schema_version(conn)
-            keys = (BUILD_STATE_KEY, "git_head_sha", "last_updated", *CHECK_KEYS)
+            keys = tuple(dict.fromkeys(
+                (BUILD_STATE_KEY, "git_head_sha", "last_updated", *CHECK_KEYS)
+            ))
             metadata = dict(conn.execute(
                 "SELECT key, value FROM metadata WHERE key IN "  # nosec B608
                 f"({', '.join('?' for _ in keys)})",
@@ -719,15 +721,18 @@ def _check_parser(metadata: dict[str, Any], files: int) -> tuple[dict[str, Any],
     The graph still answers; at worst some rows are out of date, and the
     message says which command puts that right.
     """
-    from .parser_epoch import CURRENT, check_parser_record
+    from .parser_epoch import NEWER, check_parser_record
 
     check = check_parser_record(metadata.get, lambda: files)
-    if check.state == CURRENT and not check.pending_files:
+    if check.problem is None:
         return check.to_json(), Finding(OK, f"Parser: {check.description}.")
     if check.fix_command:
         fix = f"Run: {check.fix_command}"
-    else:
+    elif check.state == NEWER:
         fix = f"Upgrade this copy ({_UPGRADE_ANY}), or run: code-review-graph build"
+    else:
+        # Only files that failed to parse: no command puts them right.
+        fix = check.fix or ""
     # The fix line names the command. For ``update`` the sentence says what
     # it will do, since a plain update is not an obvious answer.
     parts = [check.problem, check.note]

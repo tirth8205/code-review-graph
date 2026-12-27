@@ -577,8 +577,8 @@ def build_or_update_graph(
             full_rebuild = True
 
         # The parser changed since the last full build: re-parse every file
-        # once, when that is quick enough to do here. Otherwise the result
-        # warns and asks for ``build`` (see parser_epoch).
+        # once, when that is quick enough to do here. Otherwise the update
+        # runs as usual, and ``status`` and ``doctor`` ask for ``build``.
         parser_before = parser_epoch.check_store(store)
         if not full_rebuild and parser_before.reparse_on_update:
             logger.info("%s Re-parsing every file.", parser_before.problem)
@@ -631,7 +631,7 @@ def build_or_update_graph(
             try:
                 result = incremental_update(
                     root, store, base=base_resolved, enrich=enrich,
-                    follow_symlinks=follow_symlinks,
+                    follow_symlinks=follow_symlinks, recurse_submodules=recurse_submodules,
                 )
             except RuntimeError as exc:
                 # Change discovery or root validation failed before anything was
@@ -688,7 +688,6 @@ def build_or_update_graph(
                             noop_warnings: list[str] = []
                             _report_refresh_skipped(noop_result, noop_warnings)
                             noop_result["warnings"] = noop_warnings
-                    _report_parser(store, noop_result)
                     return noop_result
 
                 # Older builds could leave FTS drift behind a complete marker.
@@ -736,7 +735,6 @@ def build_or_update_graph(
                         _report_refresh_skipped(build_result, embedding_warnings)
                         build_result.setdefault("warnings", []).extend(embedding_warnings)
                 build_result["postprocess_level"] = postprocess_level
-                _report_parser(store, build_result)
                 return build_result
             summary = (
                 f"Incremental update: {result['files_updated']} files re-parsed, "
@@ -819,7 +817,7 @@ def build_or_update_graph(
                 POSTPROCESS_PENDING if rows_changed else (previous_state or ""),
             )
         build_result["repaired_interrupted_build"] = interrupted
-        _report_parser(store, build_result)
+        _report_parser_reparse(build_result)
         return build_result
     finally:
         try:
@@ -829,20 +827,18 @@ def build_or_update_graph(
             lock.release()
 
 
-def _report_parser(store: Any, build_result: dict[str, Any]) -> None:
-    """Say which parser the graph's rows now come from, and warn when it is not this one.
+def _report_parser_reparse(build_result: dict[str, Any]) -> None:
+    """Start the summary with why every file was parsed, when the parser changed.
 
-    Read after the build, so a re-parse reports the record it just wrote.
+    Nothing else about the parser goes in a build result. Hooks build and
+    update all the time, so a warning here would repeat on every one of them;
+    ``status``, ``doctor`` and ``list_graph_stats_tool`` report it instead.
     """
-    check = parser_epoch.check_store(store)
-    build_result["parser"] = check.to_json()
     if build_result.get("recovery_reason") == "parser_changed":
         build_result["summary"] = (
             "The parser changed since the last full build, so every file was "
             f"re-parsed. {build_result.get('summary', '')}"
         ).strip()
-    if check.message:
-        build_result.setdefault("warnings", []).append(check.message)
 
 
 def _lock_or_skip(

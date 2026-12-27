@@ -894,7 +894,7 @@ def test_status_names_the_missing_parser_record(upgrade_run: UpgradeRun) -> None
 
 
 def test_the_first_update_never_claims_a_parser_record(upgrade_run: UpgradeRun) -> None:
-    """``update`` warns about a graph with no parser record and leaves it so.
+    """``update`` leaves a graph with no parser record as it is.
 
     Only a full parse may write the record. The first update can still do one
     for reasons of its own (a C++ identity change, say); then the record must

@@ -3,16 +3,18 @@
 Every full build writes ``parser_epoch``, the tree-sitter-language-pack
 version and the code-review-graph version to the graph's metadata. When the
 epoch or the grammars differ from the running copy's, ``update`` re-parses
-every file once, or warns and asks for ``build`` when that would be slow. A
-new code-review-graph version alone changes nothing, a graph with no record is
-"unknown" (warned about, never rebuilt by ``update``), and a graph a newer copy
-built is left alone so two copies cannot take turns re-parsing everything.
+every file once, or leaves it for ``build`` when that would be slow. A new
+code-review-graph version alone changes nothing, a graph with no record is
+"unknown" (never rebuilt by ``update``), and a graph a newer copy built is left
+alone so two copies cannot take turns re-parsing everything. ``update`` never
+warns about any of this, as hooks run it; ``status`` and ``doctor`` do.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -97,6 +99,11 @@ def _set(repo: Path, **values: str | None) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def _state(repo: Path) -> str:
+    with GraphStore(get_db_path(repo)) as store:
+        return parser_epoch.check_store(store).state
 
 
 def _forget_record(repo: Path) -> None:
@@ -318,15 +325,47 @@ def test_only_safe_relative_paths_stay_pending():
     assert check.pending_files == ("ok.py", "pkg/x.py")
     assert check.state == CURRENT
     assert check.fix_command == "code-review-graph update"
-    assert "2 file(s) hold rows another parser wrote" in (check.message or "")
+    assert "2 file(s) hold rows another copy's parser wrote" in (check.message or "")
     assert _check(**{parser_epoch.PENDING_KEY: "{not json"}).pending_files == ()
+
+
+def test_files_that_failed_are_reported_but_not_forced():
+    check = _check(**{parser_epoch.FAILED_KEY: json.dumps(["bad.py"])})
+    assert (check.state, check.failed_files, check.pending_files) == (CURRENT, ("bad.py",), ())
+    # No command fixes a file the parser cannot read, so none is named.
+    assert check.fix_command is None
+    assert "1 file(s) failed to parse with this parser" in (check.message or "")
+    assert "parsed again when it changes" in (check.message or "")
+
+
+def test_a_full_build_by_a_release_without_the_record_makes_it_unknown():
+    """Such a release writes ``last_updated`` and ``last_build_type`` but
+    leaves the record, so a full build at another time means its rows."""
+    built = {
+        parser_epoch.BUILT_AT_KEY: "2026-01-01T00:00:00",
+        parser_epoch.LAST_UPDATED_KEY: "2026-01-01T00:00:00",
+        parser_epoch.BUILD_TYPE_KEY: "full",
+    }
+    assert _check(**built).state == CURRENT
+    # Any update since, by any release, writes "incremental": not a rebuild.
+    assert _check(**{
+        **built,
+        parser_epoch.LAST_UPDATED_KEY: "2026-02-01T00:00:00",
+        parser_epoch.BUILD_TYPE_KEY: "incremental",
+    }).state == CURRENT
+
+    check = _check(**{**built, parser_epoch.LAST_UPDATED_KEY: "2026-02-01T00:00:00"})
+    assert (check.state, check.action, check.record_replaced) == (UNKNOWN, "build", True)
+    assert (check.recorded_epoch, check.recorded_grammar, check.recorded_crg_version) == (
+        None, None, None,
+    )
 
 
 def test_the_json_shape():
     data = _check(**{parser_epoch.GRAMMAR_KEY: "0.0.1"}).to_json()
     assert set(data) == {
         "state", "action", "changed", "recorded", "running", "pending_files",
-        "estimated_reparse_seconds", "message",
+        "failed_files", "estimated_reparse_seconds", "message",
     }
     assert data["recorded"] == {
         "epoch": parser_epoch.PARSER_EPOCH, "grammar_version": "0.0.1",
@@ -337,7 +376,7 @@ def test_the_json_shape():
         "crg_version": __version__,
     }
     assert (data["state"], data["action"], data["changed"]) == ("outdated", "update", ["grammar"])
-    assert data["pending_files"] == 0
+    assert data["pending_files"] == data["failed_files"] == 0
     assert data["estimated_reparse_seconds"] == 1.0
     assert isinstance(data["message"], str)
     json.dumps(data)
@@ -355,11 +394,13 @@ def test_a_full_build_records_the_parser(repo):
     assert meta[parser_epoch.CRG_VERSION_KEY] == __version__
     assert float(meta[parser_epoch.SECONDS_KEY]) >= 0
     assert meta[parser_epoch.FILES_KEY] == "2"
+    assert meta[parser_epoch.BUILT_AT_KEY] == meta["last_updated"]
     assert json.loads(meta[parser_epoch.PENDING_KEY]) == []
+    assert json.loads(meta[parser_epoch.FAILED_KEY]) == []
 
 
 def test_the_record_lives_in_the_existing_metadata_table(repo):
-    """No new table and no schema change: the record is six metadata rows."""
+    """No new table and no schema change: the record is eight metadata rows."""
     from code_review_graph.migrations import LATEST_VERSION
 
     conn = sqlite3.connect(get_db_path(repo))
@@ -395,7 +436,6 @@ def test_update_on_a_current_graph_stays_incremental(repo):
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
     assert result["changed_files"] == ["c.py"]
-    assert result["parser"]["state"] == "current"
     assert "warnings" not in result
 
 
@@ -405,7 +445,6 @@ def test_a_new_crg_version_alone_keeps_update_incremental(repo):
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
     assert result["files_updated"] == 1
-    assert result["parser"]["state"] == "current"
     # The record names the copy that last parsed every file, so it stays.
     assert _metadata(repo)[parser_epoch.CRG_VERSION_KEY] == "0.0.1"
 
@@ -421,8 +460,7 @@ def test_a_new_epoch_re_parses_every_file_once(repo, monkeypatch):
     assert result["recovery_reason"] == "parser_changed"
     assert result["files_parsed"] == 3
     assert result["summary"].startswith("The parser changed since the last full build")
-    assert result["parser"]["state"] == "current"
-    assert result["parser"]["recorded"]["epoch"] == parser_epoch.PARSER_EPOCH
+    assert _state(repo) == CURRENT
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(parser_epoch.PARSER_EPOCH)
 
     # Once: the next update is incremental again.
@@ -437,40 +475,60 @@ def test_new_grammars_re_parse_every_file_once(repo, monkeypatch):
     assert _metadata(repo)[parser_epoch.GRAMMAR_KEY] == "999.0.0"
 
 
-def test_a_re_parse_keeps_what_fails_and_retries_it(repo, monkeypatch):
-    """A file the new parser cannot read keeps its rows, goes on the pending
-    list, and the next update tries it again whatever its hash says."""
+def test_a_file_that_keeps_failing_waits_for_a_change(repo, monkeypatch):
+    """A file the new parser cannot read keeps its rows and goes on the failed
+    list. The same parser fails the same bytes again, so later updates leave
+    it, and its importers, alone until it changes."""
     with GraphStore(get_db_path(repo)) as store:
-        before = {n.qualified_name for n in store.get_nodes_by_file(str(repo / "pkg" / "b.py"))}
+        before = {n.qualified_name for n in store.get_nodes_by_file(str(repo / "a.py"))}
     assert before
 
     monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
-    _fail_parsing(monkeypatch, "b.py")
-    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
-    assert result["recovery_reason"] == "parser_changed"
-    assert [e["file"] for e in result["errors"]] == ["pkg/b.py"]
-    with GraphStore(get_db_path(repo)) as store:
-        kept = {n.qualified_name for n in store.get_nodes_by_file(str(repo / "pkg" / "b.py"))}
-    assert kept == before
-    assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == ["pkg/b.py"]
-    assert result["parser"]["pending_files"] == 1
-    assert any("hold rows another parser wrote" in w for w in result["warnings"])
+    with monkeypatch.context() as broken:
+        _fail_parsing(broken, "a.py")
+        result = build_or_update_graph(
+            full_rebuild=False, repo_root=str(repo), postprocess="none",
+        )
+        assert result["recovery_reason"] == "parser_changed"
+        assert [e["file"] for e in result["errors"]] == ["a.py"]
+        with GraphStore(get_db_path(repo)) as store:
+            kept = {n.qualified_name for n in store.get_nodes_by_file(str(repo / "a.py"))}
+        assert kept == before
+        assert json.loads(_metadata(repo)[parser_epoch.FAILED_KEY]) == ["a.py"]
+        assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == []
 
-    # Still failing: it stays pending, and the update stays incremental.
-    retried = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
-    assert retried["build_type"] == "incremental"
-    assert "pkg/b.py" in retried["changed_files"]
-    assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == ["pkg/b.py"]
+        # Not tried again, and pkg/b.py, which imports it, is not re-parsed.
+        for _ in range(2):
+            again = build_or_update_graph(
+                full_rebuild=False, repo_root=str(repo), postprocess="none",
+            )
+            assert (again["build_type"], again["files_updated"]) == ("incremental", 0)
+            assert again["changed_files"] == [] and not again["errors"]
+        assert json.loads(_metadata(repo)[parser_epoch.FAILED_KEY]) == ["a.py"]
+        _, findings = doctor.check_graph(repo)
+        [finding] = [f for f in findings if "failed to parse" in f.message]
+        assert finding.status == doctor.WARN
+        assert finding.fix.startswith("Fix or ignore the files that failed")
 
-    # Parses again: off the list, with no change to the file itself.
-    monkeypatch.undo()
-    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
-    monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
+    # Changed, it is parsed like any other file, and comes off the list.
+    _commit(repo, "a.py", "def a():\n    return 2\n")
     fixed = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert fixed["build_type"] == "incremental"
-    assert fixed["files_updated"] == 1
+    assert "a.py" in fixed["changed_files"]
+    assert json.loads(_metadata(repo)[parser_epoch.FAILED_KEY]) == []
+    with GraphStore(get_db_path(repo)) as store:
+        assert parser_epoch.check_store(store).problem is None
+
+
+def test_a_file_another_copy_wrote_that_fails_here_joins_the_failed_list(repo, monkeypatch):
+    _set(repo, **{parser_epoch.PENDING_KEY: json.dumps(["a.py"])})
+    _fail_parsing(monkeypatch, "a.py")
+    tried = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "a.py" in tried["changed_files"]
     assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == []
-    assert fixed["parser"]["pending_files"] == 0
+    assert json.loads(_metadata(repo)[parser_epoch.FAILED_KEY]) == ["a.py"]
+    again = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert again["files_updated"] == 0 and again["changed_files"] == []
 
 
 def test_a_slow_re_parse_is_left_to_build(repo, monkeypatch, capsys):
@@ -481,25 +539,21 @@ def test_a_slow_re_parse_is_left_to_build(repo, monkeypatch, capsys):
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
     assert result["changed_files"] == ["c.py"]
-    assert result["parser"]["state"] == "outdated"
-    assert result["parser"]["action"] == "build"
-    [warning] = result["warnings"]
-    # 600 s for two files, and the graph holds three now.
-    assert "about 900 s" in warning and "Run 'code-review-graph build'" in warning
+    assert "warnings" not in result
 
-    # The CLI says so on stderr, and quiet runs (the hooks) say nothing.
+    # update says nothing about it (hooks run it); status asks for build.
     _commit(repo, "d.py", "def d():\n    return 4\n")
     assert _cli(monkeypatch, "update", "--repo", str(repo), "--skip-postprocess") == 0
-    err = capsys.readouterr().err
-    assert "Warning: The parser changed since the graph was built" in err
-    _commit(repo, "e.py", "def e():\n    return 5\n")
-    assert _cli(monkeypatch, "update", "--repo", str(repo), "--quiet") == 0
     assert "parser" not in capsys.readouterr().err.lower()
+    assert _cli(monkeypatch, "status", "--repo", str(repo)) == 0
+    out = capsys.readouterr().out
+    # 600 s for two files, and the graph holds four now.
+    assert "Parser: OUTDATED - The parser changed" in out
+    assert "about 1200 s" in out and "Run 'code-review-graph build'" in out
 
     # build re-parses and records it.
-    rebuilt = build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
-    assert rebuilt["parser"]["state"] == "current"
-    assert "warnings" not in rebuilt
+    build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
+    assert _state(repo) == CURRENT
 
 
 def test_update_does_not_bring_back_forgotten_files(repo, monkeypatch, capsys):
@@ -510,10 +564,11 @@ def test_update_does_not_bring_back_forgotten_files(repo, monkeypatch, capsys):
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
 
     assert result["build_type"] == "incremental"
-    assert result["parser"]["action"] == "build"
-    assert any("'forget'" in w for w in result["warnings"])
     with GraphStore(get_db_path(repo)) as store:
         assert not store.get_nodes_by_file(str(repo / "pkg" / "b.py"))
+        check = parser_epoch.check_store(store)
+    assert check.action == "build"
+    assert "'forget'" in (check.message or "")
 
 
 def test_a_graph_from_a_newer_copy_is_not_re_parsed(repo):
@@ -521,8 +576,8 @@ def test_a_graph_from_a_newer_copy_is_not_re_parsed(repo):
     _set(repo, **{parser_epoch.EPOCH_KEY: newer})
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
-    assert result["parser"]["state"] == "newer"
-    assert any("newer copy" in w for w in result["warnings"])
+    assert "warnings" not in result
+    assert _state(repo) == NEWER
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == newer
 
 
@@ -533,8 +588,8 @@ def test_rows_an_older_copy_writes_are_parsed_again_by_the_recorded_one(repo, mo
     with monkeypatch.context() as older:
         older.setattr(parser_epoch, "PARSER_EPOCH", recorded - 1)
         _commit(repo, "a.py", "def a():\n    return 10\n")
-        stale = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
-        assert stale["parser"]["state"] == "newer"
+        build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+        assert _state(repo) == NEWER
     # pkg/b.py imports a.py, so its edges were parsed again too.
     assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == ["a.py", "pkg/b.py"]
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(recorded)
@@ -577,15 +632,13 @@ def test_watch_and_other_direct_callers_re_parse_too(repo, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_an_older_graph_is_warned_about_and_never_rebuilt_by_update(repo, monkeypatch, capsys):
+def test_an_older_graph_is_reported_and_never_rebuilt_by_update(repo, monkeypatch, capsys):
     _forget_record(repo)
     _commit(repo, "c.py", "def c():\n    return 3\n")
 
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
     assert result["build_type"] == "incremental"
     assert result["changed_files"] == ["c.py"]
-    assert result["parser"]["state"] == "unknown"
-    assert any("Run 'code-review-graph build'" in w for w in result["warnings"])
     # update must not claim a record for rows it did not re-parse.
     assert parser_epoch.EPOCH_KEY not in _metadata(repo)
 
@@ -610,6 +663,91 @@ def test_an_older_graph_is_warned_about_and_never_rebuilt_by_update(repo, monkey
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(parser_epoch.PARSER_EPOCH)
     assert _cli(monkeypatch, "status", "--repo", str(repo)) == 0
     assert "Parser:" not in capsys.readouterr().out
+
+
+def test_a_hook_update_on_an_older_graph_prints_nothing(repo, monkeypatch, capsys, caplog):
+    """Every graph from before the record reads unknown until a build. Hooks
+    update it all the time, so update must not warn about it on each one."""
+    _forget_record(repo)
+    capsys.readouterr()
+    caplog.set_level(logging.INFO)
+
+    # The pre-commit hook this release writes.
+    _commit(repo, "c.py", "def c():\n    return 3\n")
+    assert _cli(monkeypatch, "update", "--quiet", "--repo", str(repo)) == 0
+    assert capsys.readouterr() == ("", "")
+
+    # The pre-commit hook older releases wrote, with no --quiet.
+    _commit(repo, "d.py", "def d():\n    return 4\n")
+    assert _cli(monkeypatch, "update", "--repo", str(repo)) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "parser" not in out.lower()
+
+    # The edit hooks and the MCP tool get no warning either.
+    _commit(repo, "e.py", "def e():\n    return 5\n")
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "warnings" not in result and "parser" not in result
+    assert _state(repo) == UNKNOWN
+    # A plain update logs at INFO on stderr; nothing there names the parser.
+    assert not [r for r in caplog.records if "parser" in r.getMessage().lower()]
+
+
+def test_a_full_build_by_an_older_release_is_not_read_as_current(repo, monkeypatch):
+    """An older release's ``build`` replaces every row but knows nothing of the
+    record. The graph reads unknown, and stays so after this copy's updates."""
+    from code_review_graph import incremental
+
+    # Built at a known earlier second, so the next build's time is another.
+    _set(repo, last_updated="2026-01-01T00:00:00", **{
+        parser_epoch.BUILT_AT_KEY: "2026-01-01T00:00:00",
+    })
+    assert _state(repo) == CURRENT
+    with monkeypatch.context() as older:
+        older.setattr(incremental.parser_epoch, "record_full_parse", lambda *a, **k: None)
+        with GraphStore(get_db_path(repo)) as store:
+            full_build(repo, store)
+    assert _metadata(repo)["last_build_type"] == "full"
+    assert _state(repo) == UNKNOWN
+
+    # This copy's update writes "incremental", and the graph still reads unknown.
+    _commit(repo, "c.py", "def c():\n    return 3\n")
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert result["build_type"] == "incremental"
+    assert _metadata(repo)["last_build_type"] == "incremental"
+    assert _state(repo) == UNKNOWN
+
+    build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
+    assert _state(repo) == CURRENT
+
+
+def test_a_re_parse_inside_update_keeps_the_submodule_setting(repo, monkeypatch):
+    """``build_or_update_graph(recurse_submodules=True)`` reaches the full
+    build an update starts, or submodule files would be dropped as stale."""
+    from code_review_graph import incremental
+    from code_review_graph.tools import build as build_tool
+
+    seen: list[object] = []
+    real_full_build = incremental.full_build
+    real_update = build_tool.incremental_update
+
+    def spy_full_build(root, store, recurse_submodules=None, **kwargs):
+        seen.append(recurse_submodules)
+        return real_full_build(root, store, recurse_submodules, **kwargs)
+
+    def update_after_the_check(root, store, **kwargs):
+        # The epoch moves after build_or_update_graph's own check, so the
+        # update is the one that re-parses.
+        monkeypatch.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH + 1)
+        return real_update(root, store, **kwargs)
+
+    monkeypatch.setattr(incremental, "full_build", spy_full_build)
+    monkeypatch.setattr(build_tool, "incremental_update", update_after_the_check)
+    result = build_or_update_graph(
+        full_rebuild=False, repo_root=str(repo), postprocess="none", recurse_submodules=True,
+    )
+    assert result["recovery_reason"] == "parser_changed"
+    assert seen == [True]
 
 
 def test_an_older_schema_graph_is_unknown_after_its_migration(tmp_path):
@@ -708,11 +846,12 @@ def test_the_mcp_stats_tool_reports_the_parser(repo):
     assert "Parser: unknown - The graph does not record" in stats["summary"]
 
 
-def test_the_mcp_build_tool_reports_the_parser(repo):
+def test_the_mcp_build_tool_says_nothing_about_the_parser(repo, monkeypatch):
+    """Hooks and agents build all the time; the stats tool reports the parser."""
+    _set(repo, **{parser_epoch.EPOCH_KEY: str(parser_epoch.PARSER_EPOCH + 1)})
     result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
-    assert result["parser"]["state"] == "current"
-    full = build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
-    assert full["parser"]["recorded"]["epoch"] == parser_epoch.PARSER_EPOCH
+    assert "parser" not in result and "warnings" not in result
+    assert list_graph_stats(repo_root=str(repo))["parser"]["state"] == "newer"
 
 
 def test_full_build_called_directly_records_the_parser(tmp_path, monkeypatch):
