@@ -148,10 +148,10 @@ def _print_banner() -> None:
 """)
 
 
-#: Every command a user types, grouped, with one short line each. The three
-#: hook commands (``enrich``, ``hook-update``, ``hook-status``) are left out
-#: on purpose: only the hooks ``install`` writes call them. A test holds this
-#: list to the parser, so a new command cannot be left off.
+#: Every command a user types, grouped, with one short line each. The hook
+#: commands (``enrich``, ``hook-update``, ``hook-status``, ``hook-sync``) are
+#: left out on purpose: only the hooks ``install`` writes call them. A test
+#: holds this list to the parser, so a new command cannot be left off.
 _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Set up", (
         ("install", "Set up the MCP server, hooks and skills for your AI tools"),
@@ -200,7 +200,7 @@ _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 
 #: Commands only the hooks ``install`` writes call. Hidden from ``--help``
 #: and from the banner, and never offered as a "did you mean".
-_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status"})
+_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status", "hook-sync"})
 
 
 def _banner_commands(bold: str, green: str, reset: str) -> str:
@@ -2405,6 +2405,24 @@ def build_parser() -> argparse.ArgumentParser:
         description="Hook command: show graph status for the folder named in "
                     "the event read from stdin.",
     )
+    hook_sync_cmd = sub.add_parser(
+        "hook-sync",
+        description="Hook command, for the Git post-checkout, post-merge and "
+                    "post-rewrite hooks: update the graph in the background at "
+                    "low priority (with --skip-flows) and return at once. One "
+                    "update runs at a time and at most one more waits; the rest "
+                    "are not needed. It logs to hook-sync.log in the graph's data "
+                    "folder. Set CRG_HOOK_TIMEOUT to stop an update that runs "
+                    "longer than that many seconds.",
+    )
+    hook_sync_cmd.add_argument(
+        "--repo", default=None, help="Repository root (default: the Git work tree here)"
+    )
+    hook_sync_cmd.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run the update here and wait for it, instead of in the background.",
+    )
 
     # dead-code
     dead_cmd = sub.add_parser(
@@ -2801,6 +2819,18 @@ def _dispatch() -> None:
 
         run_hook()
         return
+
+    if args.command == "hook-sync":
+        from . import hook_update
+
+        if args.foreground:
+            # Warnings from the update go to the log, with the time they happened.
+            logging.basicConfig(
+                level=logging.WARNING,
+                format="%(asctime)s [pid %(process)d] %(levelname)s %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        sys.exit(hook_update.run_sync_hook(args.repo, foreground=args.foreground))
 
     if args.command in {"hook-update", "hook-status"}:
         from . import hook_update

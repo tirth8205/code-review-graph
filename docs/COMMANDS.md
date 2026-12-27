@@ -172,12 +172,14 @@ code-review-graph eval --report                # Write evaluate/reports/summary.
 code-review-graph eval --benchmark search_quality --embed [--embed-provider local|openai|google|minimax|voyage] [--embed-model M]  # --embed builds vectors; agent_baseline,
                                                 #   search_quality and multi_hop_retrieval need it
 
-# Hook entry points (the hooks install writes run these; they read the hook event JSON on stdin).
+# Hook entry points (the hooks install writes run these; all but hook-sync read the hook event JSON on stdin).
 # --help and the command list leave them out, but they still run.
 code-review-graph hook-update                  # Update the graph of the repo that holds the edited file
 code-review-graph hook-update --existing-only  # The same, but never build a new graph (the Codex hook)
 code-review-graph hook-status                  # Graph status for the event's cwd
 code-review-graph enrich                       # Graph context for a search or read (the --steering hook)
+code-review-graph hook-sync [--repo PATH]      # Update in the background and return at once (the git post-checkout, post-merge and post-rewrite hooks)
+code-review-graph hook-sync --foreground       # The same update, but here, and wait for it
 
 # Server
 code-review-graph serve                        # Start MCP server (stdio)
@@ -406,10 +408,12 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `CRG_HOOK_WORKTREES=1` is set, so a worktree does not build a second graph
   for another branch.
 - `install` also appends `post-checkout`, `post-merge` and `post-rewrite` Git
-  hooks that run `update --quiet` after a branch switch, a merge, a rebase and
-  `commit --amend`, with the same worktree rule. An existing hook written in a
-  language other than shell is left alone, `--no-hooks` skips all four, and
-  `uninstall` removes them.
+  hooks that run `hook-sync` after a branch switch, a merge, a rebase and
+  `commit --amend`, with the same worktree rule. `hook-sync` updates the graph
+  in the background, so Git does not wait (see
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-git-pre-commit-hook)). An
+  existing hook written in a language other than shell is left alone,
+  `--no-hooks` skips all four, and `uninstall` removes them.
 - For an empty or incomplete graph, run `code-review-graph build`. See
   docs/TROUBLESHOOTING.md, "Empty or incomplete graph".
 - `context-history` reads a log that is off by default. Set

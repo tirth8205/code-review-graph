@@ -436,6 +436,7 @@ def test_an_unfinished_build_fails(repo, env, tmp_path, monkeypatch):
 def _released_git_hook_blocks() -> list[str]:
     """Every git hook block a release wrote, and the ones that run the copy on PATH."""
     from code_review_graph import skills
+    from tests.test_released_shapes import RELEASED_GIT_SYNC_HOOK_BLOCKS
 
     path_program = skills._PATH_HOOK_PROGRAM
     return [
@@ -447,6 +448,11 @@ def _released_git_hook_blocks() -> list[str]:
         *(
             skills._git_sync_hook_block(name, path_program)
             for name in skills._GIT_SYNC_HOOK_NAMES
+        ),
+        # The sync blocks 2.4.0 wrote, which updated while Git waited.
+        *(
+            block for release, block in sorted(RELEASED_GIT_SYNC_HOOK_BLOCKS.items())
+            if release.startswith("v2.4.0 ")
         ),
     ]
 

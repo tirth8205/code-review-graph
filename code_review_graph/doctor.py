@@ -7,7 +7,8 @@ is easy to see once it is named:
   which then refuses a graph a newer copy wrote;
 * there is no graph yet, or it was built at another commit;
 * the last build did not finish;
-* hooks are missing, or cannot find the program they call.
+* hooks are missing, or cannot find the program they call;
+* the last update a git hook started in the background failed.
 
 ``doctor`` reads files and runs ``--version`` on each copy it finds. It never
 writes, and it never starts a download: an unpinned ``uvx`` entry with no
@@ -90,7 +91,14 @@ _PLAIN_MODULE_RUN = (
 _UVX_HOOK_RE = re.compile(r"(?:^|[\s;&|({])uvx\s+code-review-graph\b", re.MULTILINE)
 
 _GIT_HOOK_NAMES = ("pre-commit", "post-checkout", "post-merge", "post-rewrite")
+_GIT_SYNC_HOOK_NAMES = ("post-checkout", "post-merge", "post-rewrite")
 _HOOK_MARKERS = ("code-review-graph", "code_review_graph", "crg-")
+# A sync block up to 2.4.0.1 ran ``update --quiet`` while Git waited; one
+# written since runs ``hook-sync``, which updates in the background.
+_FOREGROUND_SYNC_RE = re.compile(r"\bupdate\s+--quiet\b")
+# An outcome line in the background update's log (see ``hook_update._note``).
+_SYNC_OUTCOME_RE = re.compile(r"^\S+ \S+ \[pid \d+\] (done|fail|timeout): (.*)$")
+_SYNC_LOG_TAIL_BYTES = 64 * 1024
 
 _UPGRADE_ANY = (
     "pip install -U code-review-graph, pipx upgrade code-review-graph or "
@@ -736,6 +744,78 @@ def _runners(text: str) -> set[str]:
     return named or {"PATH"}
 
 
+def _sync_block_waits(text: str) -> bool:
+    """True when ``text`` holds a sync block that updates while Git waits."""
+    from .skills import (
+        _GIT_SYNC_HOOK_BEGIN_MARKER,
+        _GIT_SYNC_HOOK_END_MARKER,
+        _git_hook_block_span,
+    )
+
+    span = _git_hook_block_span(text, 0, _GIT_SYNC_HOOK_BEGIN_MARKER, _GIT_SYNC_HOOK_END_MARKER)
+    if span is None:
+        return False
+    block = text[span[0]:span[1]]
+    return "hook-sync" not in block and _FOREGROUND_SYNC_RE.search(block) is not None
+
+
+def _last_background_update(root: Path) -> tuple[str, str, Path] | None:
+    """``(outcome, message, log)`` for the last background update that ended."""
+    from .hook_update import sync_log_path
+
+    path = sync_log_path(root, create=False)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _SYNC_LOG_TAIL_BYTES))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        match = _SYNC_OUTCOME_RE.match(line.strip())
+        if match:
+            return match.group(1), match.group(2), path
+    return None
+
+
+def _check_background_updates(root: Path, waits: list[str]) -> list[Finding]:
+    """What the Git sync hooks' background updates say about themselves."""
+    findings: list[Finding] = []
+    if waits:
+        which = (
+            f"git {waits[0]} hook updates" if len(waits) == 1
+            else f"git {', '.join(waits)} hooks update"
+        )
+        findings.append(Finding(
+            INFO,
+            f"The {which} the graph while Git waits. Run code-review-graph "
+            "install again to update it in the background instead.",
+        ))
+    last = _last_background_update(root)
+    if last is None or last[0] == "done":
+        return findings
+    outcome, message, log = last
+    if len(message) > 200:
+        message = message[:197] + "..."
+    if outcome == "timeout":
+        findings.append(Finding(
+            WARN,
+            f"The last background graph update, after a git checkout, merge or rebase, "
+            f"was stopped: {message}",
+            f"Raise or unset CRG_HOOK_TIMEOUT, or run: code-review-graph update. Log: {log}",
+        ))
+    else:
+        findings.append(Finding(
+            WARN,
+            f"The last background graph update, after a git checkout, merge or rebase, "
+            f"failed: {message}",
+            f"See {log}, then run: code-review-graph update",
+        ))
+    return findings
+
+
 def _settings_hook_events(path: Path) -> list[str]:
     """Event names whose hooks in ``path`` call code-review-graph."""
     data = _read_json(path)
@@ -809,6 +889,8 @@ def check_hooks(
     plain_module_run = False
     py310_bootstrap = False
 
+    sync_hooks: list[str] = []
+    sync_hooks_wait: list[str] = []
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is not None:
         names: list[str] = []
@@ -823,6 +905,10 @@ def check_hooks(
                 runners.update(_runners(text))
                 plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
                 py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
+                if name in _GIT_SYNC_HOOK_NAMES:
+                    sync_hooks.append(name)
+                    if _sync_block_waits(text):
+                        sync_hooks_wait.append(name)
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -848,6 +934,8 @@ def check_hooks(
 
     listed = "; ".join(f"{h['where']} {', '.join(h['events'])}" for h in hooks)
     findings.append(Finding(OK, f"Hooks: {listed}."))
+    if sync_hooks:
+        findings.extend(_check_background_updates(root, sync_hooks_wait))
     if plain_module_run:
         findings.append(Finding(
             FAIL, f"The hooks start code-review-graph {_PLAIN_MODULE_RUN}.",

@@ -4,6 +4,18 @@
 
 ### Changed
 
+- The `post-checkout`, `post-merge` and `post-rewrite` git hooks now update
+  the graph in the background, so a branch switch, merge, pull or rebase no
+  longer waits for it. They run the new hook-only command `hook-sync`, which
+  starts the update on its own at low priority (`nice` on Linux and macOS,
+  below normal on Windows) with `--skip-flows`, writes what it did to
+  `hook-sync.log` in the graph's folder, and stops after `CRG_HOOK_TIMEOUT`
+  seconds when you set it. Hooks that fire back to back run one update, with
+  at most one more waiting. On Linux and macOS it also waits for any other
+  update of the graph rather than skip. The pre-commit hook still updates
+  before each commit. Run `install` again to switch hooks from older
+  releases; `install`, `uninstall` and `doctor` still know those, and
+  `doctor` now warns when the last background update failed or was stopped.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on

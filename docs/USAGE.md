@@ -108,9 +108,11 @@ implicit update does not build a second graph for another branch; set
 `CRG_HOOK_WORKTREES=1` to run it there too. `--no-hooks` skips the hook.
 
 The same `install` also appends `post-checkout`, `post-merge` and
-`post-rewrite` hooks that run `update --quiet` after a branch switch, a merge or a
+`post-rewrite` hooks that run `hook-sync` after a branch switch, a merge or a
 rebase, including `git pull` in either mode, so the graph follows the checked
-out code between commits. `commit --amend` updates too, even with
+out code between commits. `hook-sync` updates the graph in the background, so
+Git returns at once: at low priority, with `--skip-flows`, and one update at a
+time. It writes what it did to `.code-review-graph/hook-sync.log`. `commit --amend` updates too, even with
 `--no-verify`. A file checkout does not trigger an update, and the checkout a rebase makes before replaying local commits is
 skipped in favour of a single update when the rebase finishes; a rebase with
 nothing left to replay updates at that checkout instead. They share the
@@ -563,6 +565,7 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_DATA_DIR` | Folder for graph databases and generated files. `install`'s record of the files it wrote stays in `.code-review-graph/` in the repository | - |
 | `CRG_HOME` | Folder for per-user state: the multi-repo registry (`registry.json`), the daemon's `watch.toml`, its pid and state files, and `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | Set to `1` to let the git hooks run in linked git worktrees | - |
+| `CRG_HOOK_TIMEOUT` | Stop a background update that the post-checkout, post-merge or post-rewrite hook started when it runs longer than this many seconds. The next update finishes the work | no limit |
 | `CRG_EMBEDDING_MODEL` | Model for local vector embeddings; MCP tools cannot choose another | `all-MiniLM-L6-v2` |
 | `CRG_ACCEPT_CLOUD_EMBEDDINGS` | Set to `1` to turn off the warning that cloud embeddings send text off the machine | - |
 | `CRG_ALLOW_REMOTE_CODE` | Allow Hugging Face models that need `trust_remote_code=True` | `0` |

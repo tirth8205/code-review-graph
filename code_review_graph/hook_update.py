@@ -1,22 +1,36 @@
-"""Payload-scoped graph updates for agent hooks.
+"""Graph updates for hooks: agent edit hooks and the Git sync hooks.
 
 An edit hook acts on the repository that holds the edited file, not on the
 directory the agent was started in. One session can sit in a folder of sibling
 repositories, in an outer repository with nested ones, or in the main checkout
 while it edits a linked worktree; in each case the right graph is the one next
 to the file (#311).
+
+The Git sync hooks (post-checkout, post-merge, post-rewrite) run
+``hook-sync``, which updates the graph in the background so Git returns at
+once. See :func:`start_sync_update`.
 """
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
+import math
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .git_runner import enclosing_bare_git_dir, run_git
+
+logger = logging.getLogger(__name__)
 
 # Keys an edit tool uses for the file it changed: ``file_path`` for Claude
 # Code's Edit, Write and MultiEdit, ``notebook_path`` for its NotebookEdit.
@@ -259,3 +273,436 @@ def run_status_hook() -> None:
         subprocess.run(["code-review-graph", "status", "--repo", str(repo_root)], check=False)
     except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+
+
+# --- The Git sync hooks: update in the background --------------------------
+#
+# post-checkout, post-merge and post-rewrite used to run ``update`` while Git
+# waited, so a branch switch or a pull paused for as long as the parse took.
+# They now run ``hook-sync``, which starts the update in a process of its own
+# and returns at once. That process is:
+#
+# - detached: a new session on POSIX, a hidden console of its own on Windows
+#   (so the git commands it runs open no windows either). It holds none of
+#   Git's pipes, so Git does not wait for it, and closing the terminal does not
+#   stop it;
+# - at low priority: ``nice`` 10 on POSIX, BELOW_NORMAL_PRIORITY_CLASS on
+#   Windows;
+# - an update with ``--skip-flows``, as the edit hook runs: flows and
+#   communities catch up at the next full update;
+# - stopped after ``CRG_HOOK_TIMEOUT`` seconds, when that is set;
+# - logged to ``hook-sync.log`` in the graph's data folder.
+#
+# Hooks that fire back to back must not start a pile of updates. Two lock files
+# in the data folder make a queue one deep: ``hook-sync.run.lock`` is held by
+# the update that runs, ``hook-sync.wait.lock`` by the one update waiting for
+# it. Another finds the wait slot taken and stops at once: the waiting update
+# has not looked at the working tree yet, so it will see that change too. The
+# update also takes the graph's write lock (see ``locking``) and waits for it,
+# so it neither skips nor overlaps an edit hook, a pre-commit update or
+# ``watch``. A commit made while it runs may be missing from it, as the
+# pre-commit update skips while this one holds the write lock, so it runs
+# again when HEAD moved under it.
+#
+# Both lock files are released by the operating system when the process ends,
+# however it ends, so a killed update never blocks the next one.
+
+#: The log the background update writes, in the graph's data folder.
+SYNC_LOG_NAME = "hook-sync.log"
+#: Seconds a background update may run before it is stopped. Unset, empty or
+#: ``0`` means no limit.
+SYNC_TIMEOUT_ENV = "CRG_HOOK_TIMEOUT"
+
+_SYNC_RUN_LOCK = "hook-sync.run.lock"
+_SYNC_WAIT_LOCK = "hook-sync.wait.lock"
+# Past this size the log moves to ``hook-sync.log.1`` and a new one starts.
+_SYNC_LOG_MAX_BYTES = 1024 * 1024
+# Most characters of an update's summary that go in the log.
+_SYNC_SUMMARY_CHARS = 500
+_SYNC_NICE = 10
+_SYNC_POLL_SECONDS = 0.2
+# One run, and up to two more when commits land while it runs.
+_SYNC_MAX_ROUNDS = 3
+# The exit status ``timeout(1)`` uses for a command it stopped.
+SYNC_TIMEOUT_EXIT = 124
+
+# Windows process creation flags, spelled out so every platform can check them.
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_NO_WINDOW = 0x08000000
+
+# Errors that mean "another process holds this lock", as against a broken one.
+_LOCK_HELD_ERRNOS = frozenset(
+    {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
+)
+
+
+def _try_lock(handle: Any) -> bool:
+    """Lock ``handle`` without waiting. False when another holder has it."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in _LOCK_HELD_ERRNOS:
+                return False
+            raise
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in _LOCK_HELD_ERRNOS:
+            return False
+        raise
+    return True
+
+
+def _unlock(handle: Any) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+class SlotLock:
+    """An exclusive lock on one file, on POSIX and on Windows.
+
+    ``flock`` on POSIX, a one-byte ``msvcrt.locking`` range on Windows. Both
+    belong to the open file, so the operating system drops the lock when the
+    process ends, however it ends. A lock file that cannot be opened or locked
+    at all counts as taken by this process: the update then runs as it did
+    before there was a queue, rather than not at all.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._handle: Any = None
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+    def try_acquire(self) -> bool:
+        """Take the lock if it is free. True when this process may go on."""
+        if self._handle is not None:
+            return True
+        try:
+            handle = open(self.path, "a+b")  # noqa: SIM115 - held until release()
+        except OSError as exc:
+            logger.warning("Cannot open the lock file %s: %s", self.path, exc)
+            return True
+        try:
+            locked = _try_lock(handle)
+        except OSError as exc:
+            handle.close()
+            logger.warning("Cannot lock %s: %s", self.path, exc)
+            return True
+        if not locked:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def acquire(self) -> None:
+        """Wait until the lock is free, then take it."""
+        while not self.try_acquire():
+            time.sleep(_SYNC_POLL_SECONDS)
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            _unlock(handle)
+        except OSError:  # pragma: no cover - closing releases it anyway
+            pass
+        handle.close()
+
+
+def sync_timeout_seconds(raw: str | None = None) -> float | None:
+    """The ``CRG_HOOK_TIMEOUT`` limit in seconds, or None for no limit."""
+    if raw is None:
+        raw = os.environ.get(SYNC_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number of seconds; no time limit.", SYNC_TIMEOUT_ENV, raw)
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def sync_log_path(repo_root: Path, *, create: bool = True) -> Path | None:
+    """Where the background update for ``repo_root`` logs, or None when nowhere."""
+    from .errors import CodeReviewGraphError
+    from .incremental import get_data_dir
+
+    try:
+        return get_data_dir(repo_root, create=create) / SYNC_LOG_NAME
+    except (CodeReviewGraphError, OSError) as exc:
+        logger.warning("No folder for the background update log: %s", exc)
+        return None
+
+
+def _open_sync_log(path: Path | None) -> IO[bytes]:
+    """Open the log for appending, after moving a full one aside."""
+    if path is not None:
+        try:
+            if path.stat().st_size > _SYNC_LOG_MAX_BYTES:
+                os.replace(path, path.with_name(path.name + ".1"))
+        except OSError:
+            # Missing, or still open in a running update on Windows: append.
+            pass
+        try:
+            return open(path, "ab")  # noqa: SIM115 - the caller closes it
+        except OSError as exc:
+            logger.warning("Cannot write the background update log %s: %s", path, exc)
+    return open(os.devnull, "ab")  # noqa: SIM115 - the caller closes it
+
+
+def sync_worker_argv(repo_root: Path) -> list[str]:
+    """The command line of the background update: this copy, in the foreground."""
+    from .constants import python_cli_args
+
+    return [
+        sys.executable, *python_cli_args(), "hook-sync", "--foreground", "--repo", str(repo_root),
+    ]
+
+
+def sync_worker_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of the background update.
+
+    It runs after Git has exited, when a temporary index Git named for the hook
+    may be gone, so it reads the repository's own index.
+    """
+    env = dict(os.environ if environ is None else environ)
+    env.pop("GIT_INDEX_FILE", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def detach_options(platform: str | None = None) -> list[dict[str, Any]]:
+    """``Popen`` options that start the update apart from Git, in the order to try.
+
+    On Windows the first also leaves a job object Git may run in, so closing
+    the job does not stop the update; a job that forbids that refuses it, and
+    the second tries without.
+    """
+    if (platform or sys.platform) == "win32":
+        flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP | _BELOW_NORMAL_PRIORITY_CLASS
+        return [
+            {"creationflags": flags | _CREATE_BREAKAWAY_FROM_JOB},
+            {"creationflags": flags},
+        ]
+    return [{"start_new_session": True}]
+
+
+def start_sync_update(repo_root: Path) -> int:
+    """Start the graph update for a Git sync hook in the background; return at once.
+
+    When no process can be started the update runs here instead, as the hooks
+    did before, at normal priority since Git now waits for it.
+    """
+    argv = sync_worker_argv(repo_root)
+    env = sync_worker_env()
+    error: OSError | None = None
+    with _open_sync_log(sync_log_path(repo_root)) as log:
+        for options in detach_options():
+            try:
+                subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    cwd=str(repo_root),
+                    env=env,
+                    close_fds=True,
+                    **options,
+                )
+            except OSError as exc:
+                error = exc
+                continue
+            return 0
+    print(
+        f"code-review-graph: cannot start the graph update in the background ({error}); "
+        "updating now.",
+        file=sys.stderr,
+    )
+    return run_sync_worker(repo_root, lower_priority=False)
+
+
+def _note(outcome: str, message: str) -> None:
+    """Write one log line: time, process, outcome, message."""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{stamp} [pid {os.getpid()}] {outcome}: {message}", file=sys.stderr, flush=True)
+
+
+def _lower_priority() -> None:
+    """``nice`` this process on POSIX. Windows set the priority when it started it."""
+    nice = getattr(os, "nice", None)
+    if nice is None:
+        return
+    try:
+        nice(_SYNC_NICE)
+    except OSError as exc:  # pragma: no cover - nice only fails when not allowed
+        logger.warning("Cannot lower the priority of the background update: %s", exc)
+
+
+@contextmanager
+def _parse_with_threads() -> Iterator[None]:
+    """Parse with threads, so stopping the update leaves no worker processes behind."""
+    previous = os.environ.get("CRG_PARSE_EXECUTOR")
+    os.environ["CRG_PARSE_EXECUTOR"] = "thread"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("CRG_PARSE_EXECUTOR", None)
+        else:
+            os.environ["CRG_PARSE_EXECUTOR"] = previous
+
+
+def _start_watchdog(seconds: float | None) -> threading.Timer | None:
+    """Stop this process ``seconds`` from now.
+
+    Nothing is lost: the lock files go with the process, SQLite rolls back the
+    write in progress, and the graph's build state tells the next update what
+    to finish.
+    """
+    if seconds is None:
+        return None
+
+    def _expire() -> None:
+        _note(
+            "timeout",
+            f"stopped after {seconds:g}s ({SYNC_TIMEOUT_ENV}); the next update finishes the work",
+        )
+        os._exit(SYNC_TIMEOUT_EXIT)
+
+    timer = threading.Timer(seconds, _expire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _head(repo_root: Path) -> str | None:
+    return _git(repo_root, "rev-parse", "--verify", "-q", "HEAD")
+
+
+def _sync_once(repo_root: Path) -> dict[str, Any]:
+    from .tools._common import trusted_repo_root
+    from .tools.build import build_or_update_graph
+
+    # The Git hook named this repository, as it did when it ran ``update``.
+    with trusted_repo_root(repo_root), _parse_with_threads():
+        return build_or_update_graph(
+            full_rebuild=False,
+            repo_root=str(repo_root),
+            postprocess="minimal",
+            wait_for_lock=True,
+        )
+
+
+def _run_sync_rounds(repo_root: Path, data_dir: Path) -> int:
+    from .errors import CodeReviewGraphError
+
+    watchdog = _start_watchdog(sync_timeout_seconds())
+    try:
+        for round_number in range(_SYNC_MAX_ROUNDS):
+            head = _head(repo_root)
+            if not data_dir.is_dir():
+                # ``uninstall`` or a hand removed it while this update waited:
+                # building a new graph now would undo that.
+                _note("skip", f"{data_dir} is gone, so there is no graph to update")
+                return 0
+            started = time.monotonic()
+            _note("start", (
+                f"updating the graph of {repo_root}" if round_number == 0
+                else "updating again: HEAD moved while the last update ran"
+            ))
+            try:
+                result = _sync_once(repo_root)
+            except (CodeReviewGraphError, RuntimeError, OSError, sqlite3.Error) as exc:
+                _note("fail", f"after {time.monotonic() - started:.1f}s: {exc}")
+                return 1
+            summary = str(result.get("summary") or result.get("error") or "")
+            if len(summary) > _SYNC_SUMMARY_CHARS:
+                # A large change lists every file; the log needs the gist.
+                summary = summary[: _SYNC_SUMMARY_CHARS - 3] + "..."
+            if result.get("status") == "error":
+                _note("fail", f"after {time.monotonic() - started:.1f}s: {summary}")
+                return 1
+            _note("done", f"in {time.monotonic() - started:.1f}s: {summary}")
+            if head is None or _head(repo_root) == head:
+                return 0
+        return 0
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+
+
+def run_sync_worker(repo_root: Path, *, lower_priority: bool = True) -> int:
+    """Run the update a Git sync hook asked for, unless one already waiting covers it.
+
+    Returns 0 when the graph is updated or an update already waiting will do
+    it, and 1 when the update failed.
+    """
+    from .errors import CodeReviewGraphError
+    from .incremental import get_data_dir
+
+    if lower_priority:
+        _lower_priority()
+    try:
+        data_dir = get_data_dir(repo_root)
+    except (CodeReviewGraphError, OSError) as exc:
+        _note("fail", str(exc))
+        return 1
+    waiting = SlotLock(data_dir / _SYNC_WAIT_LOCK)
+    if not waiting.try_acquire():
+        _note("skip", "an update is already waiting to run, and it will see this change")
+        return 0
+    running = SlotLock(data_dir / _SYNC_RUN_LOCK)
+    try:
+        if not running.try_acquire():
+            _note("wait", "waiting for the update that is running")
+            running.acquire()
+    finally:
+        # Only now: the next hook may skip only while this update has yet to
+        # look at the working tree.
+        waiting.release()
+    try:
+        return _run_sync_rounds(repo_root, data_dir)
+    finally:
+        running.release()
+
+
+def _sync_root(repo: str | None) -> Path | None:
+    if repo:
+        root = Path(repo).expanduser().resolve()
+        return root if root.is_dir() else None
+    return _toplevel(Path.cwd())
+
+
+def run_sync_hook(repo: str | None, *, foreground: bool = False) -> int:
+    """The ``hook-sync`` command: update the graph after a checkout, merge or rebase."""
+    root = _sync_root(repo)
+    if root is None:
+        where = f"--repo is not a folder: {repo}" if repo else "not inside a Git work tree"
+        print(f"Error: {where}.", file=sys.stderr)
+        return 1
+    if foreground:
+        return run_sync_worker(root)
+    return start_sync_update(root)

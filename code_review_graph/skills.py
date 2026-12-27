@@ -2573,7 +2573,7 @@ def install_git_hook(repo_root: Path) -> Path | None:
 # ``pre-commit`` only refreshes the graph right before a commit. The working
 # tree also changes on a branch checkout and on a merge or rebase (including
 # ``git pull`` in either mode), none of which runs ``pre-commit``. These hooks
-# run ``update`` once after each of those, when the working tree has reached
+# update the graph once after each of those, when the working tree has reached
 # its final state:
 #
 # - post-checkout, on branch checkouts only, and not while a rebase is in
@@ -2586,6 +2586,13 @@ def install_git_hook(repo_root: Path) -> Path | None:
 #   ``commit --amend``. ``pre-commit`` updates before an amend too, but
 #   ``--no-verify`` skips it.
 #
+# They run ``hook-sync``, which starts the update in the background and returns
+# at once, so Git never waits for a parse (see ``hook_update.start_sync_update``).
+# Up to 2.4.0.1 they ran ``update --quiet`` and Git waited; the markers still
+# find those blocks, so ``install`` upgrades them and ``uninstall`` removes them.
+# ``pre-commit`` still updates in the foreground: the commit's risk summary and
+# the graph's freshness right after a commit depend on it.
+#
 # They share the pre-commit block's rules: explicit begin/end markers, appended
 # to an existing hook rather than overwriting it, and skipped in linked
 # worktrees unless ``CRG_HOOK_WORKTREES=1``.
@@ -2596,6 +2603,10 @@ _GIT_SYNC_HOOK_NOTE = (
     "# Installed by code-review-graph. Keeps the graph in sync after checkout, merge and rebase."
 )
 _GIT_SYNC_HOOK_NAMES = ("post-checkout", "post-merge", "post-rewrite")
+
+# What the block runs: the background update. Up to 2.4.0.1 it was
+# ``update --quiet``, which Git waited for.
+_GIT_SYNC_HOOK_COMMAND = "hook-sync"
 
 # Extra shell conditions per hook, checked before anything else runs.
 _GIT_SYNC_HOOK_CONDITIONS = {
@@ -2642,7 +2653,7 @@ def _git_sync_hook_block(hook_name: str, program: _HookProgram | None = None) ->
         echo "code-review-graph: skipping graph sync in a linked worktree;" \\
             "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2
 {rebase_guard}    else
-        crg_hook_cli update --quiet --repo "$crg_hook_root" || true
+        crg_hook_cli {_GIT_SYNC_HOOK_COMMAND} --repo "$crg_hook_root" || true
     fi
 fi
 """
@@ -2676,7 +2687,7 @@ def _is_shell_hook(text: str) -> bool:
 
 
 def install_git_sync_hooks(repo_root: Path) -> list[Path]:
-    """Install post-checkout, post-merge and post-rewrite hooks that run ``update``.
+    """Install post-checkout, post-merge and post-rewrite hooks that run ``hook-sync``.
 
     Called automatically by ``code-review-graph install`` next to
     :func:`install_git_hook`, and resolves the hooks directory the same way.
@@ -2684,8 +2695,9 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
     before a final top-level ``exit``, so it runs), and a block written by an
     earlier release is replaced in place. A hook whose
     markers are unbalanced was edited by hand and is left alone, and so is a
-    hook written in a language other than shell. A failed
-    update never fails the git command that triggered it.
+    hook written in a language other than shell. The update runs in the
+    background, so Git returns at once, and a failed update never fails the
+    git command that triggered it.
     """
     hooks_dir = _git_hooks_dir(repo_root)
     if hooks_dir is None:
@@ -2704,8 +2716,9 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
             if existing is None or not _is_shell_hook(existing):
                 logger.warning(
                     "%s is not a shell script; leaving it alone. Call "
-                    "'code-review-graph update --quiet' from it to keep the graph in sync.",
+                    "'code-review-graph %s' from it to keep the graph in sync.",
                     hook_path,
+                    _GIT_SYNC_HOOK_COMMAND,
                 )
                 continue
             if (
@@ -2734,7 +2747,7 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
             else:
                 added = _add_hook_block(existing, block)
                 if added is None:
-                    _exit_warning(hook_path, "update --quiet")
+                    _exit_warning(hook_path, _GIT_SYNC_HOOK_COMMAND)
                     continue
                 install_plan.write_text(hook_path, added)
         else:

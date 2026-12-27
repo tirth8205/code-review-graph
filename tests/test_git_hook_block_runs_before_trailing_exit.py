@@ -53,7 +53,7 @@ def test_sync_block_goes_before_a_trailing_exit(tmp_path, monkeypatch):
     )
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_reinstall_moves_a_block_stranded_after_exit(tmp_path, monkeypatch):
