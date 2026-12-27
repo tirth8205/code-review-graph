@@ -10,8 +10,9 @@
 # - Each point is a fact a correct answer names. It counts when the answer
 #   contains any `any_of` text (case does not matter, and `\` in paths reads
 #   as `/`) or matches any `patterns` regular expression (case does not
-#   matter). A pattern must match code, such as `Client.get`, `get(` or
-#   `` `get` ``, never a plain English word such as "get" or "reset".
+#   matter). A pattern must match code, such as `Client.get`, `get(`,
+#   `.get`, `Client.get/post` or `` `get` ``, never a plain English word such
+#   as "get" or "reset".
 # - The score is the weight of the points hit over the weight of all points,
 #   from 0.0 to 1.0.
 # - Extra names cost. An answer may name 2 code names for each point, plus
@@ -94,25 +95,32 @@ questions:
     points:
       - id: get
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)get\b|`get\b|\bget\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)get\b|`get\b|\bget\(',
+                   '(?:^|[\s`,(])\.get\b|\b(?:Client|self)\.\w+(?:/\w+)*/get\b']
       - id: post
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)post\b|`post\b|\bpost\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)post\b|`post\b|\bpost\(',
+                   '(?:^|[\s`,(])\.post\b|\b(?:Client|self)\.\w+(?:/\w+)*/post\b']
       - id: put
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)put\b|`put\b|\bput\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)put\b|`put\b|\bput\(',
+                   '(?:^|[\s`,(])\.put\b|\b(?:Client|self)\.\w+(?:/\w+)*/put\b']
       - id: patch
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)patch\b|`patch\b|\bpatch\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)patch\b|`patch\b|\bpatch\(',
+                   '(?:^|[\s`,(])\.patch\b|\b(?:Client|self)\.\w+(?:/\w+)*/patch\b']
       - id: delete
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)delete\b|`delete\b|\bdelete\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)delete\b|`delete\b|\bdelete\(',
+                   '(?:^|[\s`,(])\.delete\b|\b(?:Client|self)\.\w+(?:/\w+)*/delete\b']
       - id: head
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)head\b|`head\b|\bhead\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)head\b|`head\b|\bhead\(',
+                   '(?:^|[\s`,(])\.head\b|\b(?:Client|self)\.\w+(?:/\w+)*/head\b']
       - id: options
         weight: 1
-        patterns: ['\b(?:Client\.|self\.|def\s+)options\b|`options\b|\boptions\(']
+        patterns: ['\b(?:Client\.|self\.|def\s+)options\b|`options\b|\boptions\(',
+                   '(?:^|[\s`,(])\.options\b|\b(?:Client|self)\.\w+(?:/\w+)*/options\b']
 
   # --- fastapi ---
   - id: fastapi-get-dependant-callers

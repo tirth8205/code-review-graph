@@ -373,6 +373,14 @@ def test_rubric_patterns_match_code_not_plain_english():
     code = "Client.get, `head`, options() and def delete(self) call self.request."
     assert real_agent.score_answer(code, httpx.points).points_hit == ["get", "delete", "head",
                                                                       "options"]
+    # Short forms of a list of methods are code too: a leading dot, or a slash list.
+    all_seven = ["get", "post", "put", "patch", "delete", "head", "options"]
+    for answer in (
+        "They are `Client.get`, `.post`, `.put`, `.patch`, `.delete`, `.head` and `.options`.",
+        "Client.get, .post, .put, .patch, .delete, .head and .options call it.",
+        "Client.get/post/put/patch/delete/head/options in httpx/_client.py call it.",
+    ):
+        assert real_agent.score_answer(answer, httpx.points).points_hit == all_seven, answer
     # A dotted name with no brackets is code too.
     [gin] = [q for q in real_agent.load_rubric() if q.id == "gin-serve-http"]
     for answer in ("It calls Context.reset.", "It calls c.reset.", "It calls `c.reset`."):
@@ -814,10 +822,10 @@ def demo_eval(built_repo, tmp_path, monkeypatch):
     )
     out_dir = tmp_path / "results"
 
-    def _eval(client: ScriptedClient):
+    def _eval(client: ScriptedClient, **kwargs):
         return real_agent.run_real_agent_eval(
             client=client, env={}, rubric_path=rubric, output_dir=out_dir,
-            model="test-model", day="2026-12-17",
+            model="test-model", day="2026-12-17", **kwargs,
         )
 
     return _eval, out_dir
@@ -875,6 +883,46 @@ def test_build_time_leaves_out_the_clone(demo_eval, monkeypatch):
     result = run_eval(ScriptedClient(_good_scripts()))
     assert result["build_seconds"] == {"demo": 2.0}
     assert "- demo: 2.0 seconds" in result["summary_path"].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("embed", "searched_with"),
+    [(True, ("voyage", "voyage-code-3")), (False, ("local", None))],
+)
+def test_crg_searches_use_the_embedding_provider_of_the_build(
+    demo_eval, monkeypatch, embed, searched_with,
+):
+    """Vectors are stored under their provider and model. A search under any
+    other name finds none, so the crg arm must search under the same ones."""
+    from code_review_graph import main
+
+    seen = []
+
+    def _search(**kwargs):
+        seen.append((kwargs["provider"], kwargs["model"]))
+        return {"status": "ok", "results": []}
+
+    monkeypatch.setattr(main, "semantic_search_nodes", _search)
+    scripts = _good_scripts()
+    search = _tool_use("g1", "semantic_search_nodes_tool", {"query": "greet", "provider": "local"})
+    scripts[ARM_WITH][0] = _response([search], "tool_use", (800, 0, 0, 30))
+    run_eval, _ = demo_eval
+    run_eval(ScriptedClient(scripts), embed=embed, embedding_provider="voyage",
+             embedding_model="voyage-code-3")
+    assert seen == [searched_with]
+
+
+def test_a_local_embed_model_the_crg_tools_cannot_use_is_refused(demo_eval, monkeypatch):
+    """MCP tools only use the local model CRG_EMBEDDING_MODEL names, so the
+    crg arm could not search the vectors such a run builds."""
+    from code_review_graph.eval import runner
+
+    monkeypatch.delenv("CRG_EMBEDDING_MODEL", raising=False)
+    monkeypatch.setattr(runner, "clone_or_update", lambda *a, **k: pytest.fail("cloned"))
+    run_eval, _ = demo_eval
+    with pytest.raises(RealAgentEvalError, match="CRG_EMBEDDING_MODEL"):
+        run_eval(ScriptedClient({}), embed=True, embedding_provider="local",
+                 embedding_model="someone/other-model")
 
 
 def test_an_aborted_run_still_writes_what_it_has(demo_eval):

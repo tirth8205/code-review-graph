@@ -469,8 +469,11 @@ uv run --with anthropic code-review-graph eval --real-agent --model claude-opus-
 ```
 
 The default model is `claude-sonnet-5-5`. Other flags: `--question` (rubric ids,
-comma-separated), `--max-turns`, `--effort`, `--embed` and `--output-dir`. It clones and
-builds each repository the same way as Step 2.
+comma-separated), `--max-turns`, `--effort`, `--embed` (with `--embed-provider` and
+`--embed-model`) and `--output-dir`. It clones and builds each repository the same way as
+Step 2. With `--embed`, the crg arm searches with the provider and model the vectors were
+made with. crg's tools use only the local model that `CRG_EMBEDDING_MODEL` names, so for the
+local provider set that instead: another `--embed-model` is refused.
 
 It writes to `evaluate/results/`:
 

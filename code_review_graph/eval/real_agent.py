@@ -722,11 +722,25 @@ class GraphTools:
 
     The model sees each tool's name, description and input schema exactly as
     the server lists them. ``repo_root`` is set to the checkout under test on
-    every call that takes it, whatever the model passed.
+    every call that takes it, whatever the model passed. So are ``provider``
+    and ``model`` when the graph was embedded with a named provider or model:
+    the vectors are stored under that name, and a search under any other name
+    finds none.
     """
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        *,
+        embedding_provider: str | None = None,
+        embedding_model: str | None = None,
+    ) -> None:
         self.repo_root = Path(repo_root).resolve()
+        self._forced: dict[str, str] = {"repo_root": str(self.repo_root)}
+        if embedding_provider:
+            self._forced["provider"] = embedding_provider
+        if embedding_model:
+            self._forced["model"] = embedding_model
         self._client: Any = None
         self._tools: dict[str, dict[str, Any]] = {}
 
@@ -767,8 +781,10 @@ class GraphTools:
         if wire is None:
             return f"unknown tool: {name}", True
         arguments = dict(args)
-        if "repo_root" in (wire.get("inputSchema") or {}).get("properties", {}):
-            arguments["repo_root"] = str(self.repo_root)
+        properties = (wire.get("inputSchema") or {}).get("properties", {})
+        for key, value in self._forced.items():
+            if key in properties:
+                arguments[key] = value
         result = await self._client.call_tool(name, arguments, raise_on_error=False)
         text = "\n".join(
             str(getattr(block, "text", "")) for block in result.content
@@ -1011,11 +1027,16 @@ async def _run_repo(
     model: str,
     max_turns: int,
     effort: str | None,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
 ) -> RepoRun:
     run = RepoRun([], [])
     files = RepoFiles(repo_path)
     errors_in_a_row = 0
-    async with GraphTools(repo_path) as graph:
+    graph_tools = GraphTools(
+        repo_path, embedding_provider=embedding_provider, embedding_model=embedding_model,
+    )
+    async with graph_tools as graph:
         for index, question in enumerate(questions):
             # Alternate which arm goes first so neither always meets a warm
             # cache or a quieter API.
@@ -1060,10 +1081,19 @@ def run_repo(
     model: str = DEFAULT_MODEL,
     max_turns: int = DEFAULT_MAX_TURNS,
     effort: str | None = None,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
 ) -> RepoRun:
-    """Run every question against one prepared checkout, both arms."""
+    """Run every question against one prepared checkout, both arms.
+
+    Give *embedding_provider* and *embedding_model* when the graph was
+    embedded with them, so the crg arm's searches use those vectors.
+    """
     run = asyncio.run(
-        _run_repo(repo_path, questions, client, model=model, max_turns=max_turns, effort=effort)
+        _run_repo(
+            repo_path, questions, client, model=model, max_turns=max_turns, effort=effort,
+            embedding_provider=embedding_provider, embedding_model=embedding_model,
+        )
     )
     arm_order = {arm: i for i, arm in enumerate(ARMS)}
     question_order = {q.id: i for i, q in enumerate(questions)}
@@ -1381,6 +1411,15 @@ def run_real_agent_eval(
     from . import runner
 
     validate_settings(model, max_turns, effort)
+    if embed:
+        from ..embeddings import tool_model_refusal
+
+        # The crg arm searches through the MCP tools, which may not pick the
+        # local model, so a run that names another one would search without
+        # the vectors it built and charged to crg.
+        refusal = tool_model_refusal(embedding_provider, embedding_model)
+        if refusal:
+            raise RealAgentEvalError(f"--embed-model {embedding_model}: {refusal}")
     questions = select_questions(load_rubric(rubric_path), repos, question_ids)
     if client is None:
         client = AnthropicModelClient(check_opt_in(os.environ if env is None else env))
@@ -1409,8 +1448,11 @@ def run_real_agent_eval(
         build_seconds[repo_name] = round(time.perf_counter() - started, 2)
         # The crg tools open the graph themselves, as a running server would.
         store.close()
+        # Searches must name the provider and model the vectors were made with.
         run = run_repo(
             repo_path, repo_questions, client, model=model, max_turns=max_turns, effort=effort,
+            embedding_provider=embedding_provider if embed else None,
+            embedding_model=embedding_model if embed else None,
         )
         _write_csv(run.rows, out_dir / f"{repo_name}_real_agent_{day}.csv")
         _write_jsonl(run.transcripts, out_dir / f"{repo_name}_real_agent_{day}.jsonl")
