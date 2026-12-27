@@ -5,6 +5,8 @@ with only file tools and once with crg's MCP tools as well, and reports
 tokens, cost, time and an answer score for each, losses included. It calls a
 paid API, so it must never run by default or in CI, and these tests never
 reach the API: every session here talks to a scripted fake client.
+
+Added in PR #1347.
 """
 
 from __future__ import annotations
