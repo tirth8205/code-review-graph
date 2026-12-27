@@ -740,6 +740,20 @@ def changes_file_rules(path: str) -> bool:
     return name in _RULE_FILE_NAMES or name.endswith(".gemspec")
 
 
+def graph_holds_files(repo_root: Path, store: GraphStore, files: Iterable[str]) -> bool:
+    """True when the graph already holds every one of *files* (relative paths).
+
+    A pass over named files parses them as they are. It does not ask Git
+    whether a file is ignored, or check the install manifest, the way change
+    discovery does for a new file. So a named file the graph does not hold
+    yet needs a rescan instead.
+    """
+    root = _canonical_repo_root(repo_root)
+    return all(
+        next(store.iter_nodes_by_file(str(root / path)), None) is not None for path in files
+    )
+
+
 # Bounds for the nested build-output scan.  The scan only lists directories
 # (no file stats), stops at ``CRG_MODULE_SCAN_DEPTH`` levels, never descends
 # into an already-ignored tree, and its result is cached per repository so
@@ -5397,9 +5411,10 @@ def _create_watch_handler(
 
             Files that fail to parse are logged rather than raised: the pass
             is for someone else's edit, and a note that failed the watcher
-            would fail it again on every restart.
+            would fail it again on every restart. A named file the graph does
+            not hold yet asks for a rescan (see :func:`graph_holds_files`).
             """
-            if batch.rescan:
+            if batch.rescan or not graph_holds_files(repo_root, store, batch.files):
                 # What the run that stood down would have done: Git's changes
                 # since the graph's commit, every stored file's hash, and
                 # stale files. If Git cannot answer, the hashes and stale

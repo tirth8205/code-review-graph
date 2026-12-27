@@ -30,6 +30,7 @@ from ..incremental import (
     full_build,
     get_all_tracked_files,
     get_db_path,
+    graph_holds_files,
     incremental_update,
     resolve_incremental_base,
 )
@@ -710,7 +711,8 @@ def _build_or_update_locked(
     *changed_files* limits an update to those files (an extra pass for notes
     that named them), the way a watch batch is limited to its events. Such a
     pass keeps the stored commit, so a commit that landed meanwhile is still
-    found by the next update.
+    found by the next update. A named file the graph does not hold yet turns
+    the pass into a rescan (see :func:`graph_holds_files`).
     """
     store = None
     try:
@@ -775,6 +777,10 @@ def _build_or_update_locked(
             if recovery_reason is not None:
                 build_result["recovery_reason"] = recovery_reason
         else:
+            if changed_files is not None and not graph_holds_files(root, store, changed_files):
+                # A new file may be one Git ignores or install wrote. A rescan
+                # finds new files the way change discovery does.
+                changed_files = None
             try:
                 result = incremental_update(
                     root, store, base=base_resolved, enrich=enrich,

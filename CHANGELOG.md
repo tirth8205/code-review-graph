@@ -16,7 +16,9 @@
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
   changed files, or asking for a rescan. An edit to an ignore file or a
-  manifest always asks for a rescan, so the new rules apply. Before the
+  manifest always asks for a rescan, so the new rules apply, and so does a
+  file the graph does not hold yet, so Git-ignored and install files stay
+  out. Before the
   running write lets go of the lock it runs one more update for all the notes
   at once, up to three times, then starts one `update` in the background for
   any still waiting. An update for named files keeps the commit the graph was

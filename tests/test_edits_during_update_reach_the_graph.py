@@ -9,6 +9,8 @@ one more incremental pass for the notes before it lets go. These tests pin:
   another one, and several skipped hooks merge into one extra pass;
 * after a bounded number of passes the rest go to an update in the
   background, so no edit waits for "the next update";
+* a note naming a file the graph does not hold yet asks for a rescan, so
+  Git-ignored and install files stay out;
 * a note left by a killed process is picked up by the next update;
 * notes are capped in number, and old ones read as a rescan;
 * the watcher leaves notes and reads them, and writers that are not updates
@@ -31,6 +33,7 @@ import pytest
 
 from code_review_graph import cli, incremental, locking, pending_updates
 from code_review_graph.graph import GraphStore
+from code_review_graph.install_manifest import manifest_path
 from code_review_graph.locking import WriteLock
 from code_review_graph.pending_updates import (
     PendingBatch,
@@ -451,6 +454,41 @@ def test_a_skipped_edit_to_the_ignore_file_asks_for_a_rescan(repo, monkeypatch):
     assert counting.calls == [None, None]
     assert result["pending_passes"] == 1
     assert _names(repo, "gamma.py") == set()
+    assert _notes(repo) == []
+
+
+@flock_only
+@pytest.mark.parametrize("kind", ["git-ignored", "install-file", "new"])
+def test_a_named_file_the_graph_does_not_hold_asks_for_a_rescan(repo, monkeypatch, kind):
+    """A pass over a named new file would skip Git's ignore rules and the
+    install manifest. A rescan keeps the graph the same as with no other
+    write running: ignored and install files stay out, a new file goes in."""
+    name = {"git-ignored": "secret.py", "install-file": "hooks/crg.py", "new": "delta.py"}[kind]
+    if kind == "git-ignored":
+        (repo / ".gitignore").write_text("secret.py\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-q", "-m", "ignore")
+    elif kind == "install-file":
+        manifest_path(repo).write_text(
+            json.dumps({"version": 1, "files": [name]}), encoding="utf-8",
+        )
+    path = repo / name
+    path.parent.mkdir(exist_ok=True)
+
+    def add_file(call: int) -> None:
+        if call == 1:
+            path.write_text("def addedHelper():\n    return 1\n", encoding="utf-8")
+            assert _hook(repo, path)["pending_noted"] is True
+
+    counting = _CountingUpdate(monkeypatch, add_file)
+    _touch_beta(repo)
+
+    result = build_or_update_graph(repo_root=str(repo), postprocess="none")
+
+    assert counting.calls == [None, None]
+    assert result["pending_passes"] == 1
+    held = "addedHelper" in _names(repo, name)
+    assert held is (kind == "new")
     assert _notes(repo) == []
 
 
