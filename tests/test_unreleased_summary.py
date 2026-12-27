@@ -263,7 +263,7 @@ def test_without_a_release_tag_every_commit_is_listed(tmp_path, monkeypatch):
     out = summary.summarise(repo.path)
     assert out.startswith("# Unreleased on HEAD\n")
     assert "#2 fix: second" in out and "#1 feat: first" in out
-    assert "## CHANGELOG [Unreleased]\n\n(none)\n" in out
+    assert "## CHANGELOG [Unreleased]\n\n(none: git could not read CHANGELOG.md in HEAD)\n" in out
     assert out.endswith("No vX.Y.Z tag was found. Run `git fetch origin --tags` and try again.\n")
 
 
@@ -327,8 +327,10 @@ def test_it_runs_only_read_only_git_commands(work, monkeypatch):
     real_run = subprocess.run
 
     def recording_run(command, *args, **kwargs):
-        assert command[0] == "git" and command[1:3] == ["-c", "log.showSignature=false"]
-        seen.append(command[3])
+        config = [part for item in summary.GIT_CONFIG for part in ("-c", item)]
+        assert command[0] == "git" and command[1 : len(config) + 1] == config
+        assert "protocol.allow=never" in config and kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        seen.append(command[len(config) + 1])
         return real_run(command, *args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -336,6 +338,32 @@ def test_it_runs_only_read_only_git_commands(work, monkeypatch):
         assert summary.main(["--repo", str(repo.path)]) == 0
     assert seen and set(seen) <= summary.READ_ONLY_GIT
     assert (repo.git("status", "--porcelain"), repo.git("for-each-ref")) == before
+
+
+def test_a_partial_clone_never_fetches_the_changelog(work):
+    repo, _ = work
+    repo.git("config", "uploadpack.allowFilter", "true")
+    part = repo.path.parent / "part"
+    repo.git("clone", "-q", "--filter=blob:none", "--no-checkout", repo.path.as_uri(), str(part))
+
+    def run(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=part, env=repo.env, capture_output=True, text=True,
+            check=check, timeout=60, stdin=subprocess.DEVNULL,
+        )
+
+    def missing() -> int:
+        out = run("rev-list", "--objects", "--missing=print", "HEAD").stdout
+        return sum(line.startswith("?") for line in out.splitlines())
+
+    before = missing()
+    out = summary.summarise(part)
+    assert missing() == before
+    assert "(none: git could not read CHANGELOG.md in HEAD)" in out
+    assert "#13 feat: add a widget" in out
+    # Plain git would have fetched it, so the check above means something.
+    assert run("cat-file", "blob", "HEAD:CHANGELOG.md").returncode == 0
+    assert missing() < before
 
 
 @pytest.mark.parametrize("subcommand", ["tag", "push", "merge", "commit", "fetch", "update-ref"])

@@ -17,13 +17,14 @@ It prints Markdown you can paste into the release pull request:
 
 The last tag is the newest ``vX.Y.Z`` or ``vX.Y.Z.W`` tag by version number;
 ``--since`` picks another one. The script only reads: it runs read-only git
-commands and never fetches, tags, merges or writes. It exits 2 when a ref is
-wrong or git fails.
+commands and never fetches (not even a file a partial clone lacks), tags,
+merges or writes. It exits 2 when a ref is wrong or git fails.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -37,6 +38,15 @@ RHYTHM_MAX_DAYS = 14
 
 # The only git subcommands this script runs. None of them writes.
 READ_ONLY_GIT = frozenset({"cat-file", "for-each-ref", "log", "rev-parse"})
+# No transport may be used, as in code_review_graph/git_runner.py, so a partial
+# clone never fetches a missing object: git fails instead. A repository's own
+# protocol.<name>.allow wins over protocol.allow, so each transport is named.
+_TRANSPORTS = ("file", "git", "ssh", "http", "https", "ftp", "ftps", "ext")
+GIT_CONFIG = (
+    "log.showSignature=false",
+    "protocol.allow=never",
+    *(f"protocol.{name}.allow=never" for name in _TRANSPORTS),
+)
 
 RELEASE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
 _MERGE_PR = re.compile(r"^Merge pull request #(\d+) from [^/\s]+/(\S+)")
@@ -86,8 +96,9 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
         raise SummaryError(f"refusing to run git {args[:1]}: this script only reads")
     try:
         result = subprocess.run(
-            ["git", "-c", "log.showSignature=false", *args],
+            ["git", *(part for item in GIT_CONFIG for part in ("-c", item)), *args],
             cwd=repo,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -247,6 +258,7 @@ def summarise(repo: Path, ref: str = "HEAD", since: str | None = None,
             git(repo, "log", "-1", "--format=%cI", since_sha, "--").stdout.strip()
         ).astimezone(timezone.utc).date()
     entries = merged(repo, since_sha, ref_sha)
+    # In a partial clone the file may not be here; git then fails, as it may not fetch.
     blob = git(repo, "cat-file", "blob", f"{ref_sha}:CHANGELOG.md", check=False)
     section = unreleased_section(blob.stdout) if blob.returncode == 0 else None
     today = today or datetime.now(timezone.utc).date()
@@ -257,7 +269,10 @@ def summarise(repo: Path, ref: str = "HEAD", since: str | None = None,
         lines += [f"Last release: {tag}, {made} ({plural(days, 'day')} ago).", ""]
     else:
         lines += [f"No vX.Y.Z tag was found: every commit on {ref} is listed.", ""]
-    lines += ["## CHANGELOG [Unreleased]", "", section or "(none)", ""]
+    notes_text = section or (
+        "(none)" if blob.returncode == 0 else f"(none: git could not read CHANGELOG.md in {ref})"
+    )
+    lines += ["## CHANGELOG [Unreleased]", "", notes_text, ""]
 
     lines += [f"## Merged ({len(entries)})", ""]
     for name in ORDER:
