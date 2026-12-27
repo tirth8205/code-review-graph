@@ -887,6 +887,29 @@ class TestQueryGraphCallTargetFallbacks:
         with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
             assert full_build(tmp_path, store)["errors"] == []
 
+    @pytest.mark.parametrize("ext", ["ts", "js"])
+    def test_callers_of_vue_auto_imported_composable(self, tmp_path, monkeypatch, ext):
+        self._build_repo(
+            tmp_path,
+            monkeypatch,
+            {
+                f"composables/useCounter.{ext}": "export function useCounter() { return 1 }\n",
+                "pages/index.vue": (
+                    '<script setup lang="ts">\n'
+                    "const value = useCounter()\n"
+                    "</script>\n"
+                    "<template>{{ value }}</template>\n"
+                ),
+            },
+        )
+
+        result = query_graph("callers_of", "useCounter", str(tmp_path))
+
+        assert result["status"] == "ok"
+        (caller,) = result["results"]
+        assert Path(caller["file_path"]) == tmp_path / "pages/index.vue"
+        assert caller["call_site"]["line"] == 2
+
     @pytest.mark.parametrize(
         "base_source,other_source,child_source,extra_files",
         [
