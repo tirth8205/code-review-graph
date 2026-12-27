@@ -6,12 +6,18 @@
 # same way for both arms.
 #
 # How an answer is scored:
+# - Only the first 200 words are read. The prompt asks for no more.
 # - Each point is a fact a correct answer names. It counts when the answer
 #   contains any `any_of` text (case does not matter, and `\` in paths reads
 #   as `/`) or matches any `patterns` regular expression (case does not
-#   matter).
+#   matter). A pattern must match code, such as `Client.get`, `get(` or
+#   `` `get` ``, never a plain English word such as "get" or "reset".
 # - The score is the weight of the points hit over the weight of all points,
 #   from 0.0 to 1.0.
+# - Extra names cost. An answer may name 2 code names for each point, plus
+#   4, for free; names the question gives and tool names do not count. Past
+#   that the score shrinks in step: twice the allowance halves it. So an
+#   answer cannot gain by listing every name it saw.
 # - A session that ends without an answer (it hit the turn limit, the model
 #   refused, or ran out of output tokens) is scored on whatever text it gave,
 #   which is usually nothing, so 0. A session that never reached the API is
@@ -19,9 +25,7 @@
 #
 # Each fact was checked by hand against the source at the pinned SHA. The
 # scoring is plain text matching: cheap and the same every time, but it
-# cannot judge reasoning, and a long answer that names everything scores
-# well. The system prompt asks for under 200 words, and the CSV records each
-# answer's length so such answers can be spotted.
+# cannot judge reasoning. The CSV records each answer's words and names.
 #
 # Change a question, a point or a weight only with a fresh check against the
 # pinned source, and never to make one arm look better.
@@ -90,25 +94,25 @@ questions:
     points:
       - id: get
         weight: 1
-        patterns: ['\bget\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)get\b|`get\b|\bget\(']
       - id: post
         weight: 1
-        patterns: ['\bpost\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)post\b|`post\b|\bpost\(']
       - id: put
         weight: 1
-        patterns: ['\bput\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)put\b|`put\b|\bput\(']
       - id: patch
         weight: 1
-        patterns: ['\bpatch\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)patch\b|`patch\b|\bpatch\(']
       - id: delete
         weight: 1
-        patterns: ['\bdelete\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)delete\b|`delete\b|\bdelete\(']
       - id: head
         weight: 1
-        patterns: ['\bhead\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)head\b|`head\b|\bhead\(']
       - id: options
         weight: 1
-        patterns: ['\boptions\b']
+        patterns: ['\b(?:Client\.|self\.|def\s+)options\b|`options\b|\boptions\(']
 
   # --- fastapi ---
   - id: fastapi-get-dependant-callers
@@ -183,10 +187,10 @@ questions:
         any_of: ["handleHTTPRequest"]
       - id: context-pool
         weight: 1
-        patterns: ['\bpool\b']
+        patterns: ['\bpool\.(?:Get|Put)\b|\bsync\.Pool\b|\bengine\.pool\b|`pool`']
       - id: reset
         weight: 1
-        patterns: ['\breset\b']
+        patterns: ['\.reset\(|\breset\(\)|`reset\b']
 
   # --- express ---
   - id: express-create-application
@@ -202,7 +206,7 @@ questions:
         any_of: ["EventEmitter"]
       - id: init
         weight: 1
-        patterns: ['\binit\b']
+        patterns: ['\bapp\.init\b|\binit\(\)|`init\b']
       - id: handle
         weight: 1
         any_of: ["app.handle"]
@@ -245,8 +249,8 @@ questions:
         any_of: ["incremental_update"]
       - id: watch
         weight: 1
-        any_of: ["_update_file"]
-        patterns: ['\bwatch\b']
+        any_of: ["_update_file", "GraphUpdateHandler"]
+        patterns: ['\bdef\s+watch\b|\bwatch\(|`watch\b|\bincremental\.watch\b']
 
   - id: crg-full-build
     repo: code-review-graph

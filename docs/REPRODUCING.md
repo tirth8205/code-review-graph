@@ -427,13 +427,21 @@ MCP tools as well, and checks each answer.
 
 - **Questions and scoring:** `code_review_graph/eval/rubrics/real_agent.yaml`, 12 questions,
   2 for each pinned repository. Each answer gets points for naming the right functions and
-  files, checked by hand against the pinned source. The score runs from 0 to 1.
+  files, checked by hand against the pinned source. The score runs from 0 to 1. Only the
+  first 200 words are read. A point matches code, such as `Client.get` or `get(`, never a
+  plain word such as "get". Extra names cost: an answer may give 2 code names for each
+  point, plus 4, and past that its score shrinks in step, so twice that many names halves
+  it. Names the question gives and tool names do not count.
 - **Without crg:** three file tools, `list_files`, `read_file` and `search_text`.
 - **With crg:** the same three, plus every read-only crg MCP tool, called through a real
   in-memory MCP client, and the server's own instructions in the system prompt. The tools
   that write and the two that read your list of other repositories are left out.
 - **The same for both:** the model, the prompt, the turn limit (15 by default) and a
-  100,000-character cap on each tool result. The two arms take turns going first.
+  100,000-character cap on each tool result. The two arms take turns going first. A tool
+  the model asks for on its last turn is not run, since no turn is left to read it. The
+  file tools open no file over 2 MB. A regular expression may be up to 200 characters, may
+  not repeat a group such as `(ab)+`, and is tried on the first 1,000 characters of each
+  line, because Python's regex engine has no time limit.
 
 ### It never runs by default
 
@@ -467,13 +475,15 @@ builds each repository the same way as Step 2.
 It writes to `evaluate/results/`:
 
 - `<repo>_real_agent_<date>.csv`: one row for each question and arm, with the status, the
-  score, turns, tool calls, seconds and the four token counts the API reports (input, cache
-  writes, cache reads, output).
+  score, the answer's words and names, turns, tool calls, seconds, the four token counts the
+  API reports (input, cache writes, cache reads, output) and their cost at list price.
 - `<repo>_real_agent_<date>.jsonl`: each question, answer and tool call, so you can check a
   score by hand.
-- `real_agent_summary_<date>.md`: totals for each arm, each question side by side, and a
-  **Losses** section. A loss is a question where crg scored lower, or scored the same and
-  used more tokens. Losses are listed, never dropped.
+- `real_agent_summary_<date>.md`: totals for each arm, each question side by side, how
+  long each graph took to clone and build (a cost only the crg arm has), and a **Losses**
+  section. The outcome comes from the score alone: a loss is a question where crg scored
+  lower, and the same score is a tie whatever the tokens. Tokens and cost are shown beside
+  it. Losses are listed, never dropped.
 
 A session that hits the turn limit, is refused, or runs out of output tokens is scored on
 what it said (most often 0) and still compared. A session that never reached the API is not
@@ -493,19 +503,22 @@ December 2026 list price of $2 per million input tokens and $10 per million outp
 - `--max-turns` caps the worst case, and `--dry-run` prints the most calls a run can make.
 
 These are estimates. The tests use a fake model, and no run has been paid for from this
-repository. Check the token totals in the CSV against the price list of the day.
+repository. The CSV's cost column weighs each kind of token by its list price for
+`claude-sonnet-5-5`, `claude-opus-5-5` and `claude-fable-5-2` (cache writes at the
+five-minute rate). For another model it is left blank. Check it against the price list of
+the day.
 
 ### What it sends
 
 Each request holds the question, the tool definitions and every tool result so far: source
-code from the repository under test and file paths on your machine. Nothing else is read from your
-machine.
+code from the repository under test and file paths on your machine. Nothing else is read
+from your machine.
 
 ### Limits
 
 - Scoring is plain text matching. It is cheap and gives the same score every time, but it
-  cannot judge reasoning, and a long answer that names everything scores well. The prompt
-  asks for under 200 words, and the CSV records how long each answer is.
+  cannot judge reasoning. The word limit and the cost of extra names stop an answer from
+  scoring well by listing everything, but a wrong name inside the allowance costs nothing.
 - A model's answers change from run to run. Treat one run of 12 questions as a rough sign,
   not a final number.
 - No numbers are quoted here yet.

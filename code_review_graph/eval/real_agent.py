@@ -13,9 +13,10 @@ the checked-in rubric (``rubrics/real_agent.yaml``) is put to a model twice:
 
 Both arms share the model, the system prompt, the limits and the tool-result
 cap, so the only difference is crg. For each session the run records tokens
-(as the API reports them), wall time, tool calls and an answer score from the
-rubric, then compares the two arms question by question. Questions where crg
-did worse are listed as losses in the summary, not dropped.
+(as the API reports them), their cost at list price, wall time, tool calls and
+an answer score from the rubric, then compares the two arms question by
+question. The outcome is judged on the score alone. Questions where crg scored
+lower are listed as losses in the summary, not dropped.
 
 **It never runs by default.** It is not in ``runner.BENCHMARK_REGISTRY``, so
 ``eval --all`` skips it. It needs ``eval --real-agent`` and an API key in
@@ -63,10 +64,33 @@ MAX_TOOL_RESULT_CHARS = 100_000
 MAX_CONSECUTIVE_ERRORS = 3
 
 READ_FILE_MAX_LINES = 400
+#: Neither read_file nor search_text opens a file bigger than this.
+MAX_FILE_BYTES = 2_000_000
 SEARCH_MAX_MATCHES = 200
-SEARCH_MAX_FILE_BYTES = 2_000_000
+#: A regular expression comes from the model, and Python's engine has no time
+#: limit, so the pattern and each line it is tried on are both kept short.
+SEARCH_MAX_PATTERN_CHARS = 200
+SEARCH_MAX_LINE_CHARS = 1_000
 LIST_FILES_MAX = 500
 _SEARCH_LINE_CHARS = 300
+
+#: Only this many words of an answer are scored; the prompt asks for no more.
+MAX_ANSWER_WORDS = 200
+#: An answer may name this many code names for each rubric point, plus
+#: NAMES_SLACK, without cost. Past that its score shrinks in step: naming
+#: twice the allowance halves it. Names the question itself gives, and tool
+#: names, do not count.
+NAMES_PER_POINT = 2
+NAMES_SLACK = 4
+
+#: List prices in US dollars per million tokens, as of December 2026: input,
+#: cache writes (the five-minute cache these requests use), cache reads and
+#: output. A model not listed here gets no cost.
+PRICES_PER_MILLION: dict[str, tuple[float, float, float, float]] = {
+    "claude-sonnet-5-5": (2.00, 2.50, 0.10, 10.00),
+    "claude-opus-5-5": (4.00, 5.00, 0.20, 20.00),
+    "claude-fable-5-2": (8.00, 10.00, 0.20, 40.00),
+}
 
 ARM_WITHOUT = "without_crg"
 ARM_WITH = "with_crg"
@@ -90,8 +114,9 @@ _SYSTEM_PROMPT = (
     "You are reviewing code in the {repo} repository, which is checked out on "
     "this machine. Answer the user's question about that code. Use the tools "
     "to look at the code before you answer; do not answer from memory. Name "
-    "the exact functions, methods and files in your answer. Keep the answer "
-    "under 200 words."
+    "the exact functions, methods and files the question asks for, not every "
+    "name you saw. Keep the answer under {words} words: only the first {words} "
+    "are read."
 )
 _GRAPH_PROMPT = (
     "\n\nThe code-review-graph MCP server is connected. Its instructions:\n"
@@ -101,9 +126,10 @@ _GRAPH_PROMPT = (
 CSV_FIELDS = (
     "repo", "question_id", "arm", "model", "status", "error",
     "score", "max_score", "score_pct", "points_hit",
+    "answer_words", "names", "names_allowed",
     "turns", "tool_calls", "graph_tool_calls", "tool_errors",
     "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
-    "output_tokens", "total_tokens", "seconds", "tool_seconds", "answer_chars",
+    "output_tokens", "total_tokens", "cost_usd", "seconds", "tool_seconds",
 )
 
 
@@ -334,10 +360,97 @@ def select_questions(
     return picked
 
 
-def score_answer(answer: str, points: Sequence[RubricPoint]) -> tuple[float, float, list[str]]:
-    """Return ``(score, max_score, ids of the points the answer hit)``."""
-    hit = [p for p in points if p.matches(answer)]
-    return sum(p.weight for p in hit), sum(p.weight for p in points), [p.id for p in hit]
+#: Things in an answer that look like code rather than English: anything in
+#: backticks, dotted names and paths, snake_case, camelCase, PascalCase with a
+#: capital inside, and a name followed by "(".
+_CODE_NAME = re.compile(
+    r"`[^`\n]+`"
+    r"|[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+"
+    r"|\b\w*_\w+"
+    r"|\b[a-z]+[A-Z]\w*"
+    r"|\b[A-Z]+[a-z0-9]+[A-Z]\w*"
+    r"|\b[A-Z]{2,}[a-z]\w*"
+    r"|\b[A-Za-z_]\w*(?=\()"
+)
+
+
+def code_names(text: str) -> set[str]:
+    """The distinct code names in *text*, lower-cased, cut at any ``(``."""
+    names: set[str] = set()
+    for match in _CODE_NAME.finditer(text):
+        name = match.group().strip("`").split("(", 1)[0].strip().lower()
+        parts = re.split(r"[./]", name)
+        if any(c.isalpha() for c in name) and max(len(part) for part in parts) > 1:
+            names.add(name)  # the length check drops "e.g" and "i.e"
+    return names
+
+
+def _first_words(text: str, limit: int) -> str:
+    """*text* up to the end of its *limit*-th word, spacing kept."""
+    for count, match in enumerate(re.finditer(r"\S+", text), 1):
+        if count == limit:
+            return text[: match.end()]
+    return text
+
+
+def _is_given(name: str, given: set[str]) -> bool:
+    """Whether *name* restates one of *given*: ``dispatch_request`` restates
+    ``Flask.dispatch_request``, and ``app.py`` restates ``src/flask/app.py``."""
+    return any(
+        name == g or name.endswith(("." + g, "/" + g)) or g.endswith(("." + name, "/" + name))
+        for g in given
+    )
+
+
+@dataclass(frozen=True)
+class AnswerScore:
+    score: float
+    max_score: float
+    points_hit: list[str]
+    words: int
+    names: int
+    names_allowed: int
+
+
+def score_answer(
+    answer: str, points: Sequence[RubricPoint], question: str = "",
+) -> AnswerScore:
+    """Score *answer* against *points*, the same way for both arms.
+
+    Only the first :data:`MAX_ANSWER_WORDS` words are read. Code names past
+    the allowance (names in *question* and tool names aside) shrink the
+    score in step, so an answer cannot gain by listing every name it saw.
+    """
+    scored = _first_words(answer, MAX_ANSWER_WORDS)
+    hit = [p for p in points if p.matches(scored)]
+    given = code_names(question)
+    names = {
+        name for name in code_names(scored)
+        if not _is_given(name, given)
+        and not name.endswith("_tool") and name not in FILE_TOOL_NAMES
+    }
+    allowed = NAMES_PER_POINT * len(points) + NAMES_SLACK
+    factor = min(1.0, allowed / len(names)) if names else 1.0
+    return AnswerScore(
+        score=round(sum(p.weight for p in hit) * factor, 3),
+        max_score=sum(p.weight for p in points),
+        points_hit=[p.id for p in hit],
+        words=len(answer.split()),
+        names=len(names),
+        names_allowed=allowed,
+    )
+
+
+def session_cost(model: str, result: SessionResult) -> float | None:
+    """What a session cost at the model's list price, or ``None`` if unknown."""
+    prices = PRICES_PER_MILLION.get(model)
+    if prices is None:
+        return None
+    counts = (
+        result.input_tokens, result.cache_creation_input_tokens,
+        result.cache_read_input_tokens, result.output_tokens,
+    )
+    return round(sum(n * price for n, price in zip(counts, prices)) / 1_000_000, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +531,9 @@ class RepoFiles:
                 "description": (
                     "Search file contents in the repository, like grep. Returns "
                     "'path:line: text' for each matching line, up to "
-                    f"{SEARCH_MAX_MATCHES} matches."
+                    f"{SEARCH_MAX_MATCHES} matches. A regular expression may be "
+                    f"up to {SEARCH_MAX_PATTERN_CHARS} characters and may not "
+                    "repeat a group, as in (ab)+."
                 ),
                 "input_schema": {
                     "type": "object",
@@ -504,6 +619,11 @@ class RepoFiles:
         path = self._resolve(rel)
         if not path.is_file():
             raise ToolInputError(f"{rel} is not a file")
+        size = path.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise ToolInputError(
+                f"{rel} is {size:,} bytes; read_file opens files up to {MAX_FILE_BYTES:,}"
+            )
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         total = len(lines)
         if total == 0:
@@ -526,6 +646,15 @@ class RepoFiles:
     ) -> str:
         if not pattern:
             raise ToolInputError("pattern must not be empty")
+        if regex and len(pattern) > SEARCH_MAX_PATTERN_CHARS:
+            raise ToolInputError(
+                f"a regular expression may be up to {SEARCH_MAX_PATTERN_CHARS} characters"
+            )
+        if regex and _repeats_a_group(pattern):
+            raise ToolInputError(
+                "a repeated group such as (ab)+ can make the search very slow; "
+                "repeat single characters instead"
+            )
         flags = re.IGNORECASE if ignore_case else 0
         try:
             compiled = re.compile(pattern if regex else re.escape(pattern), flags)
@@ -537,7 +666,7 @@ class RepoFiles:
         matches: list[str] = []
         for path in self._walk(base):
             try:
-                if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
+                if path.stat().st_size > MAX_FILE_BYTES:
                     continue
                 data = path.read_bytes()
             except OSError:
@@ -546,7 +675,7 @@ class RepoFiles:
                 continue
             text = data.decode("utf-8", errors="replace")
             for number, line in enumerate(text.splitlines(), 1):
-                if compiled.search(line[:4000]):
+                if compiled.search(line[:SEARCH_MAX_LINE_CHARS]):
                     shown = line.strip()[:_SEARCH_LINE_CHARS]
                     matches.append(f"{self._rel(path)}:{number}: {shown}")
                     if len(matches) > SEARCH_MAX_MATCHES:
@@ -560,6 +689,19 @@ class RepoFiles:
                 f"\n[more than {SEARCH_MAX_MATCHES} matches: narrow the pattern or path]"
             )
         return "\n".join(matches)
+
+
+_ESCAPE_OR_CLASS = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]")
+
+
+def _repeats_a_group(pattern: str) -> bool:
+    """Whether *pattern* repeats a group, as ``(a+)+`` does.
+
+    That shape can take Python's regex engine exponential time on one line,
+    and the engine has no time limit. Escapes and character classes are set
+    aside first, so ``\\)+`` and ``[)]+`` are fine.
+    """
+    return re.search(r"\)[*+{]", _ESCAPE_OR_CLASS.sub("x", pattern)) is not None
 
 
 def offered_graph_tool(wire: Mapping[str, Any]) -> bool:
@@ -697,11 +839,14 @@ class SessionResult:
 
 
 def system_prompt(repo: str, with_graph: bool) -> str:
-    text = _SYSTEM_PROMPT.format(repo=repo)
+    text = _SYSTEM_PROMPT.format(repo=repo, words=MAX_ANSWER_WORDS)
     if with_graph:
         from ..main import SERVER_INSTRUCTIONS
 
-        text += _GRAPH_PROMPT.format(instructions=SERVER_INSTRUCTIONS)
+        # The instructions name the text search tool of common agent clients;
+        # here that tool is search_text.
+        instructions = re.sub(r"\bGrep\b", "search_text", SERVER_INSTRUCTIONS)
+        text += _GRAPH_PROMPT.format(instructions=instructions)
     return text
 
 
@@ -750,7 +895,7 @@ async def run_session(
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     started = time.perf_counter()
     try:
-        for _ in range(max_turns):
+        for turn in range(1, max_turns + 1):
             request: dict[str, Any] = {
                 "model": model,
                 "max_tokens": MAX_RESPONSE_TOKENS,
@@ -781,6 +926,9 @@ async def run_session(
                 result.answer = _text_of(content)
                 result.status = _STOP_STATUS.get(stop, f"stopped_{stop or 'unknown'}")
                 return result
+            if turn == max_turns:
+                # No turn is left to show the model what these tools return.
+                break
 
             tool_results = []
             for block in tool_uses:
@@ -807,7 +955,8 @@ async def run_session(
             messages.append({"role": "user", "content": tool_results})
 
         result.status = "max_turns"
-        result.answer = _text_of(messages[-2]["content"]) if len(messages) >= 2 else ""
+        last = messages[-1]
+        result.answer = _text_of(last["content"]) if last["role"] == "assistant" else ""
         return result
     finally:
         result.seconds = time.perf_counter() - started
@@ -815,7 +964,9 @@ async def run_session(
 
 def _row(question: Question, arm: str, model: str, result: SessionResult) -> dict[str, Any]:
     measured = result.status != "error"
-    score, max_score, hit = score_answer(result.answer, question.points)
+    scored = score_answer(result.answer, question.points, question.question)
+    score, max_score = scored.score, scored.max_score
+    cost = session_cost(model, result)
     return {
         "repo": question.repo,
         "question_id": question.id,
@@ -826,7 +977,10 @@ def _row(question: Question, arm: str, model: str, result: SessionResult) -> dic
         "score": score if measured else "",
         "max_score": max_score,
         "score_pct": round(score / max_score, 3) if measured and max_score else "",
-        "points_hit": ";".join(hit) if measured else "",
+        "points_hit": ";".join(scored.points_hit) if measured else "",
+        "answer_words": scored.words,
+        "names": scored.names,
+        "names_allowed": scored.names_allowed,
         "turns": result.turns,
         "tool_calls": result.tool_calls,
         "graph_tool_calls": result.graph_tool_calls,
@@ -836,9 +990,9 @@ def _row(question: Question, arm: str, model: str, result: SessionResult) -> dic
         "cache_read_input_tokens": result.cache_read_input_tokens,
         "output_tokens": result.output_tokens,
         "total_tokens": result.total_tokens,
+        "cost_usd": "" if cost is None else cost,
         "seconds": round(result.seconds, 2),
         "tool_seconds": round(result.tool_seconds, 2),
-        "answer_chars": len(result.answer),
     }
 
 
@@ -935,13 +1089,18 @@ def _sign(delta: float, smaller: str, same: str, larger: str) -> str:
     return same
 
 
+def _cost(value: Any) -> float | None:
+    return None if value in ("", None) else float(value)
+
+
 def compare(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Pair the two arms of each question and say how crg did.
 
-    The outcome for crg is a loss when its answer scored lower, or scored the
-    same with more tokens; a win in the mirror cases; a tie otherwise. A
-    session that never reached the API is not a measurement, so its question
-    is listed as not compared.
+    The outcome for crg comes from the score alone: a loss when its answer
+    scored lower, a win when it scored higher, a tie when the scores match.
+    Tokens, cost and time are reported beside it, not folded in. A session
+    that never reached the API is not a measurement, so its question is
+    listed as not compared.
     """
     paired: dict[tuple[str, str], dict[str, Mapping[str, Any]]] = {}
     for row in rows:
@@ -962,12 +1121,11 @@ def compare(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         score_delta = round(float(crg["score_pct"]) - float(base["score_pct"]), 3)
         token_delta = int(crg["total_tokens"]) - int(base["total_tokens"])
         seconds_delta = round(float(crg["seconds"]) - float(base["seconds"]), 2)
-        if score_delta < 0:
-            outcome = "loss"
-        elif score_delta > 0:
-            outcome = "win"
-        else:
-            outcome = _sign(token_delta, "win", "tie", "loss")
+        cost_without, cost_with = _cost(base.get("cost_usd")), _cost(crg.get("cost_usd"))
+        cost_delta = (
+            None if cost_without is None or cost_with is None
+            else round(cost_with - cost_without, 6)
+        )
         entry.update(
             compared=True,
             score_without=base["score_pct"],
@@ -976,13 +1134,17 @@ def compare(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             tokens_without=base["total_tokens"],
             tokens_with=crg["total_tokens"],
             token_delta=token_delta,
+            cost_without=cost_without,
+            cost_with=cost_with,
+            cost_delta=cost_delta,
             seconds_without=base["seconds"],
             seconds_with=crg["seconds"],
             seconds_delta=seconds_delta,
             score=_sign(score_delta, "worse", "same", "better"),
             tokens=_sign(token_delta, "fewer", "same", "more"),
+            cost=None if cost_delta is None else _sign(cost_delta, "less", "same", "more"),
             time=_sign(seconds_delta, "faster", "same", "slower"),
-            outcome=outcome,
+            outcome=_sign(score_delta, "loss", "tie", "win"),
         )
         out.append(entry)
     return out
@@ -991,7 +1153,7 @@ def compare(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Totals per arm, and how many questions crg won, tied and lost.
 
-    Scores, tokens, seconds and tool calls are summed over the compared
+    Scores, tokens, cost, seconds and tool calls are summed over the compared
     questions only, so both arms are totalled over the same questions. The
     session counts cover every session; the CSV has the cost of each one.
     """
@@ -1002,6 +1164,7 @@ def aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     for arm in ARMS:
         arm_rows = [r for r in rows if r["arm"] == arm]
         paired = [r for r in arm_rows if (r["repo"], r["question_id"]) in compared_keys]
+        costs = [_cost(r.get("cost_usd")) for r in paired]
         out["arms"][arm] = {
             "sessions": len(arm_rows),
             "measured": sum(1 for r in arm_rows if r["status"] != "error"),
@@ -1012,6 +1175,10 @@ def aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             ),
             "total_tokens": sum(int(r["total_tokens"]) for r in paired),
             "output_tokens": sum(int(r["output_tokens"]) for r in paired),
+            "cost_usd": (
+                round(sum(c for c in costs if c is not None), 4)
+                if paired and None not in costs else None
+            ),
             "median_seconds": (
                 round(statistics.median(float(r["seconds"]) for r in paired), 2)
                 if paired else None
@@ -1034,55 +1201,87 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
-def render_summary(rows: Sequence[Mapping[str, Any]], *, model: str, day: str) -> str:
+def _usd(value: float | None) -> str:
+    return "-" if value is None else f"${value:.4f}"
+
+
+def render_summary(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    day: str,
+    build_seconds: Mapping[str, float] | None = None,
+) -> str:
     """The markdown summary of a run. Losses get their own section."""
     agg = aggregate(rows)
     comparisons = compare(rows)
+    prices = PRICES_PER_MILLION.get(model)
+    if prices is None:
+        cost_note = f"No list price is known for `{model}`, so cost is left blank."
+    else:
+        cost_note = (
+            "Cost weighs each kind of token by its list price per million: input "
+            f"${prices[0]:.2f}, cache writes ${prices[1]:.2f}, cache reads "
+            f"${prices[2]:.2f}, output ${prices[3]:.2f}."
+        )
     lines = [
         f"# Real-agent evaluation, {day}",
         "",
         f"Model: `{model}`. Answers scored with "
         "`code_review_graph/eval/rubrics/real_agent.yaml`. "
         "Tokens are the API's own counts: input, cache writes, cache reads and "
-        "output, added up.",
+        f"output, added up. {cost_note}",
         "",
         f"Questions: {agg['questions']}. Compared: {agg['compared']}. "
-        f"crg won {agg['wins']}, tied {agg['ties']} and lost {agg['losses']}.",
+        f"crg won {agg['wins']}, tied {agg['ties']} and lost {agg['losses']}, "
+        "judged on the score alone.",
         "",
         "## Totals by arm",
         "",
-        f"Scores, tokens, seconds and tool calls cover the {agg['compared']} compared "
-        "questions only, so both arms are totalled over the same questions.",
+        f"Scores, tokens, cost, seconds and tool calls cover the {agg['compared']} "
+        "compared questions only, so both arms are totalled over the same questions.",
         "",
         "| Arm | Sessions | Answered | Mean score | Total tokens | Output tokens "
-        "| Median seconds | Tool calls |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Cost | Median seconds | Tool calls |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm in ARMS:
         a = agg["arms"][arm]
         lines.append(
             f"| {arm} | {a['sessions']} | {a['answered']} | {_fmt(a['mean_score_pct'])} "
             f"| {_fmt(a['total_tokens'])} | {_fmt(a['output_tokens'])} "
-            f"| {_fmt(a['median_seconds'])} | {_fmt(a['tool_calls'])} |"
+            f"| {_usd(a['cost_usd'])} | {_fmt(a['median_seconds'])} "
+            f"| {_fmt(a['tool_calls'])} |"
         )
+    if build_seconds:
+        lines += [
+            "",
+            "## Graph build",
+            "",
+            "The with-crg arm needs the graph built once for each checkout; the "
+            "without-crg arm does not. That time is not in the seconds above.",
+            "",
+        ]
+        lines += [f"- {repo}: {secs:.1f} seconds" for repo, secs in build_seconds.items()]
     lines += [
         "",
         "## Each question",
         "",
         "| Repo | Question | Score without | Score with | Tokens without | Tokens with "
-        "| Seconds without | Seconds with | Outcome for crg |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Cost without | Cost with | Seconds without | Seconds with | Outcome for crg |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for c in comparisons:
         if not c["compared"]:
             lines.append(
-                f"| {c['repo']} | {c['question_id']} | - | - | - | - | - | - "
+                f"| {c['repo']} | {c['question_id']} | - | - | - | - | - | - | - | - "
                 f"| not compared: {c['reason']} |"
             )
             continue
         lines.append(
             f"| {c['repo']} | {c['question_id']} | {c['score_without']} | {c['score_with']} "
             f"| {_fmt(c['tokens_without'])} | {_fmt(c['tokens_with'])} "
+            f"| {_usd(c['cost_without'])} | {_usd(c['cost_with'])} "
             f"| {c['seconds_without']} | {c['seconds_with']} | {c['outcome']} |"
         )
     losses = [c for c in comparisons if c.get("outcome") == "loss"]
@@ -1090,11 +1289,8 @@ def render_summary(rows: Sequence[Mapping[str, Any]], *, model: str, day: str) -
     if not losses:
         lines.append("None in this run.")
     for c in losses:
-        why = (
-            "lower score" if c["score_delta"] < 0 else "same score, more tokens"
-        )
         lines.append(
-            f"- {c['repo']} / {c['question_id']}: {why}. Score {c['score_without']} "
+            f"- {c['repo']} / {c['question_id']}: lower score. Score {c['score_without']} "
             f"without crg, {c['score_with']} with. Tokens {_fmt(c['tokens_without'])} "
             f"without, {_fmt(c['tokens_with'])} with."
         )
@@ -1178,7 +1374,8 @@ def run_real_agent_eval(
 
     Writes ``<repo>_real_agent_<day>.csv`` (one row per question and arm),
     ``<repo>_real_agent_<day>.jsonl`` (each question, answer and tool call)
-    and ``real_agent_summary_<day>.md``.
+    and ``real_agent_summary_<day>.md``, which also gives how long each graph
+    took to clone and build.
     """
     from . import runner
 
@@ -1190,6 +1387,7 @@ def run_real_agent_eval(
     out_dir = Path(output_dir) if output_dir else runner.DEFAULT_OUTPUT
     day = day or date.today().isoformat()
     all_rows: list[dict[str, Any]] = []
+    build_seconds: dict[str, float] = {}
     abort_reason: str | None = None
     by_repo: dict[str, list[Question]] = {}
     for question in questions:
@@ -1198,12 +1396,14 @@ def run_real_agent_eval(
     for repo_name, repo_questions in by_repo.items():
         logger.info("Real-agent evaluation of %s...", repo_name)
         config = runner.load_config(repo_name)
+        started = time.perf_counter()
         repo_path, store = runner.prepare_graph(
             config,
             embed=embed,
             embedding_provider=embedding_provider,
             embedding_model=embedding_model,
         )
+        build_seconds[repo_name] = round(time.perf_counter() - started, 2)
         # The crg tools open the graph themselves, as a running server would.
         store.close()
         run = run_repo(
@@ -1218,7 +1418,10 @@ def run_real_agent_eval(
 
     summary_path = out_dir / f"real_agent_summary_{day}.md"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(render_summary(all_rows, model=model, day=day), encoding="utf-8")
+    summary_path.write_text(
+        render_summary(all_rows, model=model, day=day, build_seconds=build_seconds),
+        encoding="utf-8",
+    )
     if abort_reason:
         raise RealAgentEvalError(
             f"{abort_reason}. Results so far are in {summary_path.parent}."
@@ -1227,5 +1430,6 @@ def run_real_agent_eval(
         "rows": all_rows,
         "comparisons": compare(all_rows),
         "aggregate": aggregate(all_rows),
+        "build_seconds": build_seconds,
         "summary_path": summary_path,
     }
