@@ -1491,14 +1491,16 @@ def _walk_call_sites(
     to *node* itself, ends there rather than going round again. Of the routes
     to a node at one hop, a certain one is kept before a guess, then the first
     found. A row is a guess when its own call is one or when any hop on its
-    way was. Past hop one, a node with a common builtin name (``get``) is
-    walked through its bound calls only, as its bare-name matches are mostly
-    other ``get`` methods. With ``resolution="direct"`` a guessed hop is not
-    walked past, and at most ``_MAX_CALL_DEPTH_NODES`` nodes are expanded in
-    all.
+    way was, and a nearer guess wins over a farther certain route. Past hop
+    one, a node with a common builtin name (``get``) is walked through its
+    bound calls only, as its bare-name matches are mostly other ``get``
+    methods. With ``resolution="direct"`` guesses are left out of the walk,
+    so a node is listed at the nearest hop a fully bound route reaches it. At
+    most ``_MAX_CALL_DEPTH_NODES`` nodes are expanded in all.
     """
     walk = _CallWalk()
     described_targets: set[str] = set()
+    direct_only = resolution == RESOLUTION_DIRECT
     # The hop each node was first found at; *node* itself is hop 0.
     found_at: dict[str, int] = {node.qualified_name: 0}
     frontier: list[tuple[GraphNode, bool]] = [(node, True)]
@@ -1511,13 +1513,19 @@ def _walk_call_sites(
             hops = (
                 _caller_hops(
                     store, current, lookup_node,
-                    by_name=level == 1 or current.name not in _BUILTIN_CALL_NAMES,
+                    by_name=not direct_only and (
+                        level == 1 or current.name not in _BUILTIN_CALL_NAMES
+                    ),
                 )
                 if pattern == "callers_of"
                 else _callee_hops(store, current, lookup_node, described_targets)
             )
             for key, row, edge, certain, reached in hops:
                 hop = (key, row, edge, certain and chain_certain, reached)
+                if direct_only and not hop[3]:
+                    # A guess must not claim a node that a bound route
+                    # reaches one hop further out.
+                    continue
                 if level == 1:
                     level_hops.append(hop)
                     continue
@@ -1537,12 +1545,7 @@ def _walk_call_sites(
         for key, row, edge, certain, reached in level_hops:
             walk.sites.append((key, row, edge, certain))
             found_at.setdefault(key, level)
-            if (
-                level < depth
-                and reached is not None
-                and found_at[key] == level
-                and (certain or resolution != RESOLUTION_DIRECT)
-            ):
+            if level < depth and reached is not None and found_at[key] == level:
                 held = next_frontier.get(key)
                 # Walked on as certain if any route to it at this hop is.
                 next_frontier[key] = (reached, certain or (held is not None and held[1]))

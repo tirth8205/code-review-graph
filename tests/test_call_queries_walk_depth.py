@@ -385,6 +385,37 @@ class TestOneRowPerNode:
         assert "target_resolution" not in rows[0]
         assert result["resolution_split"] == {"direct": 3, "unresolved": 0}
 
+    @pytest.fixture
+    def nearer_guess(self, tmp_path) -> str:
+        # y calls leaf (bound); x calls leaf by bare name only, and x calls y
+        # (bound). So x is a guess at hop one and fully bound at hop two.
+        return _store_graph(
+            tmp_path.resolve(),
+            [("leaf", "a.py"), ("y", "b.py"), ("x", "c.py")],
+            [("y", "leaf::", "b.py"), ("x", "leaf", "c.py"), ("x", "y::", "c.py")],
+        )
+
+    def test_direct_lists_a_bound_route_behind_a_nearer_guess(self, nearer_guess):
+        result = query_graph(
+            "callers_of", "leaf", nearer_guess, depth=2, resolution="direct",
+        )
+
+        rows = _by_name(result)
+        assert _names(result) == ["y", "x"]
+        assert "depth" not in rows["y"]
+        assert rows["x"]["depth"] == 2
+        assert rows["x"]["via"] == rows["y"]["qualified_name"]
+        assert "target_resolution" not in rows["x"]
+        assert result["nodes_by_depth"] == {"1": 1, "2": 1}
+
+    def test_all_keeps_the_nearer_guess(self, nearer_guess):
+        result = query_graph("callers_of", "leaf", nearer_guess, depth=2)
+
+        rows = _by_name(result)
+        assert _names(result) == ["y", "x"]
+        assert "depth" not in rows["x"]
+        assert rows["x"]["target_resolution"] == "unresolved"
+
     def test_repeated_calls_past_hop_one_are_one_row(self, tmp_path):
         repo = _store_graph(
             tmp_path.resolve(),

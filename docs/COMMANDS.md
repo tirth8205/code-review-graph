@@ -695,15 +695,16 @@ qualified name of the node one hop nearer the target, and come after the nearer
 rows. Past the first hop each node gets one row, at the nearest hop it is found,
 so a cycle (or a call back to the target) ends the walk rather than going round
 again; a certain route to it is shown before a guessed one. A row counts as a
-guess when its own call or any hop before it is a bare-name match;
-`resolution="direct"` does not walk past a guess. Past the first hop, a node
-with a common builtin name such as `get` is walked through its bound calls
-only. The response adds `depth` and `nodes_by_depth`. Past the first hop, at
-most 100 rows are shown whatever `max_results` asks, and the walk expands at
-most 1,000 nodes; when that limit stops it, `depth_incomplete` is set. `depth`
-on another pattern is an error. For "what breaks if X changes",
-`get_impact_radius_tool(targets=[X])` also follows imports, inheritance and
-tests.
+guess when its own call or any hop before it is a bare-name match, and a nearer
+guess wins over a farther certain route. `resolution="direct"` leaves guesses
+out of the walk, so a node is listed at the nearest hop a fully bound route
+reaches it. Past the first hop, a node with a common builtin name such as
+`get` is walked through its bound calls only. The response adds `depth` and
+`nodes_by_depth`. Past the first hop, at most 100 rows are shown whatever
+`max_results` asks, and the walk expands at most 1,000 nodes; when that limit
+stops it, `depth_incomplete` is set. `depth` on another pattern is an error.
+For "what breaks if X changes", `get_impact_radius_tool(targets=[X])` also
+follows imports, inheritance and tests.
 
 A full name that one real symbol has resolves to it, even when tests or test
 helpers share the name; the summary says how many it skipped. When two real
