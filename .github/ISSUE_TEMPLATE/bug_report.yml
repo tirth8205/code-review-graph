@@ -15,7 +15,7 @@ body:
       label: code-review-graph version
       description: >-
         Output of `pip show code-review-graph` (or of `code-review-graph --version`).
-      placeholder: "2.4.0"
+      placeholder: "2.4.0.1"
     validations:
       required: true
   - type: dropdown
@@ -33,7 +33,7 @@ body:
     id: python-version
     attributes:
       label: Python version
-      description: Output of `python --version`. Python 3.10+ is required.
+      description: Output of `python --version`. Python 3.11+ is required.
       placeholder: "3.12.4"
     validations:
       required: true

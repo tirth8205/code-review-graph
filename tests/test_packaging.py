@@ -649,7 +649,10 @@ def test_version_is_the_same_everywhere(wheel_metadata: str, artefacts: Artefact
     )
     assert init_match, "code_review_graph/__init__.py has no __version__"
     init_version = init_match.group(1)
-    assert re.fullmatch(r"\d+\.\d+\.\d+", init_version), f"odd version {init_version!r}"
+    # Three numbers, or four for a release such as 2.4.0.1.
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", init_version), (
+        f"odd version {init_version!r}"
+    )
 
     project_match = re.search(r'^version\s*=\s*"([^"]+)"', _pyproject_text(), re.MULTILINE)
     assert project_match, "pyproject.toml has no [project] version"

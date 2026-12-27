@@ -7,16 +7,12 @@ match it in both directions, so a new dependency cannot skip the job. See: #896
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 import yaml
 from packaging.requirements import Requirement
 from packaging.version import Version
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 REPO = Path(__file__).parents[1]
 
@@ -56,10 +52,6 @@ LOCKED_OLDEST_ALLOWED = {
     "pyjwt": "2.15.0",
     "urllib3": "2.8.0",
 }
-
-# These releases need Python 3.11 or newer, so the Python 3.10 part of the lock
-# keeps the last release that still installs there.
-NEEDS_PYTHON_311 = {"dnspython", "filelock", "pillow"}
 
 
 def _project() -> dict:
@@ -159,13 +151,6 @@ def _locked_packages() -> list[dict]:
         return tomllib.load(source)["package"]
 
 
-def _only_for_python_310(package: dict) -> bool:
-    markers = package.get("resolution-markers", [])
-    return bool(markers) and all(
-        marker.startswith("python_full_version < '3.11'") for marker in markers
-    )
-
-
 def test_lock_holds_no_release_older_than_allowed() -> None:
     packages = _locked_packages()
     assert set(LOCKED_OLDEST_ALLOWED) <= {package["name"] for package in packages}
@@ -175,6 +160,5 @@ def test_lock_holds_no_release_older_than_allowed() -> None:
         for package in packages
         if package["name"] in LOCKED_OLDEST_ALLOWED
         and Version(package["version"]) < Version(LOCKED_OLDEST_ALLOWED[package["name"]])
-        and not (package["name"] in NEEDS_PYTHON_311 and _only_for_python_310(package))
     ]
     assert not too_old, f"run `uv lock --upgrade-package NAME` for: {too_old}"

@@ -65,7 +65,7 @@ The sample list and raw counts behind this table are not stored in the repositor
 
 ## Prerequisites
 
-- Python 3.10 or newer
+- Python 3.11 or newer
 - `git` on PATH
 - Network access to clone the six upstream repositories
 - For embeddings, `torch` and `sentence-transformers`, installed by the `embeddings` extra
@@ -220,6 +220,18 @@ The graph-derived rows give:
 | F1 (mean) | **0.693** |
 | F1 (median) | 0.667 |
 | F1 (min / max) | 0.465 / 1.000 |
+
+Per repository:
+
+| Repo | Commits | Avg F1 | Avg Precision | Recall (graph-derived upper bound) |
+|------|--------:|-------:|--------------:|-------:|
+| httpx | 2 | 0.863 | 0.785 | 1.0 |
+| code-review-graph | 2 | 0.734 | 0.584 | 1.0 |
+| fastapi | 2 | 0.697 | 0.539 | 1.0 |
+| express | 2 | 0.667 | 0.500 | 1.0 |
+| flask | 2 | 0.633 | 0.485 | 1.0 |
+| gin | 3 | 0.609 | 0.439 | 1.0 |
+| **Average** | **13** | **0.693** | **0.546** | **1.000** |
 
 The predictor over-predicts on some commits. The worst case is flask `fbb6f0bc`: 33 files
 flagged for a 10-file change, precision 0.303. That trade-off is deliberate: a missed
@@ -593,7 +605,7 @@ widened band shows up in a diff like any other change.
 | `total_edges` | -10% / +50% | Wider in both directions because resolvers routinely trade edges for precision. -10% still means one relationship in ten stopped being recorded. |
 | `resolved_edge_share`, `imports_resolved_share` | floor at baseline -5pp | A floor in percentage points, not a ratio, so a repo near 0.20 and one near 0.60 get the same absolute protection. 5pp is roughly a thousand edges on the larger repos. |
 | `parse_errors`, `files_without_nodes`, `dangling_contains_edges` | ceiling at the recorded value | These are all "the build silently lost something". They may fall, never rise. |
-| `control_char_names` | must be 0 | A security invariant, not a trend. |
+| `control_char_names` | must be 0 | A fixed rule, not a trend. |
 | `build_seconds` | `max(3x, +20s)` | Wall clock varies with the machine. 3x catches a quadratic resolver; the +20s term keeps the sub-2-second repos from failing on scheduler noise. |
 | `primary_language_present` | must hold | A dropped extension mapping otherwise looks like a small node-count change. |
 

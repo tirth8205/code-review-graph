@@ -1,0 +1,308 @@
+"""A class taken from the Laravel container is known like one built with ``new`` (#850).
+
+Laravel tests rarely write ``new Service()``. They ask the service container:
+``$service = app(Service::class)`` and then ``$service->run()``, or
+``app(Service::class)->run()`` in one go. The class is right there in the call,
+yet the graph only read ``new Service()``. So when a second imported class
+also had a ``run`` method, the call stayed unpinned: ``tests_for`` gave only a
+guess, the method was listed as untested, and the class itself, which nothing
+seemed to call, was listed as untested too.
+
+These lookups now type the receiver the same way ``new`` does, and the lookup
+itself counts as a call to the class.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from code_review_graph.changes import analyze_changes
+from code_review_graph.graph import GraphStore
+from code_review_graph.incremental import full_build
+from code_review_graph.postprocessing import run_post_processing
+from code_review_graph.tools.query import query_graph
+
+_COMPOSER = '{"autoload": {"psr-4": {"App\\\\": "app/"}}}\n'
+
+_ACTION = (
+    "<?php\n"
+    "namespace App\\Actions;\n"
+    "\n"
+    "class {name}\n"
+    "{{\n"
+    "    public function execute(int $n): int\n"
+    "    {{\n"
+    "        return $n + 1;\n"
+    "    }}\n"
+    "}}\n"
+)
+
+_A = "app/Actions/A.php"
+_B = "app/Actions/B.php"
+_TEST = "tests/Feature/ActionTest.php"
+
+
+def _test_file(body: str) -> str:
+    return (
+        "<?php\n"
+        "namespace Tests\\Feature;\n"
+        "\n"
+        "use App\\Actions\\A;\n"
+        "use App\\Actions\\B;\n"
+        "use Illuminate\\Support\\Facades\\App;\n"
+        "use Tests\\TestCase;\n"
+        "\n"
+        "class ActionTest extends TestCase\n"
+        "{\n"
+        "    public function test_it_runs(): void\n"
+        "    {\n"
+        f"{body}"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _build(tmp_path: Path, body: str) -> GraphStore:
+    files = {
+        "composer.json": _COMPOSER,
+        _A: _ACTION.format(name="A"),
+        _B: _ACTION.format(name="B"),
+        _TEST: _test_file(body),
+    }
+    for rel, source in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    graph_dir = tmp_path / ".code-review-graph"
+    graph_dir.mkdir(exist_ok=True)
+    store = GraphStore(graph_dir / "graph.db")
+    full_build(tmp_path, store)
+    run_post_processing(store)
+    return store
+
+
+def _tests_for(tmp_path: Path, rel: str, name: str) -> dict[str, object]:
+    result = query_graph(
+        "tests_for", f"{tmp_path}/{rel}::{name}", repo_root=str(tmp_path),
+    )
+    assert result["status"] == "ok"
+    return {row["name"]: row.get("inferred_by") for row in result["results"]}
+
+
+def _pinned_to(tmp_path: Path, body: str) -> tuple[dict, dict]:
+    _build(tmp_path, body).close()
+    return (
+        _tests_for(tmp_path, _A, "A.execute"),
+        _tests_for(tmp_path, _B, "B.execute"),
+    )
+
+
+def test_a_variable_holding_a_container_lookup_pins_the_call(tmp_path: Path) -> None:
+    # The shape from the issue.
+    a_rows, b_rows = _pinned_to(
+        tmp_path,
+        "        $completion = app(A::class);\n"
+        "        $completion->execute(1);\n",
+    )
+
+    assert a_rows == {"test_it_runs": None}
+    assert b_rows == {}
+
+
+def test_an_inline_container_lookup_pins_the_call(tmp_path: Path) -> None:
+    a_rows, b_rows = _pinned_to(
+        tmp_path, "        app(B::class)->execute(2);\n",
+    )
+
+    assert a_rows == {}
+    assert b_rows == {"test_it_runs": None}
+
+
+def test_the_pinned_call_says_how_its_receiver_was_typed(tmp_path: Path) -> None:
+    store = _build(
+        tmp_path,
+        "        $job = app(A::class);\n"
+        "        $job->execute(1);\n"
+        "        app(B::class)->execute(2);\n",
+    )
+    rows = store._conn.execute(
+        "SELECT target_qualified, extra FROM edges "
+        "WHERE kind = 'CALLS' AND target_qualified LIKE '%.execute'",
+    ).fetchall()
+    store.close()
+
+    found = {
+        row["target_qualified"].rsplit("/", 1)[-1]: json.loads(row["extra"])
+        for row in rows
+    }
+    assert set(found) == {"A.php::A.execute", "B.php::B.execute"}
+    for extra in found.values():
+        assert extra["receiver_resolution"] == "container_receiver"
+        assert "ambiguous_targets" not in extra
+    assert found["A.php::A.execute"]["receiver_type"] == "A"
+    assert found["B.php::B.execute"]["receiver_scope"] == "App\\Actions\\B"
+
+
+@pytest.mark.parametrize("lookup", [
+    "resolve(A::class)",
+    "\\app(A::class)",
+    "app(\\App\\Actions\\A::class)",
+    "app()->make(A::class)",
+    "$this->app->make(A::class)",
+    "$this->app->makeWith(A::class, ['n' => 1])",
+    "App::make(A::class)",
+    "\\Illuminate\\Support\\Facades\\App::make(A::class)",
+])
+@pytest.mark.parametrize("form", ["variable", "inline"])
+def test_each_container_lookup_pins_the_call(
+    tmp_path: Path, lookup: str, form: str,
+) -> None:
+    body = (
+        f"        $service = {lookup};\n        $service->execute(1);\n"
+        if form == "variable"
+        else f"        {lookup}->execute(1);\n"
+    )
+
+    a_rows, b_rows = _pinned_to(tmp_path, body)
+
+    assert a_rows == {"test_it_runs": None}
+    assert b_rows == {}
+
+
+@pytest.mark.parametrize("body", [
+    "        app('actions.a')->execute(1);\n",
+    "        $service = app('actions.a');\n        $service->execute(1);\n",
+    "        app()->execute(1);\n",
+    "        app(static::class)->execute(1);\n",
+    "        app($name)->execute(1);\n",
+    # ``make`` on something other than the container is not a lookup.
+    "        $this->factory->make(A::class)->execute(1);\n",
+    "        $service = $this->factory->make(A::class);\n        $service->execute(1);\n",
+    "        app('cache')->make(A::class)->execute(1);\n",
+    "        Other::make(A::class)->execute(1);\n",
+    "        $service = Other::make(A::class);\n        $service->execute(1);\n",
+])
+def test_a_lookup_that_names_no_class_pins_nothing(
+    tmp_path: Path, body: str,
+) -> None:
+    a_rows, b_rows = _pinned_to(tmp_path, body)
+
+    # Still a guess for both: nothing says which ``execute`` runs.
+    assert a_rows == {"test_it_runs": "ambiguous_call"}
+    assert b_rows == {"test_it_runs": "ambiguous_call"}
+
+
+def test_a_variable_assigned_again_is_not_pinned(tmp_path: Path) -> None:
+    a_rows, b_rows = _pinned_to(
+        tmp_path,
+        "        $service = app(A::class);\n"
+        "        $service = $this->other;\n"
+        "        $service->execute(1);\n",
+    )
+
+    # The later assignment replaces what ``$service`` held, so the call stays
+    # a guess. As with ``new A()``, a class the test takes on a line of its
+    # own makes A the guess and not B.
+    assert a_rows == {"test_it_runs": "ambiguous_call"}
+    assert b_rows == {}
+
+
+@pytest.mark.parametrize("body", [
+    "        $service = app(A::class);\n"
+    "        if ($this->flag) {\n"
+    "            $service = app(B::class);\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        while ($this->flag) {\n"
+    "            if ($this->other) {\n"
+    "                $service = $this->other;\n"
+    "            }\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        foreach ($this->services as $service) {\n"
+    "        }\n"
+    "        $service->execute(1);\n",
+    "        $service = app(A::class);\n"
+    "        foreach ($this->services as $name => $service) {\n"
+    "            $service->execute(1);\n"
+    "        }\n",
+], ids=["if", "nested-blocks", "foreach", "foreach-body"])
+def test_a_variable_set_again_in_a_block_is_not_pinned(
+    tmp_path: Path, body: str,
+) -> None:
+    a_rows, b_rows = _pinned_to(tmp_path, body)
+
+    # PHP has no block scope, so after the block ``$service`` may hold either
+    # value. The call stays a guess rather than a confident link to ``A``.
+    assert a_rows == {"test_it_runs": "ambiguous_call"}
+    if "app(B::class)" in body:
+        assert b_rows == {"test_it_runs": "ambiguous_call"}
+    else:
+        assert b_rows == {}
+
+
+def test_a_variable_used_in_a_block_keeps_its_class(tmp_path: Path) -> None:
+    a_rows, b_rows = _pinned_to(
+        tmp_path,
+        "        $service = app(A::class);\n"
+        "        if ($this->flag) {\n"
+        "            $service->execute(1);\n"
+        "        }\n",
+    )
+
+    assert a_rows == {"test_it_runs": None}
+    assert b_rows == {}
+
+
+def test_two_lookups_on_one_line_pin_nothing(tmp_path: Path) -> None:
+    a_rows, b_rows = _pinned_to(
+        tmp_path,
+        "        app(A::class)->execute(1) + app(B::class)->execute(2);\n",
+    )
+
+    # The two calls share a line and a method name, so the graph cannot tell
+    # which receiver each one had; it pins neither rather than guess.
+    assert a_rows == {"test_it_runs": "ambiguous_call"}
+    assert b_rows == {"test_it_runs": "ambiguous_call"}
+
+
+def test_a_container_lookup_counts_as_a_call_to_the_class(tmp_path: Path) -> None:
+    store = _build(
+        tmp_path,
+        "        $service = app(A::class);\n"
+        "        $service->execute(1);\n",
+    )
+    rows = store._conn.execute(
+        "SELECT extra FROM edges WHERE kind = 'CALLS' AND target_qualified = ?",
+        (f"{tmp_path}/{_A}::A",),
+    ).fetchall()
+    store.close()
+
+    assert [
+        (extra["framework"], extra["laravel_kind"])
+        for extra in (json.loads(row["extra"]) for row in rows)
+    ] == [("laravel", "container_lookup")]
+    # A direct row, not a guess. (``ActionTest`` is also named for the
+    # class by the file-name rule; that row is not what this checks.)
+    assert _tests_for(tmp_path, _A, "A").get("test_it_runs", "missing") is None
+
+
+def test_a_class_taken_from_the_container_is_not_a_test_gap(tmp_path: Path) -> None:
+    store = _build(
+        tmp_path,
+        "        $service = app(A::class);\n"
+        "        $service->execute(1);\n",
+    )
+    path = str(tmp_path / _A)
+
+    result = analyze_changes(store, [path], {path: [(1, 10)]})
+    store.close()
+
+    gaps = {gap["name"] for gap in result["test_gaps"]}
+    assert "A" not in gaps
+    assert "execute" not in gaps

@@ -207,8 +207,8 @@ class _Child:
         if verified_root != self.root:
             raise MultiWorktreeError("worktree root changed during child startup")
         # The child starts in the worktree, so it must not look there for
-        # modules, not even for what it imports first (``runpy`` is not built
-        # into Python 3.10). PYTHONPATH below makes it import this copy.
+        # modules, not even for what it imports first (``runpy``, when frozen
+        # modules are off). PYTHONPATH below makes it import this copy.
         command = [
             sys.executable,
             *python_cli_args(),

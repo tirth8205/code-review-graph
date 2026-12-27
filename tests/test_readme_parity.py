@@ -33,7 +33,10 @@ _TARGET_RE = re.compile(
     r'|<img\b[^>]*?src="(?P<src>[^"]*)"',
     re.IGNORECASE,
 )
-_SWITCHER_ANCHOR = '<a href="README.zh-CN.md">'
+# The switcher links are absolute so they also work on PyPI.
+_SWITCHER_ANCHOR = (
+    '<a href="https://github.com/tirth8205/code-review-graph/blob/main/README.zh-CN.md">'
+)
 
 
 def _read(name: str) -> str:
@@ -169,10 +172,12 @@ def parsed() -> dict[str, dict[str, object]]:
 def test_the_parity_checks_have_something_to_compare(parsed):
     """Guard against the extractors quietly degrading into no-ops."""
     source = parsed[SOURCE]
-    assert len(source["code_blocks"]) >= 15, "no fenced code blocks found"
-    assert len(source["headings"]) >= 15, "no headings found"
+    # The floors only catch an extractor that finds nothing. The README is a
+    # short front page, so they sit just under what it holds.
+    assert len(source["code_blocks"]) >= 5, "no fenced code blocks found"
+    assert len(source["headings"]) >= 10, "no headings found"
     assert len(source["targets"]) >= 30, "no outbound links found"
-    assert len(source["tables"]) >= 5, "no tables found"
+    assert len(source["tables"]) >= 1, "no tables found"
     assert "README.hi-IN.md" in source["switcher"], "switcher row not located"
     # The README titles itself with <h1>, so every ATX heading is level 2+.
     # A level-1 heading here means a '# comment' inside a fenced block leaked

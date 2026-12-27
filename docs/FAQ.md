@@ -62,7 +62,8 @@ Similarity retrieval has no second hop.
 
 **Where RAG-style search is better:** conceptual questions over prose, comments
 and docs ("where is rate limiting discussed?"). CRG's own keyword ranking is a
-known weakness (see the limitations in the
+known weakness: Express queries, for example, can return no hits because of
+Express's module-pattern naming (see the limitations in the
 [README](../README.md#limitations)).
 
 ## Why not just grep?

@@ -69,6 +69,7 @@ All modules live in `code_review_graph/`.
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
 | `inheritance.py` | Which class a name means, and which ancestor declares an inherited method |
+| `helm.py` | Links Helm chart templates that read `.Values` to their chart's `values.yaml` |
 | `flows.py` | Execution flow detection and criticality scoring |
 | `communities.py` | Leiden community detection (igraph) with a file-based fallback |
 | `search.py` | Hybrid search: FTS5 BM25 plus vector similarity |
@@ -78,8 +79,9 @@ All modules live in `code_review_graph/`.
 | `main.py`, `prompts.py` | FastMCP server (30 tools, 5 prompts). Tool modules load on first use |
 | `multi_worktree.py` | `serve --multi-worktree`: one child server per linked Git worktree |
 | `cli.py`, `daemon.py`, `daemon_cli.py`, `errors.py`, `stdio.py` | CLI, the multi-repo watch daemon, one-line CLI errors and text-stream setup |
-| `visualization.py`, `neighbourhood.py`, `exports.py`, `wiki.py`, `graph_diff.py`, `memory.py`, `forget.py` | HTML visualisation, seeded views and paths, export formats, wiki generation, snapshot diffing, Q&A memory, file removal |
-| `skills.py`, `install_plan.py`, `install_gitignore.py`, `codex_skill.py`, `dsh.py`, `_legacy_instructions.py`, `jsonc.py`, `uninstall.py` | Platform install and uninstall: the plan `--dry-run` shows, the `--gitignore` block, the Codex skill, the DeepSeek Harness patch file, instruction blocks from older releases, and comment-keeping JSONC edits |
+| `doctor.py` | The read-only `doctor` command: every copy on PATH, the version each MCP entry and hook runs, the graph's schema and freshness. It never runs a program inside the repository |
+| `visualization.py`, `visualize_server.py`, `neighbourhood.py`, `exports.py`, `wiki.py`, `graph_diff.py`, `memory.py`, `forget.py` | HTML visualisation, the `visualize --serve` server (only the page, its D3 copy and its sidecar file, behind the loopback Host and Origin checks), seeded views and paths, export formats, wiki generation, snapshot diffing, Q&A memory, file removal |
+| `skills.py`, `install_plan.py`, `install_gitignore.py`, `install_manifest.py`, `codex_skill.py`, `dsh.py`, `_legacy_instructions.py`, `jsonc.py`, `uninstall.py` | Platform install and uninstall: the plan `--dry-run` shows, the `--gitignore` block, the record of the files install wrote (`.code-review-graph/install-manifest.json`), the Codex skill, the DeepSeek Harness patch file, instruction blocks from older releases, and comment-keeping JSONC edits |
 | `registry.py`, `enrich.py`, `hook_update.py`, `http_origin_guard.py`, `config_keys.py`, `constants.py` | Multi-repo registry, hook enrichment, hook updates for the edited file's repository, HTTP Host/Origin checks, shared helpers |
 | `eval/`, `token_benchmark.py` | Evaluation framework and standalone token benchmark |
 
@@ -90,12 +92,20 @@ All modules live in `code_review_graph/`.
    gitignored (SVN's versioned files in an SVN working copy, or a walk of the folder when
    neither answers) and applies `.code-review-graphignore`. With `--follow-symlinks` it also
    takes the files in symlinked folders, stored under their path inside the repository.
-2. Each file is read once; the bytes are hashed (SHA-256) and passed to
+   Files on the install record (`.code-review-graph/install-manifest.json`) are left out
+   until Git tracks them, and a symlink whose target cannot be read is skipped with a
+   warning.
+2. Files go to the parse workers in chunks of up to 20, with at most two chunks waiting per
+   worker, so the parsed files waiting to be written do not grow with the repository.
+   Workers start with the repository folder off the import path, so a module the
+   repository ships is never loaded in place of an installed one. `serve --http` and the
+   stdio MCP server parse with threads instead of processes.
+3. Each file is read once; the bytes are hashed (SHA-256) and passed to
    `CodeParser.parse_bytes()`, which walks the Tree-sitter tree and emits nodes and edges.
-3. `GraphStore.store_file_nodes_edges()` (or `store_file_batch()`) replaces the file's rows
+4. `GraphStore.store_file_nodes_edges()` (or `store_file_batch()`) replaces the file's rows
    in one transaction, storing the hash for change detection.
-4. Metadata is written: `last_updated`, `last_build_type`, and the git or SVN head.
-5. Post-build resolvers qualify cross-file targets (Jedi, in `jedi_resolver.py`, runs only
+5. Metadata is written: `last_updated`, `last_build_type`, and the git or SVN head.
+6. Post-build resolvers qualify cross-file targets (Jedi, in `jedi_resolver.py`, runs only
    with `--enrich` or `CRG_ENABLE_ENRICHMENT=1`), then `run_post_processing()` computes
    signatures, rebuilds the FTS index, traces flows and detects communities, unless skipped.
    It refreshes embeddings only when both a provider and a model are given

@@ -46,10 +46,14 @@ from ..incremental import (
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
+    NOT_LOOKED_UP,
+    NotLookedUp,
     empty_impact_confidence,
     empty_query_confidence,
     empty_search_confidence,
     guessed_calls_confidence,
+    unbound_inheritance_edges,
+    unbound_inheritors_note,
 )
 from ._common import (
     _BUILTIN_CALL_NAMES,
@@ -1129,6 +1133,10 @@ def query_graph(
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
+        # inheritors_of: edges to a base spelling no node is bound to, or
+        # ``None`` when that lookup failed. The empty note reuses it, since
+        # the lookup scans every inheritance edge.
+        unbound_inheritance: list[GraphEdge] | None | NotLookedUp = NOT_LOOKED_UP
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
@@ -1574,10 +1582,10 @@ def query_graph(
                     result["indirect"] = bool(match.get("indirect", False))
                     add_result(result)
                     seen.add(test_qn)
-            # A PHP test may reach this through the container, as in
-            # ``app(Service::class)->run()``, with a call the graph could not
-            # pin to one class. Name it, labelled, so the answer says the link
-            # is a guess (#850).
+            # A PHP test may reach this through a service it keeps in a
+            # property, as in ``$this->service->run()``, with a call the graph
+            # could not pin to one class. Name it, labelled, so the answer says
+            # the link is a guess (#850).
             for test_qn in store.get_ambiguous_call_tests(qn):
                 test = store.get_node(test_qn)
                 if test is None or test_qn in seen or not test.is_test:
@@ -1655,6 +1663,17 @@ def query_graph(
                             if ambiguous_base:
                                 child_result["inferred_by"] = "bare_name"
                             add_result(child_result, e)
+            if node:
+                # ``extends GenericBase<String>`` and ``: App.Plain`` are stored
+                # as written and are bound to no node until #943, so they are
+                # no rows here. Show the edges in the room the rows left, so
+                # the spelling is visible, and say the answer can be short
+                # (#935).
+                unbound_inheritance = unbound_inheritance_edges(store, node)
+                room = max(0, response_limit - len(edges_out))
+                edges_out.extend(
+                    edge_to_dict(e) for e in (unbound_inheritance or [])[:room]
+                )
 
         elif pattern == "triggers_of":
             for edge in store.get_edges_by_source(qn):
@@ -1792,7 +1811,13 @@ def query_graph(
         # they filtered by resolution and so already know.
         confidence: str | None = None
         if total_results == 0:
-            confidence = empty_query_confidence(store, root, pattern, target, node)
+            confidence = empty_query_confidence(
+                store, root, pattern, target, node, unbound_inheritance=unbound_inheritance,
+            )
+        elif isinstance(unbound_inheritance, list) and unbound_inheritance and node:
+            confidence = unbound_inheritors_note(
+                node.name, [e.target_qualified for e in unbound_inheritance],
+            )
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)
 

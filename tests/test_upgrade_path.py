@@ -764,10 +764,12 @@ def test_release_list_tracks_the_newest_tag() -> None:
     ])
     if listing.returncode != 0:
         pytest.skip("cannot list tags in this checkout")
-    semver = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-    tags = [line for line in listing.stdout.split() if semver.match(line)]
+    # Three numbers or four: v2.2.3.1 and v2.4.0.1 are releases too. Git's
+    # version sort puts v2.4.0.1 after v2.4.0 and before v2.4.1.
+    release_tag = re.compile(r"^v\d+\.\d+\.\d+(?:\.\d+)?$")
+    tags = [line for line in listing.stdout.split() if release_tag.match(line)]
     if not tags:
-        pytest.skip("no vX.Y.Z tags in this checkout")
+        pytest.skip("no release tags in this checkout")
     newest_tested = f"v{RELEASES[0]}"
     assert newest_tested in tags, f"{newest_tested} is in RELEASES but not tagged"
     behind = [

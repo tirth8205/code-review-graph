@@ -84,7 +84,7 @@ REPO_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 HANDSHAKE_TIMEOUT = 120.0
 _TOOL_NAME = re.compile(r"\b\w+_tool\b")
 
-# The allow-list README.md shows for ``serve --tools`` (plus the review context
+# The allow-list docs/USAGE.md shows for ``serve --tools`` (plus the review context
 # tool its MCP client config example adds).
 README_ALLOW_LIST = (
     "query_graph_tool,semantic_search_nodes_tool,detect_changes_tool,get_review_context_tool"
@@ -207,7 +207,7 @@ def test_server_discover_delivers_the_routing_instructions(tmp_path: Path) -> No
 async def test_tool_allow_list_keeps_the_routing_lines_for_allowed_tools(
     tmp_path: Path, via: str,
 ) -> None:
-    # ``serve --tools`` / ``CRG_TOOLS`` (README "Limiting tools") removes tools
+    # ``serve --tools`` / ``CRG_TOOLS`` (docs/USAGE.md "Tool filtering") removes tools
     # after the server is built. The handshake must still succeed, list exactly
     # the allowed tools, and keep the routing lines that point at them. (The
     # text may still name tools the allow-list removed, as the prompts and

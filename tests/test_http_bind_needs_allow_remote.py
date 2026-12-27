@@ -426,7 +426,7 @@ class TestExtraNames:
 class TestMappedLoopbackAddress:
     """``::ffff:127.0.0.1`` counts as loopback whatever the Python patch release.
 
-    Older patch releases of Python 3.10 to 3.12 report ``is_loopback`` as
+    Older patch releases of Python 3.11 and 3.12 report ``is_loopback`` as
     False for an IPv4-mapped address; newer ones report True. The stand-in
     below gives the old answer, so the result does not depend on the runner.
     """

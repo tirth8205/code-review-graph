@@ -100,8 +100,9 @@ def embed_graph(
                         err = (
                             f"The '{provider}' embedding provider is not available. "
                             "Check the required environment variables "
-                            "(see README and `get_provider()` docstring) and that "
-                            "the endpoint is reachable."
+                            "(see docs/USAGE.md#environment-variables and the "
+                            "`get_provider()` docstring) and that the endpoint is "
+                            "reachable."
                         )
                     else:
                         err = (

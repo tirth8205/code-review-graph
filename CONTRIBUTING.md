@@ -9,7 +9,7 @@ uv sync --extra dev                  # requires uv
 uv run pytest tests/ --tb=short -q   # check the setup
 ```
 
-`uv sync` uses the newest Python it finds. CI tests 3.10 to 3.13, so add
+`uv sync` uses the newest Python it finds. CI tests 3.11 to 3.13, so add
 `--python 3.13` to `uv sync` to match it.
 
 You can run `install` inside this checkout: the root `.gitignore` lists what
@@ -26,7 +26,7 @@ uv run pytest --cov=code_review_graph --cov-report=term-missing --cov-fail-under
 uv run pytest tests/test_parser.py -v                                                 # one file
 ```
 
-CI runs the suite on Python 3.10, 3.11, 3.12 and 3.13 and fails below 65% coverage.
+CI runs the suite on Python 3.11, 3.12 and 3.13 and fails below 65% coverage.
 
 `tests/test_parser_grammar_contract.py` checks every built-in class, function, import,
 and call dispatch name against its bundled Tree-sitter grammar. When updating a grammar
@@ -47,7 +47,7 @@ The `minimum-dependencies` job installs every direct dependency at the lowest ve
 ## Code Style
 
 - Line length: 100 characters.
-- Target: Python 3.10+.
+- Target: Python 3.11+.
 - Linter: ruff with rules E, F, I, N, W. Imports are sorted by ruff.
 - SQL: parameterised queries (`?` placeholders) only.
 
@@ -56,7 +56,7 @@ The `minimum-dependencies` job installs every direct dependency at the lowest ve
 1. Fork the repository and create a branch from `staging`: `git checkout -b feature/your-feature origin/staging`.
 2. Make the change and add tests for new behaviour.
 3. Run the tests, ruff and mypy as above.
-4. Update docs where behaviour changed (README, `docs/`, docstrings). README.md has four translations: README.zh-CN.md, README.ja-JP.md, README.ko-KR.md and README.hi-IN.md. If you add or remove a heading, change a code block or a link, or add or remove a table row in README.md, make the same change in all four. `tests/test_readme_parity.py` checks this. Add a bullet under `## [Unreleased]` in `CHANGELOG.md` for anything a user will notice, in user terms, not function names. Changes only contributors see (tests, CI, internal names) go under `### Internal`.
+4. Update docs where behaviour changed (README, `docs/`, docstrings). README.md has four translations: README.zh-CN.md, README.ja-JP.md, README.ko-KR.md and README.hi-IN.md. If you add or remove a heading, change a code block or a link, or add or remove a table row in README.md, make the same change in all four. `tests/test_readme_parity.py` checks this. README.md is the front page: keep it short, show figures inline, put detail in `docs/` and link to it. Add a bullet under `## [Unreleased]` in `CHANGELOG.md` for anything a user will notice, in user terms, not function names. Changes only contributors see (tests, CI, internal names) go under `### Internal`.
 5. Open a pull request against `staging` (the default branch, so GitHub picks it for you). The template asks for the linked issue, what changed and why, and the commands you ran.
 
 ## Branching and promotion
@@ -78,7 +78,7 @@ Rules that apply to all three branches (enforced by repository rulesets):
 - Changes arrive only through a pull request. Direct pushes, force-pushes and branch
   deletion are blocked for everyone, admins included.
 - The same status checks must pass on every PR: `lint`, `type-check`, `security`,
-  `schema-sync`, and `test` on Python 3.10 through 3.13. Feature PRs into `staging`
+  `schema-sync`, and `test` on Python 3.11 through 3.13. Feature PRs into `staging`
   must also be up to date with `staging` before merging; promotion PRs are exempt from
   the up-to-date rule because a merge-commit promotion always leaves the target one
   commit ahead of its source.
@@ -127,7 +127,7 @@ It runs seven checks:
 | `upgrade-path` | Installs the last three PyPI releases, builds a real graph with each, then opens and updates that graph with the current code. | Blocks |
 | `packaging`    | Builds the wheel and the sdist, installs each into a clean environment with the checkout out of reach, and drives the installed program. | Blocks |
 | `determinism`  | Rebuilds one corpus nine times, serial and parallel, thread and process, under two hash seeds, and compares every table. | Blocks |
-| `suite`        | The ordinary test suite with the 65% coverage floor, on Python 3.10, 3.11, 3.12 and 3.13. | Blocks |
+| `suite`        | The ordinary test suite with the 65% coverage floor, on Python 3.11, 3.12 and 3.13. | Blocks |
 | `e2e`          | Drives the real MCP server over stdio on Linux, macOS and Windows. | Blocks on Linux and macOS, reports on Windows |
 | `corpus`       | Clones eight pinned third-party repositories, builds a graph over each, and compares twelve measured properties against recorded baselines. | Reports |
 | `browser`      | Renders the generated visualization page in headless Chromium. | Reports |
