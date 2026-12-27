@@ -1,0 +1,1231 @@
+"""Opt-in real-agent evaluation: the same review questions, with and without crg.
+
+Every other benchmark in this package counts tokens on its own; none asks a
+real model a question and checks the answer. This one does. Each question in
+the checked-in rubric (``rubrics/real_agent.yaml``) is put to a model twice:
+
+- ``without_crg``: the model gets three plain file tools over the checkout
+  (``list_files``, ``read_file``, ``search_text``), like an agent with only
+  file access.
+- ``with_crg``: the same three tools, plus every read-only tool the
+  code-review-graph MCP server registers, called through a real in-memory MCP
+  client, and the server's own instructions in the system prompt.
+
+Both arms share the model, the system prompt, the limits and the tool-result
+cap, so the only difference is crg. For each session the run records tokens
+(as the API reports them), wall time, tool calls and an answer score from the
+rubric, then compares the two arms question by question. Questions where crg
+did worse are listed as losses in the summary, not dropped.
+
+**It never runs by default.** It is not in ``runner.BENCHMARK_REGISTRY``, so
+``eval --all`` skips it. It needs ``eval --real-agent`` and an API key in
+``ANTHROPIC_API_KEY``, and it refuses to start when ``CI`` is set. The tests
+drive it with a fake model client; nothing in this repository calls the paid
+API. See docs/REPRODUCING.md for how to run it and what it costs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import fnmatch
+import json
+import logging
+import os
+import re
+import statistics
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any, Protocol
+
+from ..errors import CodeReviewGraphError
+
+logger = logging.getLogger(__name__)
+
+#: The model a run uses unless ``--model`` names another.
+DEFAULT_MODEL = "claude-sonnet-5-5"
+#: The only place the API key is read from.
+API_KEY_ENV = "ANTHROPIC_API_KEY"
+RUBRIC_PATH = Path(__file__).parent / "rubrics" / "real_agent.yaml"
+
+DEFAULT_MAX_TURNS = 15
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+#: Per-response output cap. Non-streaming requests stay well inside the SDK's
+#: HTTP timeout at this size.
+MAX_RESPONSE_TOKENS = 16_000
+#: Every tool result, from either arm, is cut to this many characters (about
+#: 25k tokens, the default MCP output cap of common agent clients).
+MAX_TOOL_RESULT_CHARS = 100_000
+#: Sessions in a row that fail to reach the API before the run stops.
+MAX_CONSECUTIVE_ERRORS = 3
+
+READ_FILE_MAX_LINES = 400
+SEARCH_MAX_MATCHES = 200
+SEARCH_MAX_FILE_BYTES = 2_000_000
+LIST_FILES_MAX = 500
+_SEARCH_LINE_CHARS = 300
+
+ARM_WITHOUT = "without_crg"
+ARM_WITH = "with_crg"
+ARMS = (ARM_WITHOUT, ARM_WITH)
+
+#: Read-only crg tools the with-crg arm does not get. Both read the user's
+#: multi-repo registry, outside the repository under test, and would send
+#: the paths of the user's other projects to the model API.
+EXCLUDED_GRAPH_TOOLS = frozenset({"list_repos_tool", "cross_repo_search_tool"})
+
+#: Folders the file tools never enter. ``.code-review-graph`` holds the graph
+#: itself, which the without-crg arm must not read.
+_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".code-review-graph", "node_modules", "__pycache__",
+    ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+})
+
+FILE_TOOL_NAMES = ("list_files", "read_file", "search_text")
+
+_SYSTEM_PROMPT = (
+    "You are reviewing code in the {repo} repository, which is checked out on "
+    "this machine. Answer the user's question about that code. Use the tools "
+    "to look at the code before you answer; do not answer from memory. Name "
+    "the exact functions, methods and files in your answer. Keep the answer "
+    "under 200 words."
+)
+_GRAPH_PROMPT = (
+    "\n\nThe code-review-graph MCP server is connected. Its instructions:\n"
+    "{instructions}"
+)
+
+CSV_FIELDS = (
+    "repo", "question_id", "arm", "model", "status", "error",
+    "score", "max_score", "score_pct", "points_hit",
+    "turns", "tool_calls", "graph_tool_calls", "tool_errors",
+    "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+    "output_tokens", "total_tokens", "seconds", "tool_seconds", "answer_chars",
+)
+
+
+class RealAgentEvalError(CodeReviewGraphError):
+    """The real-agent evaluation cannot start, or had to stop, and says why."""
+
+
+class ModelCallError(Exception):
+    """One model API call failed.
+
+    ``fatal`` marks failures every later call would repeat (a bad key, an
+    unknown model), so the run stops instead of failing each session.
+    """
+
+    def __init__(self, message: str, *, fatal: bool = False) -> None:
+        super().__init__(message)
+        self.fatal = fatal
+
+
+class ToolInputError(ValueError):
+    """The model called a file tool with input it cannot act on."""
+
+
+# ---------------------------------------------------------------------------
+# Opt-in gate
+# ---------------------------------------------------------------------------
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def check_opt_in(env: Mapping[str, str]) -> str:
+    """Return the API key, or refuse to start.
+
+    Called only once ``--real-agent`` was given. Refuses in CI (``CI`` or
+    ``GITHUB_ACTIONS`` set) whatever else is set, because every session is a
+    paid API call, and refuses without a key in ``ANTHROPIC_API_KEY``.
+    """
+    if _truthy(env.get("CI")) or _truthy(env.get("GITHUB_ACTIONS")):
+        raise RealAgentEvalError(
+            "--real-agent does not run in CI: it calls a paid model API. "
+            "Run it on your own machine."
+        )
+    key = (env.get(API_KEY_ENV) or "").strip()
+    if not key:
+        raise RealAgentEvalError(
+            f"--real-agent needs an API key in the {API_KEY_ENV} environment "
+            "variable. It calls a paid model API; docs/REPRODUCING.md says "
+            "what a run costs."
+        )
+    return key
+
+
+# ---------------------------------------------------------------------------
+# Model client
+# ---------------------------------------------------------------------------
+
+
+class ModelClient(Protocol):
+    """What the harness needs from a model API: one Messages call."""
+
+    def create(self, request: dict[str, Any]) -> Any:
+        """Send one Messages API request and return the response.
+
+        The response needs ``content`` (blocks with ``type``, and ``text`` or
+        ``id``/``name``/``input``), ``stop_reason`` and ``usage``. Raise
+        :class:`ModelCallError` when the call fails.
+        """
+        ...
+
+
+class AnthropicModelClient:
+    """The real client: the official Anthropic SDK, imported on first use."""
+
+    def __init__(self, api_key: str, *, max_retries: int = 4) -> None:
+        try:
+            import anthropic
+        except ImportError as exc:
+            raise RealAgentEvalError(
+                "--real-agent needs the Anthropic SDK: pip install anthropic "
+                "(or put 'uv run --with anthropic' before the command)"
+            ) from exc
+        self._sdk = anthropic
+        self._client = anthropic.Anthropic(api_key=api_key, max_retries=max_retries)
+
+    def create(self, request: dict[str, Any]) -> Any:
+        sdk = self._sdk
+        try:
+            return self._client.messages.create(**request)
+        except (sdk.AuthenticationError, sdk.PermissionDeniedError, sdk.NotFoundError) as exc:
+            raise ModelCallError(f"{type(exc).__name__}: {exc}", fatal=True) from exc
+        except sdk.APIStatusError as exc:
+            raise ModelCallError(f"{type(exc).__name__}: {exc}") from exc
+        except sdk.APIConnectionError as exc:
+            raise ModelCallError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    """Read *name* from an SDK object or from a plain dict."""
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+# ---------------------------------------------------------------------------
+# Rubric
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RubricPoint:
+    id: str
+    weight: float
+    any_of: tuple[str, ...]
+    patterns: tuple[re.Pattern[str], ...]
+
+    def matches(self, answer: str) -> bool:
+        folded = answer.replace("\\", "/").lower()
+        if any(text.lower() in folded for text in self.any_of):
+            return True
+        return any(pattern.search(answer) for pattern in self.patterns)
+
+
+@dataclass(frozen=True)
+class Question:
+    id: str
+    repo: str
+    question: str
+    points: tuple[RubricPoint, ...]
+
+
+def _rubric_error(path: Path, where: str, problem: str) -> RealAgentEvalError:
+    return RealAgentEvalError(f"{path.name}: {where}: {problem}")
+
+
+def _load_point(path: Path, qid: str, raw: Any) -> RubricPoint:
+    if not isinstance(raw, Mapping):
+        raise _rubric_error(path, qid, "each point must be a mapping")
+    pid = str(raw.get("id") or "").strip()
+    if not pid:
+        raise _rubric_error(path, qid, "a point has no id")
+    where = f"{qid}/{pid}"
+    try:
+        weight = float(raw.get("weight", 1))
+    except (TypeError, ValueError):
+        raise _rubric_error(path, where, "weight must be a number") from None
+    if weight <= 0:
+        raise _rubric_error(path, where, "weight must be above 0")
+    any_of = tuple(str(t) for t in raw.get("any_of") or () if str(t).strip())
+    patterns: list[re.Pattern[str]] = []
+    for pattern in raw.get("patterns") or ():
+        try:
+            patterns.append(re.compile(str(pattern), re.IGNORECASE))
+        except re.error as exc:
+            raise _rubric_error(path, where, f"bad pattern {pattern!r}: {exc}") from None
+    if not any_of and not patterns:
+        raise _rubric_error(path, where, "needs any_of or patterns")
+    return RubricPoint(pid, weight, any_of, tuple(patterns))
+
+
+def load_rubric(path: Path = RUBRIC_PATH) -> list[Question]:
+    """Load and check the rubric: the questions and how each answer is scored."""
+    from .runner import _require_yaml, yaml
+
+    try:
+        _require_yaml()
+    except ImportError as exc:
+        raise RealAgentEvalError(str(exc)) from exc
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RealAgentEvalError(f"cannot read the rubric {path}: {exc}") from exc
+    if not isinstance(data, Mapping) or data.get("version") != 1:
+        raise _rubric_error(path, "top level", "expected a mapping with version: 1")
+    raw_questions = data.get("questions")
+    if not isinstance(raw_questions, list) or not raw_questions:
+        raise _rubric_error(path, "top level", "questions must be a non-empty list")
+
+    questions: list[Question] = []
+    seen: set[str] = set()
+    for raw in raw_questions:
+        if not isinstance(raw, Mapping):
+            raise _rubric_error(path, "questions", "each question must be a mapping")
+        qid = str(raw.get("id") or "").strip()
+        if not qid:
+            raise _rubric_error(path, "questions", "a question has no id")
+        if qid in seen:
+            raise _rubric_error(path, qid, "duplicate question id")
+        seen.add(qid)
+        repo = str(raw.get("repo") or "").strip()
+        text = str(raw.get("question") or "").strip()
+        if not repo or not text:
+            raise _rubric_error(path, qid, "needs repo and question")
+        raw_points = raw.get("points")
+        if not isinstance(raw_points, list) or not raw_points:
+            raise _rubric_error(path, qid, "needs at least one point")
+        points = tuple(_load_point(path, qid, p) for p in raw_points)
+        if len({p.id for p in points}) != len(points):
+            raise _rubric_error(path, qid, "duplicate point id")
+        questions.append(Question(qid, repo, text, points))
+    return questions
+
+
+def select_questions(
+    questions: Sequence[Question],
+    repos: Sequence[str] | None = None,
+    question_ids: Sequence[str] | None = None,
+) -> list[Question]:
+    """Filter the rubric by repo config name and by question id."""
+    known_repos = {q.repo for q in questions}
+    known_ids = {q.id for q in questions}
+    unknown = sorted(set(repos or ()) - known_repos)
+    if unknown:
+        raise RealAgentEvalError(
+            f"no rubric questions for repo(s): {', '.join(unknown)}. "
+            f"The rubric covers: {', '.join(sorted(known_repos))}"
+        )
+    unknown = sorted(set(question_ids or ()) - known_ids)
+    if unknown:
+        raise RealAgentEvalError(f"unknown question id(s): {', '.join(unknown)}")
+    picked = [
+        q for q in questions
+        if (not repos or q.repo in repos) and (not question_ids or q.id in question_ids)
+    ]
+    if not picked:
+        raise RealAgentEvalError("no rubric question matches both --repo and --question")
+    return picked
+
+
+def score_answer(answer: str, points: Sequence[RubricPoint]) -> tuple[float, float, list[str]]:
+    """Return ``(score, max_score, ids of the points the answer hit)``."""
+    hit = [p for p in points if p.matches(answer)]
+    return sum(p.weight for p in hit), sum(p.weight for p in points), [p.id for p in hit]
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+
+def _clip(text: str) -> str:
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return text
+    cut = len(text) - MAX_TOOL_RESULT_CHARS
+    return f"{text[:MAX_TOOL_RESULT_CHARS]}\n[cut: {cut} more characters]"
+
+
+def _str_arg(args: Mapping[str, Any], name: str, default: str | None = None) -> str:
+    value = args.get(name, default)
+    if not isinstance(value, str):
+        raise ToolInputError(f"{name} must be a string")
+    return value
+
+
+def _int_arg(args: Mapping[str, Any], name: str, default: int | None) -> int | None:
+    value = args.get(name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ToolInputError(f"{name} must be a whole number")
+    return value
+
+
+def _prop(kind: str, description: str) -> dict[str, str]:
+    return {"type": kind, "description": description}
+
+
+class RepoFiles:
+    """Plain file access over one checkout: what an agent without crg has."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root).resolve()
+
+    @staticmethod
+    def definitions() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "list_files",
+                "description": (
+                    "List files in the repository. Paths are relative to the "
+                    "repository root. Optionally limit to a folder and a glob "
+                    f"pattern such as '*.py'. Returns up to {LIST_FILES_MAX} paths."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": _prop("string", "Folder to list (default: the root)."),
+                        "pattern": _prop("string", "Glob on the file name or path."),
+                    },
+                },
+            },
+            {
+                "name": "read_file",
+                "description": (
+                    "Read a file in the repository, with line numbers. Returns at "
+                    f"most {READ_FILE_MAX_LINES} lines per call; use start_line to "
+                    "read further."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": _prop("string", "File path relative to the root."),
+                        "start_line": _prop("integer", "First line (from 1)."),
+                        "end_line": _prop("integer", "Last line, inclusive."),
+                    },
+                    "required": ["path"],
+                },
+            },
+            {
+                "name": "search_text",
+                "description": (
+                    "Search file contents in the repository, like grep. Returns "
+                    "'path:line: text' for each matching line, up to "
+                    f"{SEARCH_MAX_MATCHES} matches."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": _prop("string", "Text to find."),
+                        "regex": _prop("boolean", "Treat pattern as a regular expression."),
+                        "ignore_case": _prop("boolean", "Match case-insensitively (default true)."),
+                        "path": _prop("string", "Folder or file to search (default: the root)."),
+                    },
+                    "required": ["pattern"],
+                },
+            },
+        ]
+
+    def call(self, name: str, args: Mapping[str, Any]) -> str:
+        if name == "list_files":
+            return self.list_files(_str_arg(args, "path", ""), _str_arg(args, "pattern", ""))
+        if name == "read_file":
+            return self.read_file(
+                _str_arg(args, "path"),
+                _int_arg(args, "start_line", 1) or 1,
+                _int_arg(args, "end_line", None),
+            )
+        if name == "search_text":
+            regex = args.get("regex", False)
+            ignore_case = args.get("ignore_case", True)
+            if not isinstance(regex, bool) or not isinstance(ignore_case, bool):
+                raise ToolInputError("regex and ignore_case must be true or false")
+            return self.search_text(
+                _str_arg(args, "pattern"), _str_arg(args, "path", ""), regex, ignore_case,
+            )
+        raise ToolInputError(f"unknown tool: {name}")
+
+    def _resolve(self, rel: str) -> Path:
+        try:
+            target = (self.root / rel).resolve()
+        except (OSError, ValueError) as exc:  # a NUL byte, a link loop
+            raise ToolInputError(f"bad path {rel!r}: {exc}") from None
+        if target != self.root and not target.is_relative_to(self.root):
+            raise ToolInputError(f"{rel} is outside the repository")
+        if any(part in _SKIP_DIRS for part in target.relative_to(self.root).parts):
+            raise ToolInputError(f"{rel} is not part of the source tree")
+        return target
+
+    def _rel(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def _walk(self, base: Path) -> Iterator[Path]:
+        if base.is_file():
+            yield base
+            return
+        for folder, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+            for name in sorted(files):
+                path = Path(folder) / name
+                # A link that leads out of the checkout is not part of it.
+                if path.is_file() and path.resolve().is_relative_to(self.root):
+                    yield path
+
+    def list_files(self, rel: str = "", pattern: str = "") -> str:
+        base = self._resolve(rel)
+        if not base.exists():
+            raise ToolInputError(f"{rel} does not exist")
+        found: list[str] = []
+        for path in self._walk(base):
+            shown = self._rel(path)
+            if pattern and not (
+                fnmatch.fnmatch(path.name, pattern) or fnmatch.fnmatch(shown, pattern)
+            ):
+                continue
+            found.append(shown)
+            if len(found) > LIST_FILES_MAX:
+                break
+        if not found:
+            return "No files match."
+        if len(found) > LIST_FILES_MAX:
+            return "\n".join(found[:LIST_FILES_MAX]) + (
+                f"\n[more than {LIST_FILES_MAX} files: narrow path or pattern]"
+            )
+        return "\n".join(found)
+
+    def read_file(self, rel: str, start_line: int = 1, end_line: int | None = None) -> str:
+        path = self._resolve(rel)
+        if not path.is_file():
+            raise ToolInputError(f"{rel} is not a file")
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        if total == 0:
+            return f"{self._rel(path)} is empty."
+        if start_line < 1 or start_line > total:
+            raise ToolInputError(f"start_line must be between 1 and {total}")
+        last = min(total, end_line if end_line is not None else total)
+        if last < start_line:
+            raise ToolInputError("end_line is before start_line")
+        last = min(last, start_line + READ_FILE_MAX_LINES - 1)
+        body = "\n".join(f"{n}\t{lines[n - 1]}" for n in range(start_line, last + 1))
+        head = f"{self._rel(path)} (lines {start_line}-{last} of {total})"
+        tail = ""
+        if last < total and (end_line is None or end_line > last):
+            tail = f"\n[{total - last} more lines: read_file with start_line={last + 1}]"
+        return f"{head}\n{body}{tail}"
+
+    def search_text(
+        self, pattern: str, rel: str = "", regex: bool = False, ignore_case: bool = True,
+    ) -> str:
+        if not pattern:
+            raise ToolInputError("pattern must not be empty")
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            compiled = re.compile(pattern if regex else re.escape(pattern), flags)
+        except re.error as exc:
+            raise ToolInputError(f"bad regular expression: {exc}") from None
+        base = self._resolve(rel)
+        if not base.exists():
+            raise ToolInputError(f"{rel} does not exist")
+        matches: list[str] = []
+        for path in self._walk(base):
+            try:
+                if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if b"\0" in data[:8192]:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            for number, line in enumerate(text.splitlines(), 1):
+                if compiled.search(line[:4000]):
+                    shown = line.strip()[:_SEARCH_LINE_CHARS]
+                    matches.append(f"{self._rel(path)}:{number}: {shown}")
+                    if len(matches) > SEARCH_MAX_MATCHES:
+                        break
+            if len(matches) > SEARCH_MAX_MATCHES:
+                break
+        if not matches:
+            return "No matches."
+        if len(matches) > SEARCH_MAX_MATCHES:
+            return "\n".join(matches[:SEARCH_MAX_MATCHES]) + (
+                f"\n[more than {SEARCH_MAX_MATCHES} matches: narrow the pattern or path]"
+            )
+        return "\n".join(matches)
+
+
+def offered_graph_tool(wire: Mapping[str, Any]) -> bool:
+    """Whether the with-crg arm gets this MCP tool (as the wire lists it).
+
+    Only tools that declare ``readOnlyHint: true``: a session must never
+    rebuild the graph, embed it, write a wiki or rename code in the checkout.
+    """
+    annotations = wire.get("annotations") or {}
+    return (
+        annotations.get("readOnlyHint") is True
+        and wire.get("name") not in EXCLUDED_GRAPH_TOOLS
+    )
+
+
+class GraphTools:
+    """crg's MCP tools, called through a real in-memory MCP client.
+
+    The model sees each tool's name, description and input schema exactly as
+    the server lists them. ``repo_root`` is set to the checkout under test on
+    every call that takes it, whatever the model passed.
+    """
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self._client: Any = None
+        self._tools: dict[str, dict[str, Any]] = {}
+
+    async def __aenter__(self) -> GraphTools:
+        from fastmcp import Client
+
+        from ..main import mcp
+
+        self._client = Client(mcp)
+        await self._client.__aenter__()
+        for tool in await self._client.list_tools():
+            wire = tool.model_dump(by_alias=True, mode="json", exclude_none=True)
+            if offered_graph_tool(wire):
+                self._tools[wire["name"]] = wire
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        if self._client is not None:
+            await self._client.__aexit__(*exc_info)
+            self._client = None
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self._tools)
+
+    def definitions(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": name,
+                "description": wire.get("description") or "",
+                "input_schema": wire.get("inputSchema") or {"type": "object"},
+            }
+            for name, wire in sorted(self._tools.items())
+        ]
+
+    async def call(self, name: str, args: Mapping[str, Any]) -> tuple[str, bool]:
+        wire = self._tools.get(name)
+        if wire is None:
+            return f"unknown tool: {name}", True
+        arguments = dict(args)
+        if "repo_root" in (wire.get("inputSchema") or {}).get("properties", {}):
+            arguments["repo_root"] = str(self.repo_root)
+        result = await self._client.call_tool(name, arguments, raise_on_error=False)
+        text = "\n".join(
+            str(getattr(block, "text", "")) for block in result.content
+            if getattr(block, "type", "") == "text"
+        )
+        return text, bool(result.is_error)
+
+
+class Toolbox:
+    """The tools one arm offers: the file tools, plus crg's in the crg arm."""
+
+    def __init__(self, files: RepoFiles, graph: GraphTools | None) -> None:
+        self.files = files
+        self.graph = graph
+
+    def definitions(self) -> list[dict[str, Any]]:
+        defs = self.files.definitions()
+        if self.graph is not None:
+            defs += self.graph.definitions()
+        return defs
+
+    async def call(self, name: str, args: Any) -> tuple[str, bool, bool]:
+        """Run one tool: ``(text, is_error, is_graph_tool)``."""
+        if not isinstance(args, Mapping):
+            return "tool input must be an object", True, False
+        if name in FILE_TOOL_NAMES:
+            try:
+                return _clip(self.files.call(name, args)), False, False
+            except ToolInputError as exc:
+                return str(exc), True, False
+            except OSError as exc:
+                return f"cannot read: {exc}", True, False
+        if self.graph is not None and name in self.graph.names:
+            text, is_error = await self.graph.call(name, args)
+            return _clip(text), is_error, True
+        return f"unknown tool: {name}", True, False
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SessionResult:
+    status: str = "ok"
+    error: str = ""
+    answer: str = ""
+    turns: int = 0
+    tool_calls: int = 0
+    graph_tool_calls: int = 0
+    tool_errors: int = 0
+    input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    output_tokens: int = 0
+    seconds: float = 0.0
+    tool_seconds: float = 0.0
+    fatal: bool = False
+    calls: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def total_tokens(self) -> int:
+        return (
+            self.input_tokens + self.cache_creation_input_tokens
+            + self.cache_read_input_tokens + self.output_tokens
+        )
+
+
+def system_prompt(repo: str, with_graph: bool) -> str:
+    text = _SYSTEM_PROMPT.format(repo=repo)
+    if with_graph:
+        from ..main import SERVER_INSTRUCTIONS
+
+        text += _GRAPH_PROMPT.format(instructions=SERVER_INSTRUCTIONS)
+    return text
+
+
+def _add_usage(result: SessionResult, usage: Any) -> None:
+    for name in (
+        "input_tokens", "cache_creation_input_tokens",
+        "cache_read_input_tokens", "output_tokens",
+    ):
+        value = _field(usage, name, 0) if usage is not None else 0
+        setattr(result, name, getattr(result, name) + int(value or 0))
+
+
+def _text_of(content: Sequence[Any]) -> str:
+    return "\n".join(
+        str(_field(block, "text", "") or "") for block in content
+        if _field(block, "type") == "text"
+    ).strip()
+
+
+_STOP_STATUS = {
+    "end_turn": "ok",
+    "stop_sequence": "ok",
+    "refusal": "refused",
+    "max_tokens": "max_tokens",
+}
+
+
+async def run_session(
+    client: ModelClient,
+    *,
+    model: str,
+    system: str,
+    toolbox: Toolbox,
+    question: str,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    effort: str | None = None,
+) -> SessionResult:
+    """Ask one question and loop over tool calls until the model answers.
+
+    No server-side fallback model is asked for: a refusal is recorded as
+    ``status=refused`` and scored like any other answer, because an answer
+    from a different model would not measure this one.
+    """
+    result = SessionResult()
+    tools = toolbox.definitions()
+    messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+    started = time.perf_counter()
+    try:
+        for _ in range(max_turns):
+            request: dict[str, Any] = {
+                "model": model,
+                "max_tokens": MAX_RESPONSE_TOKENS,
+                "system": system,
+                "tools": tools,
+                "messages": list(messages),
+                # The tools and system prompt come first and never change, so
+                # every turn after the first reads them from the cache.
+                "cache_control": {"type": "ephemeral"},
+            }
+            if effort:
+                request["output_config"] = {"effort": effort}
+            try:
+                response = await asyncio.to_thread(client.create, request)
+            except ModelCallError as exc:
+                result.status = "error"
+                result.error = str(exc)[:300]
+                result.fatal = exc.fatal
+                return result
+            result.turns += 1
+            _add_usage(result, _field(response, "usage"))
+            content = list(_field(response, "content", None) or [])
+            stop = str(_field(response, "stop_reason", "") or "")
+            # Passed back unchanged, thinking blocks included.
+            messages.append({"role": "assistant", "content": content})
+            tool_uses = [b for b in content if _field(b, "type") == "tool_use"]
+            if stop != "tool_use" or not tool_uses:
+                result.answer = _text_of(content)
+                result.status = _STOP_STATUS.get(stop, f"stopped_{stop or 'unknown'}")
+                return result
+
+            tool_results = []
+            for block in tool_uses:
+                name = str(_field(block, "name", ""))
+                args = _field(block, "input", {})
+                tool_started = time.perf_counter()
+                text, is_error, is_graph = await toolbox.call(name, args)
+                result.tool_seconds += time.perf_counter() - tool_started
+                result.tool_calls += 1
+                result.graph_tool_calls += int(is_graph)
+                result.tool_errors += int(is_error)
+                result.calls.append({
+                    "name": name, "input": args, "is_error": is_error, "chars": len(text),
+                })
+                item: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": _field(block, "id"),
+                    "content": text or "(no output)",
+                }
+                if is_error:
+                    item["is_error"] = True
+                tool_results.append(item)
+            # Every result for one turn goes back in a single user message.
+            messages.append({"role": "user", "content": tool_results})
+
+        result.status = "max_turns"
+        result.answer = _text_of(messages[-2]["content"]) if len(messages) >= 2 else ""
+        return result
+    finally:
+        result.seconds = time.perf_counter() - started
+
+
+def _row(question: Question, arm: str, model: str, result: SessionResult) -> dict[str, Any]:
+    measured = result.status != "error"
+    score, max_score, hit = score_answer(result.answer, question.points)
+    return {
+        "repo": question.repo,
+        "question_id": question.id,
+        "arm": arm,
+        "model": model,
+        "status": result.status,
+        "error": result.error,
+        "score": score if measured else "",
+        "max_score": max_score,
+        "score_pct": round(score / max_score, 3) if measured and max_score else "",
+        "points_hit": ";".join(hit) if measured else "",
+        "turns": result.turns,
+        "tool_calls": result.tool_calls,
+        "graph_tool_calls": result.graph_tool_calls,
+        "tool_errors": result.tool_errors,
+        "input_tokens": result.input_tokens,
+        "cache_creation_input_tokens": result.cache_creation_input_tokens,
+        "cache_read_input_tokens": result.cache_read_input_tokens,
+        "output_tokens": result.output_tokens,
+        "total_tokens": result.total_tokens,
+        "seconds": round(result.seconds, 2),
+        "tool_seconds": round(result.tool_seconds, 2),
+        "answer_chars": len(result.answer),
+    }
+
+
+@dataclass
+class RepoRun:
+    rows: list[dict[str, Any]]
+    transcripts: list[dict[str, Any]]
+    abort_reason: str | None = None
+
+
+async def _run_repo(
+    repo_path: Path,
+    questions: Sequence[Question],
+    client: ModelClient,
+    *,
+    model: str,
+    max_turns: int,
+    effort: str | None,
+) -> RepoRun:
+    run = RepoRun([], [])
+    files = RepoFiles(repo_path)
+    errors_in_a_row = 0
+    async with GraphTools(repo_path) as graph:
+        for index, question in enumerate(questions):
+            # Alternate which arm goes first so neither always meets a warm
+            # cache or a quieter API.
+            order = ARMS if index % 2 == 0 else ARMS[::-1]
+            for arm in order:
+                with_graph = arm == ARM_WITH
+                logger.info("  %s [%s]", question.id, arm)
+                result = await run_session(
+                    client,
+                    model=model,
+                    system=system_prompt(question.repo, with_graph),
+                    toolbox=Toolbox(files, graph if with_graph else None),
+                    question=question.question,
+                    max_turns=max_turns,
+                    effort=effort,
+                )
+                run.rows.append(_row(question, arm, model, result))
+                run.transcripts.append({
+                    "repo": question.repo,
+                    "question_id": question.id,
+                    "arm": arm,
+                    "model": model,
+                    "status": result.status,
+                    "question": question.question,
+                    "answer": result.answer,
+                    "tool_calls": result.calls,
+                })
+                errors_in_a_row = errors_in_a_row + 1 if result.status == "error" else 0
+                if result.fatal or errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
+                    run.abort_reason = (
+                        f"stopped: the model API call failed ({result.error})"
+                    )
+                    return run
+    return run
+
+
+def run_repo(
+    repo_path: Path,
+    questions: Sequence[Question],
+    client: ModelClient,
+    *,
+    model: str = DEFAULT_MODEL,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    effort: str | None = None,
+) -> RepoRun:
+    """Run every question against one prepared checkout, both arms."""
+    run = asyncio.run(
+        _run_repo(repo_path, questions, client, model=model, max_turns=max_turns, effort=effort)
+    )
+    arm_order = {arm: i for i, arm in enumerate(ARMS)}
+    question_order = {q.id: i for i, q in enumerate(questions)}
+
+    def key(item: Mapping[str, Any]) -> tuple[int, int]:
+        return question_order[item["question_id"]], arm_order[item["arm"]]
+
+    run.rows.sort(key=key)
+    run.transcripts.sort(key=key)
+    return run
+
+
+# ---------------------------------------------------------------------------
+# Comparison and summary
+# ---------------------------------------------------------------------------
+
+
+def _sign(delta: float, smaller: str, same: str, larger: str) -> str:
+    if delta < 0:
+        return smaller
+    if delta > 0:
+        return larger
+    return same
+
+
+def compare(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Pair the two arms of each question and say how crg did.
+
+    The outcome for crg is a loss when its answer scored lower, or scored the
+    same with more tokens; a win in the mirror cases; a tie otherwise. A
+    session that never reached the API is not a measurement, so its question
+    is listed as not compared.
+    """
+    paired: dict[tuple[str, str], dict[str, Mapping[str, Any]]] = {}
+    for row in rows:
+        paired.setdefault((row["repo"], row["question_id"]), {})[row["arm"]] = row
+    out: list[dict[str, Any]] = []
+    for (repo, qid), arms in paired.items():
+        base, crg = arms.get(ARM_WITHOUT), arms.get(ARM_WITH)
+        entry: dict[str, Any] = {"repo": repo, "question_id": qid}
+        if base is None or crg is None:
+            entry.update(compared=False, reason="one arm did not run")
+            out.append(entry)
+            continue
+        failed = [r["arm"] for r in (base, crg) if r["status"] == "error"]
+        if failed:
+            entry.update(compared=False, reason=f"API error in {', '.join(failed)}")
+            out.append(entry)
+            continue
+        score_delta = round(float(crg["score_pct"]) - float(base["score_pct"]), 3)
+        token_delta = int(crg["total_tokens"]) - int(base["total_tokens"])
+        seconds_delta = round(float(crg["seconds"]) - float(base["seconds"]), 2)
+        if score_delta < 0:
+            outcome = "loss"
+        elif score_delta > 0:
+            outcome = "win"
+        else:
+            outcome = _sign(token_delta, "win", "tie", "loss")
+        entry.update(
+            compared=True,
+            score_without=base["score_pct"],
+            score_with=crg["score_pct"],
+            score_delta=score_delta,
+            tokens_without=base["total_tokens"],
+            tokens_with=crg["total_tokens"],
+            token_delta=token_delta,
+            seconds_without=base["seconds"],
+            seconds_with=crg["seconds"],
+            seconds_delta=seconds_delta,
+            score=_sign(score_delta, "worse", "same", "better"),
+            tokens=_sign(token_delta, "fewer", "same", "more"),
+            time=_sign(seconds_delta, "faster", "same", "slower"),
+            outcome=outcome,
+        )
+        out.append(entry)
+    return out
+
+
+def aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Totals per arm, and how many questions crg won, tied and lost.
+
+    Scores, tokens, seconds and tool calls are summed over the compared
+    questions only, so both arms are totalled over the same questions. The
+    session counts cover every session; the CSV has the cost of each one.
+    """
+    comparisons = compare(rows)
+    compared = [c for c in comparisons if c["compared"]]
+    compared_keys = {(c["repo"], c["question_id"]) for c in compared}
+    out: dict[str, Any] = {"arms": {}}
+    for arm in ARMS:
+        arm_rows = [r for r in rows if r["arm"] == arm]
+        paired = [r for r in arm_rows if (r["repo"], r["question_id"]) in compared_keys]
+        out["arms"][arm] = {
+            "sessions": len(arm_rows),
+            "measured": sum(1 for r in arm_rows if r["status"] != "error"),
+            "answered": sum(1 for r in arm_rows if r["status"] == "ok"),
+            "mean_score_pct": (
+                round(statistics.mean(float(r["score_pct"]) for r in paired), 3)
+                if paired else None
+            ),
+            "total_tokens": sum(int(r["total_tokens"]) for r in paired),
+            "output_tokens": sum(int(r["output_tokens"]) for r in paired),
+            "median_seconds": (
+                round(statistics.median(float(r["seconds"]) for r in paired), 2)
+                if paired else None
+            ),
+            "tool_calls": sum(int(r["tool_calls"]) for r in paired),
+        }
+    out["questions"] = len(comparisons)
+    out["compared"] = len(compared)
+    out["not_compared"] = len(comparisons) - len(compared)
+    for outcome, key in (("win", "wins"), ("tie", "ties"), ("loss", "losses")):
+        out[key] = sum(1 for c in compared if c["outcome"] == outcome)
+    return out
+
+
+def _fmt(value: Any) -> str:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return f"{value:,}"
+    return str(value)
+
+
+def render_summary(rows: Sequence[Mapping[str, Any]], *, model: str, day: str) -> str:
+    """The markdown summary of a run. Losses get their own section."""
+    agg = aggregate(rows)
+    comparisons = compare(rows)
+    lines = [
+        f"# Real-agent evaluation, {day}",
+        "",
+        f"Model: `{model}`. Answers scored with "
+        "`code_review_graph/eval/rubrics/real_agent.yaml`. "
+        "Tokens are the API's own counts: input, cache writes, cache reads and "
+        "output, added up.",
+        "",
+        f"Questions: {agg['questions']}. Compared: {agg['compared']}. "
+        f"crg won {agg['wins']}, tied {agg['ties']} and lost {agg['losses']}.",
+        "",
+        "## Totals by arm",
+        "",
+        f"Scores, tokens, seconds and tool calls cover the {agg['compared']} compared "
+        "questions only, so both arms are totalled over the same questions.",
+        "",
+        "| Arm | Sessions | Answered | Mean score | Total tokens | Output tokens "
+        "| Median seconds | Tool calls |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for arm in ARMS:
+        a = agg["arms"][arm]
+        lines.append(
+            f"| {arm} | {a['sessions']} | {a['answered']} | {_fmt(a['mean_score_pct'])} "
+            f"| {_fmt(a['total_tokens'])} | {_fmt(a['output_tokens'])} "
+            f"| {_fmt(a['median_seconds'])} | {_fmt(a['tool_calls'])} |"
+        )
+    lines += [
+        "",
+        "## Each question",
+        "",
+        "| Repo | Question | Score without | Score with | Tokens without | Tokens with "
+        "| Seconds without | Seconds with | Outcome for crg |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for c in comparisons:
+        if not c["compared"]:
+            lines.append(
+                f"| {c['repo']} | {c['question_id']} | - | - | - | - | - | - "
+                f"| not compared: {c['reason']} |"
+            )
+            continue
+        lines.append(
+            f"| {c['repo']} | {c['question_id']} | {c['score_without']} | {c['score_with']} "
+            f"| {_fmt(c['tokens_without'])} | {_fmt(c['tokens_with'])} "
+            f"| {c['seconds_without']} | {c['seconds_with']} | {c['outcome']} |"
+        )
+    losses = [c for c in comparisons if c.get("outcome") == "loss"]
+    lines += ["", "## Losses", ""]
+    if not losses:
+        lines.append("None in this run.")
+    for c in losses:
+        why = (
+            "lower score" if c["score_delta"] < 0 else "same score, more tokens"
+        )
+        lines.append(
+            f"- {c['repo']} / {c['question_id']}: {why}. Score {c['score_without']} "
+            f"without crg, {c['score_with']} with. Tokens {_fmt(c['tokens_without'])} "
+            f"without, {_fmt(c['tokens_with'])} with."
+        )
+    statuses = sorted({
+        f"{r['repo']} / {r['question_id']} [{r['arm']}]: {r['status']}"
+        for r in rows if r["status"] != "ok"
+    })
+    if statuses:
+        lines += ["", "## Sessions that did not end in a normal answer", ""]
+        lines += [f"- {s}" for s in statuses]
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def plan(questions: Sequence[Question], *, model: str, max_turns: int) -> str:
+    """What a run would do, for ``--dry-run``: no clone, no API call."""
+    sessions = len(questions) * len(ARMS)
+    repos = sorted({q.repo for q in questions})
+    lines = [
+        f"Model: {model}",
+        f"Repos: {', '.join(repos)}",
+        f"Questions: {len(questions)} ({', '.join(q.id for q in questions)})",
+        f"Sessions: {sessions} (each question once without crg, once with)",
+        f"Model API calls: at most {sessions * max_turns} "
+        f"({max_turns} turns per session)",
+        f"Needs: --real-agent, {API_KEY_ENV}, and the anthropic package",
+    ]
+    return "\n".join(lines)
+
+
+def _write_csv(rows: Sequence[Mapping[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(CSV_FIELDS))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _write_jsonl(items: Sequence[Mapping[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for item in items:
+            f.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
+
+
+def validate_settings(model: str, max_turns: int, effort: str | None) -> None:
+    if not model or not model.strip():
+        raise RealAgentEvalError("--model must name a model")
+    if max_turns < 1:
+        raise RealAgentEvalError("--max-turns must be 1 or more")
+    if effort is not None and effort not in EFFORT_LEVELS:
+        raise RealAgentEvalError(f"--effort must be one of {', '.join(EFFORT_LEVELS)}")
+
+
+def run_real_agent_eval(
+    *,
+    repos: Sequence[str] | None = None,
+    question_ids: Sequence[str] | None = None,
+    model: str = DEFAULT_MODEL,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    effort: str | None = None,
+    output_dir: str | Path | None = None,
+    embed: bool = False,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
+    client: ModelClient | None = None,
+    env: Mapping[str, str] | None = None,
+    rubric_path: Path = RUBRIC_PATH,
+    day: str | None = None,
+) -> dict[str, Any]:
+    """Run the real-agent evaluation and write its results.
+
+    Without *client* this builds the real one, which first checks the opt-in
+    (no CI, a key in ``ANTHROPIC_API_KEY``) before anything is cloned or
+    built. Tests pass a fake *client* and never reach the API.
+
+    Writes ``<repo>_real_agent_<day>.csv`` (one row per question and arm),
+    ``<repo>_real_agent_<day>.jsonl`` (each question, answer and tool call)
+    and ``real_agent_summary_<day>.md``.
+    """
+    from . import runner
+
+    validate_settings(model, max_turns, effort)
+    questions = select_questions(load_rubric(rubric_path), repos, question_ids)
+    if client is None:
+        client = AnthropicModelClient(check_opt_in(os.environ if env is None else env))
+
+    out_dir = Path(output_dir) if output_dir else runner.DEFAULT_OUTPUT
+    day = day or date.today().isoformat()
+    all_rows: list[dict[str, Any]] = []
+    abort_reason: str | None = None
+    by_repo: dict[str, list[Question]] = {}
+    for question in questions:
+        by_repo.setdefault(question.repo, []).append(question)
+
+    for repo_name, repo_questions in by_repo.items():
+        logger.info("Real-agent evaluation of %s...", repo_name)
+        config = runner.load_config(repo_name)
+        repo_path, store = runner.prepare_graph(
+            config,
+            embed=embed,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+        )
+        # The crg tools open the graph themselves, as a running server would.
+        store.close()
+        run = run_repo(
+            repo_path, repo_questions, client, model=model, max_turns=max_turns, effort=effort,
+        )
+        _write_csv(run.rows, out_dir / f"{repo_name}_real_agent_{day}.csv")
+        _write_jsonl(run.transcripts, out_dir / f"{repo_name}_real_agent_{day}.jsonl")
+        all_rows.extend(run.rows)
+        if run.abort_reason:
+            abort_reason = run.abort_reason
+            break
+
+    summary_path = out_dir / f"real_agent_summary_{day}.md"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(render_summary(all_rows, model=model, day=day), encoding="utf-8")
+    if abort_reason:
+        raise RealAgentEvalError(
+            f"{abort_reason}. Results so far are in {summary_path.parent}."
+        )
+    return {
+        "rows": all_rows,
+        "comparisons": compare(all_rows),
+        "aggregate": aggregate(all_rows),
+        "summary_path": summary_path,
+    }

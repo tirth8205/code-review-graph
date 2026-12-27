@@ -1,0 +1,268 @@
+# Scoring rubric for `code-review-graph eval --real-agent`.
+#
+# Each question is asked twice, once without crg's tools and once with them,
+# about the repository checked out at the SHA pinned in
+# code_review_graph/eval/configs/<repo>.yaml. Every answer is scored here, the
+# same way for both arms.
+#
+# How an answer is scored:
+# - Each point is a fact a correct answer names. It counts when the answer
+#   contains any `any_of` text (case does not matter, and `\` in paths reads
+#   as `/`) or matches any `patterns` regular expression (case does not
+#   matter).
+# - The score is the weight of the points hit over the weight of all points,
+#   from 0.0 to 1.0.
+# - A session that ends without an answer (it hit the turn limit, the model
+#   refused, or ran out of output tokens) is scored on whatever text it gave,
+#   which is usually nothing, so 0. A session that never reached the API is
+#   not scored at all.
+#
+# Each fact was checked by hand against the source at the pinned SHA. The
+# scoring is plain text matching: cheap and the same every time, but it
+# cannot judge reasoning, and a long answer that names everything scores
+# well. The system prompt asks for under 200 words, and the CSV records each
+# answer's length so such answers can be spotted.
+#
+# Change a question, a point or a weight only with a fresh check against the
+# pinned source, and never to make one arm look better.
+
+version: 1
+
+questions:
+  # --- flask (src/flask/app.py) ---
+  - id: flask-dispatch-request-callers
+    repo: flask
+    question: >-
+      A pull request changes what Flask.dispatch_request returns. Which method
+      calls it directly, and which WSGI entry point calls that method? Name
+      the file.
+    points:
+      - id: direct-caller
+        weight: 2
+        any_of: ["full_dispatch_request"]
+      - id: wsgi-entry
+        weight: 1
+        any_of: ["wsgi_app"]
+      - id: file
+        weight: 1
+        any_of: ["src/flask/app.py", "flask/app.py"]
+
+  - id: flask-handle-exception
+    repo: flask
+    question: >-
+      A pull request changes Flask.handle_exception. Which method calls it,
+      which method does it call to build the final response, and which
+      config key makes it re-raise the error instead?
+    points:
+      - id: caller
+        weight: 2
+        any_of: ["wsgi_app"]
+      - id: builds-response
+        weight: 1
+        any_of: ["finalize_request"]
+      - id: config-key
+        weight: 1
+        any_of: ["PROPAGATE_EXCEPTIONS"]
+
+  # --- httpx (httpx/_client.py) ---
+  - id: httpx-send-chain
+    repo: httpx
+    question: >-
+      A pull request changes Client._send_single_request in httpx. Trace the
+      calls from Client.send down to it, and name the transport method it
+      calls to send the request.
+    points:
+      - id: auth-step
+        weight: 1
+        any_of: ["_send_handling_auth"]
+      - id: redirect-step
+        weight: 1
+        any_of: ["_send_handling_redirects"]
+      - id: transport-call
+        weight: 1
+        patterns: ['\bhandle_request\b']
+
+  - id: httpx-request-callers
+    repo: httpx
+    question: >-
+      A pull request changes the signature of Client.request in httpx. Which
+      methods of the sync Client class call it and would need checking?
+    points:
+      - id: get
+        weight: 1
+        patterns: ['\bget\b']
+      - id: post
+        weight: 1
+        patterns: ['\bpost\b']
+      - id: put
+        weight: 1
+        patterns: ['\bput\b']
+      - id: patch
+        weight: 1
+        patterns: ['\bpatch\b']
+      - id: delete
+        weight: 1
+        patterns: ['\bdelete\b']
+      - id: head
+        weight: 1
+        patterns: ['\bhead\b']
+      - id: options
+        weight: 1
+        patterns: ['\boptions\b']
+
+  # --- fastapi ---
+  - id: fastapi-get-dependant-callers
+    repo: fastapi
+    question: >-
+      A pull request changes the signature of get_dependant in
+      fastapi/dependencies/utils.py. Which functions and classes call it and
+      would need checking?
+    points:
+      - id: sub-dependant
+        weight: 1
+        any_of: ["get_parameterless_sub_dependant"]
+      - id: solve
+        weight: 1
+        any_of: ["solve_dependencies"]
+      - id: api-route
+        weight: 1
+        patterns: ['\bAPIRoute\b']
+      - id: websocket-route
+        weight: 1
+        any_of: ["APIWebSocketRoute"]
+
+  - id: fastapi-route-handler-chain
+    repo: fastapi
+    question: >-
+      In fastapi/routing.py, how does APIRoute.__init__ turn the endpoint into
+      the ASGI app it stores on self.app? Name the functions and methods in
+      the chain.
+    points:
+      - id: route-handler
+        weight: 1
+        any_of: ["get_route_handler"]
+      - id: request-handler
+        weight: 1
+        any_of: ["get_request_handler"]
+      - id: request-response
+        weight: 1
+        any_of: ["request_response"]
+
+  # --- gin ---
+  - id: gin-context-next-callers
+    repo: gin
+    question: >-
+      A pull request changes how Context.Next in gin's context.go walks the
+      handler chain. Which functions outside the tests call c.Next() and would
+      be affected?
+    points:
+      - id: request-handler
+        weight: 2
+        any_of: ["handleHTTPRequest"]
+      - id: serve-error
+        weight: 1
+        any_of: ["serveError"]
+      - id: logger
+        weight: 1
+        any_of: ["LoggerWithConfig"]
+      - id: recovery
+        weight: 1
+        any_of: ["CustomRecoveryWithWriter"]
+      - id: error-logger
+        weight: 1
+        any_of: ["ErrorLoggerT"]
+
+  - id: gin-serve-http
+    repo: gin
+    question: >-
+      What does Engine.ServeHTTP in gin.go do with each request before it is
+      routed, and which method does the routing?
+    points:
+      - id: routes-with
+        weight: 2
+        any_of: ["handleHTTPRequest"]
+      - id: context-pool
+        weight: 1
+        patterns: ['\bpool\b']
+      - id: reset
+        weight: 1
+        patterns: ['\breset\b']
+
+  # --- express ---
+  - id: express-create-application
+    repo: express
+    question: >-
+      What does createApplication in lib/express.js do to build an app?
+    points:
+      - id: mixin
+        weight: 1
+        any_of: ["mixin"]
+      - id: event-emitter
+        weight: 1
+        any_of: ["EventEmitter"]
+      - id: init
+        weight: 1
+        patterns: ['\binit\b']
+      - id: handle
+        weight: 1
+        any_of: ["app.handle"]
+
+  - id: express-app-handle
+    repo: express
+    question: >-
+      A pull request changes app.handle in lib/application.js. Which places
+      call it, and what does it hand the request to at the end?
+    points:
+      - id: create-application
+        weight: 1
+        any_of: ["createApplication"]
+      - id: mounted-app
+        weight: 1
+        any_of: ["mounted_app", "app.use"]
+      - id: router
+        weight: 1
+        any_of: ["router.handle"]
+      - id: final-handler
+        weight: 1
+        any_of: ["finalhandler"]
+
+  # --- code-review-graph ---
+  - id: crg-upsert-node-callers
+    repo: code-review-graph
+    question: >-
+      A pull request changes GraphStore.upsert_node in
+      code_review_graph/graph.py. Which method calls it, and which functions
+      in code_review_graph/incremental.py reach it through that method?
+    points:
+      - id: direct-caller
+        weight: 2
+        any_of: ["store_file_nodes_edges"]
+      - id: full-build
+        weight: 1
+        any_of: ["full_build"]
+      - id: incremental
+        weight: 1
+        any_of: ["incremental_update"]
+      - id: watch
+        weight: 1
+        any_of: ["_update_file"]
+        patterns: ['\bwatch\b']
+
+  - id: crg-full-build
+    repo: code-review-graph
+    question: >-
+      In code_review_graph/incremental.py, how does full_build find the files
+      to parse, and which parser and graph store methods does it call?
+    points:
+      - id: collect
+        weight: 1
+        any_of: ["collect_all_files"]
+      - id: parse
+        weight: 1
+        any_of: ["parse_bytes"]
+      - id: store
+        weight: 1
+        any_of: ["store_file_nodes_edges"]
+      - id: purge
+        weight: 1
+        any_of: ["remove_file_data"]

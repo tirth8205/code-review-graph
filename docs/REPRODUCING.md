@@ -412,11 +412,103 @@ Two things this number is not:
   cost: the tokens needed to locate the answer. A real coding agent may still open the
   files the graph named, in which case the graph cost is additive rather than a
   substitute. `semantic_search_nodes_tool(include_source=True)` exists so the agent can
-  answer from the response instead; measuring that path end-to-end is open work.
+  answer from the response instead. The opt-in [real-agent evaluation](#real-agent-evaluation-opt-in-and-paid)
+  measures that path end to end, with a real model.
 
 The ratio tracks repo size, because the graph answer stays flat (2,432 to 4,021 tokens
 here) while the grep baseline grows with the corpus. On a small repo the graph saves
 little; on fastapi it saves a lot.
+
+## Real-agent evaluation (opt-in and paid)
+
+`code_review_graph/eval/real_agent.py`. The other benchmarks count tokens. This one asks a
+real model the same review questions twice, once with only file tools and once with crg's
+MCP tools as well, and checks each answer.
+
+- **Questions and scoring:** `code_review_graph/eval/rubrics/real_agent.yaml`, 12 questions,
+  2 for each pinned repository. Each answer gets points for naming the right functions and
+  files, checked by hand against the pinned source. The score runs from 0 to 1.
+- **Without crg:** three file tools, `list_files`, `read_file` and `search_text`.
+- **With crg:** the same three, plus every read-only crg MCP tool, called through a real
+  in-memory MCP client, and the server's own instructions in the system prompt. The tools
+  that write and the two that read your list of other repositories are left out.
+- **The same for both:** the model, the prompt, the turn limit (15 by default) and a
+  100,000-character cap on each tool result. The two arms take turns going first.
+
+### It never runs by default
+
+It is not part of `eval --all` or of any CI job. It needs all of these:
+
+- the `--real-agent` flag;
+- an API key in the `ANTHROPIC_API_KEY` environment variable;
+- the Anthropic SDK (`pip install anthropic`, or `uv run --with anthropic`).
+
+It refuses to start when `CI` or `GITHUB_ACTIONS` is set, even with a key.
+
+### Running it
+
+```bash
+# What would run, and the most API calls it could make. Free: no key, no clone, no call.
+uv run code-review-graph eval --real-agent --dry-run
+
+# One repository first: 2 questions, 4 sessions
+export ANTHROPIC_API_KEY=...
+uv run --with anthropic code-review-graph eval --real-agent --repo flask
+
+# All 12 questions (24 sessions), or another model
+uv run --with anthropic code-review-graph eval --real-agent
+uv run --with anthropic code-review-graph eval --real-agent --model claude-opus-5-5
+```
+
+The default model is `claude-sonnet-5-5`. Other flags: `--question` (rubric ids,
+comma-separated), `--max-turns`, `--effort`, `--embed` and `--output-dir`. It clones and
+builds each repository the same way as Step 2.
+
+It writes to `evaluate/results/`:
+
+- `<repo>_real_agent_<date>.csv`: one row for each question and arm, with the status, the
+  score, turns, tool calls, seconds and the four token counts the API reports (input, cache
+  writes, cache reads, output).
+- `<repo>_real_agent_<date>.jsonl`: each question, answer and tool call, so you can check a
+  score by hand.
+- `real_agent_summary_<date>.md`: totals for each arm, each question side by side, and a
+  **Losses** section. A loss is a question where crg scored lower, or scored the same and
+  used more tokens. Losses are listed, never dropped.
+
+A session that hits the turn limit, is refused, or runs out of output tokens is scored on
+what it said (most often 0) and still compared. A session that never reached the API is not
+a measurement: it stays in the CSV and is left out of the comparison. Three of those in a
+row, or a bad key or model name, stop the run, and what was done so far is still written.
+
+### What it costs
+
+Every session is a loop of paid API calls. Rough figures for the default model, at its
+December 2026 list price of $2 per million input tokens and $10 per million output tokens
+(cache reads $0.10 per million):
+
+- a session is likely to use 50,000 to 300,000 tokens, most of them cheap cache reads, and
+  a few thousand to 20,000 output tokens, thinking included;
+- that is about $0.10 to $0.50 a session: about $1 to $2 for one repository and $3 to $12
+  for all 24 sessions;
+- `--max-turns` caps the worst case, and `--dry-run` prints the most calls a run can make.
+
+These are estimates. The tests use a fake model, and no run has been paid for from this
+repository. Check the token totals in the CSV against the price list of the day.
+
+### What it sends
+
+Each request holds the question, the tool definitions and every tool result so far: source
+code from the repository under test and file paths on your machine. Nothing else is read from your
+machine.
+
+### Limits
+
+- Scoring is plain text matching. It is cheap and gives the same score every time, but it
+  cannot judge reasoning, and a long answer that names everything scores well. The prompt
+  asks for under 200 words, and the CSV records how long each answer is.
+- A model's answers change from run to run. Treat one run of 12 questions as a rough sign,
+  not a final number.
+- No numbers are quoted here yet.
 
 ## Incremental fidelity (`code_review_graph/eval/benchmarks/incremental_fidelity.py`)
 
@@ -500,7 +592,8 @@ is still marked `xfail` but now passes.
 `.github/workflows/eval.yml` runs every Monday at 06:23 UTC, and on `workflow_dispatch`,
 against the two smallest pinned configs (`httpx`, `flask`) with `token_efficiency`,
 `impact_accuracy` and `agent_baseline`. It uploads the CSVs as an artifact and writes a
-job-summary table. Regressions do not fail the default branch.
+job-summary table. Regressions do not fail the default branch. The real-agent evaluation
+never runs there.
 
 ## Which benchmark measures what
 
@@ -511,6 +604,7 @@ job-summary table. Regressions do not fail the default branch.
 | `code_review_graph/eval/token_benchmark.py` | none; absolute cost | sum of the tool responses in simulated review, architecture, debug, onboarding and pre-merge workflows | What does a complete agent workflow cost? |
 | `code_review_graph/token_benchmark.py` (standalone) | all source files in the repo | 5 search hits + 5 neighbour edges per hit | Is the graph cheaper than reading the whole repo? |
 | `code_review_graph/eval/benchmarks/incremental_fidelity.py` | a clean rebuild of the same tree | the same graph after `incremental_update` | Does an incremental update equal a rebuild? |
+| `code_review_graph/eval/real_agent.py` (opt-in, paid) | a real model with only file tools | the same model with crg's MCP tools as well | Does crg help a real agent answer review questions, and at what cost in tokens and time? |
 
 `token_efficiency` can be below 1.0x for small commits. The standalone numbers are always
 large because the baseline is the whole repo, which is why the README leads with the median

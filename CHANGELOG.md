@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `eval --real-agent` asks a real model the same review questions twice, once
+  with only file tools and once with crg's MCP tools as well, and reports
+  tokens, time and an answer score for each. Questions where crg did worse are
+  listed as losses. It is opt-in and paid: it needs the flag and an API key in
+  `ANTHROPIC_API_KEY`, is not part of `eval --all`, and will not run in CI.
+  The default model is `claude-sonnet-5-5`; `--model` picks another. The
+  questions and scoring are in `code_review_graph/eval/rubrics/real_agent.yaml`,
+  and `docs/REPRODUCING.md` says how to run it and what it costs.
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in

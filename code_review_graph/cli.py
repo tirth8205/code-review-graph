@@ -1058,6 +1058,81 @@ def _find_explicit_repo_root(start: Path) -> "Path | None":
         current = current.parent
 
 
+#: ``eval`` flags that only mean something with ``--real-agent``.
+_REAL_AGENT_ONLY_FLAGS = (
+    ("model", "--model"),
+    ("max_turns", "--max-turns"),
+    ("effort", "--effort"),
+    ("question", "--question"),
+    ("dry_run", "--dry-run"),
+)
+
+
+def _refuse_real_agent_only_flags(args) -> None:
+    """A real-agent setting without ``--real-agent`` is a mistake: say so."""
+    given = [
+        flag for attr, flag in _REAL_AGENT_ONLY_FLAGS
+        if getattr(args, attr, None) not in (None, False)
+    ]
+    if given:
+        raise CodeReviewGraphError(
+            f"{', '.join(given)} only works with --real-agent"
+        )
+
+
+def _split_names(value: str | None) -> list[str] | None:
+    names = [part.strip() for part in (value or "").split(",") if part.strip()]
+    return names or None
+
+
+def _run_real_agent_eval(args) -> None:
+    """``eval --real-agent``: the opt-in, paid real-model evaluation."""
+    from .eval import real_agent
+
+    clashing = [
+        flag for attr, flag in (
+            ("benchmark", "--benchmark"), ("run_all", "--all"), ("report", "--report"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if clashing:
+        raise CodeReviewGraphError(
+            f"--real-agent runs on its own; drop {', '.join(clashing)}"
+        )
+    model = args.model or real_agent.DEFAULT_MODEL
+    max_turns = real_agent.DEFAULT_MAX_TURNS if args.max_turns is None else args.max_turns
+    real_agent.validate_settings(model, max_turns, args.effort)
+    repos = _split_names(args.repo)
+    question_ids = _split_names(args.question)
+
+    questions = real_agent.select_questions(
+        real_agent.load_rubric(), repos, question_ids,
+    )
+    print(real_agent.plan(questions, model=model, max_turns=max_turns))
+    if args.dry_run:
+        print("Dry run: nothing was cloned, built or sent.")
+        return
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    result = real_agent.run_real_agent_eval(
+        repos=repos,
+        question_ids=question_ids,
+        model=model,
+        max_turns=max_turns,
+        effort=args.effort,
+        output_dir=args.output_dir,
+        embed=args.embed,
+        embedding_provider=args.embed_provider,
+        embedding_model=args.embed_model,
+    )
+    agg = result["aggregate"]
+    print(
+        f"\nCompared {agg['compared']} of {agg['questions']} question(s): crg won "
+        f"{agg['wins']}, tied {agg['ties']}, lost {agg['losses']}."
+    )
+    print(f"Summary: {result['summary_path']}")
+
+
 def _handle_doctor(args) -> None:
     """Report on the setup, read-only; exit 1 when a check failed."""
     from .doctor import run_doctor
@@ -2332,6 +2407,43 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Model for --embed (default: the provider's own default)",
     )
+    eval_cmd.add_argument(
+        "--real-agent",
+        action="store_true",
+        help=(
+            "Opt in to the real-agent evaluation: ask a model the rubric's "
+            "review questions with and without crg's tools. Calls a paid API: "
+            "needs ANTHROPIC_API_KEY and never runs in CI. See "
+            "docs/REPRODUCING.md for the cost"
+        ),
+    )
+    eval_cmd.add_argument(
+        "--model",
+        default=None,
+        help="Model for --real-agent (default: claude-sonnet-5-5)",
+    )
+    eval_cmd.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Most model calls per question and arm, for --real-agent (default: 15)",
+    )
+    eval_cmd.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help="Effort level for --real-agent (default: the model's own)",
+    )
+    eval_cmd.add_argument(
+        "--question",
+        default=None,
+        help="Comma-separated rubric question ids, for --real-agent (default: all)",
+    )
+    eval_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --real-agent: print what would run and the most API calls, then stop",
+    )
 
     # detect-changes
     detect_cmd = sub.add_parser(
@@ -2985,6 +3097,11 @@ def _dispatch() -> None:
     if args.command == "eval":
         from .eval.reporter import generate_full_report, generate_readme_tables
         from .eval.runner import run_eval
+
+        if getattr(args, "real_agent", False):
+            _run_real_agent_eval(args)
+            return
+        _refuse_real_agent_only_flags(args)
 
         if getattr(args, "report", False):
             output_dir = Path(getattr(args, "output_dir", None) or "evaluate/results")
