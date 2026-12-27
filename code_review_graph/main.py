@@ -653,7 +653,10 @@ async def query_graph_tool(
             site). Send <path>::<name> from a row back as a target, or the path
             alone for a file's row. A row whose name ends in "(unresolved)",
             such as a call to len, names no node: it shows where the name is
-            used and cannot be sent back. Default: standard.
+            used and cannot be sent back. callees_of and imports_of rows show
+            where the node reached starts, so a node called or imported more
+            than once is one row; there result_count counts rows, and the
+            summary says how many repeats were dropped. Default: standard.
         max_results: Maximum results to return. Default: 100. At most 5 with
             "minimal" and 200 with "terse".
         resolution: "all" (default), "direct" for only calls bound to an indexed

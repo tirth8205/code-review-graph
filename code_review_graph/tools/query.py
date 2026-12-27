@@ -1401,10 +1401,15 @@ def query_graph(
         else:
             response_limit = max_results
         results: list[dict[str, Any]] = []
-        # Terse mode only: where the edge behind each kept result is written,
-        # since the result dicts hold display forms. The fields are copied, so
-        # no edge object outlives its turn in the stream.
-        result_spots: list[_EdgeSpot | None] = []
+        # Terse mode only: the row for each kept result, made while its edge
+        # is at hand, since the result dicts hold display forms.
+        terse_rows: list[str] = []
+        # A callees_of or imports_of row names the node reached, at the line
+        # where it starts, so a node called or imported twice would give the
+        # same row twice. Terse mode keeps the first and counts rows, not
+        # call sites or imports, toward the cap.
+        dedupe_terse_rows = terse and pattern in _TERSE_REACHED_PATTERNS
+        seen_terse_rows: set[str] = set()
         edges_out: list[dict[str, Any]] = []
         total_results = 0
         # Results matched by a name or an unpinned call, not a traced edge.
@@ -1417,17 +1422,27 @@ def query_graph(
         # the lookup scans every inheritance edge.
         unbound_inheritance: list[GraphEdge] | None | NotLookedUp = NOT_LOOKED_UP
 
+        def terse_row_for(result: dict[str, Any], edge: Any | None) -> str:
+            spot = _EdgeSpot.of(edge) if isinstance(edge, GraphEdge) else None
+            return _terse_query_row(store, root, pattern, result, spot)
+
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
             nonlocal total_results, inferred_results
             total_results += 1
             if result.get("inferred_by"):
                 inferred_results += 1
+            row = ""
+            if dedupe_terse_rows:
+                row = terse_row_for(result, edge)
+                if row in seen_terse_rows:
+                    return
+                seen_terse_rows.add(row)
             if len(results) >= response_limit:
                 return
             results.append(result)
             if terse:
-                result_spots.append(_EdgeSpot.of(edge) if isinstance(edge, GraphEdge) else None)
+                terse_rows.append(row if dedupe_terse_rows else terse_row_for(result, edge))
             if edge is not None:
                 edges_out.append(edge_to_dict(edge))
 
@@ -2076,7 +2091,10 @@ def query_graph(
             for row, edge in _interleave_call_sites(call_sites):
                 add_result(row, edge)
 
-        results_omitted = max(0, total_results - len(results))
+        # What result_count counts: rows in terse callees_of and imports_of,
+        # where repeats are dropped, and results everywhere else.
+        result_count = len(seen_terse_rows) if dedupe_terse_rows else total_results
+        results_omitted = max(0, result_count - len(results))
         # A resolved bare name leaves the stored qualified name in target.
         shown_target = _sanitize_name(target, max_len=None)
         if terse:
@@ -2095,6 +2113,13 @@ def query_graph(
             summary = (
                 f"Found {total_results} result(s) "
                 f"for {pattern}('{shown_target}')"
+            )
+        if result_count < total_results:
+            # Say what result_count counts, so "called twice" is not read as
+            # "listed twice".
+            summary += (
+                f" — {result_count} row(s) after dropping "
+                f"{total_results - result_count} repeat(s)"
             )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
@@ -2130,12 +2155,9 @@ def query_graph(
                 "pattern": pattern,
                 "target": shown_target,
                 "summary": summary,
-                "result_count": total_results,
+                "result_count": result_count,
                 "results_omitted": results_omitted,
-                "results": [
-                    _terse_query_row(store, root, pattern, row, spot)
-                    for row, spot in zip(results, result_spots)
-                ],
+                "results": terse_rows,
             }
             if confidence:
                 terse_response["confidence"] = confidence

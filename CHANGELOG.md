@@ -13,7 +13,10 @@
   a file's row) can be sent back as a target. A name with no node, such as
   a call to `len`, shows where it is used and ends in `(unresolved)`, so it
   is never taken for a symbol of the same name in that file. For
-  `callers_of` and `references_to` the line is the call site. An ambiguous
+  `callers_of` and `references_to` the line is the call site. For
+  `callees_of` and `imports_of` the row is where the node called or imported
+  starts, so a node called or imported more than once is one row, and the
+  summary says how many repeats were dropped. An ambiguous
   target lists its candidates the same way. The command prints only the rows
   on stdout and its notes on stderr. With `--detail-level terse`, `query` exits 3 when the
   target means more than one symbol, `query` and `search` exit 4 when nothing

@@ -687,6 +687,93 @@ class TestRowsWithNoNodeAreMarked:
         ]
 
 
+class TestRepeatedRowsAreDropped:
+    """A callees_of or imports_of row names the node reached, where it starts.
+
+    So a node called twice, or a file imported twice, would give the same row
+    twice. The terse answer keeps one, counts rows rather than call sites or
+    imports, and the summary says how many repeats it dropped.
+    """
+
+    @pytest.fixture()
+    def repeats(self, tmp_path) -> Path:
+        root = tmp_path / "repeats"
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "pkg" / "a.py").write_text(
+            "def helper(x):\n"  # 1
+            "    return x\n"
+            "\n"
+            "\n"
+            "def twice():\n"  # 5
+            "    a = helper(1)\n"  # 6
+            "    b = helper(2)\n"  # 7
+            "    c = len([a])\n"  # 8
+            "    d = len([b])\n"  # 9
+            "    return a + b + c + d\n",
+            encoding="utf-8",
+        )
+        (root / "pkg" / "b.py").write_text(
+            "from pkg.a import helper\n"  # 1
+            "from pkg.a import twice\n"  # 2
+            "\n"
+            "\n"
+            "def other():\n"
+            "    return helper(3) + twice()\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        store = GraphStore(get_db_path(root))
+        try:
+            full_build(root, store)
+        finally:
+            store.close()
+        return root
+
+    def test_a_callee_called_twice_is_one_row(self, repeats):
+        result = _terse("callees_of", "pkg/a.py::twice", repeats)
+
+        # Rows with no node show the line of each call, so they stay apart.
+        assert result["results"] == [
+            "pkg/a.py:1  helper",
+            "pkg/a.py:8  len (unresolved)",
+            "pkg/a.py:9  len (unresolved)",
+        ]
+        assert result["result_count"] == 3
+        assert result["results_omitted"] == 0
+        assert result["summary"].startswith("Found 4 call site(s) across 2 node(s)")
+        assert "3 row(s) after dropping 1 repeat(s)" in result["summary"]
+
+    def test_a_file_imported_twice_is_one_row(self, repeats):
+        result = _terse("imports_of", "pkg/b.py", repeats)
+
+        assert result["results"] == ["pkg/a.py:1  pkg/a.py"]
+        assert result["result_count"] == 1
+        assert "1 row(s) after dropping 1 repeat(s)" in result["summary"]
+
+    def test_the_cap_counts_rows_not_repeats(self, repeats):
+        result = _terse("callees_of", "pkg/a.py::twice", repeats, max_results=2)
+
+        assert result["results"] == ["pkg/a.py:1  helper", "pkg/a.py:8  len (unresolved)"]
+        assert result["result_count"] == 3
+        assert result["results_omitted"] == 1
+        assert "showing 2, 1 omitted" in result["summary"]
+
+    def test_no_repeats_no_note(self, repeats):
+        assert "repeat" not in _terse("callees_of", "pkg/b.py::other", repeats)["summary"]
+
+    @pytest.mark.parametrize("level", ["minimal", "standard"])
+    def test_other_levels_still_list_every_call_site(self, level, repeats):
+        result = query_graph(
+            "callees_of", "pkg/a.py::twice", str(repeats), detail_level=level,
+        )
+
+        assert result["result_count"] == 4
+        assert len(result["results"]) == 4
+        assert "repeat" not in result["summary"]
+
+
 # ---------------------------------------------------------------------------
 # The CLI: rows on stdout, notes on stderr, exit codes
 # ---------------------------------------------------------------------------

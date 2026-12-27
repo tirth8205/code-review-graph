@@ -318,7 +318,10 @@ query ran, as before.
   Send `<path>::<name>` from a line back as the target, such as
   `pkg/core.py::Widget.render`, or the path alone for a file's line. A line
   whose name ends in `(unresolved)`, such as a call to `len`, names no
-  symbol, so it cannot be sent back.
+  symbol, so it cannot be sent back. `callees_of` and `imports_of` lines show
+  where the symbol called or imported starts, so each one is printed once,
+  however many times it is called or imported; the note on stderr says how
+  many repeats were left out.
 - `status`, `detect-changes`, `visualize`, `wiki`, `watch`, `forget`,
   `dead-code` and the read-only graph queries (`query` to `refactor` above)
   exit 1 when no graph exists and do not create one. `status`,
@@ -691,7 +694,12 @@ line. For `callers_of` and `references_to`, the row names the node the call
 is written in, and the line is the call, so each row is still one call.
 `importers_of` works the same way, with the import line. For `callees_of` and
 `imports_of`, the row names the node called or imported, at the line where it
-starts. A name the graph holds no node for, such as a call to `len` or an
+starts. So a node called twice, or a file imported twice, would give the same
+row twice: the terse answer keeps one. There, `result_count`,
+`results_omitted` and the cap count rows, not call sites or imports, and the
+summary says how many repeats were dropped, such as `Found 4 call site(s)
+across 2 node(s) ... — 3 row(s) after dropping 1 repeat(s)`. A name the graph
+holds no node for, such as a call to `len` or an
 import of an outside module, has no file of its own, so its row shows where
 it is used, and the name ends in `(unresolved)`:
 `pkg/util.py:9  len (unresolved)`. Do not send such a row back: it names no
