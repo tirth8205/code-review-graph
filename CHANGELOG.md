@@ -16,8 +16,9 @@
   base class that defines it. `manager = PoolManager()` followed by
   `manager.request()`, where `request` is defined on `PoolManager`'s base
   class, stayed unresolved, so `callers_of` missed it and `dead-code` could
-  report the base method as dead. Run `build` once to relink calls already
-  stored (#1261).
+  report the base method as dead. When two classes share the subclass's name
+  and the file that defines it is not known, the call is left as before. Run
+  `build` once to relink calls already stored (#1261).
 
 ## [2.4.0.1] - 2026-12-15
 
