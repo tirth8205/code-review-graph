@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
+
 ### Changed
 
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
