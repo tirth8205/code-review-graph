@@ -416,8 +416,12 @@ does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
   finishes the work;
 - writes one line per step to `hook-sync.log` in the graph's folder
   (`.code-review-graph/` unless you moved it). The log moves to
-  `hook-sync.log.1` when it grows past 1 MB. When that folder, the log or a
-  lock file is a link, the update does not use it: it writes no log then.
+  `hook-sync.log.1` when it grows past 1 MB. Each warning and error takes one
+  line too;
+- does not run when `.code-review-graph` is a link, as a checkout could make
+  it write anywhere. To keep the graph elsewhere, use `--data-dir` or
+  `CRG_DATA_DIR`. A log or lock file that is a link is not used: the update
+  then writes no log, or runs without that lock.
 
 `code-review-graph doctor` warns when the last background update failed or was
 stopped. To run the same update and wait for it, run
@@ -584,6 +588,10 @@ exit `75` (`EX_TEMPFAIL`).
 - A filesystem that does not support `flock` is not reported as another writer.
   The run logs a warning and goes ahead without the lock, so overlapping runs
   are not skipped there.
+- A `write.lock` that is a link, or has a second name, is not opened, so a
+  repository cannot make a build empty another file. The run logs a warning
+  and goes ahead without the lock. Delete that `write.lock` to get the lock
+  back.
 
 ## Large repositories
 

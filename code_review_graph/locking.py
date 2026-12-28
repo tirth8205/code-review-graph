@@ -42,6 +42,11 @@ Properties this relies on, all of them deliberate:
 * **``flock``, not ``lockf``.** flock locks belong to the open file
   description, so a probe from a second descriptor cannot silently drop a lock
   this process already holds.
+* **Never through a link.** The default data directory comes with the
+  checkout, so a repository can ship ``write.lock`` as a link. The holder's PID
+  would then empty the file it points to. A lock file that is a link, or has a
+  second name, is not opened; the run goes on without the lock, as it does
+  when the file cannot be opened at all.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -91,6 +97,57 @@ def write_lock_path(db_path: Path) -> Path:
     shares this file, which is what makes the exclusion complete.
     """
     return db_path.with_name(WRITE_LOCK_NAME)
+
+
+# Flags some platforms lack; 0 leaves them out there.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def is_link(path: Path) -> bool:
+    """Whether ``path`` itself (not a folder above it) is a symlink or a junction."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG
+
+
+def open_plain_file(path: Path, flags: int) -> int:
+    """Open ``path`` only when it is a plain file with one name, never through a link.
+
+    The default data folder comes with the checkout, so a repository can ship a
+    file in it as a link that makes a write land wherever it points. A hard link
+    is a second name, so it is refused too. Where the platform has
+    ``O_NOFOLLOW`` the open itself refuses a link, so the file cannot turn into
+    one between the check and the open.
+
+    Returns a file descriptor. Raises ``OSError`` when it refuses.
+    """
+    if not _O_NOFOLLOW and is_link(path):
+        raise OSError(errno.ELOOP, "the file is a link", str(path))
+    fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY, 0o644)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise OSError(errno.EPERM, "not a plain file with one name", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_data_file(path: Path, flags: int) -> int:
+    """:func:`open_plain_file`, and refuse a file whose folder is a link too.
+
+    For the files only the Git hooks' background update writes: its log and its
+    own locks.
+    """
+    if is_link(path.parent):
+        raise OSError(errno.ELOOP, "the folder is a link", str(path))
+    return open_plain_file(path, flags)
 
 
 def _flock_supported() -> bool:
@@ -158,7 +215,9 @@ class WriteLock:
             return True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115
+            # Not through a link: the PID written below would empty its target.
+            fd = open_plain_file(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+            handle = os.fdopen(fd, "a+", encoding="utf-8")  # noqa: SIM115
         except OSError as exc:
             # A lock file we cannot even open must not fail the build: losing
             # the guard degrades to the old behaviour, which is what the user

@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import IO, Any
 
 from .git_runner import enclosing_bare_git_dir, run_git
+from .locking import is_link as _is_link
+from .locking import open_data_file
 
 logger = logging.getLogger(__name__)
 
@@ -360,47 +362,6 @@ _LOCK_HELD_ERRNOS = frozenset(
     {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 )
 
-# Flags some platforms lack; 0 leaves them out there.
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-_O_BINARY = getattr(os, "O_BINARY", 0)
-_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-
-
-def _is_link(path: Path) -> bool:
-    """Whether ``path`` itself (not a folder above it) is a symlink or a junction."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG
-
-
-def open_data_file(path: Path, flags: int) -> int:
-    """Open a log or lock file in the graph's data folder, never through a link.
-
-    The default data folder comes with the checkout, so a repository can ship
-    it, or a file in it, as a link that makes a hook write wherever it points.
-    So a link at the folder or the file is refused, and so is anything but a
-    plain file with one name: a hard link is a second name. Where the platform
-    has ``O_NOFOLLOW`` the open itself refuses a link, so the file cannot turn
-    into one between the check and the open.
-
-    Returns a file descriptor. Raises ``OSError`` when it refuses.
-    """
-    if _is_link(path.parent) or (not _O_NOFOLLOW and _is_link(path)):
-        raise OSError(errno.ELOOP, "the file or its folder is a link", str(path))
-    fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY, 0o644)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-            raise OSError(errno.EPERM, "not a plain file with one name", str(path))
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
 def _try_lock(handle: Any) -> bool:
     """Lock ``handle`` without waiting. False when another holder has it."""
     if sys.platform == "win32":
@@ -510,16 +471,37 @@ def sync_timeout_seconds(raw: str | None = None) -> float | None:
     return seconds
 
 
+def sync_data_dir(repo_root: Path) -> Path:
+    """The graph's folder for the background update, made when missing.
+
+    Raises ``OSError`` when the folder is a link. Only the default folder can
+    be one, as a folder named by ``--data-dir`` or ``CRG_DATA_DIR`` is resolved
+    first, and the default one comes with the checkout. Through it the update
+    would write the graph, its lock and its log wherever the link points.
+    """
+    from .incremental import get_data_dir
+
+    data_dir = get_data_dir(repo_root, create=False)
+    if _is_link(data_dir):
+        raise OSError(
+            errno.ELOOP,
+            "the graph's folder is a link, so the background update does not write there",
+            str(data_dir),
+        )
+    return get_data_dir(repo_root)
+
+
 def sync_log_path(repo_root: Path, *, create: bool = True) -> Path | None:
     """Where the background update for ``repo_root`` logs, or None when nowhere."""
     from .errors import CodeReviewGraphError
     from .incremental import get_data_dir
 
     try:
-        return get_data_dir(repo_root, create=create) / SYNC_LOG_NAME
+        data_dir = sync_data_dir(repo_root) if create else get_data_dir(repo_root, create=False)
     except (CodeReviewGraphError, OSError) as exc:
         logger.warning("No folder for the background update log: %s", exc)
         return None
+    return data_dir / SYNC_LOG_NAME
 
 
 def _open_sync_log(path: Path | None) -> IO[bytes]:
@@ -722,6 +704,29 @@ def _note(outcome: str, message: str) -> None:
     sys.stderr.flush()
 
 
+class OneLineFormatter(logging.Formatter):
+    """Each record on one line, its traceback too, written as :func:`_note` writes.
+
+    A warning can name a file from the repository, and error text can hold a
+    line break or a terminal escape. Written as they are, either could add a
+    line to the log that looks like another update's outcome.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _log_text(super().format(record))
+
+
+def log_to_stderr() -> None:
+    """Send this process's warnings and errors to stderr, which is its log."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(OneLineFormatter(
+        "%(asctime)s [pid %(process)d] %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    logging.basicConfig(level=logging.WARNING, handlers=[handler])
+    logging.captureWarnings(True)
+
+
 def _lower_priority() -> None:
     """``nice`` this process on POSIX. Windows set the priority when it started it."""
     nice = getattr(os, "nice", None)
@@ -841,6 +846,10 @@ def _run_sync_rounds(repo_root: Path, data_dir: Path) -> int:
         state = _tree_state(repo_root)
         reason = ""
         for round_number in range(_SYNC_MAX_ROUNDS):
+            if _is_link(data_dir):
+                # A checkout put a link there while this update waited.
+                _note("fail", f"{data_dir} is now a link, so the update does not write there")
+                return 1
             if not data_dir.is_dir():
                 # ``uninstall`` or a hand removed it while this update waited:
                 # building a new graph now would undo that.
@@ -891,13 +900,12 @@ def run_sync_worker(repo_root: Path, *, lower_priority: bool = True) -> int:
     update already waiting will do it, and 1 when the update failed.
     """
     from .errors import CodeReviewGraphError
-    from .incremental import get_data_dir
 
     _write_output_at_log_end()
     if lower_priority:
         _lower_priority()
     try:
-        data_dir = get_data_dir(repo_root)
+        data_dir = sync_data_dir(repo_root)
     except (CodeReviewGraphError, OSError) as exc:
         _note("fail", str(exc))
         return 1

@@ -20,7 +20,8 @@
   macOS it also waits for any other update of the graph rather than skip;
   Windows has no such lock, so there an edit hook or `watch` can still write
   at the same time.
-  The update never writes its log or lock files through a link.
+  The update does not run when `.code-review-graph` is a link, and it does
+  not use a log or lock file that is a link.
   Run `install` again to switch hooks from older releases; `install`,
   `uninstall` and `doctor` still know those, and `doctor` now warns when the
   last background update failed or was stopped.
@@ -29,6 +30,13 @@
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+
+### Fixed
+
+- A `write.lock` that is a link, or has a second name, is no longer opened.
+  Taking the graph's write lock used to empty the file the link pointed to,
+  and a repository can ship that file in `.code-review-graph`. The command now
+  logs a warning and runs without the lock.
 
 ## [2.4.0.1] - 2026-12-15
 

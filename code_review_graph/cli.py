@@ -2847,11 +2847,7 @@ def _dispatch() -> None:
 
         if args.foreground:
             # Warnings from the update go to the log, with the time they happened.
-            logging.basicConfig(
-                level=logging.WARNING,
-                format="%(asctime)s [pid %(process)d] %(levelname)s %(name)s: %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
+            hook_update.log_to_stderr()
         sys.exit(hook_update.run_sync_hook(
             args.repo, foreground=args.foreground, max_wait=args.max_wait,
         ))
