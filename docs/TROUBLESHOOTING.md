@@ -549,7 +549,7 @@ exit `75` (`EX_TEMPFAIL`).
   `code-review-graph update` to add them now.
 - A note is deleted only after its update finished, so a write that is killed
   leaves its notes, and the next update reads them. A note that cannot be read,
-  or is older than an hour, is treated as a rescan. Past 100 notes, the next
+  is older than an hour or is dated in the future is treated as a rescan. Past 100 notes, the next
   one asks for a rescan and replaces them all. Deleting a note by hand is safe:
   the next update still checks every file the graph holds and asks Git for new
   ones.

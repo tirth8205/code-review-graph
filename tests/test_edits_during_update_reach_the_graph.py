@@ -166,6 +166,12 @@ def _no_background(monkeypatch) -> None:
 # --- the notes themselves -----------------------------------------------------
 
 
+def _note(changes: dict) -> bytes:
+    """A note naming ``a.py``, written now, with *changes* on top."""
+    payload = {"version": 1, "rescan": False, "files": ["a.py"], "created": time.time()}
+    return json.dumps({**payload, **changes}).encode("ascii")
+
+
 def test_several_notes_merge_into_one_batch(tmp_path):
     db = tmp_path / "data" / "graph.db"
     first = record_pending_update(db, ["a.py", "b.py"])
@@ -194,6 +200,13 @@ def test_several_notes_merge_into_one_batch(tmp_path):
         pytest.param(json.dumps({"rescan": False, "files": ["a.py"]}).encode(), id="no-date"),
         pytest.param(b" " * ((1 << 20) + 1), id="too-large"),
         pytest.param(b"[" * 200_000, id="nested"),
+        pytest.param(_note({"created": 10**400}), id="huge-date"),
+        pytest.param(_note({"created": float("nan")}), id="nan-date"),
+        pytest.param(_note({"created": float("inf")}), id="endless-date"),
+        pytest.param(_note({"created": time.time() + 86_400}), id="future-date"),
+        pytest.param(_note({"created": True}), id="bool-date"),
+        pytest.param(_note({"files": ["src\\a.py"]}), id="backslash"),
+        pytest.param(_note({"files": ["\ud800.py"]}), id="lone-surrogate"),
     ],
 )
 def test_a_note_that_cannot_be_trusted_asks_for_a_rescan(tmp_path, content):
@@ -497,6 +510,37 @@ def test_a_named_file_the_graph_does_not_hold_asks_for_a_rescan(repo, monkeypatc
 
 
 @flock_only
+def test_a_backslash_in_a_named_file_asks_for_a_rescan(repo, monkeypatch):
+    """On macOS and Linux a backslash is part of a file name, but graph paths
+    read it as a folder break. A pass over the Git-ignored file ``src\\a.py``
+    would store it as the tracked ``src/a.py`` and replace that file's nodes."""
+    tracked = repo / "src" / "a.py"
+    tracked.parent.mkdir()
+    tracked.write_text("def trackedHelper():\n    return 1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("src\\\\a.py\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "src")
+    assert build_or_update_graph(repo_root=str(repo), postprocess="none")["status"] == "ok"
+    ignored = repo / "src\\a.py"
+
+    def add_file(call: int) -> None:
+        if call == 1:
+            ignored.write_text("def ignoredHelper():\n    return 1\n", encoding="utf-8")
+            assert _hook(repo, ignored)["pending_noted"] is True
+
+    counting = _CountingUpdate(monkeypatch, add_file)
+    _touch_beta(repo)
+
+    result = build_or_update_graph(repo_root=str(repo), postprocess="none")
+
+    assert counting.calls == [None, None]
+    assert result["pending_passes"] == 1
+    assert _names(repo, "src/a.py") >= {"trackedHelper"}
+    assert "ignoredHelper" not in _names(repo, "src/a.py")
+    assert _notes(repo) == []
+
+
+@flock_only
 def test_a_pass_for_named_files_keeps_the_commit_the_graph_was_built_at(repo, monkeypatch):
     """A cherry-pick runs no crg hook. If the pass for the edited file moved
     the stored commit to the new HEAD, no later update would find the file
@@ -673,11 +717,20 @@ def test_a_stale_rescan_note_is_answered_by_the_next_run_itself(repo, monkeypatc
 
 
 @pytest.mark.parametrize("full_rebuild", [False, True])
-def test_a_deeply_nested_note_does_not_stop_updates(repo, full_rebuild):
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"[" * 200_000, id="nested"),
+        pytest.param(_note({"created": 10**400}), id="huge-date"),
+        pytest.param(_note({"files": ["\ud800.py"]}), id="lone-surrogate"),
+    ],
+)
+def test_a_crafted_note_does_not_stop_updates(repo, full_rebuild, content):
     """A repository can ship a file with a note's name. JSON nested too deep
-    to read must still count as a rescan and be cleared, not fail the run."""
+    to read, a date too large for a float or a path that is not text must
+    still count as a rescan and be cleared, not fail every run."""
     note = _db(repo).parent / "pending-update.1.aaaa.json"
-    note.write_bytes(b"[" * 200_000)
+    note.write_bytes(content)
     assert pending_updates.asks_for_rescan(note)
     _edit(repo, "beta.py", "afterNested")
 

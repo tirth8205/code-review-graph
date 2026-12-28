@@ -31,9 +31,9 @@ How the notes are kept, and why:
 * **At most 100 notes.** A run that finds that many writes its own note as a
   rescan, then deletes the others. Its note is newer than all of them, so the
   pass that reads it covers their edits too.
-* **A note older than an hour reads as a rescan.** An update that reads every
-  file covers it, whatever it named, so the next one drops it without an
-  extra pass.
+* **A note older than an hour, or dated in the future, reads as a rescan.**
+  An update that reads every file covers it, whatever it named, so the next
+  one drops it without an extra pass.
 * **Two readers are harmless.** On Windows the write lock is not enforced, so
   two updates can read the same note. Both then do the same pass, and the
   second delete finds nothing to delete.
@@ -105,12 +105,19 @@ def _safe_relative(path: str) -> str | None:
     """*path* as a clean repository-relative POSIX path, or None.
 
     Anything that is not plainly a path inside the repository (absolute, a
-    drive or share, a ``..`` step, a NUL) is refused, and the caller asks for a
-    rescan instead of guessing.
+    drive or share, a ``..`` step, a NUL, a backslash, text that is not UTF-8)
+    is refused, and the caller asks for a rescan instead of guessing. On macOS
+    and Linux a backslash is part of a file name, but graph paths read it as a
+    folder break, so ``src\\a.py`` would be stored as ``src/a.py``.
     """
     if not isinstance(path, str) or not path or len(path) > _MAX_PATH_CHARS:
         return None
-    if "\x00" in path:
+    if "\x00" in path or "\\" in path:
+        return None
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate: it would fail later, in every update.
         return None
     if PureWindowsPath(path).drive or PureWindowsPath(path).root:
         return None
@@ -281,7 +288,14 @@ def _read_note(note: Path) -> list[str] | None:
     if not isinstance(payload, dict) or payload.get("rescan") is not False:
         return None
     created = payload.get("created")
-    if not isinstance(created, (int, float)) or time.time() - created > _MAX_NOTE_AGE:
+    if isinstance(created, bool) or not isinstance(created, (int, float)):
+        return None
+    try:
+        age = time.time() - created
+    except OverflowError:
+        return None
+    # False for NaN too. A note from the future cannot be dated.
+    if not 0 <= age <= _MAX_NOTE_AGE:
         return None
     files = payload.get("files")
     if not isinstance(files, list) or not files or len(files) > _MAX_FILES_PER_NOTE:
