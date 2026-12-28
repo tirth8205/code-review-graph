@@ -439,9 +439,9 @@ MCP tools as well, and checks each answer.
 - **The same for both:** the model, the prompt, the turn limit (15 by default) and a
   100,000-character cap on each tool result. The two arms take turns going first. A tool
   the model asks for on its last turn is not run, since no turn is left to read it. The
-  file tools open no file over 2 MB. A regular expression may be up to 200 characters, may
-  not repeat a group such as `(ab)+`, and is tried on the first 1,000 characters of each
-  line, because Python's regex engine has no time limit.
+  file tools open no file over 2 MB. `search_text` finds plain text, never a regular
+  expression, because the model writes the pattern and Python's regex engine has no time
+  limit. It looks at the first 1,000 characters of each line.
 
 ### It never runs by default
 

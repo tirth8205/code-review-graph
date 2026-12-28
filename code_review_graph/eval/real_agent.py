@@ -67,9 +67,8 @@ READ_FILE_MAX_LINES = 400
 #: Neither read_file nor search_text opens a file bigger than this.
 MAX_FILE_BYTES = 2_000_000
 SEARCH_MAX_MATCHES = 200
-#: A regular expression comes from the model, and Python's engine has no time
-#: limit, so the pattern and each line it is tried on are both kept short.
-SEARCH_MAX_PATTERN_CHARS = 200
+#: search_text looks only at this many characters of each line, so one huge
+#: line (minified code) costs little.
 SEARCH_MAX_LINE_CHARS = 1_000
 LIST_FILES_MAX = 500
 _SEARCH_LINE_CHARS = 300
@@ -529,17 +528,17 @@ class RepoFiles:
             {
                 "name": "search_text",
                 "description": (
-                    "Search file contents in the repository, like grep. Returns "
-                    "'path:line: text' for each matching line, up to "
-                    f"{SEARCH_MAX_MATCHES} matches. A regular expression may be "
-                    f"up to {SEARCH_MAX_PATTERN_CHARS} characters and may not "
-                    "repeat a group, as in (ab)+."
+                    "Search file contents in the repository for plain text, like "
+                    "grep -F: the pattern is matched as written, never as a regular "
+                    "expression. Returns 'path:line: text' for each matching line, "
+                    f"up to {SEARCH_MAX_MATCHES} matches. "
+                    f"Only the first {SEARCH_MAX_LINE_CHARS:,} characters of a line "
+                    "are searched."
                 ),
                 "input_schema": {
                     "type": "object",
                     "properties": {
-                        "pattern": _prop("string", "Text to find."),
-                        "regex": _prop("boolean", "Treat pattern as a regular expression."),
+                        "pattern": _prop("string", "Plain text to find (not a regex)."),
                         "ignore_case": _prop("boolean", "Match case-insensitively (default true)."),
                         "path": _prop("string", "Folder or file to search (default: the root)."),
                     },
@@ -558,12 +557,15 @@ class RepoFiles:
                 _int_arg(args, "end_line", None),
             )
         if name == "search_text":
-            regex = args.get("regex", False)
+            if args.get("regex", False) is not False:
+                raise ToolInputError(
+                    "search_text finds plain text only; it takes no regular expression"
+                )
             ignore_case = args.get("ignore_case", True)
-            if not isinstance(regex, bool) or not isinstance(ignore_case, bool):
-                raise ToolInputError("regex and ignore_case must be true or false")
+            if not isinstance(ignore_case, bool):
+                raise ToolInputError("ignore_case must be true or false")
             return self.search_text(
-                _str_arg(args, "pattern"), _str_arg(args, "path", ""), regex, ignore_case,
+                _str_arg(args, "pattern"), _str_arg(args, "path", ""), ignore_case,
             )
         raise ToolInputError(f"unknown tool: {name}")
 
@@ -641,25 +643,16 @@ class RepoFiles:
             tail = f"\n[{total - last} more lines: read_file with start_line={last + 1}]"
         return f"{head}\n{body}{tail}"
 
-    def search_text(
-        self, pattern: str, rel: str = "", regex: bool = False, ignore_case: bool = True,
-    ) -> str:
+    def search_text(self, pattern: str, rel: str = "", ignore_case: bool = True) -> str:
+        """Find lines holding *pattern* as plain text.
+
+        The pattern comes from the model, so it is never run as a regular
+        expression: Python's regex engine has no time limit, and some patterns
+        take it exponential time on one line.
+        """
         if not pattern:
             raise ToolInputError("pattern must not be empty")
-        if regex and len(pattern) > SEARCH_MAX_PATTERN_CHARS:
-            raise ToolInputError(
-                f"a regular expression may be up to {SEARCH_MAX_PATTERN_CHARS} characters"
-            )
-        if regex and _repeats_a_group(pattern):
-            raise ToolInputError(
-                "a repeated group such as (ab)+ can make the search very slow; "
-                "repeat single characters instead"
-            )
-        flags = re.IGNORECASE if ignore_case else 0
-        try:
-            compiled = re.compile(pattern if regex else re.escape(pattern), flags)
-        except re.error as exc:
-            raise ToolInputError(f"bad regular expression: {exc}") from None
+        needle = pattern.casefold() if ignore_case else pattern
         base = self._resolve(rel)
         if not base.exists():
             raise ToolInputError(f"{rel} does not exist")
@@ -675,7 +668,8 @@ class RepoFiles:
                 continue
             text = data.decode("utf-8", errors="replace")
             for number, line in enumerate(text.splitlines(), 1):
-                if compiled.search(line[:SEARCH_MAX_LINE_CHARS]):
+                head = line[:SEARCH_MAX_LINE_CHARS]
+                if needle in (head.casefold() if ignore_case else head):
                     shown = line.strip()[:_SEARCH_LINE_CHARS]
                     matches.append(f"{self._rel(path)}:{number}: {shown}")
                     if len(matches) > SEARCH_MAX_MATCHES:
@@ -689,19 +683,6 @@ class RepoFiles:
                 f"\n[more than {SEARCH_MAX_MATCHES} matches: narrow the pattern or path]"
             )
         return "\n".join(matches)
-
-
-_ESCAPE_OR_CLASS = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]")
-
-
-def _repeats_a_group(pattern: str) -> bool:
-    """Whether *pattern* repeats a group, as ``(a+)+`` does.
-
-    That shape can take Python's regex engine exponential time on one line,
-    and the engine has no time limit. Escapes and character classes are set
-    aside first, so ``\\)+`` and ``[)]+`` are fine.
-    """
-    return re.search(r"\)[*+{]", _ESCAPE_OR_CLASS.sub("x", pattern)) is not None
 
 
 def offered_graph_tool(wire: Mapping[str, Any]) -> bool:
@@ -860,8 +841,8 @@ def system_prompt(repo: str, with_graph: bool) -> str:
         from ..main import SERVER_INSTRUCTIONS
 
         # The instructions name the text search tool of common agent clients;
-        # here that tool is search_text.
-        instructions = re.sub(r"\bGrep\b", "search_text", SERVER_INSTRUCTIONS)
+        # here that tool is search_text, which finds plain text only.
+        instructions = re.sub(r"\bGrep\b", "search_text (no regex)", SERVER_INSTRUCTIONS)
         text += _GRAPH_PROMPT.format(instructions=instructions)
     return text
 

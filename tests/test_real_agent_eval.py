@@ -509,8 +509,24 @@ def test_file_tools_read_list_and_search(built_repo):
 
     hits = files.search_text("greet(", "")
     assert "pkg/main.py:5: print(greet('world'))" in hits.splitlines()
-    assert files.search_text(r"def \w+\(", "pkg", regex=True).count("\n") == 1
+    assert files.search_text("def ", "pkg").count("\n") == 1
     assert files.search_text("GREET", ignore_case=False) == "No matches."
+    assert "pkg/helper.py:1: def greet(name):" in files.search_text("GREET")
+
+
+def test_search_text_matches_plain_text_never_a_regex(tmp_path):
+    """The model writes the pattern, and Python's regex engine has no time
+    limit, so search_text never runs it as a regular expression (PR #1347)."""
+    (tmp_path / "slow.py").write_text(
+        "a" * 5_000 + "b\n" + "rx = '(a+)+$'\n", encoding="utf-8",
+    )
+    files = RepoFiles(tmp_path)
+    # As a regex this would take exponential time on the first line; as text
+    # it only finds the line that holds it.
+    assert files.search_text("(a+)+$").splitlines() == ["slow.py:2: rx = '(a+)+$'"]
+    assert files.search_text(r"def \w+\(") == "No matches."
+    # Only the first SEARCH_MAX_LINE_CHARS characters of a line are searched.
+    assert files.search_text("ab") == "No matches."
 
 
 def test_file_tools_skip_links_that_leave_the_checkout(built_repo, tmp_path):
@@ -547,11 +563,10 @@ def test_long_files_are_read_in_pages_and_huge_ones_not_at_all(tmp_path, monkeyp
         ("read_file", {"path": "pkg/main.py", "start_line": "1"}, "whole number"),
         ("read_file", {"path": "pkg/main.py", "start_line": 99}, "between 1 and 5"),
         ("search_text", {"pattern": "("}, None),
-        ("search_text", {"pattern": "(", "regex": True}, "regular expression"),
-        ("search_text", {"pattern": "(a+)+$", "regex": True}, "repeated group"),
-        ("search_text", {"pattern": "(?:ab){2,}", "regex": True}, "repeated group"),
-        ("search_text", {"pattern": r"greet\)+|[)]+", "regex": True}, None),
-        ("search_text", {"pattern": "a" * 201, "regex": True}, "up to 200 characters"),
+        ("search_text", {"pattern": "(a+)+$"}, None),
+        ("search_text", {"pattern": "a" * 2_000}, None),
+        ("search_text", {"pattern": "(", "regex": True}, "plain text only"),
+        ("search_text", {"pattern": "x", "ignore_case": "yes"}, "true or false"),
         ("search_text", {"pattern": ""}, "empty"),
         ("list_files", {"path": "nope"}, "does not exist"),
         ("read_file", {"path": "pkg/\x00main.py"}, "bad path"),
@@ -568,7 +583,7 @@ def test_bad_tool_input_is_an_error_result_not_a_crash(built_repo, name, args, p
     toolbox = Toolbox(RepoFiles(built_repo), None)
     text, is_error, is_graph = asyncio.run(toolbox.call(name, args))
     assert is_graph is False
-    if problem is None:  # a literal "(" or an escaped ")+" is a fine search
+    if problem is None:  # a "(" or "(a+)+$" is plain text, so a fine search
         assert is_error is False
     else:
         assert is_error is True
@@ -655,7 +670,7 @@ def test_both_arms_run_with_the_same_settings_and_get_tool_results(built_repo):
     assert SERVER_INSTRUCTIONS.split("\n", 1)[0] in with_crg[0]["system"]
     assert SERVER_INSTRUCTIONS.split("\n", 1)[0] not in without[0]["system"]
     assert "Grep" not in with_crg[0]["system"]
-    assert "use search_text" in with_crg[0]["system"]
+    assert "use search_text (no regex)" in with_crg[0]["system"]
 
     # The assistant turn goes back unchanged, thinking block included, and
     # every tool result for one turn in a single user message. The crg call
