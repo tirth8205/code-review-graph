@@ -21,6 +21,8 @@ and that the user is told what to remove:
 
 Every test that makes a symlink is skipped where the platform will not let
 the user create one (Windows without the privilege).
+
+Added in #1365.
 """
 
 from __future__ import annotations
