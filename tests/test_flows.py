@@ -1,5 +1,6 @@
 """Tests for execution flow detection, tracing, and scoring."""
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -612,6 +613,79 @@ class TestFlows:
         """Empty changed_files list returns no results."""
         result = get_affected_flows(self.store, [])
         assert result["total"] == 0
+
+    def _insert_flow(self, flow_id: int, path: list[int], criticality: float = 0.5) -> None:
+        conn = self.store._conn
+        conn.execute(
+            "INSERT INTO flows (id, name, entry_point_id, depth, node_count, file_count, "
+            "criticality, path_json) VALUES (?, ?, ?, 1, ?, 1, ?, ?)",
+            (flow_id, f"flow{flow_id}", path[0], len(path), criticality, json.dumps(path)),
+        )
+        conn.executemany(
+            "INSERT INTO flow_memberships (flow_id, node_id, position) VALUES (?, ?, ?)",
+            [(flow_id, nid, pos) for pos, nid in enumerate(dict.fromkeys(path))],
+        )
+
+    def test_get_affected_flows_query_count_ignores_flow_count(self):
+        """Flows that share nodes do not each query for their row and steps."""
+        path = [self._add_func(f"f{i}") for i in range(5)]
+
+        def count_queries() -> int:
+            statements: list[str] = []
+            self.store._conn.set_trace_callback(statements.append)
+            try:
+                get_affected_flows(self.store, ["app.py"])
+            finally:
+                self.store._conn.set_trace_callback(None)
+            return len(statements)
+
+        self._insert_flow(1, path)
+        one_flow = count_queries()
+        for flow_id in range(2, 41):
+            self._insert_flow(flow_id, path)
+
+        assert get_affected_flows(self.store, ["app.py"])["total"] == 40
+        assert count_queries() == one_flow
+
+    def test_get_affected_flows_matches_get_flow_by_id(self):
+        """Every flow is complete, across batches, repeated and missing nodes."""
+        first = self._add_func("first")
+        second = self._add_func("second", path="other.py")
+        gone = second + 1000
+        flow_ids = list(range(1, 1001))
+        for flow_id in flow_ids:
+            self._insert_flow(flow_id, [first, second, gone, first], (flow_id % 3) / 2)
+
+        flows = get_affected_flows(self.store, ["app.py"])["affected_flows"]
+
+        # Most critical first; equal ones stay in the order the lookup found them.
+        found = self.store.get_flow_ids_by_node_ids({first})
+        assert [f["id"] for f in flows] == sorted(found, key=lambda i: -(i % 3))
+        assert flows == [get_flow_by_id(self.store, f["id"]) for f in flows]
+        assert [s["node_id"] for s in flows[0]["steps"]] == [first, second, first]
+
+    def test_get_affected_flows_does_not_share_steps(self):
+        """Changing one flow's step leaves the other steps alone."""
+        node = self._add_func("shared")
+        self._insert_flow(1, [node, node])
+        self._insert_flow(2, [node])
+
+        flows = get_affected_flows(self.store, ["app.py"])["affected_flows"]
+        flows[0]["steps"][0]["name"] = "changed"
+
+        names = [s["name"] for f in flows for s in f["steps"]]
+        assert names == ["changed", "shared", "shared"]
+
+    def test_get_affected_flows_skips_membership_without_flow(self):
+        """A leftover membership row of a deleted flow is not reported."""
+        node = self._add_func("ep")
+        self._insert_flow(1, [node])
+        self._insert_flow(2, [node])
+        self.store._conn.execute("DELETE FROM flows WHERE id = 1")
+        self.store.commit()
+
+        result = get_affected_flows(self.store, ["app.py"])
+        assert [f["id"] for f in result["affected_flows"]] == [2]
 
     # ---------------------------------------------------------------
     # get_flows sorting
