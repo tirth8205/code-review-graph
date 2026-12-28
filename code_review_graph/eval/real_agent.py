@@ -386,20 +386,26 @@ _CODE_NAME = re.compile(
 )
 
 
-#: ``Client.get/post``: a dotted name, then bare names after slashes. A path
-#: such as ``src/app.py`` has no dot before its first slash.
-_SLASH_LIST = re.compile(r"([^/]*\.)([\w$]+(?:/[A-Za-z_$][\w$]*)+)")
+#: ``Client.get/post``: a dotted name, then bare names after slashes. The
+#: head may hold slashes too (``httpx/Client.get/post``). A path such as
+#: ``src/app.py`` has a dot in its last part, so it stays one name.
+_SLASH_LIST = re.compile(r"(.*\.)([\w$]+(?:/[A-Za-z_$][\w$]*)+)")
 
 
 def code_names(text: str) -> set[str]:
     """The distinct code names in *text*, lower-cased, cut at any ``(``.
 
-    ``.post`` counts as ``post``, and ``Client.get/post`` as ``client.get``
-    and ``client.post``, so a short list costs as much as a long one.
+    ``.post`` counts as ``post``, ``Client.get/post`` as ``client.get`` and
+    ``client.post``, and a list in one pair of backticks as each name in it,
+    so a short list costs as much as a long one.
     """
     names: set[str] = set()
     for match in _CODE_NAME.finditer(text):
-        name = match.group().strip("`").split("(", 1)[0].strip().lower()
+        name = match.group()
+        if name.startswith("`") and re.search(r"[\s,;]", name):
+            names |= code_names(name.strip("`"))
+            continue
+        name = name.strip("`").split("(", 1)[0].strip().lower()
         name = re.sub(r"^\.(?=[a-z_$])", "", name)
         slash_list = _SLASH_LIST.fullmatch(name)
         found = [name] if slash_list is None else [

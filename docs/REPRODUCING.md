@@ -431,8 +431,9 @@ MCP tools as well, and checks each answer.
   first 200 words are read. A point matches code, such as `Client.get` or `get(`, never a
   plain word such as "get". Extra names cost: an answer may give 2 code names for each
   point, plus 4, and past that its score shrinks in step, so twice that many names halves
-  it. Each name in a short list such as `Client.get/post` or `.get, .post` counts. Names
-  the question gives and tool names do not count.
+  it. Each name in a short list such as `Client.get/post`, `httpx/Client.get/post` or
+  `.get, .post` counts, even inside one pair of backticks. Names the question gives and
+  tool names do not count.
 - **Without crg:** three file tools, `list_files`, `read_file` and `search_text`.
 - **With crg:** the same three, plus every read-only crg MCP tool, called through a real
   in-memory MCP client, and the server's own instructions in the system prompt. The tools

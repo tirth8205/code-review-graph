@@ -19,7 +19,8 @@
 #   4, for free; names the question gives and tool names do not count. Past
 #   that the score shrinks in step: twice the allowance halves it. So an
 #   answer cannot gain by listing every name it saw. Short forms count each
-#   name: `Client.get/post` and `Client.get, .post` are two names each.
+#   name: `Client.get/post`, `httpx/Client.get/post` and `Client.get, .post`
+#   are two names each, even inside one pair of backticks.
 # - A session that ends without an answer (it hit the turn limit, the model
 #   refused, or ran out of output tokens) is scored on whatever text it gave,
 #   which is usually nothing, so 0. A session that never reached the API is

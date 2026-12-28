@@ -462,8 +462,9 @@ def test_extra_names_cost_and_given_names_do_not():
 
 
 def test_short_method_lists_cost_as_many_names_as_long_ones():
-    """``.post`` and ``Client.get/post`` score as ``Client.post`` does, so
-    they must count as many names, or a long list escapes the cost (PR #1347)."""
+    """``.post``, ``Client.get/post`` and a list in one pair of backticks score
+    as ``Client.post`` does, so they must count as many names, or a long list
+    escapes the cost (PR #1347)."""
     [httpx] = [q for q in real_agent.load_rubric() if q.id == "httpx-request-callers"]
     methods = [
         "get", "post", "put", "patch", "delete", "head", "options", "send", "stream",
@@ -477,16 +478,23 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
         ", ".join(f"Client.{m}" for m in methods),
         "Client.get, " + ", ".join(f".{m}" for m in methods[1:]),
         "Client." + "/".join(methods),
+        "httpx/Client." + "/".join(methods),
+        "AsyncClient/Client." + "/".join(methods),
+        "`" + ", ".join(f"Client.{m}" for m in methods) + "`",
+        "`Client.get, " + ", ".join(f".{m}" for m in methods[1:]) + "`",
     )
     scores = [
         real_agent.score_answer(f"{form} call it.", httpx.points, httpx.question)
         for form in forms
     ]
-    assert [(s.names, len(s.points_hit)) for s in scores] == [(29, 7)] * 3
+    assert [(s.names, len(s.points_hit)) for s in scores] == [(29, 7)] * len(forms)
     assert len({s.score for s in scores}) == 1
     # A path is not a list of names.
     assert real_agent.code_names("Client.get/post in httpx/_client.py") == {
         "client.get", "client.post", "httpx/_client.py",
+    }
+    assert real_agent.code_names("src/flask/app.py, `send` and `Client.request(url)`") == {
+        "src/flask/app.py", "send", "client.request",
     }
 
 
