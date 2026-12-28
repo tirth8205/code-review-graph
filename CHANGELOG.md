@@ -37,6 +37,10 @@
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
   logs a warning and runs without the lock.
+- C# calls through `?.` and `///` summaries are in the graph again on a new
+  install, which brings tree-sitter-c-sharp 0.25. It reads both in another
+  shape, so they were left out. The next `update` reads every C# file again to
+  pick this up in a graph you already have.
 
 ## [2.4.0.1] - 2026-12-15
 

@@ -251,11 +251,12 @@ update parses no files; successful full flow replacement clears it atomically.
 This reuses the existing full trace until the binder can provide a complete
 affected set for incremental tracing.
 
-`CSHARP_IDENTITY_VERSION = "6"` upgrades the old namespace-free format, the
+`CSHARP_IDENTITY_VERSION = "7"` upgrades the old namespace-free format, the
 nested-type-only format proposed in #937, and graphs lacking per-call lexical
 context, static/callable evidence, generic arity, attribute-marked tests such as
-xUnit `[Fact]`, or `new T()` calls. Incremental updates reparse existing C# files
-despite matching hashes.
+xUnit `[Fact]`, `new T()` calls, or the `?.` calls and `///` summaries that
+tree-sitter-c-sharp 0.25 gives in a new shape (#1354). Incremental updates
+reparse existing C# files despite matching hashes.
 The attempted version is recorded together with
 failed file paths; subsequent updates retry those files alone and preserve their
 last stored data until parsing succeeds. This avoids extending #944's repeated
