@@ -133,7 +133,9 @@ code-review-graph query callers_of <target>    # Takes every query_graph_tool pa
                                                 #   advised_by, handlers_of, endpoints_for, consumers_of,
                                                 #   file_summary, path_to
 code-review-graph query path_to <a> --to <b>  # How a reaches b, hop by hop
-code-review-graph impact [--files F ...] [--depth N] [--max-results N] [--base REF] [--detail-level compact] [--max-files N]
+code-review-graph query callers_of <target> --depth 2   # Callers and their callers (callers_of,
+                                                #   callees_of only; at most 5 hops)
+code-review-graph impact [--files F ...] [--targets SYMBOL ...] [--depth N] [--max-results N] [--base REF] [--detail-level compact] [--max-files N]
 code-review-graph search <query> [--kind Function] [--limit N]
 code-review-graph flows [--sort criticality] [--limit N] [--kind KIND]
 code-review-graph flow --id ID | --name NAME [--source]
@@ -260,6 +262,23 @@ A hook or CI job can tell these apart without reading the message. `75` is
   full rebuild.
 - `update` prints a `Warning:` line on stderr naming files that failed to
   parse. Those files keep their previous graph rows.
+- `build` and `update` end with a short summary, only when it has something to
+  say (`-q` hides it):
+
+  ```
+  No parser for 12 of 240 source files (5%), so the graph leaves them out: .groovy 9, .pyi 3.
+  Slow or large files. To skip one, add its line to .code-review-graphignore:
+     2.41 s    1.3 MB  web/static/bundle.min.js
+  Small repository (6 files): the graph adds little over reading the files.
+  ```
+
+  The first line counts files whose extension is source code that no parser
+  reads (`.groovy`, `.pyi`, `.mm`, `.proto` and so on), not docs or data; after
+  `update`, only the changed files. The slow or large files are up to five
+  that took half a second or more to parse, or are 512 KB or more; each row
+  ends with the exact line for `.code-review-graphignore`. The last line shows
+  when the graph has fewer than 10 files and 200 nodes; after `update`, only
+  when it parsed something.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
@@ -481,7 +500,7 @@ Your assistant uses these once the graph is built. Each is described in full bel
 | `build_or_update_graph_tool` | Build the graph, or update it with only what changed |
 | `run_postprocess_tool` | Run flow detection, community detection and FTS indexing again |
 | `get_minimal_context_tool` | Short context (about 100 tokens); call this first |
-| `get_impact_radius_tool` | Blast radius of changed files; `detail_level="compact"` gives ranked file paths |
+| `get_impact_radius_tool` | Blast radius of changed files or symbols (`targets`); `detail_level="compact"` gives ranked file paths |
 | `get_review_context_tool` | Review context with a summary of the structure and source snippets |
 | `query_graph_tool` | Callers, callees, tests, imports, inheritance, and `path_to` between two symbols |
 | `traverse_graph_tool` | Breadth-first or depth-first walk from any node, within a token budget |
@@ -562,6 +581,7 @@ postprocess: str = "full"            # "full", "minimal" (signatures + FTS), or 
 recurse_submodules: bool | None      # None falls back to CRG_RECURSE_SUBMODULES
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
 embedding_model: str | None          # Exact model for embedding_provider
+detail_level: str = "standard"       # "minimal" gives build_summary as one text string
 ```
 With `embedding_provider="local"`, `embedding_model` must be the model
 `CRG_EMBEDDING_MODEL` sets (default `all-MiniLM-L6-v2`); another name is an
@@ -569,6 +589,12 @@ error. The CLI's `--embedding-model` takes any model.
 
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
+
+`build_summary` holds what the CLI summary says, and is left out when there
+is nothing to say: `no_parser` (`files`, `of`, `share`, the top three
+extensions in `by_extension`, the rest in `other`), `slow_files` (up to five,
+each with `ignore_line`, `seconds` and `bytes`), `ignore_file`, and
+`small_repo`. With `detail_level="minimal"` it is one `text` string.
 
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`
@@ -606,7 +632,7 @@ the server registers them, ending in `_tool`.
 
 #### `get_impact_radius_tool`
 ```
-changed_files: list[str] | None  # Auto-detected from VCS
+changed_files: list[str] | None  # Auto-detected from VCS when no targets are given
 max_depth: int = 2               # Hops in graph
 max_results: int                 # Nodes to traverse to; default CRG_MAX_IMPACT_NODES, or 500
 repo_root: str | None
@@ -614,7 +640,28 @@ base: str = "HEAD~1"
 detail_level: str = "standard"   # "standard", "minimal", or "compact"
 max_files: int = 25             # Compact-mode display limit (hard ceiling 200)
 resolution: str = "all"          # "all" or "direct" (only calls bound to a node)
+targets: list[str] | None        # Symbols to start from (at most 50)
 ```
+Use `targets` to ask what breaks if a function or class changes, without
+naming its whole file. A target is a qualified name (`src/auth.py::login`, or
+the absolute form the graph shows) or a plain name (`login`). A class brings
+its methods with it. A symbol seeds only itself, so the files that import its
+file are not counted, as they may import something else from it. A symbol
+that is everything in its file gives the same radius as the file. With
+`targets` and no `changed_files`, nothing is read from Git; with both, both
+are seeded. An empty `targets` list counts as not given. The answer lists
+the qualified names used in `targets` (repository-relative in compact mode).
+
+A plain name is never guessed. When several symbols share it, the answer is
+`status: "ambiguous"`; when none has it, `status: "not_found"`. Either way no
+radius is worked out: `unresolved_targets` lists each unclear target with
+`match`, `candidate_count`, up to 10 `candidates` (5 in minimal and compact
+mode) and `candidates_truncated`, plus `resolved_targets` and a short
+`confidence` note. Close matches from search are offered as candidates for a
+missing name, never used. A test with the same name as a real symbol gives way
+to it, as in `query_graph_tool`, and the summary says so. Send a candidate's
+`qualified_name` back in `targets`.
+
 An impacted node that calls or references the changed code in one hop carries
 `call_site` (`line`, plus `file` only when the call is written outside the node's
 own `file_path`) and `call_site_count` when there is more than one.
@@ -643,6 +690,7 @@ The CLI exposes the same controls:
 ```bash
 code-review-graph impact --files src/auth.py --detail-level compact --max-files 20
 code-review-graph impact --files src/auth.py --detail-level minimal
+code-review-graph impact --targets src/auth.py::login --detail-level compact
 ```
 
 #### `query_graph_tool`
@@ -657,6 +705,7 @@ detail_level: str = "standard"   # "standard" or "minimal"
 max_results: int = 100           # Minimal mode also caps visible results at 5
 resolution: str = "all"          # "all", "direct", or "unresolved"
 to: str | None                   # path_to only: the node or file to reach
+depth: int = 1                   # callers_of and callees_of only: hops to walk
 ```
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the
@@ -668,6 +717,24 @@ sentence says how many. Call sites
 are ordered so every distinct node appears before any node's second call site,
 so truncation never costs a caller. Within that order, calls bound to a node come
 before bare-name guesses.
+
+`depth` walks `callers_of` or `callees_of` further: `depth=2` adds the callers of
+each caller. The default, 1, answers exactly as before. More than 5 is cut to 5,
+and `depth_capped` says so. Rows past the first hop carry `depth` and `via`, the
+qualified name of the node one hop nearer the target, and come after the nearer
+rows. Past the first hop each node gets one row, at the nearest hop it is found,
+so a cycle (or a call back to the target) ends the walk rather than going round
+again; a certain route to it is shown before a guessed one. A row counts as a
+guess when its own call or any hop before it is a bare-name match, and a nearer
+guess wins over a farther certain route. `resolution="direct"` leaves guesses
+out of the walk, so a node is listed at the nearest hop a fully bound route
+reaches it. Past the first hop, a node with a common builtin name such as
+`get` is walked through its bound calls only. The response adds `depth` and
+`nodes_by_depth`. Past the first hop, at most 100 rows are shown whatever
+`max_results` asks, and the walk expands at most 1,000 nodes; when that limit
+stops it, `depth_incomplete` is set. `depth` on another pattern is an error.
+For "what breaks if X changes", `get_impact_radius_tool(targets=[X])` also
+follows imports, inheritance and tests.
 
 A full name that one real symbol has resolves to it, even when tests or test
 helpers share the name; the summary says how many it skipped. When two real
@@ -982,7 +1049,9 @@ keeps every edit, so `apply_refactor_tool` applies the full set.
 `old_name` is matched exactly: a name, `Class.method` or a qualified name such as
 `pkg/util.py::helper`. When a bare name belongs to several symbols, the first by
 file and line is renamed and the preview's `qualified_name` says which; pass a
-qualified name to pick another. A name that matches no symbol gives `not_found`.
+qualified name to pick another. A name that matches no symbol gives `not_found`,
+and so does a symbol that moved since the last build. A `confidence` note then
+says whether the graph is empty, out of date or has no such name.
 The preview also edits the import and export lines that name the symbol. Each
 edit carries the `column` where the old name starts and its `site` (`definition`,
 `call`, `reference`, `import`, `export`, `attribute` or `__all__`), and applying

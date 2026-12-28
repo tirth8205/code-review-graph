@@ -65,6 +65,7 @@ All modules live in `code_review_graph/`.
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
 | `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `build_summary.py` | The short summary `build` and `update` end with: source files no parser reads, slow or large files with the ignore line for each, a small-repository note |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
@@ -150,7 +151,9 @@ The MCP entry points are `get_review_context_tool`, `get_impact_radius_tool` and
 best-score relaxation run inside SQLite. Setting `CRG_BFS_ENGINE=networkx` selects the older
 Python-side traversal instead.
 
-1. Seed with every node in the changed files.
+1. Seed with every node in the changed files, plus any symbols given as `targets`
+   (`seed_qualified_names`). A symbol seeds itself and the members it holds; one that is
+   everything in its file seeds that file instead.
 2. For each depth step (default 2, `CRG_MAX_IMPACT_DEPTH`), propagate along edges in the
    direction set per edge kind in `constants.IMPACT_EDGE_DIRECTIONS`: dependency-shaped
    edges such as `CALLS` and `IMPORTS_FROM` flow from target to source (callers and
