@@ -21,6 +21,9 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
+- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
+  faster: line numbers no longer reread the file from the start for each
+  statement.
 
 ## [2.4.0.1] - 2026-12-15
 
