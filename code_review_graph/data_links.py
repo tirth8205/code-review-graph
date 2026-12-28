@@ -7,6 +7,9 @@ written in, and SQLite writes a graph into an empty file. So:
 
 * :func:`check_default_data_dir` refuses a default folder that is a link, or
   that holds files Git tracks (only ``languages.toml`` may be committed).
+  Names are matched in any case, as macOS and Windows match them.
+* :func:`check_legacy_database` does the same for the old
+  ``.code-review-graph.db``, which crg moves into the data folder.
 * :func:`open_no_follow` opens a file only if it is a plain file, never
   through a link.
 * :func:`refuse_linked_database` refuses a ``graph.db`` or SQLite side file
@@ -43,6 +46,11 @@ DATABASE_SIDE_FILES = ("-wal", "-shm", "-journal")
 
 #: Files in the default data folder that a team may commit on purpose.
 _MAY_BE_TRACKED = frozenset({"languages.toml"})
+
+# Settings that add pathspec magic to every git command.
+_PATHSPEC_ENV = frozenset({
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+})
 
 # ``git ls-files`` reads only the index, so its answer for a data folder is
 # kept until the index file changes. The index path is asked for once.
@@ -156,13 +164,17 @@ def _git_index(repo_root: Path) -> Path | None:
     return index
 
 
-def _tracked_in(repo_root: Path, data_dir: Path) -> list[str]:
-    """Files Git tracks in *data_dir* that should not be there.
+def _tracked_as(repo_root: Path, path: Path) -> list[str]:
+    """Paths Git tracks at *path*, or in it, with the name in any case.
+
+    macOS and Windows file systems ignore case, so a committed
+    ``.Code-Review-Graph/write.lock`` lands in ``.code-review-graph``. The
+    name is matched without case for that reason.
 
     Empty when Git tracks none, or when Git cannot say (no checkout, no
     ``git``): the checks on each file still hold then.
     """
-    if not os.path.lexists(data_dir):
+    if not os.path.lexists(path):
         return []
     index = _git_index(repo_root)
     if index is None:
@@ -171,32 +183,40 @@ def _tracked_in(repo_root: Path, data_dir: Path) -> list[str]:
         info = os.stat(index)
     except OSError:
         return []  # no index yet, so nothing is tracked
-    key = (os.fspath(data_dir), os.fspath(index), info.st_ino, info.st_size, info.st_mtime_ns)
+    key = (os.fspath(path), os.fspath(index), info.st_ino, info.st_size, info.st_mtime_ns)
     with _cache_lock:
         if key in _tracked:
             return _tracked[key]
+    # Pathspec magic set in the environment would change what the one below
+    # means, so it is left out.
+    env = {name: value for name, value in os.environ.items() if name not in _PATHSPEC_ENV}
     try:
         result = run_git(
-            ["--literal-pathspecs", "ls-files", "-z", "--", data_dir.name],
+            ["ls-files", "-z", "--", f":(literal,icase){path.name}"],
             cwd=repo_root,
+            env=env,
             capture_output=True,
             timeout=GIT_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("git ls-files failed for %s: %s", data_dir, exc)
+        logger.debug("git ls-files failed for %s: %s", path, exc)
         return []
     if result.returncode != 0:
         return []
-    allowed = {f"{data_dir.name}/{name}" for name in _MAY_BE_TRACKED}
+    wanted = path.name.casefold()
     tracked = [
         name for name in result.stdout.decode("utf-8", "surrogateescape").split("\0")
-        if name and name not in allowed
+        if name and name.split("/", 1)[0].casefold() == wanted
     ]
     with _cache_lock:
         if len(_tracked) > 256:
             _tracked.clear()
         _tracked[key] = tracked
     return tracked
+
+
+def _shown(paths: list[str]) -> str:
+    return ", ".join(paths[:3]) + (", ..." if len(paths) > 3 else "")
 
 
 def check_default_data_dir(repo_root: Path, data_dir: Path) -> None:
@@ -210,12 +230,35 @@ def check_default_data_dir(repo_root: Path, data_dir: Path) -> None:
             f"{data_dir} is a link, so code-review-graph will not use it. Remove "
             "the link, or set CRG_DATA_DIR to the folder you want the graph in."
         )
-    tracked = _tracked_in(repo_root, data_dir)
+    allowed = {f"{data_dir.name}/{name}".casefold() for name in _MAY_BE_TRACKED}
+    tracked = [
+        name for name in _tracked_as(repo_root, data_dir) if name.casefold() not in allowed
+    ]
     if tracked:
-        shown = ", ".join(tracked[:3]) + (", ..." if len(tracked) > 3 else "")
         raise DataFolderError(
-            f"Git tracks files in {data_dir} ({shown}), so they came with the "
+            f"Git tracks files in {data_dir} ({_shown(tracked)}), so they came with the "
             "checkout and code-review-graph will not use the folder. Remove them "
             "with `git rm` (only languages.toml belongs in Git there), or set "
             "CRG_DATA_DIR to another folder."
+        )
+
+
+def check_legacy_database(repo_root: Path, legacy_db: Path) -> None:
+    """Refuse the old ``<repo>/.code-review-graph.db`` when it is a link or Git tracks it.
+
+    crg moves that file into the data folder and opens it as the graph, so
+    one that came with the checkout must not be used.
+
+    Raises:
+        DataFolderError: *legacy_db* is a link, or Git tracks it.
+    """
+    if is_link(legacy_db):
+        raise DataFolderError(
+            f"{legacy_db} is a link, so code-review-graph will not use it as the graph."
+        )
+    tracked = _tracked_as(repo_root, legacy_db)
+    if tracked:
+        raise DataFolderError(
+            f"Git tracks {_shown(tracked)}, so it came with the checkout and "
+            "code-review-graph will not use it as the graph."
         )

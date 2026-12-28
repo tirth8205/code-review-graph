@@ -65,13 +65,17 @@
   say, `~/.zshrc` used to have that file emptied and a PID written in it by
   `build`, `update`, `watch`, the MCP build tool or a hook. Now the default
   data folder is refused, with one `Error:` line that says what to remove,
-  when it is a link or Git tracks files in it (only `languages.toml` may be
-  committed there). A link at `write.lock` is replaced with a plain file, so
-  the lock still works. A `graph.db`, or a SQLite side file of it, that is a
-  link is refused before SQLite opens it. The history log, the inner
-  `.gitignore`, exports, saved notes and the install record are never
-  written through a link either. A folder you chose with `--data-dir` or
-  `CRG_DATA_DIR` may still be a link, but the files in it may not.
+  when it is a link or Git tracks files in it, in any case of the name
+  (only `languages.toml` may be committed there). A link at `write.lock` is
+  replaced with a plain file, so the lock still works. A `graph.db`, or a
+  SQLite side file of it, that is a link is refused before SQLite opens it.
+  An old `.code-review-graph.db` that is a link or that Git tracks is left
+  where it is, and a new graph is built. A running `watch` stops, and says
+  why, if a checkout puts a link where its data folder was. The search hook
+  reads the graph where it really is, and only reads it. The history log,
+  the inner `.gitignore`, exports, saved notes and the install record are
+  never written through a link either. A folder you chose with `--data-dir`
+  or `CRG_DATA_DIR` may still be a link, but the files in it may not.
 
 ## [2.4.0.1] - 2026-12-15
 

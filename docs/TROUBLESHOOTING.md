@@ -702,10 +702,13 @@ or set `CRG_DATA_DIR` to a directory that is.
 Error: <repo>/.code-review-graph is a link, so code-review-graph will not use it. ...
 Error: Git tracks files in <repo>/.code-review-graph (.code-review-graph/write.lock), so they came with the checkout ...
 Error: <path>/graph.db is a link, so code-review-graph will not use it. ...
+Error: <repo>/.code-review-graph was replaced while code-review-graph was using it, ...
 ```
 
 A link there would make code-review-graph write to the file it points at,
 which could be any file you own. A repository can bring such a link with it.
+The last line comes from `watch` when a checkout swaps the folder while it
+runs; it stops rather than write there.
 
 **Fix.** Delete the link, or remove the tracked files with `git rm` (only
 `languages.toml` belongs in Git there), and run the command again. To keep

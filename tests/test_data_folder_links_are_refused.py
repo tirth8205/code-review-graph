@@ -9,9 +9,14 @@ repository. These tests pin that the file a link points at is never changed,
 and that the user is told what to remove:
 
 * the default data folder is refused when it is a link, or when Git tracks
-  files in it (only ``languages.toml`` may be committed there);
+  files in it, in any case of the name (only ``languages.toml`` may be
+  committed there);
 * a linked lock file is replaced with a plain one, so the lock still works;
 * a linked ``graph.db`` or SQLite side file is refused before SQLite opens it;
+* an old ``.code-review-graph.db`` that is a link or that Git tracks is not
+  used as the graph;
+* a running watcher stops when a checkout puts a link where its folder was;
+* the search hook reads the graph ``get_db_path`` finds, not a fixed path;
 * a folder the user chose may be a link, but the files in it may not.
 
 Every test that makes a symlink is skipped where the platform will not let
@@ -20,19 +25,23 @@ the user create one (Windows without the privilege).
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from watchdog.events import FileModifiedEvent
 
-from code_review_graph import cli, doctor
+from code_review_graph import cli, doctor, enrich
 from code_review_graph import context_history as ch
+from code_review_graph.data_links import check_default_data_dir
 from code_review_graph.errors import DataFolderError
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import get_data_dir, get_db_path
+from code_review_graph.incremental import _create_watch_handler, get_data_dir, get_db_path
 from code_review_graph.locking import WriteLock, read_write_lock_holder
 from code_review_graph.tools.build import build_or_update_graph
 
@@ -304,6 +313,155 @@ def test_a_committed_languages_toml_is_still_allowed(repo, monkeypatch, capsys):
 
     assert code == 0, output
     assert (repo / ".code-review-graph" / "graph.db").is_file()
+
+
+def _track(root: Path, name: str) -> None:
+    """Put *name* in Git's index, as a commit that holds it would."""
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=root, input="x\n", check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    _git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+
+
+@pytest.mark.parametrize(
+    "name", [".Code-Review-Graph/write.lock", ".CODE-REVIEW-GRAPH/graph.db"],
+)
+def test_files_git_tracks_in_the_data_folder_are_found_in_any_case(repo, name):
+    # macOS and Windows put .Code-Review-Graph/write.lock in .code-review-graph.
+    data = repo / ".code-review-graph"
+    data.mkdir()
+    _track(repo, name)
+
+    with pytest.raises(DataFolderError, match="Git tracks"):
+        check_default_data_dir(repo, data)
+
+
+def test_a_committed_languages_toml_is_allowed_in_any_case(repo):
+    data = repo / ".code-review-graph"
+    data.mkdir()
+    _track(repo, ".Code-Review-Graph/Languages.toml")
+
+    check_default_data_dir(repo, data)
+
+
+# ---------------------------------------------------------------------------
+# The old .code-review-graph.db at the top of the repository
+# ---------------------------------------------------------------------------
+
+
+def test_a_linked_legacy_database_is_not_moved_into_the_data_folder(
+    repo, tmp_path, monkeypatch, capsys,
+):
+    target = tmp_path / "old.db"
+    target.write_bytes(b"")
+    legacy = repo / ".code-review-graph.db"
+    _symlink(target, legacy)
+
+    code, output = _run_cli(monkeypatch, capsys, "build", "--repo", str(repo))
+
+    assert code == 0, output
+    assert legacy.is_symlink()
+    assert target.read_bytes() == b""
+    graph = repo / ".code-review-graph" / "graph.db"
+    assert graph.is_file() and not graph.is_symlink()
+
+
+def test_a_legacy_database_git_tracks_is_not_moved_into_the_data_folder(
+    repo, monkeypatch, capsys,
+):
+    legacy = repo / ".code-review-graph.db"
+    legacy.write_bytes(b"came with the clone")
+    _git(repo, "add", "-f", legacy.name)
+    _git(repo, "commit", "-qm", "commit an old graph")
+
+    code, output = _run_cli(monkeypatch, capsys, "build", "--repo", str(repo))
+
+    assert code == 0, output
+    assert legacy.read_bytes() == b"came with the clone"
+    assert (repo / ".code-review-graph" / "graph.db").is_file()
+
+
+@pytest.mark.parametrize("kind", ["link", "tracked"])
+def test_read_only_mode_does_not_use_a_legacy_database_from_the_clone(
+    repo, tmp_path, monkeypatch, kind,
+):
+    legacy = repo / ".code-review-graph.db"
+    if kind == "link":
+        target = tmp_path / "old.db"
+        GraphStore(target).close()
+        _symlink(target, legacy)
+    else:
+        GraphStore(legacy).close()
+        _git(repo, "add", "-f", legacy.name)
+        _git(repo, "commit", "-qm", "commit an old graph")
+    monkeypatch.setenv("CRG_READ_ONLY", "1")
+
+    assert get_db_path(repo) == repo / ".code-review-graph" / "graph.db"
+
+
+# ---------------------------------------------------------------------------
+# A watcher whose data folder is swapped for a link
+# ---------------------------------------------------------------------------
+
+
+@needs_flock
+def test_a_watcher_stops_when_a_checkout_puts_a_link_in_place_of_its_folder(
+    repo, tmp_path,
+):
+    store = GraphStore(get_db_path(repo))
+    handler = _create_watch_handler(repo, store, None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "write.lock").write_text(_OUTSIDE, encoding="utf-8")
+    try:
+        # What checking out a commit that makes .code-review-graph a link does.
+        shutil.rmtree(repo / ".code-review-graph")
+        _symlink(elsewhere, repo / ".code-review-graph", is_dir=True)
+        (repo / "app.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+
+        handler.process([FileModifiedEvent(str(repo / "app.py"))])
+
+        with pytest.raises(DataFolderError, match="was replaced"):
+            handler.raise_if_failed()
+        assert (elsewhere / "write.lock").read_text(encoding="utf-8") == _OUTSIDE
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# The search hook
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [{"pattern": "helper"}, {"file_path": "app.py"}],
+    ids=["Grep", "Read"],
+)
+def test_the_search_hook_reads_the_chosen_graph_not_a_linked_folder(
+    repo, tmp_path, monkeypatch, capsys, tool_input,
+):
+    chosen = tmp_path / "graphs"
+    monkeypatch.setenv("CRG_DATA_DIR", str(chosen))
+    code, output = _run_cli(monkeypatch, capsys, "build", "--repo", str(repo))
+    assert code == 0, output
+    shutil.rmtree(repo / ".code-review-graph", ignore_errors=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "graph.db").write_bytes(b"")
+    _symlink(elsewhere, repo / ".code-review-graph", is_dir=True)
+    if "file_path" in tool_input:
+        tool_input = {"file_path": str(repo / tool_input["file_path"])}
+    tool_name = "Read" if "file_path" in tool_input else "Grep"
+    payload = {"tool_name": tool_name, "tool_input": tool_input, "cwd": str(repo)}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    enrich.run_hook()
+
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert "helper" in context
+    assert (elsewhere / "graph.db").read_bytes() == b""
 
 
 # ---------------------------------------------------------------------------

@@ -373,7 +373,9 @@ def test_enrich_command_reads_stdin_and_respects_external_data_dir(
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["hookSpecificOutput"]["additionalContext"] == "graph context"
-    enrich_search.assert_called_once_with("target_name", str(repo))
+    enrich_search.assert_called_once_with(
+        "target_name", str(repo), data_dir.resolve() / "graph.db",
+    )
 
 
 @pytest.mark.parametrize("stdin", ["", "{not-json"])

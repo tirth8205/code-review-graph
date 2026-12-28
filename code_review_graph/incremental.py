@@ -60,8 +60,13 @@ from .constants import (
     read_only_requested,
 )
 from .csharp_resolver import restore_csharp_references
-from .data_links import check_default_data_dir, open_no_follow
-from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
+from .data_links import check_default_data_dir, check_legacy_database, open_no_follow
+from .errors import (
+    ChangeDiscoveryError,
+    DataFolderError,
+    GraphRootMismatchError,
+    GraphStoreError,
+)
 from .git_runner import run_git
 from .graph import GraphStore
 from .locking import WriteLock, write_lock_path
@@ -986,12 +991,27 @@ def get_db_path(repo_root: Path, *, read_only: bool = False) -> Path:
             and not new_db.exists()
             and legacy_db.is_file()
             and crg_dir.resolve() == default_dir.resolve()
+            and _legacy_db_usable(repo_root, legacy_db)
         ):
             return legacy_db
         return new_db
 
     _prepare_db_path(repo_root, new_db)
     return new_db
+
+
+def _legacy_db_usable(repo_root: Path, legacy_db: Path) -> bool:
+    """Whether the old top-level ``.code-review-graph.db`` may become the graph.
+
+    One that is a link, or that Git tracks, came with the checkout. It is left
+    where it is, and a new graph is built in the data folder instead.
+    """
+    try:
+        check_legacy_database(repo_root, legacy_db)
+    except DataFolderError as exc:
+        logger.warning("%s It is left as it is.", exc)
+        return False
+    return True
 
 
 def _prepare_db_path(repo_root: Path, new_db: Path) -> None:
@@ -1004,6 +1024,8 @@ def _prepare_db_path(repo_root: Path, new_db: Path) -> None:
     # legacy location and the new one).
     legacy_db = repo_root / ".code-review-graph.db"
     if legacy_db.exists() and not new_db.exists():
+        if not _legacy_db_usable(repo_root, legacy_db):
+            return  # its side files are left alone too
         legacy_db.rename(new_db)
     # Discard stale WAL/SHM side-files from the old location
     for suffix in ("-wal", "-shm", "-journal"):
@@ -5412,7 +5434,14 @@ def _create_watch_handler(
 
         def process(self, events: list[FileSystemEvent]) -> None:
             with self.lock:
-                if not self.write_lock.acquire():
+                try:
+                    acquired = self.write_lock.acquire()
+                except DataFolderError as exc:
+                    # The data folder was replaced, say by a link a checkout
+                    # brought. The watcher stops rather than write there.
+                    self.failure = exc
+                    return
+                if not acquired:
                     # Another process is writing this graph. Never wait for it
                     # here: the debouncer calls this with its condition held,
                     # so waiting would stop the watcher from shutting down.
@@ -5462,6 +5491,8 @@ def _create_watch_handler(
                     self.write_lock.release()
 
         def raise_if_failed(self) -> None:
+            if isinstance(self.failure, DataFolderError):
+                raise self.failure  # its own message says what to do
             if self.failure is not None:
                 raise RuntimeError("watch update failed") from self.failure
 
@@ -5821,7 +5852,7 @@ def start_watch_thread(
                     repo_root, store,
                     on_files_updated=on_files_updated, stop_event=stop_event,
                 )
-        except RuntimeError as exc:
+        except (RuntimeError, DataFolderError) as exc:
             logger.error("Auto-watch for %s stopped: %s", repo_root, exc)
 
     thread = threading.Thread(

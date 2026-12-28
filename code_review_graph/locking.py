@@ -43,7 +43,10 @@ Properties this relies on, all of them deliberate:
   description, so a probe from a second descriptor cannot silently drop a lock
   this process already holds.
 * **Never through a link.** The data folder can come with a clone, so a link
-  at the lock file's name is replaced with a plain file, not followed.
+  at the lock file's name is replaced with a plain file, not followed. A
+  watcher keeps one lock for days, and a checkout can swap its data folder
+  for a link meanwhile, so the lock notes the folder it first saw and
+  refuses to open through any other.
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ import contextlib
 import errno
 import logging
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -97,6 +101,19 @@ def write_lock_path(db_path: Path) -> Path:
     shares this file, which is what makes the exclusion complete.
     """
     return db_path.with_name(WRITE_LOCK_NAME)
+
+
+def _folder_identity(folder: Path) -> tuple[int, int, int] | None:
+    """The folder entry itself (a link is not followed), or None if missing.
+
+    The file type is part of it: a link made where a folder was deleted can
+    get the same inode number.
+    """
+    try:
+        info = os.lstat(folder)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
 
 
 def _flock_supported() -> bool:
@@ -175,6 +192,9 @@ class WriteLock:
         self.db_path = db_path
         self.path = write_lock_path(db_path)
         self._handle: Any = None
+        # The folder as it is now. If something else stands at its name
+        # later, the lock is not opened there.
+        self._folder = _folder_identity(self.path.parent)
 
     @property
     def held(self) -> bool:
@@ -186,11 +206,21 @@ class WriteLock:
         Returns True when this instance owns the lock afterwards. On platforms
         without ``flock`` this is a no-op that reports success, so behaviour
         there is exactly what it was before this module existed.
+
+        Raises:
+            DataFolderError: the lock's folder is no longer the one this
+                instance first saw, say a link a checkout put in its place.
         """
         if self._handle is not None:
             return True
         if not _flock_supported():  # pragma: no cover - POSIX in CI
             return True
+        if self._folder is not None and _folder_identity(self.path.parent) != self._folder:
+            raise DataFolderError(
+                f"{self.path.parent} was replaced while code-review-graph was "
+                "using it, so nothing more is written there. Run the command "
+                "again."
+            )
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = _open_lock_file(self.path)
@@ -200,6 +230,8 @@ class WriteLock:
             # asked for anyway.
             logger.warning("Cannot open write lock %s: %s", self.path, exc)
             return True
+        if self._folder is None:
+            self._folder = _folder_identity(self.path.parent)
         self._handle = handle
         _open_locks.add(self)
         acquired = False
