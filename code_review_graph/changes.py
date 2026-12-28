@@ -1767,6 +1767,8 @@ def _doc_sections_for_change(
         for section in sections_citing(store, targets, skip=edited):
             found[section.qualified_name] = section
     if removed_names:
+        # The pure deletion review keeps every name it found, so bound them here.
+        removed_names = removed_names[:_MAX_DOC_REMOVED_NAMES]
         for section in sections_citing_removed(store, removed_names, skip=edited):
             known = found.get(section.qualified_name)
             if known is None:

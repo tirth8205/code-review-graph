@@ -52,7 +52,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Optional
@@ -821,27 +821,47 @@ def _file_path_parts(path: str) -> tuple[str, ...]:
     return tuple(part for part in path.replace("\\", "/").split("/") if part)
 
 
-def _matches(parts: tuple[str, ...], qualified_name: str) -> bool:
-    """Whether a cited path names this symbol or file: its parts end the target's."""
-    if is_file_cite(parts[-1]):
-        full = _file_path_parts(qualified_name)
-    else:
-        full = symbol_path(qualified_name)
-    return len(full) >= len(parts) and full[-len(parts):] == parts
+class _CiteIndex:
+    """The symbols or files each cited path names, each found in one lookup.
 
-
-def resolve_cite(
-    parts: tuple[str, ...], candidates: Sequence[str],
-) -> list[str]:
-    """The qualified names among *candidates* that a cited path names.
-
-    *candidates* are the code symbols whose name equals the path's last part,
-    or for a file path the files with that file name. A link is made only
-    when exactly one is returned.
+    *by_name* holds each name's candidates: the code symbols with that name,
+    or for a file name the files with it. A cited path names a candidate when
+    its parts end the candidate's path. Each candidate's path is worked out
+    once and kept by the lengths *cites* use, so many cites of one name that
+    many symbols share cost their sum, not their product.
     """
-    if len(parts) == 1:
-        return list(candidates)
-    return [qn for qn in candidates if _matches(parts, qn)]
+
+    def __init__(
+        self, by_name: Mapping[str, Sequence[str]], cites: Iterable[tuple[str, ...]],
+    ) -> None:
+        self._by_name = by_name
+        sizes: dict[str, set[int]] = {}
+        for parts in cites:
+            if parts and parts[-1] in by_name:
+                sizes.setdefault(parts[-1], set()).add(len(parts))
+        self._ends: dict[tuple[str, ...], list[str]] = {}
+        for name, lengths in sizes.items():
+            path_of = _file_path_parts if is_file_cite(name) else symbol_path
+            for qualified_name in by_name[name]:
+                full = path_of(qualified_name)
+                if not full or full[-1] != name:
+                    continue  # such a path ends no cite of this name
+                for size in lengths:
+                    if size <= len(full):
+                        self._ends.setdefault(full[-size:], []).append(qualified_name)
+
+    def ending(self, parts: tuple[str, ...]) -> list[str]:
+        """The candidates whose path ends with *parts*."""
+        return self._ends.get(parts, [])
+
+    def resolve(self, parts: tuple[str, ...]) -> list[str]:
+        """The candidates a cited path names. A link needs exactly one.
+
+        A bare name names every candidate with that name.
+        """
+        if len(parts) == 1:
+            return list(self._by_name.get(parts[0], ()))
+        return self.ending(parts)
 
 
 # The symbols a doc can link to: code of these kinds, outside test files.
@@ -1020,8 +1040,9 @@ def link_doc_sections(
                     cited.append((qualified_name, file_path, text, line, parts))
         stats["cites"] = len(cited)
         by_name = _code_symbols_named(conn, (parts[-1] for *_, parts in cited))
+        index = _CiteIndex(by_name, (parts for *_, parts in cited))
         for source, file_path, text, line, parts in cited:
-            found = resolve_cite(parts, by_name.get(parts[-1], ()))
+            found = index.resolve(parts)
             if len(found) != 1:
                 continue
             key = (source, found[0], file_path)
@@ -1200,7 +1221,7 @@ def sections_citing_removed(
     skipped = set(skip)
     conn = store._conn
     names = sorted(by_name)
-    candidates: list[tuple[str, str, int, str, str, int]] = []
+    cites: list[tuple[str, str, int, str, str, int, tuple[str, ...]]] = []
     for start in range(0, len(names), 50):
         batch = names[start:start + 50]
         condition = " OR ".join("instr(extra, ?) > 0" for _ in batch)
@@ -1214,21 +1235,23 @@ def sections_citing_removed(
         for source, file_path, line_start, extra_json in rows:
             if source in skipped:
                 continue
+            # A section that names several batches' names is read once.
+            skipped.add(source)
             for text, line in _section_cites(extra_json):
                 parts = cite_parts(text)
-                if not parts or parts[-1] not in by_name:
-                    continue
-                if any(_matches(parts, qn) for qn in by_name[parts[-1]]):
-                    candidates.append(
-                        (source, file_path, line_start or 0, extra_json, text, line),
+                if parts and parts[-1] in by_name:
+                    cites.append(
+                        (source, file_path, line_start or 0, extra_json, text, line, parts),
                     )
+    gone = _CiteIndex(by_name, (parts for *_, parts in cites))
+    candidates = [cite for cite in cites if gone.ending(cite[-1])]
     if not candidates:
         return []
-    live = _code_symbols_named(conn, (cite_parts(c[4])[-1] for c in candidates))
+    cited = [parts for *_, parts in candidates]
+    live = _CiteIndex(_code_symbols_named(conn, (parts[-1] for parts in cited)), cited)
     found: dict[str, CitingSection] = {}
-    for source, file_path, line_start, extra_json, text, line in candidates:
-        parts = cite_parts(text)
-        if resolve_cite(parts, live.get(parts[-1], ())):
+    for source, file_path, line_start, extra_json, text, line, parts in candidates:
+        if live.resolve(parts):
             continue  # the name still means a symbol that is there
         section = found.get(source)
         if section is None:

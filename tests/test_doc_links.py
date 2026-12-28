@@ -19,11 +19,13 @@ from pathlib import Path
 
 import pytest
 
+from code_review_graph import changes as changes_module
 from code_review_graph import cli
 from code_review_graph.change_details import build_change_details
 from code_review_graph.changes import analyze_changes
 from code_review_graph.doc_links import (
     DOC_CITE_KEY,
+    DOC_CITES_KEY,
     DOC_LINKS_ENV,
     MAX_CITES_PER_SECTION,
     MAX_DOC_BYTES,
@@ -35,10 +37,11 @@ from code_review_graph.doc_links import (
     link_doc_sections,
     normalize_cite,
     parse_doc_sections,
+    sections_citing_removed,
 )
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, get_db_path, incremental_update
-from code_review_graph.parser import CodeParser
+from code_review_graph.parser import CodeParser, NodeInfo
 from code_review_graph.refactor import apply_refactor, find_dead_code, rename_preview
 from code_review_graph.search import hybrid_search
 from code_review_graph.tools.query import get_impact_radius
@@ -1154,6 +1157,95 @@ def test_detect_changes_skips_a_doc_the_change_also_edits(repo):
     _update(repo)
     result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
     assert _doc_files(result["doc_sections"]) == [("guide.rst", 4)]
+
+
+# ---------------------------------------------------------------------------
+# Many symbols with one name
+# ---------------------------------------------------------------------------
+
+_SAME_NAMED = 1_000
+_CRAFTED_SECTIONS = 500
+
+
+def _same_named(index: int) -> str:
+    return f"/r/q{index}/m.py::Foo"
+
+
+def _store_same_named_graph(tmp_path: Path, *, with_symbols: bool) -> GraphStore:
+    """1,000 classes named ``Foo``, and a doc whose 25,000 names each end one."""
+    store = GraphStore(tmp_path / "graph.db")
+    batch: list[tuple[str, list[NodeInfo], list, str]] = []
+    if with_symbols:
+        for index in range(_SAME_NAMED):
+            path = f"/r/q{index}/m.py"
+            batch.append((path, [
+                NodeInfo(kind="File", name=path, file_path=path, line_start=1,
+                         line_end=2, language="python"),
+                NodeInfo(kind="Class", name="Foo", file_path=path, line_start=1,
+                         line_end=2, language="python"),
+            ], [], ""))
+    readme = "/r/README.md"
+    nodes = [NodeInfo(kind="File", name=readme, file_path=readme, line_start=1,
+                      line_end=_CRAFTED_SECTIONS, language="markdown")]
+    for section in range(_CRAFTED_SECTIONS):
+        cites = [
+            [f"q{(section * MAX_CITES_PER_SECTION + i) % _SAME_NAMED}.m.Foo", section + 1]
+            for i in range(MAX_CITES_PER_SECTION)
+        ]
+        nodes.append(NodeInfo(
+            kind="DocSection", name=f"#s{section}", file_path=readme,
+            line_start=section + 1, line_end=section + 1, language="markdown",
+            extra={"docstring": f"S{section}", DOC_CITES_KEY: cites},
+        ))
+    batch.append((readme, nodes, [], ""))
+    store.store_file_batch(batch)
+    return store
+
+
+def test_many_same_named_symbols_link_fast(tmp_path, monkeypatch):
+    monkeypatch.delenv(DOC_LINKS_ENV, raising=False)
+    store = _store_same_named_graph(tmp_path, with_symbols=True)
+    try:
+        started = time.perf_counter()
+        stats = link_doc_sections(store)
+        took = time.perf_counter() - started
+    finally:
+        store.close()
+    # Each name is checked against each "Foo" otherwise: 25 million checks.
+    assert stats["cites"] == _CRAFTED_SECTIONS * MAX_CITES_PER_SECTION
+    assert stats["links"] == stats["cites"]
+    assert took < 2.0
+
+
+def test_docs_naming_many_removed_symbols_are_found_fast(tmp_path):
+    store = _store_same_named_graph(tmp_path, with_symbols=False)
+    removed = [(_same_named(index), "Foo") for index in range(_SAME_NAMED)]
+    try:
+        started = time.perf_counter()
+        sections = sections_citing_removed(store, removed)
+        took = time.perf_counter() - started
+    finally:
+        store.close()
+    assert len(sections) == _CRAFTED_SECTIONS
+    assert all(len(s.cites_removed) == MAX_CITES_PER_SECTION for s in sections)
+    assert took < 2.0
+
+
+def test_detect_changes_matches_a_bounded_number_of_removed_names(tmp_path, monkeypatch):
+    seen: list[int] = []
+
+    def counting(store, removed, *, skip=()):
+        seen.append(len(removed))
+        return []
+
+    monkeypatch.setattr(changes_module, "sections_citing_removed", counting)
+    removed = [(_same_named(index), "Foo") for index in range(5 * _SAME_NAMED)]
+    store = GraphStore(tmp_path / "graph.db")
+    try:
+        changes_module._doc_sections_for_change(store, [], removed)
+    finally:
+        store.close()
+    assert seen == [changes_module._MAX_DOC_REMOVED_NAMES]
 
 
 # ---------------------------------------------------------------------------

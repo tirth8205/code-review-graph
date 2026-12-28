@@ -611,14 +611,17 @@ def _doc_link_scope(
     after = _doc_link_symbols(store, paths) if before is not None else None
     if before is None or after is None:
         return {}
-    from .doc_links import DOC_EXTENSIONS
-
     return {
-        "doc_files": [
-            path for path in paths if PurePosixPath(path).suffix.lower() in DOC_EXTENSIONS
-        ],
+        "doc_files": [path for path in paths if _is_doc_path(path)],
         "names": {name for _, name in before ^ after},
     }
+
+
+def _is_doc_path(path: str) -> bool:
+    """Whether *path* is a Markdown or RST doc: parsed, but not a source file."""
+    from .doc_links import DOC_EXTENSIONS
+
+    return PurePosixPath(path).suffix.lower() in DOC_EXTENSIONS
 
 
 def _run_helm_resolver(store: GraphStore) -> None:
@@ -3557,7 +3560,7 @@ def full_build(
 
     build_summary = summarize(
         scope="repo",
-        with_parser=len(files),
+        with_parser=sum(1 for path in files if not _is_doc_path(path)),
         no_parser=no_parser,
         profile=profile,
         small=small_graph_size(store),
@@ -3884,7 +3887,7 @@ def incremental_update(
             if rel_path in asked_about:
                 count_no_parser(changed_no_parser, abs_path.suffix)
             continue
-        if rel_path in asked_about:
+        if rel_path in asked_about and not _is_doc_path(rel_path):
             changed_with_parser += 1
         # Quick hash check to skip unchanged files
         normalized_path = normalize_file_path(rel_path)

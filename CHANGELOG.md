@@ -23,7 +23,8 @@
   An update checks only the docs it stored and the sections that name a
   symbol or file it added or removed. Doc links are not counted as coupling
   in `detect-changes --details`. Lines, headings and sections are read only up
-  to a fixed size, so a huge doc cannot stall a build. Set `CRG_DOC_LINKS=0`
+  to a fixed size, and each name is matched in one lookup, so neither a huge
+  doc nor many symbols with one name can stall a build. Set `CRG_DOC_LINKS=0`
   to turn this off. Run `build` once to index the docs of an existing graph.
   The graph schema stays at 15.
 - `build` and `update` end with a short summary, and
