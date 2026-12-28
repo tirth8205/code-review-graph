@@ -25,7 +25,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import Counter, deque
 from contextlib import closing
 from functools import partial
 from itertools import islice
@@ -43,6 +43,14 @@ from typing import (
 
 from . import install_plan, js_config_scope
 from .build_state import advance_to_postprocess_pending
+from .build_summary import (
+    IGNORE_FILE_NAME,
+    ParseProfile,
+    count_no_parser,
+    parse_clock,
+    small_graph_size,
+    summarize,
+)
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
     discovery_timeout,
@@ -335,8 +343,8 @@ CPP_IDENTITY_VERSION = "1"
 _CPP_IDENTITY_METADATA_KEY = "cpp_identity_version"
 # Namespace/call context, static and generic-arity evidence (5); attribute-marked
 # tests such as xUnit [Fact] and MSTest [TestMethod] (#1226), and new T() calls
-# (#1227) (6).
-CSHARP_IDENTITY_VERSION = "6"
+# (#1227) (6); ``?.`` calls and ``///`` summaries read by tree-sitter-c-sharp 0.25 (7).
+CSHARP_IDENTITY_VERSION = "7"
 _CSHARP_IDENTITY_METADATA_KEY = "csharp_identity_version"
 _CSHARP_PENDING_METADATA_KEY = "csharp_identity_pending_files"
 # Nested class members take the full scope chain (#934). A graph built before
@@ -1044,7 +1052,7 @@ def _load_ignore_patterns(repo_root: Path) -> list[str]:
         if pattern != "**/vendor/**" or vendor_dependencies
     ]
     keep: list[str] = []
-    ignore_file = repo_root / ".code-review-graphignore"
+    ignore_file = repo_root / IGNORE_FILE_NAME
     if ignore_file.exists():
         for line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
@@ -2362,8 +2370,14 @@ def _keep_candidate(
     rel_path: str,
     ignore_patterns: list[str],
     parser: CodeParser,
+    no_parser: Counter[str] | None = None,
 ) -> bool:
-    """Return whether one inventory path is a file the graph should hold."""
+    """Return whether one inventory path is a file the graph should hold.
+
+    *no_parser*, when given, counts the source-like files left out only
+    because no parser reads them, by extension, for the build summary. The
+    check is the one made here anyway, so counting reads nothing more.
+    """
     if _should_ignore(rel_path, ignore_patterns):
         return False
     # Skip paths that would exceed OS filename limits (macOS: 255 bytes
@@ -2399,6 +2413,8 @@ def _keep_candidate(
         logger.warning("Skipping inaccessible path %s: %s", rel_path, exc)
         return False
     if parser.detect_language(full_path) is None:
+        if no_parser is not None:
+            count_no_parser(no_parser, full_path.suffix)
         return False
     if _is_binary(full_path):
         return False
@@ -2668,17 +2684,20 @@ def _collect_files(
     repo_root: Path,
     recurse_submodules: bool | None = None,
     follow_symlinks: bool | None = None,
+    no_parser: Counter[str] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str]]:
     """Return ``(files, followed, outside)``: the inventory, the part of it
     that is there only because a symlinked folder was followed, and the
-    followed folders outside the repository (real path to in-repo path)."""
+    followed folders outside the repository (real path to in-repo path).
+
+    *no_parser* is as for :func:`_keep_candidate`, over the inventory."""
     ignore_patterns = _load_ignore_patterns(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     candidates = _inventory_candidates(repo_root, recurse_submodules)
     files = [
         rel_path
         for rel_path in candidates
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser, no_parser)
     ]
     if not follow_symlinks_enabled(follow_symlinks):
         return files, [], {}
@@ -3215,30 +3234,65 @@ def _importers_of_reached_files(
     return relative
 
 
+class _ParsedFile(tuple):
+    """``(rel_path, nodes, edges, error_or_none, file_hash)`` from a worker.
+
+    A plain 5-tuple to every caller that unpacks it, which also carries
+    ``seconds`` (the CPU time spent reading, hashing and parsing the file, by
+    ``build_summary.parse_clock``) and ``size`` (its bytes) for the build
+    summary. A tuple subclass rather than two more fields, so the shape
+    callers and tests unpack stays the same; it pickles with its attributes,
+    so a process pool returns them too.
+    """
+
+    seconds: float = 0.0
+    size: int = 0
+
+
+def _parsed_file(
+    item: tuple[str, list, list, str | None, str], seconds: float, size: int,
+) -> _ParsedFile:
+    parsed = _ParsedFile(item)
+    parsed.seconds = seconds
+    parsed.size = size
+    return parsed
+
+
 def _parse_single_file(
     args: tuple[str, str],
 ) -> tuple[str, list, list, str | None, str]:
     """Parse one file in a process- or thread-pool worker.
 
-    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``.
+    Returns ``(rel_path, nodes, edges, error_or_none, file_hash)``, as a
+    :class:`_ParsedFile` that also says how long the file took and its size.
     Must be a module-level function so ``ProcessPoolExecutor`` can
     serialise it across processes.
     """
     rel_path, repo_root_str = args
     abs_path = Path(repo_root_str) / rel_path
+    started = parse_clock()
+    size = 0
     try:
-        raw = abs_path.read_bytes()
-        fhash = hashlib.sha256(raw).hexdigest()
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         parser_repo_root = getattr(_PARSE_WORKER_STATE, "repo_root", None)
         if parser is None or parser_repo_root != repo_root_str:
             parser = _get_code_parser_cls()(Path(repo_root_str))
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
+            # Making the worker's parser (a first import, in a new process)
+            # is not this file's cost, so its time starts here.
+            started = parse_clock()
+        raw = abs_path.read_bytes()
+        size = len(raw)
+        fhash = hashlib.sha256(raw).hexdigest()
         nodes, edges = parser.parse_bytes(abs_path, raw)
-        return (rel_path, nodes, edges, None, fhash)
+        return _parsed_file(
+            (rel_path, nodes, edges, None, fhash), parse_clock() - started, size,
+        )
     except Exception as e:
-        return (rel_path, [], [], str(e), "")
+        return _parsed_file(
+            (rel_path, [], [], str(e), ""), parse_clock() - started, size,
+        )
 
 
 # Most files one parse task carries. In a process pool every task costs a
@@ -3338,8 +3392,9 @@ def full_build(
     """
     repo_root = _canonical_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
+    no_parser: Counter[str] = Counter()
     files, followed, followed_dirs = _collect_files(
-        repo_root, recurse_submodules, follow_symlinks,
+        repo_root, recurse_submodules, follow_symlinks, no_parser=no_parser,
     )
     # Read before parsing, saved once the files are stored. A setting saved
     # while the build runs then shows as changed on the next update. Read
@@ -3359,6 +3414,7 @@ def full_build(
     errors = []
     cpp_errors: set[str] = set()
     file_count = len(files)
+    profile = ParseProfile()
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
 
@@ -3367,10 +3423,17 @@ def full_build(
         for i, rel_path in enumerate(files, 1):
             full_path = repo_root / rel_path
             parsed: tuple[list, list, str] | None = None
+            started = parse_clock()
+            parse_seconds: float | None = None
+            size = 0
             try:
                 source = full_path.read_bytes()
+                size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(full_path, source)
+                # Stop the clock here, as a pool worker does: relinking runs
+                # after the worker returns, so it is not the file's parse time.
+                parse_seconds = parse_clock() - started
                 _relink_edges(edges, repo_root, followed_dirs)
                 parsed = (nodes, edges, fhash)
             except (OSError, PermissionError) as e:
@@ -3382,6 +3445,9 @@ def full_build(
                 errors.append({"file": rel_path, "error": str(e)})
                 if parser.detect_language(full_path) == "cpp":
                     cpp_errors.add(str(rel_path))
+            if parse_seconds is None:
+                parse_seconds = parse_clock() - started
+            profile.record(rel_path, parse_seconds, size)
             if parsed is not None:
                 # Deliberately outside the handlers above. A file this loop
                 # could not *parse* is reported and keeps no rows; a file it
@@ -3410,7 +3476,9 @@ def full_build(
                 args_list,
                 max_outstanding=2 * _MAX_PARSE_WORKERS,
             )) as results:
-                for i, (rel_path, nodes, edges, error, fhash) in enumerate(results, 1):
+                for i, item in enumerate(results, 1):
+                    rel_path, nodes, edges, error, fhash = item
+                    profile.record_result(item)
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -3473,6 +3541,13 @@ def full_build(
     _store_vcs_metadata(repo_root, store)
     store.commit()
 
+    build_summary = summarize(
+        scope="repo",
+        with_parser=len(files),
+        no_parser=no_parser,
+        profile=profile,
+        small=small_graph_size(store),
+    )
     return {
         "files_parsed": len(files),
         "stale_files_removed": len(stale_files),
@@ -3488,6 +3563,7 @@ def full_build(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        **({"build_summary": build_summary} if build_summary else {}),
     }
 
 
@@ -3575,6 +3651,10 @@ def incremental_update(
             "event_resolution": rebuilt["event_resolution"],
             "temporal_resolution": rebuilt["temporal_resolution"],
             "hcl_resolution": rebuilt["hcl_resolution"],
+            **(
+                {"build_summary": rebuilt["build_summary"]}
+                if rebuilt.get("build_summary") else {}
+            ),
         }
 
     # Determine changed files
@@ -3691,6 +3771,8 @@ def incremental_update(
         store, repo_root, [*changed_files, *stale_files],
     )
 
+    # A failed importer still needs a retry even if the diff is now empty.
+    dependents_pending = _load_dependents_pending(store)
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
     # still fall through to the freshness write below — otherwise an empty
     # commit leaves the graph looking stale (#952 / PR #673 review).
@@ -3698,6 +3780,7 @@ def incremental_update(
         not changed_files
         and not stale_files
         and not identity_pending
+        and not dependents_pending
         and not authoritative_git_sync
         and not config_scope.files
     ):
@@ -3717,7 +3800,6 @@ def incremental_update(
         }
 
     # Find dependent files (files that import from changed files)
-    dependents_pending = _load_dependents_pending(store)
     dependent_files: set[str] = set(dependents_pending)
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
@@ -3764,6 +3846,11 @@ def incremental_update(
     to_parse: list[str] = []
     # Importers re-parsed with unchanged bytes, and the hash that was checked.
     edges_only: dict[str, str] = {}
+    # For the build summary: of the files this update was asked about, how
+    # many have a parser, and which source-like ones have none.
+    asked_about = set(changed_files)
+    changed_with_parser = 0
+    changed_no_parser: Counter[str] = Counter()
     for rel_path in all_files:
         if _should_ignore(rel_path, ignore_patterns):
             if rel_path in remaining_identity:
@@ -3795,7 +3882,11 @@ def incremental_update(
                 missing_paths.add(normalize_file_path(abs_path))
             continue
         if parser.detect_language(abs_path) is None:
+            if rel_path in asked_about:
+                count_no_parser(changed_no_parser, abs_path.suffix)
             continue
+        if rel_path in asked_about:
+            changed_with_parser += 1
         # Quick hash check to skip unchanged files
         normalized_path = normalize_file_path(rel_path)
         fhash = current_hashes.get(normalized_path)
@@ -3876,12 +3967,16 @@ def incremental_update(
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
+    profile = ParseProfile()
 
     if use_serial or len(to_parse) < 8:
         for rel_path in to_parse:
             abs_path = repo_root / rel_path
+            started = parse_clock()
+            size = 0
             try:
                 source = abs_path.read_bytes()
+                size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
             except (OSError, PermissionError) as e:
@@ -3890,7 +3985,9 @@ def incremental_update(
             except Exception as e:
                 logger.warning("Error parsing %s: %s", rel_path, e)
                 errors.append({"file": rel_path, "error": str(e)})
+                profile.record(rel_path, parse_clock() - started, size)
                 continue
+            profile.record(rel_path, parse_clock() - started, size)
             # Parse succeeded: note this file's flows, then replace its nodes.
             # Same reasoning as the serial loop in full_build: a failed write
             # is not a failed parse. Letting it propagate stops the update
@@ -3911,7 +4008,9 @@ def incremental_update(
                 args_list,
                 max_outstanding=2 * _MAX_PARSE_WORKERS,
             )) as results:
-                for rel_path, nodes, edges, error, fhash in results:
+                for item in results:
+                    rel_path, nodes, edges, error, fhash = item
+                    profile.record_result(item)
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -4057,6 +4156,15 @@ def incremental_update(
     if hasattr(store, "_invalidate_cache"):
         store._invalidate_cache()
 
+    # The small-repository note only when this update parsed something, so a
+    # hook that finds nothing to do stays quiet.
+    build_summary = summarize(
+        scope="changed",
+        with_parser=changed_with_parser,
+        no_parser=changed_no_parser,
+        profile=profile,
+        small=small_graph_size(store) if parsed_files else None,
+    )
     return {
         "files_updated": files_updated,
         "total_nodes": total_nodes,
@@ -4079,6 +4187,7 @@ def incremental_update(
         "jedi_enrichment": jedi_stats,
         "config_changes": config_scope.changed,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
+        **({"build_summary": build_summary} if build_summary else {}),
     }
 
 
