@@ -3,7 +3,7 @@
 A doc section links to a symbol only when inline code names exactly one
 function, class or type outside test files. Change reports and rename previews
 then list the sections that name what changed, so a stale doc is caught in
-review.
+review. Added in PR #1363.
 """
 
 from __future__ import annotations
