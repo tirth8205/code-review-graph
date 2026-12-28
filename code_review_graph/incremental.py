@@ -3570,11 +3570,16 @@ def incremental_update(
     # again, so they wait for a change like any other file.
     current_parser = parser_check.state == parser_epoch.CURRENT
     listed_pending = set(parser_check.pending_files) if current_parser else set()
-    # Only a file the graph still holds: one ``forget`` dropped must not come
-    # back, and one that is gone or now ignored has nothing to parse again.
-    pending_parser = {
-        path for path in listed_pending if store.get_nodes_by_file(str(repo_root / path))
-    }
+    # ``forget`` takes its files off the list. A release that knows nothing of
+    # the list leaves them on it, but marks the graph (every release since
+    # 2.4.0 does), so then only a file the graph still holds is parsed again.
+    # Otherwise every listed file is, even one the other parser left with no
+    # rows. A file that is gone or now ignored is skipped further down.
+    pending_parser = listed_pending
+    if parser_check.has_forgotten_files:
+        pending_parser = {
+            path for path in listed_pending if store.get_nodes_by_file(str(repo_root / path))
+        }
     failed_parser = set(parser_check.failed_files) if current_parser else set()
 
     identity_pending = _load_cpp_identity_pending(store)

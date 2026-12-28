@@ -29,9 +29,10 @@ keys in one transaction:
 ``parser_pending_files``
     Files whose rows another copy, with another parser, wrote since. Each
     update by a copy with the recorded parser parses them again, whatever
-    their hash, and drops them from the list. A file the graph no longer
-    holds is not parsed again: ``forget`` takes its files off both lists,
-    and a file ``forget`` dropped must stay out.
+    their hash, and drops them from the list, even a file the other parser
+    left with no rows. ``forget`` takes its files off both lists. Once it
+    has run, only a file the graph still holds is parsed again, so a file
+    that a release which knows nothing of the list dropped stays out.
 ``parser_failed_files``
     Files the recorded parser could not parse, which keep older rows. The
     same parser fails the same bytes again, so they are not forced: each is

@@ -600,6 +600,34 @@ def test_a_forgotten_file_on_the_pending_list_stays_out(repo, monkeypatch, capsy
     assert _metadata(repo)["intentionally_incomplete"] == "1"
 
 
+def test_a_pending_file_the_other_parser_left_empty_is_parsed_again(repo, monkeypatch):
+    """Another copy's parser stores no rows for a file this parser would give
+    rows. With no ``forget``, the next update parses it again all the same."""
+    from code_review_graph.parser import CodeParser
+
+    original = CodeParser.parse_bytes
+
+    def empty_for_a(self, path, source):
+        if Path(path).name == "a.py":
+            return [], []
+        return original(self, path, source)
+
+    with monkeypatch.context() as older:
+        older.setattr(parser_epoch, "PARSER_EPOCH", parser_epoch.PARSER_EPOCH - 1)
+        older.setattr(CodeParser, "parse_bytes", empty_for_a)
+        _commit(repo, "a.py", "def a():\n    return 10\n")
+        build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "a.py" in json.loads(_metadata(repo)[parser_epoch.PENDING_KEY])
+    with GraphStore(get_db_path(repo)) as store:
+        assert not store.get_nodes_by_file(str(repo / "a.py"))
+
+    result = build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
+    assert "a.py" in result["changed_files"]
+    with GraphStore(get_db_path(repo)) as store:
+        assert store.get_nodes_by_file(str(repo / "a.py"))
+    assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == []
+
+
 def test_a_graph_from_a_newer_copy_is_not_re_parsed(repo):
     newer = str(parser_epoch.PARSER_EPOCH + 1)
     _set(repo, **{parser_epoch.EPOCH_KEY: newer})
