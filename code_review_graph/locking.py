@@ -42,10 +42,13 @@ Properties this relies on, all of them deliberate:
 * **``flock``, not ``lockf``.** flock locks belong to the open file
   description, so a probe from a second descriptor cannot silently drop a lock
   this process already holds.
+* **Never through a link.** The data folder can come with a clone, so a link
+  at the lock file's name is replaced with a plain file, not followed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -53,6 +56,9 @@ import sys
 from pathlib import Path
 from typing import Any
 from weakref import WeakSet
+
+from .data_links import is_link, open_no_follow
+from .errors import DataFolderError
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +117,33 @@ def _flock(handle: Any, blocking: bool) -> bool:
     return True
 
 
+def _open_lock_file(path: Path) -> Any:
+    """Open the lock file read-write, made if missing, never through a link.
+
+    crg only ever makes a plain file here, so a link came from somewhere
+    else, such as a clone. Opening it would cut the file it points at to
+    nothing. The link is removed instead (the file it points at is left as it
+    was) and a plain lock file made in its place, so the lock still works.
+    """
+    flags = os.O_RDWR | os.O_CREAT
+    try:
+        fd = open_no_follow(path, flags)
+    except DataFolderError:
+        logger.warning(
+            "Write lock %s is a link; replacing it with a plain file. The file "
+            "it points to is left alone.", path,
+        )
+        if is_link(path):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+        fd = open_no_follow(path, flags)
+    try:
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def read_write_lock_holder(db_path: Path) -> int | None:
     """Return the PID that recorded itself as the lock holder, if any.
 
@@ -118,8 +151,10 @@ def read_write_lock_holder(db_path: Path) -> int | None:
     truncated by [_WriteLock.release], so an empty file reads as ``None``.
     """
     try:
-        raw = write_lock_path(db_path).read_text(encoding="utf-8").strip()
-    except OSError:
+        fd = open_no_follow(write_lock_path(db_path), os.O_RDONLY)
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            raw = handle.read().strip()
+    except (OSError, ValueError):
         return None
     try:
         return int(raw)
@@ -158,7 +193,7 @@ class WriteLock:
             return True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+", encoding="utf-8")  # noqa: SIM115
+            handle = _open_lock_file(self.path)
         except OSError as exc:
             # A lock file we cannot even open must not fail the build: losing
             # the guard degrades to the old behaviour, which is what the user

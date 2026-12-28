@@ -363,7 +363,8 @@ def test_a_graph_built_at_another_commit_fails_with_the_update_fix(
 ):
     _set_path(monkeypatch, env, _copy(tmp_path / "bin", __version__).parent)
     (repo / "b.py").write_text("x = 1\n", encoding="utf-8")
-    _git(repo, "add", "-A")
+    # Not ``-A``: the graph's folder must stay out of Git, or doctor refuses it.
+    _git(repo, "add", "b.py")
     _git(repo, "commit", "-qm", "second")
 
     report = doctor.diagnose(repo)

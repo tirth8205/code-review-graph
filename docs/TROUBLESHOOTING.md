@@ -696,6 +696,22 @@ Error: cannot open the graph database for writing at <path> (attempt to write a 
 **Fix.** Make `.code-review-graph/` writable by the user running the command,
 or set `CRG_DATA_DIR` to a directory that is.
 
+## The data folder is a link, or Git tracks files in it
+
+```
+Error: <repo>/.code-review-graph is a link, so code-review-graph will not use it. ...
+Error: Git tracks files in <repo>/.code-review-graph (.code-review-graph/write.lock), so they came with the checkout ...
+Error: <path>/graph.db is a link, so code-review-graph will not use it. ...
+```
+
+A link there would make code-review-graph write to the file it points at,
+which could be any file you own. A repository can bring such a link with it.
+
+**Fix.** Delete the link, or remove the tracked files with `git rm` (only
+`languages.toml` belongs in Git there), and run the command again. To keep
+the graph somewhere else, set `CRG_DATA_DIR` or use `--data-dir`; that folder
+may be a link, but the files in it may not.
+
 ## `detect-changes` cannot read the diff
 
 `detect-changes` never reports a clean tree it could not look at. When git is

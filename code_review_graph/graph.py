@@ -52,6 +52,7 @@ from .constants import (
     read_only_requested,
     release_os_memory,
 )
+from .data_links import refuse_linked_database
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
@@ -1234,6 +1235,7 @@ class GraphStore:
         self.read_only = read_only_requested() if read_only is None else read_only
         conn: sqlite3.Connection | None = None
         try:
+            refuse_linked_database(self.db_path)
             if self.read_only:
                 if not self.db_path.is_file():
                     raise GraphStoreError(

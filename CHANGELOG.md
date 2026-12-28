@@ -58,6 +58,21 @@
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
 
+### Security
+
+- A cloned repository can no longer make code-review-graph write outside it
+  through a link in `.code-review-graph`. A committed `write.lock` linked to,
+  say, `~/.zshrc` used to have that file emptied and a PID written in it by
+  `build`, `update`, `watch`, the MCP build tool or a hook. Now the default
+  data folder is refused, with one `Error:` line that says what to remove,
+  when it is a link or Git tracks files in it (only `languages.toml` may be
+  committed there). A link at `write.lock` is replaced with a plain file, so
+  the lock still works. A `graph.db`, or a SQLite side file of it, that is a
+  link is refused before SQLite opens it. The history log, the inner
+  `.gitignore`, exports, saved notes and the install record are never
+  written through a link either. A folder you chose with `--data-dir` or
+  `CRG_DATA_DIR` may still be a link, but the files in it may not.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

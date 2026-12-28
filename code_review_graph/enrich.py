@@ -291,7 +291,11 @@ def run_hook() -> None:
 
     repo_path = find_project_root(Path(cwd))
     repo_root = str(repo_path)
-    db_path = get_db_path(repo_path)
+    try:
+        db_path = get_db_path(repo_path)
+    except GraphStoreError as exc:
+        logger.warning("Could not read the graph for hook enrichment: %s", exc)
+        return
     if not db_path.exists():
         return
 
