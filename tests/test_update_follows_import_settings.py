@@ -10,6 +10,8 @@ Every test drives a real update path (the ``update`` git diff, or a watch
 batch with ``reconcile_stale=False``), compares the graph with a fresh full
 build of the same tree, and checks that only the files under the setting's
 reach were parsed again.
+
+Added in PR #1362.
 """
 
 from __future__ import annotations
