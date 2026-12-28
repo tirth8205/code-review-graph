@@ -191,6 +191,17 @@ class TestDocumentationSummaryExtraction:
             node = _parsed_node("Parser.cs", source.encode(), "Parse")
             assert node.extra.get("docstring") == expected, before
 
+    def test_csharp_line_docs_stop_at_an_if_block_that_holds_a_member(self):
+        # #1354: the comment is not the summary of the member after ``#endif``,
+        # nor of one after a blank line.
+        for block in (
+            "#if NET\n  public void Hidden() {}\n#endif\n  public void Parse() {}\n",
+            "#if NET\n\n  public void Parse() {}\n#endif\n",
+        ):
+            source = f"class Parser {{\n  /// Parse a sheet.\n{block}}}\n"
+            node = _parsed_node("Parser.cs", source.encode(), "Parse")
+            assert node.extra.get("docstring") is None, block
+
     def test_doxygen_comment_attaches_to_cpp_template_function(self):
         node = _parsed_node(
             "parser.cpp",

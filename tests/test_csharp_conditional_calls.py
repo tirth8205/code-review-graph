@@ -1,7 +1,7 @@
 """Receivers of C# ``?.`` calls.
 
 tree-sitter-c-sharp 0.25 puts the call inside the conditional access; earlier
-versions put it around the access. Both must give the same calls.
+versions put it around the access. Both must give the same calls (#1354).
 """
 
 from pathlib import Path

@@ -2859,7 +2859,9 @@ _DOC_COMMENT_NODE_TYPES = frozenset({
 _CSHARP_DOC_COMMENT_TYPE = "documentation_comment"
 _DOC_COMMENT_SKIP_TYPES = frozenset({"attribute_item", "decorator"})
 # The same version puts an ``#if`` around an attribute beside the definition,
-# as a ``#`` and a ``preproc_if``. Earlier versions put it inside.
+# as a ``#`` and a ``preproc_if`` that holds only the ``#if`` line and its line
+# break. Earlier versions put it inside, and their ``preproc_if`` holds the whole
+# block, so the walk must stop there.
 _CSHARP_DOC_COMMENT_SKIP_TYPES = frozenset({"#", "preproc_if"})
 _DOC_COMMENT_WRAPPER_TYPES = frozenset({
     "export_statement",
@@ -17316,14 +17318,20 @@ class CodeParser:
         sibling = anchor.prev_sibling
         while sibling is not None:
             csharp_doc = language == "csharp" and sibling.type == _CSHARP_DOC_COMMENT_TYPE
+            csharp_skip = (
+                language == "csharp"
+                and sibling.type in _CSHARP_DOC_COMMENT_SKIP_TYPES
+                and (
+                    sibling.type == "#"
+                    or (sibling.prev_sibling is not None and sibling.prev_sibling.type == "#")
+                )
+            )
             end_line, end_column = sibling.end_point
-            if csharp_doc and end_column == 0:
+            if (csharp_doc or csharp_skip) and end_column == 0:
                 end_line -= 1
             if end_line < current_line - 1:
                 break
-            if sibling.type in _DOC_COMMENT_SKIP_TYPES or (
-                language == "csharp" and sibling.type in _CSHARP_DOC_COMMENT_SKIP_TYPES
-            ):
+            if sibling.type in _DOC_COMMENT_SKIP_TYPES or csharp_skip:
                 current_line = sibling.start_point[0]
                 sibling = sibling.prev_sibling
                 continue
