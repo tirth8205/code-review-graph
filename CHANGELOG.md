@@ -34,6 +34,9 @@
 
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
 
 ## [2.4.0.1] - 2026-12-15
 
