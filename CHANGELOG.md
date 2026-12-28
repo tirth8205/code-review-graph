@@ -30,6 +30,11 @@
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
 
+### Fixed
+
+- A rename preview that finds nothing now says whether the graph is empty, out
+  of date or has no such name, as graph queries already did (#1329).
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

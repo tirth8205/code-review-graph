@@ -640,6 +640,24 @@ def empty_query_confidence(
         return None
 
 
+def rename_not_found_confidence(
+    store: GraphStore, root: Path, old_name: str, node: Any | None,
+) -> str | None:
+    """Return the marker for a rename preview that found nothing, or ``None``.
+
+    *node* is the symbol *old_name* names in the graph. When there is one, the
+    preview failed because its definition is not where the graph says, so the
+    graph is stale whatever the file times and commits suggest.
+    """
+    if node is None:
+        return empty_query_confidence(store, root, "rename", old_name, None)
+    return _interpolated(
+        "graph is stale: the definition is no longer where the graph has it in ",
+        Path(node.file_path).name,
+        f"; {_UPDATE_HINT}",
+    )
+
+
 def empty_impact_confidence(
     store: GraphStore,
     root: Path,
