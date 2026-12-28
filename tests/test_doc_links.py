@@ -122,7 +122,7 @@ def _sections(text: str, language: str = "markdown"):
 def test_markdown_headings_become_sections_with_unique_anchors():
     sections = _sections(
         "# Getting `Started`\n\ntext\n\nSetext Title\n------------\n\n"
-        "## Usage\n\n## Usage\n"
+        "## Usage\n\n##\tUsage ##  \n"
     )
     assert [(s.anchor, s.heading, s.level, s.line_start) for s in sections] == [
         ("#getting-started", "Getting Started", 1, 1),
@@ -169,7 +169,8 @@ def test_markdown_front_matter_and_html_comments_are_skipped():
 def test_rst_headings_levels_and_roles():
     sections = _sections(
         "=====\nTitle\n=====\n\n"
-        "See :func:`pkg.core.build_index` and :ref:`not_code_ref`.\n\n"
+        "See :func:`pkg.core.build_index`, :py:meth:`Store.find_one` and "
+        ":ref:`not_code_ref`.\n\n"
         "Part\n====\n\n"
         "Uses ``GraphStore`` and `a link <https://example.com>`_.\n\n"
         "Detail\n------\n\n"
@@ -182,7 +183,9 @@ def test_rst_headings_levels_and_roles():
     assert [(s.anchor, s.level) for s in sections] == [
         ("#title", 1), ("#part", 2), ("#detail", 3),
     ]
-    assert [text for text, _ in sections[0].cites] == ["pkg.core.build_index"]
+    assert [text for text, _ in sections[0].cites] == [
+        "pkg.core.build_index", "Store.find_one",
+    ]
     assert [text for text, _ in sections[1].cites] == ["GraphStore"]
     assert [text for text, _ in sections[2].cites] == ["pkg.core.auto_func"]
 
@@ -215,6 +218,9 @@ _CRAFTED = {
         "`" * width + "a" for width in range(1_800, 0, -1)
     ),
     "lines of backticks": "# x\n" + ("``a` `b`` ```c" * 600 + "\n") * 230,
+    "heading of blanks with no end": "#" + " \t" * (MAX_DOC_BYTES // 2 - 2) + "x",
+    "lines of heading blanks": ("#" + " \t" * 4_000 + "#\n") * 240,
+    "lines of closing hashes": ("# a" + " #" * 4_000 + "\n") * 240,
 }
 
 
@@ -229,7 +235,9 @@ def test_a_crafted_markdown_file_parses_fast(text):
 @pytest.mark.parametrize("text", [
     "Title\n=====\n\n" + ":a" * (MAX_DOC_BYTES // 2 - 10),
     "Title\n=====\n\n" + (":a" * 4_000 + "\n") * 240,
-], ids=["one line of roles", "lines of roles"])
+    "Title\n=====\n\n" + (":a" * 4_000 + "`x`\n") * 240,
+    "Title\n=====\n\n" + ("`a`" + ":b" * 4_000 + "\n") * 240,
+], ids=["one line of roles", "lines of roles", "roles then code", "code then roles"])
 def test_a_crafted_rst_file_parses_fast(text):
     started = time.perf_counter()
     parse_doc_sections(text.encode("utf-8"), "rst")
@@ -971,6 +979,69 @@ def test_added_lines_keep_shape(tmp_path, language, old, new, blocks, expected):
     ts_parser = CodeParser(tmp_path)._get_parser(language)
     assert ts_parser is not None
     assert _added_lines_keep_shape(ts_parser, old.encode(), new.encode(), blocks) is expected
+
+
+def _shape_alike(repo: Path, relative: str, added_lines: str) -> set[str]:
+    """What the quick parse check finds alike for one file that gained lines."""
+    from code_review_graph.changes import _old_lines_parse_alike, _parse_unified_diff
+    from code_review_graph.constants import normalize_file_path
+
+    count = added_lines.count("\n")
+    diff = _parse_unified_diff(
+        f"diff --git a/{relative} b/{relative}\n--- a/{relative}\n+++ b/{relative}\n"
+        f"@@ -7,0 +8,{count} @@\n" + "".join(f"+{line}\n" for line in added_lines.splitlines())
+    ).remapped(repo)
+    path = normalize_file_path(repo / relative)
+    store = GraphStore(get_db_path(repo))
+    try:
+        return _old_lines_parse_alike(
+            store, CodeParser(repo), str(repo), "HEAD", diff, [path],
+        )[0]
+    finally:
+        store.close()
+
+
+ADDED = "\n\ndef extra():\n    return 1\n"
+
+
+def test_shape_check_reads_only_a_plain_file_inside_the_repo(repo, tmp_path, monkeypatch):
+    from code_review_graph import changes
+
+    core = repo / "pkg" / "core.py"
+    core.write_text(CORE + ADDED, encoding="utf-8")
+    assert len(_shape_alike(repo, "pkg/core.py", ADDED)) == 1
+    # A symlink is never read, whether it leads out of the repository or not.
+    outside = tmp_path / "outside.py"
+    outside.write_text(CORE + ADDED, encoding="utf-8")
+    inside = repo / "pkg" / "copy.py"
+    inside.write_text(CORE + ADDED, encoding="utf-8")
+    for target in (outside, inside):
+        core.unlink()
+        try:
+            core.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks need extra rights here")
+        assert _shape_alike(repo, "pkg/core.py", ADDED) == set()
+    # Nor is a file past the size cap.
+    core.unlink()
+    core.write_text(CORE + ADDED, encoding="utf-8")
+    monkeypatch.setattr(changes, "_MAX_SHAPE_CHECK_BYTES", 16)
+    assert _shape_alike(repo, "pkg/core.py", ADDED) == set()
+
+
+def test_shape_check_reads_no_file_the_graph_does_not_hold(repo, monkeypatch):
+    from code_review_graph import changes
+
+    # Committed but never built, so the graph does not hold it.
+    _write(repo, "pkg/late.py", CORE)
+    _commit(repo, "add a file the graph has not seen")
+    _write(repo, "pkg/late.py", CORE + ADDED)
+    reads: list[str] = []
+    monkeypatch.setattr(
+        changes, "_working_file_bytes", lambda root, path: reads.append(path),
+    )
+    assert _shape_alike(repo, "pkg/late.py", ADDED) == set()
+    assert reads == []
 
 
 def test_blobs_at_reads_old_files_in_one_call(repo):

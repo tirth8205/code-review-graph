@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import subprocess
 import threading
 from bisect import bisect_right
@@ -1361,6 +1362,9 @@ _PLAIN_PARSE_LANGUAGES = frozenset({
 _MAX_DOC_SHAPE_CHECKS = 5 * _MAX_DOC_OLD_SIDE_FILES
 #: Bytes the update looks at to call a file binary and skip it.
 _BINARY_SNIFF_BYTES = 8192
+#: Largest working-tree file the quick parse check reads. A larger one fails
+#: the check, so its old side is read in full instead.
+_MAX_SHAPE_CHECK_BYTES = 2_097_152
 _DATABRICKS_HEADER = b"# Databricks notebook source"
 
 
@@ -1474,6 +1478,33 @@ def _added_lines_keep_shape(
     return True
 
 
+def _working_file_bytes(repo_root: str, file_path: str) -> bytes | None:
+    """The bytes of a changed file as it is now, or None.
+
+    Only a plain file of at most ``_MAX_SHAPE_CHECK_BYTES`` whose real path
+    is inside the repository is read. A symlink, a device, a pipe, a file
+    that leads out of the repository or a larger file gives None unread.
+    """
+    from .incremental import path_within_repo  # here: incremental imports much
+
+    try:
+        info = os.lstat(file_path)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_size > _MAX_SHAPE_CHECK_BYTES
+        or not path_within_repo(repo_root, file_path)
+    ):
+        return None
+    try:
+        with open(file_path, "rb") as handle:
+            data = handle.read(_MAX_SHAPE_CHECK_BYTES + 1)
+    except OSError:
+        return None
+    return data if len(data) <= _MAX_SHAPE_CHECK_BYTES else None
+
+
 def _old_lines_parse_alike(
     store: GraphStore,
     parser: CodeParser,
@@ -1488,8 +1519,8 @@ def _old_lines_parse_alike(
     in full; nor can one of a file that did not exist at *base*. The old
     bytes come from one git call, and those of the files that fail the check
     are returned too, so git is not asked again. A file the graph no longer
-    holds, one the update would call binary, or one in a language parsed in
-    some other way, fails it.
+    holds, one :func:`_working_file_bytes` will not read, one the update
+    would call binary, or one in a language parsed in some other way, fails it.
     """
     candidates: list[tuple[str, str, str]] = []
     for file_path in files:
@@ -1521,14 +1552,12 @@ def _old_lines_parse_alike(
         old_bytes[file_path] = old
         if language not in _PLAIN_PARSE_LANGUAGES or Path(file_path).suffix.lower() == ".h":
             continue
-        try:
-            new = Path(file_path).read_bytes()
-        except OSError:
-            continue
         ts_parser = parser._get_parser(language)
+        if ts_parser is None or file_path not in held:
+            continue
+        new = _working_file_bytes(repo_root, file_path)
         if (
-            ts_parser is None
-            or file_path not in held
+            new is None
             or b"\x00" in new[:_BINARY_SNIFF_BYTES]
             or (language == "python" and (
                 new.startswith(_DATABRICKS_HEADER) or old.startswith(_DATABRICKS_HEADER)

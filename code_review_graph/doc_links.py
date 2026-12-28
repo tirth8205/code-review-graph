@@ -431,7 +431,9 @@ def _unique_anchor(heading: str, used: set[str]) -> str:
 
 _MD_FENCE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 _MD_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
-_MD_ATX_RE = re.compile(r"^ {0,3}(?P<marks>#{1,6})(?:[ \t]+(?P<text>.*))?$")
+# Only the opening run of ``#`` is matched; the title is the rest of the line,
+# cut with string methods, so no pattern can backtrack over it.
+_MD_ATX_RE = re.compile(r"^ {0,3}(?P<marks>#{1,6})(?=[ \t]|$)")
 _MD_SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-{2,})[ \t]*$")
 _MD_BLOCK_START_RE = re.compile(
     r"^[ \t]*(?:[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|>|\||<|#|`{3}|~{3})"
@@ -515,7 +517,7 @@ def _scan_markdown(
         prose.append(text[:cut] if cut >= 0 else text)
         atx = _MD_ATX_RE.match(line)
         if atx:
-            title = _atx_title(atx.group("text") or "")
+            title = _atx_title(line[atx.end():].lstrip(" \t"))
             headings.append((index, len(atx.group("marks")), title))
             heading_lines.add(index)
             continue
@@ -604,11 +606,13 @@ _RST_AUTODOC_DIRECTIVES = frozenset({
     "autofunction", "autoclass", "automethod", "autoexception",
     "autodecorator", "autoattribute", "autodata", "autoproperty",
 })
-# Roles are bounded in length: an unbounded one is retried from every colon of
-# a line such as ``:a:a:a...``, which takes time that grows with its square.
+# A role is at most four bounded names split by colons (``py:func``). No name
+# holds a colon, so there is one way to split a role and a line such as
+# ``:a:a:a...`` cannot make the pattern try many.
+_RST_ROLE = r"[\w.+-]{1,64}(?::[\w.+-]{1,64}){0,3}"
 _RST_INLINE_RE = re.compile(
     r"``(?P<literal>[^`]+?)``"
-    r"|(?::(?P<role>[\w.+:-]{1,64}):)?`(?P<text>[^`]+)`(?P<after>__?|:[\w.+:-]{1,64}:)?"
+    rf"|(?::(?P<role>{_RST_ROLE}):)?`(?P<text>[^`]+)`(?P<after>__?|:{_RST_ROLE}:)?"
 )
 # The roles that name a code object; ``:ref:``, ``:doc:`` and ``:term:`` do not.
 _RST_CODE_ROLES = frozenset({
@@ -723,6 +727,8 @@ def _rst_heading_at(
 def _rst_spans(line: str) -> list[str]:
     """The inline code on one RST line that may name a symbol."""
     spans: list[str] = []
+    if "`" not in line:
+        return spans
     for match in _RST_INLINE_RE.finditer(line):
         literal = match.group("literal")
         if literal is not None:
