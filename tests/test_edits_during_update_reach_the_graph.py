@@ -192,6 +192,7 @@ def test_several_notes_merge_into_one_batch(tmp_path):
         pytest.param(json.dumps({"rescan": False, "files": ["C:\\x.py"]}).encode(), id="drive"),
         pytest.param(json.dumps({"rescan": False, "files": ["a.py"]}).encode(), id="no-date"),
         pytest.param(b" " * ((1 << 20) + 1), id="too-large"),
+        pytest.param(b"[" * 200_000, id="nested"),
     ],
 )
 def test_a_note_that_cannot_be_trusted_asks_for_a_rescan(tmp_path, content):
@@ -668,6 +669,24 @@ def test_a_stale_rescan_note_is_answered_by_the_next_run_itself(repo, monkeypatc
     assert "pending_passes" not in result
     assert "changedOffline" in _names(repo, "beta.py")
     assert _notes(repo) == []
+
+
+@pytest.mark.parametrize("full_rebuild", [False, True])
+def test_a_deeply_nested_note_does_not_stop_updates(repo, full_rebuild):
+    """A repository can ship a file with a note's name. JSON nested too deep
+    to read must still count as a rescan and be cleared, not fail the run."""
+    note = _db(repo).parent / "pending-update.1.aaaa.json"
+    note.write_bytes(b"[" * 200_000)
+    assert pending_updates.asks_for_rescan(note)
+    _edit(repo, "beta.py", "afterNested")
+
+    result = build_or_update_graph(
+        full_rebuild=full_rebuild, repo_root=str(repo), postprocess="none",
+    )
+
+    assert result["status"] == "ok", result
+    assert "afterNested" in _names(repo, "beta.py")
+    assert not note.exists()
 
 
 @flock_only

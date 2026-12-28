@@ -274,7 +274,9 @@ def _read_note(note: Path) -> list[str] | None:
         return None
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: deeply nested JSON. A repository can ship a file
+        # with a note's name, so this must not stop every update.
         return None
     if not isinstance(payload, dict) or payload.get("rescan") is not False:
         return None
