@@ -27,6 +27,11 @@
 
 ### Changed
 
+- `update`, the hooks and `watch` are much faster after an edit inside a
+  function in Python, JavaScript, TypeScript, Go or Rust. They no longer
+  parse again the files that import the edited one, since nothing those files
+  can see has changed. In a graph you already have, this starts with the second
+  edit of a file.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on

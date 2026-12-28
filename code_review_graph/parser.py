@@ -22,7 +22,7 @@ import sys
 import threading
 import tomllib
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -38,6 +38,7 @@ from .constants import (
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
+    INTERFACE_KEY,
     normalize_file_path,
     release_os_memory,
 )
@@ -85,6 +86,49 @@ _DBT_REF_RE = re.compile(
 )
 
 _PYTHON_STAR_CACHE_MAX = 15_000
+
+# Part of every interface fingerprint: bump it when the way it is computed, or
+# what the parser reads from other files, changes.
+_INTERFACE_VERSION = "1"
+
+# The function bodies that parsing another file never reads, by language.
+_JS_FUNCTION_BODIES = """
+    (function_declaration body: (statement_block) @body)
+    (generator_function_declaration body: (statement_block) @body)
+    (function_expression body: (statement_block) @body)
+    (generator_function body: (statement_block) @body)
+    (arrow_function body: (statement_block) @body)
+    (method_definition body: (statement_block) @body)
+"""
+_FUNCTION_BODY_QUERIES = {
+    "go": """
+        (function_declaration body: (block) @body)
+        (method_declaration body: (block) @body)
+    """,
+    "javascript": _JS_FUNCTION_BODIES,
+    "python": "(function_definition body: (block) @body)",
+    "rust": "(function_item body: (block) @body)",
+    "tsx": _JS_FUNCTION_BODIES,
+    "typescript": _JS_FUNCTION_BODIES,
+}
+_PY_CLASS_STATEMENT_RE = re.compile(rb"^\s*class\b", re.MULTILINE)
+
+
+@lru_cache(maxsize=None)
+def _function_body_query(language: str) -> Optional[Any]:
+    """The compiled query for *language*, or None if its grammar rejects it."""
+    import tree_sitter
+
+    parser = _load_tree_sitter_parser(language)
+    if parser is None or parser.language is None:
+        return None
+    try:
+        return tree_sitter.Query(parser.language, _FUNCTION_BODY_QUERIES[language])
+    except (tree_sitter.QueryError, TypeError, ValueError) as exc:
+        logger.debug("No function body query for %s: %s", language, exc)
+        return None
+
+
 _PYTHON_STAR_EXPORT_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 _PYTHON_STAR_EXPORT_CACHE_LOCK = threading.RLock()
 
@@ -4771,7 +4815,66 @@ class CodeParser:
                         extra=edge.extra.copy(),
                     ))
 
+        interface = self._interface_fingerprint(tree.root_node, source, language, nodes)
+        if interface:
+            nodes[0].extra[INTERFACE_KEY] = interface
         return nodes, edges
+
+    def _interface_fingerprint(
+        self, root, source: bytes, language: str, nodes: list[NodeInfo],
+    ) -> Optional[str]:
+        """Hash everything about a file that parsing its importers can depend on.
+
+        Parsing a file reads other files only for their declarations: imports,
+        exports, class members and signatures. So the hash covers every byte
+        outside function bodies, and the symbols the file declares, wherever
+        they are declared. While it stays the same, re-parsing an importer
+        gives the edges it already has.
+
+        Returns None where that is not certain, and the importers are then
+        always re-parsed.
+        """
+        # A module that swaps itself in ``sys.modules`` is read with ``ast``,
+        # which also looks inside functions.
+        if (
+            language not in _FUNCTION_BODY_QUERIES
+            or root.has_error
+            or b"sys.modules" in source
+        ):
+            return None
+        query = _function_body_query(language)
+        if query is None:
+            return None
+        from tree_sitter import QueryCursor
+
+        # Without the path, so the hash does not depend on where the checkout is.
+        qualified = [
+            f"{node.parent_name or ''}.{node.identity_name or node.name}" for node in nodes[1:]
+        ]
+        counts = Counter(qualified)
+        symbols = sorted(
+            json.dumps([
+                node.kind, name, node.is_test,
+                # Definitions that share a name are told apart by their lines.
+                [node.line_start, node.line_end] if counts[name] > 1 else None,
+            ])
+            for node, name in zip(nodes[1:], qualified)
+        )
+        digest = hashlib.sha256("\n".join([_INTERFACE_VERSION, *symbols]).encode())
+        bodies = QueryCursor(query).captures(root).get("body", [])
+        position = 0
+        for start, end in sorted((body.start_byte, body.end_byte) for body in bodies):
+            if start < position:
+                continue  # Nested in a body that is already left out.
+            # The methods of a Python class are read even if a function
+            # declares the class.
+            if language == "python" and _PY_CLASS_STATEMENT_RE.search(source[start:end]):
+                continue
+            digest.update(source[position:start])
+            digest.update(b"\0")
+            position = end
+        digest.update(source[position:])
+        return digest.hexdigest()[:32]
 
     @staticmethod
     def _has_cpp_header_evidence(root) -> bool:

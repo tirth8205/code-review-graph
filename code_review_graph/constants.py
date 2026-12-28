@@ -495,3 +495,7 @@ QUERY_PATTERNS = {
     "file_summary": "Get a summary of all nodes in a file",
     "path_to": "Find how a given symbol or file reaches another",
 }
+
+# ``extra`` key of a File node: a hash of what parsing the files that import it
+# can depend on. See ``CodeParser._interface_fingerprint``.
+INTERFACE_KEY = "interface"

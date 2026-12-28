@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import code_review_graph.incremental as incremental_module
+from code_review_graph.constants import INTERFACE_KEY
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
@@ -653,3 +654,104 @@ def test_unindexed_changed_file_is_not_read(committed, monkeypatch):
     assert not result['errors']
     assert result['files_updated'] == 0
     assert 'model.bin' not in reads
+
+
+# One module per language whose importers can be left alone, with an edit inside
+# a function and one that its importers can see.
+INTERFACE_CASES = {
+    'python': (
+        {
+            'pkg/__init__.py': '',
+            'pkg/fee.py': (
+                'class Rate:\n    def net(self) -> int:\n        return 2\n\n'
+                'def fee(n) -> Rate:\n    return Rate()\n'
+            ),
+            'pkg/use.py': (
+                'from pkg.fee import fee\n\ndef invoice():\n    return fee(3).net()\n'
+            ),
+        },
+        'pkg/fee.py', ('return 2', 'return 2 + 3'), (') -> Rate', ')'), 'pkg/use.py',
+    ),
+    'typescript': (
+        BASE_FILES, 'fee.ts', ('return n + 2', 'return n + 3'),
+        ('calculateFee', 'computeFee'), 'client.ts',
+    ),
+    'rust': (
+        {
+            'src/lib.rs': 'pub mod fee;\npub mod shop;\n',
+            'src/fee.rs': 'pub fn fee(n: i32) -> i32 {\n    n + 2\n}\n',
+            'src/shop.rs': (
+                'use crate::fee::fee;\n\npub fn invoice() -> i32 {\n    fee(3)\n}\n'
+            ),
+            'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\n',
+        },
+        'src/fee.rs', ('n + 2', 'n + 3'), ('fn fee', 'fn charge'), 'src/shop.rs',
+    ),
+}
+
+
+@pytest.mark.parametrize('case', INTERFACE_CASES.values(), ids=INTERFACE_CASES)
+def test_only_an_edit_its_importers_can_see_reparses_them(tmp_path, case):
+    files, name, inside, visible, importer = case
+    repo = _repo(tmp_path / 'repo', files)
+    store = GraphStore(tmp_path / 'graph.db')
+    try:
+        assert not full_build(repo, store)['errors']
+        for (old, new), reparsed in ((inside, False), (visible, True)):
+            _rename(repo, [name], old, new)
+            result = incremental_update(repo, store, changed_files=[name])
+            assert not result['errors']
+            assert (importer in result['dependent_files']) is reparsed
+            _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _interface(source: str, name: str = 'mod.py') -> str | None:
+    nodes, _edges = CodeParser().parse_bytes(Path('/repo') / name, source.encode())
+    return nodes[0].extra.get(INTERFACE_KEY)
+
+
+@pytest.mark.parametrize(('before', 'after'), [
+    # What importers read of a class counts even if a function declares it.
+    ('def f():\n    class A:\n        def g(self) -> int: ...\n',
+     'def f():\n    class A:\n        def g(self) -> str: ...\n'),
+    # Same symbols and text, but the second ``f`` is known by its line.
+    ('def f():\n    a()\n\ndef f():\n    b()\n',
+     'def f():\n    a()\n    a()\n\ndef f():\n    b()\n'),
+    # A nested function is a symbol of its own.
+    ('def f():\n    def g(): ...\n', 'def f():\n    def h(): ...\n'),
+    ('x = 1\n', 'x = 2\n'),
+])
+def test_interface_changes_with_what_importers_can_see(before, after):
+    assert _interface(before) and _interface(before) != _interface(after)
+
+
+def test_interface_does_not_depend_on_where_the_checkout_is():
+    source = 'class A:\n    def f(self): ...\n'
+    assert _interface(source) == _interface(source, 'elsewhere/mod.py')
+
+
+def test_interface_ignores_a_body_that_only_mentions_a_class():
+    body = 'def f():\n    classes = %d\n    return "class", classes\n'
+    assert _interface(body % 1) == _interface(body % 2) is not None
+
+
+@pytest.mark.parametrize('source', [
+    'def f(:\n    return 1\n',
+    'import sys\ndef f():\n    sys.modules[__name__] = None\n',
+])
+def test_no_interface_when_it_cannot_be_trusted(source):
+    """Two missing interfaces never compare equal, so importers are re-parsed."""
+    assert _interface(source) is None
+
+
+def test_graph_without_interfaces_still_reparses_importers(built):
+    """A graph an earlier version built gains them one edited file at a time."""
+    repo, store = built
+    store._conn.execute("UPDATE nodes SET extra = '{}' WHERE kind = 'File'")
+    store.commit()
+    for text, dependents in (('n + 3', ['client.ts', 'use.ts']), ('n + 4', [])):
+        (repo / 'fee.ts').write_text(BASE_FILES['fee.ts'].replace('n + 2', text))
+        result = incremental_update(repo, store, changed_files=['fee.ts'])
+        assert sorted(result['dependent_files']) == dependents

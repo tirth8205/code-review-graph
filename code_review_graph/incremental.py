@@ -53,6 +53,7 @@ from .build_summary import (
 )
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
+    INTERFACE_KEY,
     discovery_timeout,
     env_float,
     env_int,
@@ -62,7 +63,7 @@ from .constants import (
 from .csharp_resolver import restore_csharp_references
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
 from .git_runner import run_git
-from .graph import GraphStore
+from .graph import GraphNode, GraphStore
 from .locking import WriteLock, write_lock_path
 
 if TYPE_CHECKING:
@@ -87,6 +88,8 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _MAX_PARSE_WORKERS = env_int("CRG_PARSE_WORKERS", min(os.cpu_count() or 4, 8))
+# With fewer files than this, starting parse workers costs more than it saves.
+_SERIAL_PARSE_BELOW = 8
 
 # Set only while the in-process FastMCP server is using stdio transport.
 # This is deliberately separate from ``sys.stdin.isatty()``: CI, cron, and
@@ -3375,7 +3378,7 @@ def full_build(
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
 
-    if use_serial or file_count < 8:
+    if use_serial or file_count < _SERIAL_PARSE_BELOW:
         # Serial fallback (for debugging or tiny repos)
         for i, rel_path in enumerate(files, 1):
             full_path = repo_root / rel_path
@@ -3539,6 +3542,38 @@ def _relative_update_input(repo_root: Path, path: str) -> str:
         return candidate.relative_to(repo_root).as_posix()
     except ValueError:
         return path
+
+
+def _same_interface(
+    parser: CodeParser,
+    path: Path,
+    rel_path: str,
+    stored: list[GraphNode],
+    parsed_early: dict[str, tuple[list, list, str, float, int]],
+) -> bool:
+    """Whether an edited file still looks the same to the files that import it.
+
+    The parse that answers this is left in *parsed_early*, with its hash, its
+    duration and the size of the file, so the file is not parsed twice.
+    """
+    before = next(
+        (node.extra.get(INTERFACE_KEY) for node in stored if node.kind == "File"), None,
+    )
+    if before is None or path.is_symlink() or not path.is_file():
+        return False
+    started = parse_clock()
+    try:
+        source = path.read_bytes()
+        nodes, edges = parser.parse_bytes(path, source)
+    except Exception as exc:
+        # The update parses the file again and reports the error.
+        logger.debug("Could not compare the interface of %s: %s", rel_path, exc)
+        return False
+    parsed_early[rel_path] = (
+        nodes, edges, hashlib.sha256(source).hexdigest(),
+        parse_clock() - started, len(source),
+    )
+    return bool(nodes) and nodes[0].extra.get(INTERFACE_KEY) == before
 
 
 def incremental_update(
@@ -3745,6 +3780,10 @@ def incremental_update(
 
     # Find dependent files (files that import from changed files)
     dependent_files: set[str] = set(dependents_pending)
+    # Parsed here to see whether their importers are affected, and reused below.
+    # A larger batch is left to the parse workers.
+    few_changes = len(changed_files) < _SERIAL_PARSE_BELOW
+    parsed_early: dict[str, tuple[list, list, str, float, int]] = {}
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
         # Duplicate watch notifications do not invalidate dependents. A real
@@ -3765,6 +3804,17 @@ def incremental_update(
                     continue
             except (OSError, PermissionError):
                 pass
+            # An edit inside a function changes nothing its importers read, so
+            # the edges they have stay right.
+            if (
+                few_changes
+                and full_path not in stale_files
+                and not _should_ignore(rel_path, ignore_patterns)
+                and _same_interface(
+                    parser, repo_root / rel_path, rel_path, existing, parsed_early,
+                )
+            ):
+                continue
         deps = find_dependents(store, full_path)
         for d in deps:
             # Convert back to relative path if needed
@@ -3909,7 +3959,17 @@ def incremental_update(
     parsed_files = 0
     profile = ParseProfile()
 
-    if use_serial or len(to_parse) < 8:
+    for rel_path in [path for path in to_parse if path in parsed_early]:
+        nodes, edges, fhash, seconds, size = parsed_early[rel_path]
+        profile.record(rel_path, seconds, size)
+        store_parsed(rel_path, nodes, edges, fhash)
+        remaining_identity.discard(rel_path)
+        parsed_files += 1
+        total_nodes += len(nodes)
+        total_edges += len(edges)
+    to_parse = [path for path in to_parse if path not in parsed_early]
+
+    if use_serial or len(to_parse) < _SERIAL_PARSE_BELOW:
         for rel_path in to_parse:
             abs_path = repo_root / rel_path
             started = parse_clock()
