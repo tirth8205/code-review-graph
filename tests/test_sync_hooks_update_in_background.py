@@ -14,6 +14,8 @@ its risk summary reads a fresh graph when the update is quick, a commit never
 waits long, and the hook says so when the summary may be behind. Before it
 ends, an update runs again when HEAD or the changed files moved while it ran,
 as an edit hook skips while it holds the write lock.
+
+Added in PR #1361.
 """
 
 from __future__ import annotations
