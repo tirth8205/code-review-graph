@@ -10,6 +10,13 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- C# calls through `?.` and `///` summaries are in the graph again on a new
+  install, which brings tree-sitter-c-sharp 0.25. It reads both in another
+  shape, so they were left out. The next `update` reads every C# file again to
+  pick this up in a graph you already have.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
