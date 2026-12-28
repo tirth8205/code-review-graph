@@ -20,6 +20,7 @@
   macOS it also waits for any other update of the graph rather than skip;
   Windows has no such lock, so there an edit hook or `watch` can still write
   at the same time.
+  The update never writes its log or lock files through a link.
   Run `install` again to switch hooks from older releases; `install`,
   `uninstall` and `doctor` still know those, and `doctor` now warns when the
   last background update failed or was stopped.

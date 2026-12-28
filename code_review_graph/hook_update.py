@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -359,6 +360,46 @@ _LOCK_HELD_ERRNOS = frozenset(
     {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 )
 
+# Flags some platforms lack; 0 leaves them out there.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link(path: Path) -> bool:
+    """Whether ``path`` itself (not a folder above it) is a symlink or a junction."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG
+
+
+def open_data_file(path: Path, flags: int) -> int:
+    """Open a log or lock file in the graph's data folder, never through a link.
+
+    The default data folder comes with the checkout, so a repository can ship
+    it, or a file in it, as a link that makes a hook write wherever it points.
+    So a link at the folder or the file is refused, and so is anything but a
+    plain file with one name: a hard link is a second name. Where the platform
+    has ``O_NOFOLLOW`` the open itself refuses a link, so the file cannot turn
+    into one between the check and the open.
+
+    Returns a file descriptor. Raises ``OSError`` when it refuses.
+    """
+    if _is_link(path.parent) or (not _O_NOFOLLOW and _is_link(path)):
+        raise OSError(errno.ELOOP, "the file or its folder is a link", str(path))
+    fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY, 0o644)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise OSError(errno.EPERM, "not a plain file with one name", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
 
 def _try_lock(handle: Any) -> bool:
     """Lock ``handle`` without waiting. False when another holder has it."""
@@ -402,8 +443,9 @@ class SlotLock:
     ``flock`` on POSIX, a one-byte ``msvcrt.locking`` range on Windows. Both
     belong to the open file, so the operating system drops the lock when the
     process ends, however it ends. A lock file that cannot be opened or locked
-    at all counts as taken by this process: the update then runs as it did
-    before there was a queue, rather than not at all.
+    at all, a link among them (see :func:`open_data_file`), counts as taken by
+    this process: the update then runs as it did before there was a queue,
+    rather than not at all.
     """
 
     def __init__(self, path: Path) -> None:
@@ -419,7 +461,8 @@ class SlotLock:
         if self._handle is not None:
             return True
         try:
-            handle = open(self.path, "a+b")  # noqa: SIM115 - held until release()
+            fd = open_data_file(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+            handle = os.fdopen(fd, "a+b")  # held until release()
         except OSError as exc:
             logger.warning("Cannot open the lock file %s: %s", self.path, exc)
             return True
@@ -480,16 +523,27 @@ def sync_log_path(repo_root: Path, *, create: bool = True) -> Path | None:
 
 
 def _open_sync_log(path: Path | None) -> IO[bytes]:
-    """Open the log for appending, after moving a full one aside."""
+    """Open the log for appending, after moving a full one aside.
+
+    A log that is a link, or sits in a data folder that is one, is not used
+    (see :func:`open_data_file`): the output then goes nowhere.
+    """
     if path is not None:
         try:
-            if path.stat().st_size > _SYNC_LOG_MAX_BYTES:
+            info = os.lstat(path)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_size > _SYNC_LOG_MAX_BYTES
+                and not _is_link(path.parent)
+            ):
+                # Moves the name only, and a link at ``.1`` is replaced, not followed.
                 os.replace(path, path.with_name(path.name + ".1"))
         except OSError:
             # Missing, or still open in a running update on Windows: append.
             pass
         try:
-            return open(path, "ab")  # noqa: SIM115 - the caller closes it
+            fd = open_data_file(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+            return os.fdopen(fd, "ab")  # the caller closes it
         except OSError as exc:
             logger.warning("Cannot write the background update log %s: %s", path, exc)
     return open(os.devnull, "ab")  # noqa: SIM115 - the caller closes it
@@ -622,13 +676,16 @@ def _write_output_at_log_end() -> None:
     write over each other's lines. A handle opened here to append writes at
     the end each time. On POSIX the handle passed down already appends; this
     changes nothing there.
+
+    The log is opened as :func:`open_data_file` allows. When it refuses, the
+    output stays on the handle passed down, which ``start_sync_update`` opened
+    the same way.
     """
     path = os.environ.pop(_SYNC_LOG_ENV, None)
     if not path:
         return
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, flags, 0o644)
+        fd = open_data_file(Path(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     except OSError as exc:
         logger.warning("Cannot open the background update log %s: %s", path, exc)
         return
@@ -643,6 +700,17 @@ def _write_output_at_log_end() -> None:
         os.close(fd)
 
 
+def _log_text(text: str) -> str:
+    """``text`` on one line: each character that does not print as ``\\u{...}``.
+
+    Error text can hold a line break or a terminal escape. Written as it is,
+    it could add a line that looks like another update's outcome.
+    """
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else f"\\u{{{ord(c):04X}}}" for c in text)
+
+
 def _note(outcome: str, message: str) -> None:
     """Write one log line: time, process, outcome, message.
 
@@ -650,7 +718,7 @@ def _note(outcome: str, message: str) -> None:
     same time do not mix.
     """
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    sys.stderr.write(f"{stamp} [pid {os.getpid()}] {outcome}: {message}\n")
+    sys.stderr.write(f"{stamp} [pid {os.getpid()}] {outcome}: {_log_text(message)}\n")
     sys.stderr.flush()
 
 

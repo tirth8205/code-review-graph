@@ -416,7 +416,8 @@ does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
   finishes the work;
 - writes one line per step to `hook-sync.log` in the graph's folder
   (`.code-review-graph/` unless you moved it). The log moves to
-  `hook-sync.log.1` when it grows past 1 MB.
+  `hook-sync.log.1` when it grows past 1 MB. When that folder, the log or a
+  lock file is a link, the update does not use it: it writes no log then.
 
 `code-review-graph doctor` warns when the last background update failed or was
 stopped. To run the same update and wait for it, run

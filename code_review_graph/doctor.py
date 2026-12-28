@@ -766,14 +766,19 @@ def _sync_block_waits(text: str, pre_commit: bool = False) -> bool:
 
 
 def _last_background_update(root: Path) -> tuple[str, str, Path] | None:
-    """``(outcome, message, log)`` for the last background update that ended."""
-    from .hook_update import sync_log_path
+    """``(outcome, message, log)`` for the last background update that ended.
+
+    A log that is a link, or sits in a data folder that is one, is ignored. The
+    message is made safe to print: the log is a file a repository can ship.
+    """
+    from .graph import _sanitize_name
+    from .hook_update import open_data_file, sync_log_path
 
     path = sync_log_path(root, create=False)
     if path is None:
         return None
     try:
-        with open(path, "rb") as handle:
+        with os.fdopen(open_data_file(path, os.O_RDONLY), "rb") as handle:
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - _SYNC_LOG_TAIL_BYTES))
             tail = handle.read().decode("utf-8", errors="replace")
@@ -782,7 +787,10 @@ def _last_background_update(root: Path) -> tuple[str, str, Path] | None:
     for line in reversed(tail.splitlines()):
         match = _SYNC_OUTCOME_RE.match(line.strip())
         if match:
-            return match.group(1), match.group(2), path
+            message = _sanitize_name(match.group(2), max_len=None)
+            if len(message) > 200:
+                message = _sanitize_name(match.group(2), max_len=197) + "..."
+            return match.group(1), message, path
     return None
 
 
@@ -803,8 +811,6 @@ def _check_background_updates(root: Path, waits: list[str]) -> list[Finding]:
     if last is None or last[0] == "done":
         return findings
     outcome, message, log = last
-    if len(message) > 200:
-        message = message[:197] + "..."
     if outcome == "timeout":
         findings.append(Finding(
             WARN,
