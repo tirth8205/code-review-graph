@@ -297,6 +297,34 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "default_max": 600,
         "worst_max": 2_000,
     },
+    # A radius from one symbol. The default is an ordinary function in the leaf
+    # module, the symbol-sized twin of the LEAF file above. The worst case is
+    # the fixture's most-called helper, five hops out: the same lists and
+    # ceilings as a file's radius bound it.
+    "get_impact_radius_tool:targets": {
+        "tool": "get_impact_radius_tool",
+        "default": {
+            "targets": [f"helper_{_PACKAGES - 1}_{_MODULES_PER_PACKAGE - 1}_6"],
+        },
+        "worst": {
+            "targets": "CALLEE_TARGETS", "max_depth": 5, "max_results": HUGE,
+        },
+        # Measured 624 and 22,935 under the len/4 fallback (769 and 29,483
+        # with tiktoken).
+        "default_max": 3_000,
+        "worst_max": 50_000,
+    },
+    # Names that match no symbol exactly come back as candidates, never as a
+    # radius. The worst case sends the most targets allowed, all unclear: the
+    # answer lists five of them, ten short candidate rows each.
+    "get_impact_radius_tool:unclear_targets": {
+        "tool": "get_impact_radius_tool",
+        "default": {"targets": ["helper_0_0"]},
+        "worst": {"targets": "UNCLEAR_TARGETS", "max_results": HUGE},
+        # Measured 498 and 1,955 under the len/4 fallback.
+        "default_max": 1_500,
+        "worst_max": 4_000,
+    },
     "query_graph_tool": {
         # A partial name, so this pins the cost of an ambiguous answer. The
         # full name ``helper_0_0_0`` now resolves to its one symbol.
@@ -330,6 +358,37 @@ BUDGETS: dict[str, dict[str, Any]] = {
         # Bounded only by max_results, like every other query.py pattern, so
         # the caller's own value is the ceiling.
         "worst_max": 40_000,
+    },
+    # Callers of callers. Each hop can multiply the rows, so past the first hop
+    # the reply is held to query._MAX_CALL_DEPTH_RESULTS rows whatever
+    # max_results asks, and depth itself is cut to query._MAX_CALL_DEPTH.
+    "query_graph_tool:callers_of_depth": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "CALLEE_QN", "depth": 3},
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN",
+            "depth": HUGE, "max_results": HUGE,
+        },
+        # Measured 16,965 and 16,980 under the len/4 fallback (21,672 and
+        # 21,694 with tiktoken): 100 rows either way, against 778 call sites
+        # five hops out. Without the row ceiling the worst case is several
+        # times this.
+        "default_max": 35_000,
+        "worst_max": 35_000,
+    },
+    "query_graph_tool:callers_of_depth_minimal": {
+        "tool": "query_graph_tool",
+        "default": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "depth": 3,
+            "detail_level": "minimal",
+        },
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "depth": HUGE,
+            "max_results": HUGE, "detail_level": "minimal",
+        },
+        # Five rows; measured 332 and 347 under the len/4 fallback.
+        "default_max": 2_000,
+        "worst_max": 2_000,
     },
     # A route is one answer, so neither max_results nor the minimal cap cuts it.
     # What bounds it is _MAX_ROUTE_HOPS rows. This walks one helper chain across
@@ -634,6 +693,16 @@ def _resolve_kwargs(kwargs: dict[str, Any], repo: dict[str, Any]) -> dict[str, A
             resolved[key] = _pick_row(repo, _COMMUNITY_SQL, 1)
         elif value == "CALLEE_QN":
             resolved[key] = _pick_row(repo, _CALLEE_SQL, 0)
+        elif value == "CALLEE_TARGETS":
+            resolved[key] = [_pick_row(repo, _CALLEE_SQL, 0)]
+        elif value == "UNCLEAR_TARGETS":
+            # Module prefixes such as ``helper_0_1``: no symbol has one as its
+            # whole name, so each comes back with its close matches.
+            resolved[key] = [
+                f"helper_{pkg}_{mod}"
+                for pkg in range(_PACKAGES)
+                for mod in range(_MODULES_PER_PACKAGE)
+            ][:query._MAX_IMPACT_TARGETS]
         elif value == "REFACTOR_ID":
             resolved[key] = repo["refactor_id"]
         elif value == "FLOOD_NAMES":
@@ -857,6 +926,13 @@ MAX_CEILINGS = {
     "query._MAX_LARGE_FUNCTIONS_STANDARD": (query._MAX_LARGE_FUNCTIONS_STANDARD, 100),
     "query._MAX_LARGE_FUNCTIONS_MINIMAL": (query._MAX_LARGE_FUNCTIONS_MINIMAL, 25),
     "query._MAX_TRAVERSAL_TOKEN_BUDGET": (query._MAX_TRAVERSAL_TOKEN_BUDGET, 10_000),
+    "query._MAX_IMPACT_TARGETS": (query._MAX_IMPACT_TARGETS, 50),
+    "query._MAX_UNRESOLVED_TARGETS_SHOWN": (query._MAX_UNRESOLVED_TARGETS_SHOWN, 5),
+    "query._MAX_TARGET_CANDIDATES_STANDARD": (query._MAX_TARGET_CANDIDATES_STANDARD, 10),
+    "query._MAX_TARGET_CANDIDATES_MINIMAL": (query._MAX_TARGET_CANDIDATES_MINIMAL, 5),
+    "query._MAX_CALL_DEPTH": (query._MAX_CALL_DEPTH, 5),
+    "query._MAX_CALL_DEPTH_NODES": (query._MAX_CALL_DEPTH_NODES, 1_000),
+    "query._MAX_CALL_DEPTH_RESULTS": (query._MAX_CALL_DEPTH_RESULTS, 100),
 }
 
 
