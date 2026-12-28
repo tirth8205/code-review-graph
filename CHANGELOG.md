@@ -10,6 +10,14 @@
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
 
+### Fixed
+
+- Java: a call that only an inherited overload fits, such as `d.text()` when
+  `Doc` declares `text(String)` and its superclass `text()`, now links to the
+  ancestor's method and no longer to `Doc.text`. The number of arguments is
+  compared, not their types. A superclass in the default package is found by
+  its folder. Rebuild the graph to update stored calls (#1356).
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

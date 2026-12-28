@@ -375,6 +375,11 @@ CLAIMED_ENDPOINT_KEY = "claimed_endpoint"
 #: ``GraphStore._resolve_inherited_endpoints``.
 INHERITED_ENDPOINT_KEY = "inherited_endpoint"
 
+#: ``edges.extra`` key holding how many arguments a Java call passes, so a method
+#: that cannot take them is not where the call goes. Absent when the parser is
+#: not sure, as when one stored edge stands for two calls.
+ARGUMENT_COUNT_KEY = "argument_count"
+
 #: ``edges.extra`` key naming the class a call went through when the bare-name
 #: resolver bound it to a method that class inherits.
 INHERITED_THROUGH_KEY = "inherited_through"

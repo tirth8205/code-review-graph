@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
@@ -308,6 +310,137 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
     assert inherited["extra"]["inherited_endpoint"] == f"{root}/src/owner/Pet.java::Pet.getName"
     # It was a self-loop: ``pet.addVisit`` sent to ``Owner.addVisit``.
     assert direct["target"] == f"{root}/src/owner/Pet.java::Pet.addVisit"
+
+
+JAVA_OVERLOAD = {
+    "src/Base.java": (
+        "public class Base {\n"
+        "    public String text() { return null; }\n"
+        "}\n"
+    ),
+    "src/Doc.java": (
+        "public class Doc extends Base {\n"
+        "    public Doc text(String value) { return this; }\n"
+        "}\n"
+    ),
+    "src/Use.java": (
+        "public class Use {\n"
+        "    static String none(Doc d) { return d.text(); }\n"
+        "    static Doc one(Doc d) { return d.text(\"x\"); }\n"
+        "}\n"
+    ),
+}
+
+
+def test_java_call_only_the_inherited_overload_fits_reaches_the_ancestor(tmp_path):
+    """``Doc`` adds ``text(String)``; ``d.text()`` still runs ``Base.text()``. See: #1356"""
+    store = _build(tmp_path, JAVA_OVERLOAD)
+    root = tmp_path.resolve()
+    try:
+        none = _call_from(store, "Use.none", "text")
+        one = _call_from(store, "Use.one", "text")
+    finally:
+        store.close()
+
+    assert none["target"] == f"{root}/src/Base.java::Base.text"
+    assert none["extra"]["inherited_endpoint"] == f"{root}/src/Doc.java::Doc.text"
+    assert one["target"] == f"{root}/src/Doc.java::Doc.text"
+    assert "inherited_endpoint" not in one["extra"]
+
+
+def test_java_ancestor_that_cannot_take_the_arguments_is_passed_over(tmp_path):
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Base.java": (
+            "public class Base extends Root {\n"
+            "    public Base text(String a, String b) { return this; }\n"
+            "}\n"
+        ),
+        "src/Root.java": (
+            "public class Root {\n"
+            "    public String text() { return null; }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.none", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Root.java::Root.text"
+
+
+@pytest.mark.parametrize("params, call", [
+    ("String... parts", ""),
+    ("String... parts", '"a", "b", "c"'),
+    ("java.util.Map<String, Integer> counts", "null"),
+    ("@Named(\"a, b\") String value", '"x"'),
+    ("final int[] values /* one, two */", "new int[] {1, 2}"),
+    ("Doc this, String value", '"x"'),
+])
+def test_java_method_that_takes_the_arguments_keeps_the_call(tmp_path, params, call):
+    """Commas that separate no parameter, and varargs, do not move a call."""
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Doc.java": (
+            "public class Doc extends Base {\n"
+            f"    public String text({params}) {{ return null; }}\n"
+            "}\n"
+        ),
+        "src/Use.java": (
+            "public class Use {\n"
+            f"    static String use(Doc d) {{ return d.text({call}); }}\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.use", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Doc.java::Doc.text"
+
+
+def test_java_two_argument_counts_on_one_line_stay_on_the_subclass(tmp_path):
+    """One stored edge stands for both calls, so its count proves nothing."""
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Use.java": (
+            "public class Use {\n"
+            "    static String both(Doc d) { d.text(\"x\"); return d.text(); }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.both", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Doc.java::Doc.text"
+
+
+def test_java_an_update_moves_the_call_as_the_overload_comes_and_goes(tmp_path):
+    root = tmp_path.resolve()
+    store = _build(root, JAVA_OVERLOAD)
+    try:
+        for text, target in (
+            (
+                "public class Doc extends Base {\n"
+                "    public String text() { return null; }\n"
+                "}\n",
+                "src/Doc.java::Doc.text",
+            ),
+            (JAVA_OVERLOAD["src/Doc.java"], "src/Base.java::Base.text"),
+        ):
+            _write(root, {"src/Doc.java": text})
+            _parse_into(store, root, "src/Doc.java")
+            run_post_processing(store)
+            assert _call_from(store, "Use.none", "text")["target"] == f"{root}/{target}"
+    finally:
+        store.close()
 
 
 def test_java_this_call_reaches_the_ancestor(tmp_path):

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .parser import EdgeInfo, NodeInfo
 
 from .constants import (
+    ARGUMENT_COUNT_KEY,
     BFS_ENGINE,
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
@@ -53,7 +54,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
-from .inheritance import InheritanceIndex
+from .inheritance import InheritanceIndex, java_params_accept
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -851,6 +852,12 @@ def _same_owner(parent_name: Optional[str], owner: str) -> bool:
     want = owner.split(".")
     depth = min(len(have), len(want))
     return have[-depth:] == want[-depth:]
+
+
+def _argument_count(extra: dict) -> Optional[int]:
+    """How many arguments a Java call passes, when the parser recorded it."""
+    count = extra.get(ARGUMENT_COUNT_KEY)
+    return count if isinstance(count, int) else None
 
 
 def _load_edge_extra(extra: Optional[str]) -> dict:
@@ -3390,6 +3397,7 @@ class GraphStore:
         and import evidence applies.
         """
         receiver = edge_extra.get("receiver")
+        arguments = _argument_count(edge_extra)
         owner: Optional[str]
         if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
             receiver_type = edge_extra.get("receiver_type")
@@ -3422,10 +3430,10 @@ class GraphStore:
             return None
 
         if receiver not in _SUPER_RECEIVERS:
-            own = inheritance.method_of(owner, bare_name)
+            own = inheritance.method_of(owner, bare_name, arguments)
             if own is not None:
                 return [own], None
-        inherited = inheritance.inherited_method(owner, bare_name)
+        inherited = inheritance.inherited_method(owner, bare_name, arguments)
         if inherited is not None:
             return [inherited], owner
         if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
@@ -3754,6 +3762,11 @@ class GraphStore:
         where a fresh parse and this pass would put it. TESTED_BY mirrors take
         the same path, so ``tests_for`` on the ancestor finds the test.
 
+        A Java class may declare the name and still not be where the call goes:
+        with ``text(String)`` in ``Doc`` and ``text()`` in ``Base``, ``d.text()``
+        runs ``Base.text``. Such a call moves too, when an ancestor in the graph
+        has a method that takes its arguments. See: #1356
+
         Runs before ``_settle_unbound_endpoints`` and also takes up edges that
         pass settled earlier. Returns the number of edges changed. See: #984
         """
@@ -3762,6 +3775,26 @@ class GraphStore:
         for kind, column in (
             ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
         ):
+            for row in conn.execute(
+                f"SELECT e.id, e.{column} AS endpoint, e.extra, n.params "  # noqa: S608
+                f"FROM edges e JOIN nodes n ON n.qualified_name = e.{column} "
+                "WHERE e.kind = ? AND n.language = 'java' AND n.parent_name IS NOT NULL "
+                "AND e.extra LIKE ? AND e.extra NOT LIKE ? AND e.extra NOT LIKE ?",
+                (
+                    kind,
+                    f'%"{ARGUMENT_COUNT_KEY}"%',
+                    f'%"{CLAIMED_ENDPOINT_KEY}"%',
+                    f'%"{INHERITED_ENDPOINT_KEY}"%',
+                ),
+            ).fetchall():
+                extra = _load_edge_extra(row["extra"])
+                count = _argument_count(extra)
+                if count is None or java_params_accept(row["params"], count):
+                    continue
+                if any(key in extra for key in _RESOLVER_BOUND_KEYS):
+                    continue
+                owner, _, method = row["endpoint"].rpartition(".")
+                work.append((column, row, extra, row["endpoint"], owner, method))
             # Only a fixed column name reaches the SQL text.
             for row in conn.execute(
                 f"SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e "  # noqa: S608
@@ -3820,11 +3853,12 @@ class GraphStore:
         reverts: dict[str, list[tuple[str, str, str, float, int]]] = {}
         for column, row, extra, written, owner, method in work:
             target: Optional[str] = None
+            arguments = _argument_count(extra)
             if (
                 inheritance.is_class(owner)
-                and inheritance.method_of(owner, method) is None
+                and inheritance.method_of(owner, method, arguments) is None
             ):
-                target = inheritance.inherited_method(owner, method)
+                target = inheritance.inherited_method(owner, method, arguments)
             if target is not None:
                 desired = dict(extra)
                 desired[INHERITED_ENDPOINT_KEY] = written
