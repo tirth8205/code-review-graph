@@ -9,9 +9,11 @@ review. Added in PR #1363.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1042,6 +1044,70 @@ def test_shape_check_reads_no_file_the_graph_does_not_hold(repo, monkeypatch):
     )
     assert _shape_alike(repo, "pkg/late.py", ADDED) == set()
     assert reads == []
+
+
+def test_a_file_with_no_extension_is_known_by_its_first_line_only_when_plain(repo, tmp_path):
+    from code_review_graph.changes import _changed_file_language
+    from code_review_graph.constants import normalize_file_path
+
+    parser = CodeParser(repo)
+    _write(repo, "bin/tool", "#!/usr/bin/env python3\nprint(1)\n")
+    tool = normalize_file_path(repo / "bin" / "tool")
+    assert _changed_file_language(parser, str(repo), tool) == "python"
+    # The same first line behind a link is not read, inside the repo or out.
+    outside = tmp_path / "outside"
+    outside.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    for name, target in (("out", outside), ("in", repo / "bin" / "tool")):
+        link = repo / "bin" / name
+        try:
+            link.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks need extra rights here")
+        assert _changed_file_language(parser, str(repo), normalize_file_path(link)) is None
+
+
+def _detect_without_waiting_on(repo: Path, pipe: Path) -> dict:
+    """detect-changes, failing at once if it waits to open or read *pipe*."""
+    result: dict = {}
+    worker = threading.Thread(
+        target=lambda: result.update(detect_changes_func(base="HEAD~1", repo_root=str(repo))),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=30)
+    if worker.is_alive():
+        try:
+            # Let the stuck open finish, so the thread ends.
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        pytest.fail("detect-changes waited on a pipe a committed link leads to")
+    return result
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+@pytest.mark.parametrize("old_target", [None, os.devnull], ids=["new-link", "retargeted-link"])
+def test_detect_changes_never_opens_a_link_with_no_extension(repo, tmp_path, old_target):
+    # A link with no extension sends the language check to the file's first
+    # line. Read through the link, a pipe blocks for ever; under the MCP
+    # server, /dev/stdin is the client's own requests.
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    link = repo / "bin" / "run"
+    link.parent.mkdir()
+    try:
+        if old_target is not None:
+            link.symlink_to(old_target)
+            _commit(repo, "add a link")
+            _update(repo)
+            link.unlink()
+        link.symlink_to(pipe)
+    except OSError:
+        pytest.skip("symlinks need extra rights here")
+    _commit(repo, "point the link at a pipe")
+    _update(repo)
+    result = _detect_without_waiting_on(repo, pipe)
+    assert result["status"] == "ok"
 
 
 def test_blobs_at_reads_old_files_in_one_call(repo):

@@ -49,7 +49,14 @@ from .graph import (
     node_to_dict,
     qualified_name_of,
 )
-from .parser import CodeParser, NodeInfo, _repo_relative_path, is_test_file, normalize_file_path
+from .parser import (
+    _SHEBANG_PROBE_BYTES,
+    CodeParser,
+    NodeInfo,
+    _repo_relative_path,
+    is_test_file,
+    normalize_file_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1478,12 +1485,23 @@ def _added_lines_keep_shape(
     return True
 
 
-def _working_file_bytes(repo_root: str, file_path: str) -> bytes | None:
-    """The bytes of a changed file as it is now, or None.
+_NO_WAIT_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_BINARY", 0)
+)
 
-    Only a plain file of at most ``_MAX_SHAPE_CHECK_BYTES`` whose real path
-    is inside the repository is read. A symlink, a device, a pipe, a file
-    that leads out of the repository or a larger file gives None unread.
+
+def _plain_repo_file_head(
+    repo_root: str, file_path: str, limit: int, max_size: int | None = None,
+) -> bytes | None:
+    """Up to *limit* bytes of a plain file inside the repository, or None.
+
+    A symlink, a device, a pipe, a file that leads out of the repository or
+    one larger than *max_size* gives None unread. The file is opened without
+    waiting and checked again once open, so one swapped for a pipe in
+    between cannot block the read.
     """
     from .incremental import path_within_repo  # here: incremental imports much
 
@@ -1493,16 +1511,51 @@ def _working_file_bytes(repo_root: str, file_path: str) -> bytes | None:
         return None
     if (
         not stat.S_ISREG(info.st_mode)
-        or info.st_size > _MAX_SHAPE_CHECK_BYTES
+        or (max_size is not None and info.st_size > max_size)
         or not path_within_repo(repo_root, file_path)
     ):
         return None
     try:
-        with open(file_path, "rb") as handle:
-            data = handle.read(_MAX_SHAPE_CHECK_BYTES + 1)
+        handle = os.fdopen(os.open(file_path, _NO_WAIT_OPEN_FLAGS), "rb")
     except OSError:
         return None
-    return data if len(data) <= _MAX_SHAPE_CHECK_BYTES else None
+    with handle:
+        try:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            return handle.read(limit)
+        except OSError:
+            return None
+
+
+def _working_file_bytes(repo_root: str, file_path: str) -> bytes | None:
+    """The bytes of a changed file as it is now, or None.
+
+    Only a plain file of at most ``_MAX_SHAPE_CHECK_BYTES`` whose real path
+    is inside the repository is read. A symlink, a device, a pipe, a file
+    that leads out of the repository or a larger file gives None unread.
+    """
+    data = _plain_repo_file_head(
+        repo_root, file_path, _MAX_SHAPE_CHECK_BYTES + 1, _MAX_SHAPE_CHECK_BYTES,
+    )
+    if data is None or len(data) > _MAX_SHAPE_CHECK_BYTES:
+        return None
+    return data
+
+
+def _changed_file_language(parser: CodeParser, repo_root: str, file_path: str) -> str | None:
+    """The language of a changed file, from its name.
+
+    A file with no extension is known by its first line, which is read only
+    from a plain file inside the repository. The parser's own probe would
+    follow a symlink, so a committed link to a pipe or to ``/dev/stdin``
+    would block, or eat the MCP client's input.
+    """
+    path = Path(file_path)
+    head = b""
+    if not path.suffix:
+        head = _plain_repo_file_head(repo_root, file_path, _SHEBANG_PROBE_BYTES) or b""
+    return parser.detect_language(path, head)
 
 
 def _old_lines_parse_alike(
@@ -1524,11 +1577,13 @@ def _old_lines_parse_alike(
     """
     candidates: list[tuple[str, str, str]] = []
     for file_path in files:
-        language = parser.detect_language(Path(file_path))
-        if language is None or language in DOC_LANGUAGES:
+        if file_path not in diff:
             continue
         relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
-        if relative is not None and file_path in diff:
+        if relative is None:
+            continue
+        language = _changed_file_language(parser, repo_root, file_path)
+        if language is not None and language not in DOC_LANGUAGES:
             candidates.append((file_path, relative, language))
     if not candidates:
         return set(), {}
@@ -1627,7 +1682,7 @@ def _symbols_gone_since_base(
             relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
             if relative is None:
                 continue
-            language = parser.detect_language(Path(file_path))
+            language = _changed_file_language(parser, repo_root, file_path)
             if language is None or language in DOC_LANGUAGES:
                 continue
             held = deletions.get(file_path)
