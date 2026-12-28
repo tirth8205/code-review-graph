@@ -18,7 +18,9 @@
   IMPORTS_FROM and CALLS edges used to point at the old place until a full
   build. Only files the setting can reach are parsed again: those under its
   folder, those whose `extends` chain reads it, and those that import the
-  package it names. A change the import lookup does not read, such as a new
+  package it names, plus the files that import those (up to two steps, as
+  for an edited file), so a call through a re-export such as an `index.ts`
+  follows too. A change the import lookup does not read, such as a new
   script or `strict`, re-parses nothing. The graph keeps what it last saw of
   each setting, and of each file a `tsconfig.json` extends, in the new
   `js_import_settings` metadata key; the schema stays at 15. Every update

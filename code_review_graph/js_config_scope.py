@@ -592,11 +592,12 @@ class _Scope:
         """Folders whose manifest is named one of *names*, now or when last seen.
 
         The last seen name counts too: a manifest deleted in this batch can
-        still have importers that reach its folder.
+        still have importers that reach its folder. Only a name that is text
+        counts: any JSON can sit in a test fixture's ``package.json``.
         """
         found = {
             directory for directory, manifest in self.manifests()
-            if manifest.get("name") in names
+            if isinstance(manifest.get("name"), str) and manifest["name"] in names
         }
         found |= {
             directory for directory, name in self.recorded_names.items() if name in names

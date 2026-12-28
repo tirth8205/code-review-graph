@@ -1113,6 +1113,100 @@ def test_alias_range_change_reaches_its_importers(tmp_path, parsed, mode):
         store.close()
 
 
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+@pytest.mark.parametrize("odd_name", [["not", "a", "string"], {"bad": True}])
+def test_manifest_with_a_name_that_is_not_text_stops_nothing(tmp_path, parsed, mode, odd_name):
+    # A test fixture can hold any JSON. A name that is a list or an object
+    # used to raise here, so no setting change was followed until a build.
+    repo = _workspace_repo(tmp_path, {
+        "tests/fixtures/odd/package.json": {"name": odd_name},
+        "tsconfig.json": {"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}}},
+        "src/lib/util.ts": UTIL,
+        "src/other/util.ts": OTHER_UTIL,
+        "src/app/main.ts": IMPORTER,
+    })
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "packages/shared/package.json", {
+            "name": "@acme/next", "main": "./src/index.ts",
+        })
+        result = _update(repo, store, mode, ["packages/shared/package.json"])
+        assert result["config_changes"] == ["packages/shared/package.json"]
+        assert _imports(store, repo, "apps/web/src/next.ts") == {
+            "packages/shared/src/index.ts",
+        }
+        _assert_matches_full_build(repo, store)
+
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        result = _update(repo, store, mode, ["tsconfig.json"])
+        assert result["config_changes"] == ["tsconfig.json"]
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _barrel_repo(tmp_path: Path) -> Path:
+    # packages/ui/index.ts passes Button on through its own tsconfig alias.
+    # apps/web/main.ts calls Button through it, and apps/web/view.ts through
+    # a second barrel in apps/web.
+    return _repo(tmp_path, {
+        "package.json": {"name": "root", "private": True, "workspaces": ["packages/*", "apps/*"]},
+        "packages/ui/package.json": {"name": "@acme/ui", "main": "index.ts"},
+        "packages/ui/tsconfig.json": {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v1/*"]}},
+        },
+        "packages/ui/src/v1/button.ts": "export function Button(): number { return 1; }\n",
+        "packages/ui/src/v2/button.ts": "export function Button(): number { return 2; }\n",
+        "packages/ui/index.ts": 'export { Button } from "@/button";\n',
+        "apps/web/package.json": {"name": "web", "dependencies": {"@acme/ui": "workspace:*"}},
+        "apps/web/main.ts": (
+            'import { Button } from "@acme/ui";\n'
+            "export function page(): number { return Button(); }\n"
+        ),
+        "apps/web/lib.ts": 'export { Button } from "@acme/ui";\n',
+        "apps/web/view.ts": (
+            'import { Button } from "./lib";\n'
+            "export function view(): number { return Button(); }\n"
+        ),
+        "apps/docs/package.json": {"name": "docs"},
+        "apps/docs/page.ts": "export const page = 1;\n",
+    })
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_importer_of_a_reached_barrel_follows_the_new_target(tmp_path, parsed, mode):
+    repo = _barrel_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        assert _calls(store, repo, "apps/web/main.ts") == {"packages/ui/src/v1/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/view.ts") == {"packages/ui/src/v1/button.ts::Button"}
+
+        _write(repo, "packages/ui/tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v2/*"]}},
+        })
+        result = _update(repo, store, mode, ["packages/ui/tsconfig.json"])
+
+        assert result["config_changes"] == ["packages/ui/tsconfig.json"]
+        # The barrel's bytes did not change, but what it passes on did, so
+        # the files that call through it are parsed too.
+        assert {"apps/web/main.ts", "apps/web/view.ts"} <= parsed.sources
+        assert "apps/docs/page.ts" not in parsed.sources
+        assert _calls(store, repo, "apps/web/main.ts") == {"packages/ui/src/v2/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/view.ts") == {"packages/ui/src/v2/button.ts::Button"}
+        _assert_matches_full_build(repo, store)
+
+        # Seen once: the next update parses nothing again.
+        parsed.clear()
+        result = _update(repo, store, mode, ["packages/ui/tsconfig.json"])
+        assert parsed.sources == set()
+        assert result["config_changes"] == []
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------------------
 # Building blocks
 # ---------------------------------------------------------------------------

@@ -3176,6 +3176,45 @@ def find_dependents(
     return DependentList(list(all_dependents))
 
 
+def _importers_of_reached_files(
+    store: GraphStore, repo_root: Path, reached: set[str],
+) -> set[str]:
+    """Files that import the files a setting change reached, and theirs.
+
+    A reached file is parsed again with the same bytes, so the loop over
+    changed files never asks who imports it. Yet it can pass on what it
+    imports (``export { x } from "@/x"``), and a file that calls through it
+    must be resolved again too. Same hops and limit as
+    :func:`find_dependents`, from all reached files at once. Returns
+    repository-relative paths outside *reached*.
+    """
+    visited = {normalize_file_path(repo_root / rel_path) for rel_path in reached}
+    frontier = set(visited)
+    found: set[str] = set()
+    for _hop in range(_MAX_DEPENDENT_HOPS):
+        next_frontier: set[str] = set()
+        for file_path in frontier:
+            next_frontier |= _single_hop_dependents(store, file_path) - visited
+        visited |= next_frontier
+        found |= next_frontier
+        frontier = next_frontier
+        if not frontier:
+            break
+        if len(found) > _MAX_DEPENDENT_FILES:
+            logger.warning(
+                "Importers of the files a setting change reached capped at %d files",
+                len(found),
+            )
+            break
+    relative: set[str] = set()
+    for file_path in found:
+        try:
+            relative.add(str(Path(file_path).relative_to(repo_root)))
+        except ValueError:
+            relative.add(file_path)
+    return relative
+
+
 def _parse_single_file(
     args: tuple[str, str],
 ) -> tuple[str, list, list, str | None, str]:
@@ -3708,7 +3747,9 @@ def incremental_update(
             except ValueError:
                 dependent_files.add(d)
 
-    dependent_files |= config_scope.files
+    if config_scope.files:
+        dependent_files |= config_scope.files
+        dependent_files |= _importers_of_reached_files(store, repo_root, config_scope.files)
 
     # Combine changed + dependent
     all_files = set(changed_files) | dependent_files | (identity_pending or set())
