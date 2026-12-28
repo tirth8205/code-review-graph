@@ -1157,6 +1157,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             target=args.target,
             repo_root=root,
             **({"to": args.to} if args.to else {}),
+            **({"depth": args.depth} if args.depth is not None else {}),
         )
     elif args.command == "impact":
         result = tools.get_impact_radius(
@@ -1167,6 +1168,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             base=args.base,
             detail_level=args.detail_level,
             max_files=args.max_files,
+            **({"targets": args.targets} if args.targets else {}),
         )
     elif args.command == "search":
         result = tools.semantic_search_nodes(
@@ -1283,6 +1285,19 @@ def _warn_failed_files(result: dict) -> None:
     )
 
 
+def _print_build_summary(result: dict) -> None:
+    """Print the short summary a build or update ends with, if it has one.
+
+    Files no parser reads, the slowest files with the line that skips each,
+    and a note when the repository is too small for the graph to help much.
+    See :mod:`code_review_graph.build_summary`.
+    """
+    from .build_summary import render_lines
+
+    for line in render_lines(result.get("build_summary")):
+        print(line)
+
+
 def _open_graph_store(db_path: Path, command: str):
     """Open a store; CLI builds request recovery inside their write lock."""
     from .tools._common import _open_graph_store as open_store
@@ -1368,6 +1383,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             )
             if result.get("errors"):
                 print(f"Errors: {len(result['errors'])}")
+            _print_build_summary(result)
             if parsed == 0 and not result.get("errors"):
                 # An empty graph is a working build of the wrong folder far
                 # more often than a project with nothing in it.
@@ -1432,6 +1448,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                     f"{nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
+            _print_build_summary(result)
         _warn_failed_files(result)
         _report_pending_passes(result, args.quiet)
 
@@ -2484,6 +2501,10 @@ def build_parser() -> argparse.ArgumentParser:
     query_cmd.add_argument(
         "--to", default=None, help="For path_to: the node or file to reach",
     )
+    query_cmd.add_argument(
+        "--depth", type=_positive_int, default=None,
+        help="For callers_of and callees_of: hops to walk (default 1; more than 5 is cut to 5)",
+    )
     query_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
     impact_cmd = sub.add_parser("impact", help="Analyse the blast radius of changes")
@@ -2492,6 +2513,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         help="Changed files (auto-detected when omitted)",
+    )
+    impact_cmd.add_argument(
+        "--targets",
+        nargs="+",
+        default=None,
+        metavar="SYMBOL",
+        help="Symbols to start from, by qualified or plain name (at most 50)",
     )
     impact_cmd.add_argument("--depth", type=_non_negative_int, default=2)
     impact_cmd.add_argument("--max-results", type=_positive_int, default=500)
@@ -2755,6 +2783,8 @@ def build_parser() -> argparse.ArgumentParser:
         "daemon": daemon_cmd,
         "visualize": vis_cmd,
         "detect-changes": detect_cmd,
+        "query": query_cmd,
+        "impact": impact_cmd,
     })
     return ap
 
@@ -2812,6 +2842,26 @@ def _dispatch() -> None:
         and (not args.old_name or not args.new_name)
     ):
         _SUBCOMMANDS["refactor"].error("rename requires --old-name and --new-name")
+
+    if args.command == "query" and args.depth not in (None, 1):
+        from .constants import DEPTH_PATTERNS
+
+        if args.pattern not in DEPTH_PATTERNS:
+            _SUBCOMMANDS["query"].error(
+                "--depth applies to callers_of and callees_of only; "
+                "use impact --targets for a wider radius"
+            )
+
+    if args.command == "impact" and args.targets:
+        from .constants import MAX_IMPACT_TARGETS
+
+        if any(not target.strip() for target in args.targets):
+            _SUBCOMMANDS["impact"].error("--targets takes symbol names, not empty values")
+        if len({target.strip() for target in args.targets}) > MAX_IMPACT_TARGETS:
+            _SUBCOMMANDS["impact"].error(
+                f"--targets takes at most {MAX_IMPACT_TARGETS} symbols; "
+                "use --files for a larger change"
+            )
 
     if args.command == "detect-changes" and args.details and args.brief:
         # The extra sections are JSON for a renderer; the panel has no room

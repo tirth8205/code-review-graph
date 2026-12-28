@@ -27,6 +27,7 @@ from fastmcp.prompts import Message
 
 from . import __version__
 from . import incremental as _incremental
+from .build_summary import shape_build_summary
 from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
 
 # The graph store and incremental module load with the server anyway (the
@@ -357,10 +358,11 @@ SERVER_INSTRUCTIONS = (
     "phase of work - coding, debugging, planning, brainstorming, refactoring, review - "
     "not only code review:\n"
     "- who calls / references symbol X -> query_graph_tool pattern=callers_of / "
-    "references_to\n"
+    "references_to (depth=2 for callers of callers)\n"
     "- which files import module or file X -> query_graph_tool pattern=importers_of\n"
     "- which tests cover X -> query_graph_tool pattern=tests_for\n"
-    "- what breaks if X changes (blast radius) -> get_impact_radius_tool\n"
+    "- what breaks if X changes (blast radius) -> get_impact_radius_tool "
+    "targets=[X] for a symbol, changed_files=[...] for files\n"
     "- what a diff or branch touches -> detect_changes_tool, get_review_context_tool\n"
     "- how modules depend on each other -> get_architecture_overview_tool, "
     "list_communities_tool\n"
@@ -404,6 +406,7 @@ async def build_or_update_graph_tool(
     recurse_submodules: Optional[bool] = None,
     embedding_provider: Optional[str] = None,
     embedding_model: Optional[str] = None,
+    detail_level: str = "standard",
 ) -> dict:
     """Build or incrementally update the code knowledge graph.
 
@@ -437,6 +440,10 @@ async def build_or_update_graph_tool(
         embedding_model: Exact model for an explicit post-build embedding
             refresh. Must be supplied with embedding_provider. Default: disabled.
             For "local", only the CRG_EMBEDDING_MODEL name is accepted.
+        detail_level: "standard" (default) returns ``build_summary`` as
+            fields: files no parser reads, slow or large files with the line
+            that skips each in .code-review-graphignore, and a small-repo
+            note. "minimal" returns it as one ``text`` string.
     """
     # The blocking full_build / incremental_update work runs on a worker
     # thread via _offload so the stdio event loop stays responsive. Without
@@ -451,11 +458,14 @@ async def build_or_update_graph_tool(
             return _refused(refusal)
     return await _offload(
         "build_or_update_graph_tool",
-        lambda: build_or_update_graph(
-            full_rebuild=full_rebuild, repo_root=root, base=base,
-            postprocess=postprocess, recurse_submodules=recurse_submodules,
-            embedding_provider=embedding_provider,
-            embedding_model=embedding_model,
+        lambda: shape_build_summary(
+            build_or_update_graph(
+                full_rebuild=full_rebuild, repo_root=root, base=base,
+                postprocess=postprocess, recurse_submodules=recurse_submodules,
+                embedding_provider=embedding_provider,
+                embedding_model=embedding_model,
+            ),
+            detail_level,
         ),
         root,
         # Writes graph.db for as long as the repository takes. A timeout
@@ -558,11 +568,20 @@ async def get_impact_radius_tool(
     detail_level: str = "standard",
     resolution: str = "all",
     max_files: int = 25,
+    targets: Optional[list[str]] = None,
 ) -> dict:
-    """Analyze the blast radius of changed files in the codebase.
+    """Analyze the blast radius of changed files or symbols: what breaks if X changes.
 
     Shows which functions, classes, and files are impacted by changes.
-    Auto-detects changed files from git if not specified.
+    Pass targets to start from symbols; with neither targets nor
+    changed_files, the changed files are found from git.
+
+    A target names one symbol by qualified name (``path::Class.method``) or
+    plain name. A plain name that several symbols share, or that no symbol
+    has, is not guessed: the answer is ``status: "ambiguous"`` or
+    ``"not_found"`` with ``unresolved_targets`` listing candidates for each
+    such target, a ``confidence`` note, and no radius. Re-run with a
+    qualified_name from the candidates.
 
     An impacted node that calls or references the changed code directly also
     carries the ``call_site`` (file and line) it does so at, and
@@ -570,7 +589,8 @@ async def get_impact_radius_tool(
     were never bound to it, so an empty radius is not mistaken for proof.
 
     Args:
-        changed_files: List of changed file paths (relative to repo root). Auto-detected if omitted.
+        changed_files: List of changed file paths (relative to repo root).
+            Auto-detected if omitted and no targets are given.
         max_depth: Number of hops to traverse in the dependency graph. Default: 2.
         max_results: How many impacted nodes to traverse to. Default: the
             CRG_MAX_IMPACT_NODES setting, or 500. Each list in the response also
@@ -584,6 +604,11 @@ async def get_impact_radius_tool(
         max_files: File display limit in compact mode (default 25, maximum 200).
             Does not reduce the graph traversal budget set by max_results.
         resolution: "all" (default) or "direct" to traverse only calls bound to an indexed node.
+        targets: Up to 50 symbols to start from, by qualified name or plain
+            name. A class brings its methods. A symbol that is all of its file
+            gives the same radius as that file. Taken together with
+            changed_files when both are given. An empty list counts as not
+            given.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -592,7 +617,7 @@ async def get_impact_radius_tool(
             changed_files=changed_files, max_depth=max_depth,
             max_results=max_results,
             repo_root=root, base=base, detail_level=detail_level,
-            resolution=resolution, max_files=max_files,
+            resolution=resolution, max_files=max_files, targets=targets,
         ),
         root,
     )
@@ -607,6 +632,7 @@ async def query_graph_tool(
     max_results: int = 100,
     resolution: str = "all",
     to: Optional[str] = None,
+    depth: int = 1,
 ) -> dict:
     """Run a predefined graph query to explore code relationships.
 
@@ -637,6 +663,14 @@ async def query_graph_tool(
     indexed node and how many are bare-name matches. When some are bare-name
     matches, ``confidence`` says so in one short sentence.
 
+    callers_of and callees_of take ``depth`` to walk more than one hop:
+    depth=2 adds callers of callers. Rows past the first hop carry ``depth``
+    and ``via`` (the node one hop nearer the target), one row per node, at its
+    nearest hop, so a cycle stops instead of repeating. A row counts as
+    a guess when any hop on its way is one. For "what breaks if X changes",
+    get_impact_radius_tool(targets=[X]) also follows imports, inheritance and
+    tests.
+
     path_to picks the route whose weakest hop is strongest. Each hop's
     ``certainty`` says how it was bound: ``direct`` to that node, ``unique_name``
     through a bare name one symbol has, or ``shared_name`` through one several
@@ -653,6 +687,9 @@ async def query_graph_tool(
         resolution: "all" (default), "direct" for only calls bound to an indexed
             node, or "unresolved" for only the bare-name matches.
         to: For path_to, the node name, qualified name, or file path to reach.
+        depth: For callers_of and callees_of, hops to walk. Default 1. More
+            than 5 is cut to 5 and ``depth_capped`` says so. Past one hop a
+            reply shows at most 100 rows; ``results_omitted`` counts the rest.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -660,7 +697,7 @@ async def query_graph_tool(
         lambda: query_graph(
             pattern=pattern, target=target, repo_root=root,
             detail_level=detail_level, max_results=max_results,
-            resolution=resolution, to=to,
+            resolution=resolution, to=to, depth=depth,
         ),
         root,
     )
