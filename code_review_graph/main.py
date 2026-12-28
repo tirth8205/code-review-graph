@@ -27,6 +27,7 @@ from fastmcp.prompts import Message
 
 from . import __version__
 from . import incremental as _incremental
+from .build_summary import shape_build_summary
 from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
 
 # The graph store and incremental module load with the server anyway (the
@@ -404,6 +405,7 @@ async def build_or_update_graph_tool(
     recurse_submodules: Optional[bool] = None,
     embedding_provider: Optional[str] = None,
     embedding_model: Optional[str] = None,
+    detail_level: str = "standard",
 ) -> dict:
     """Build or incrementally update the code knowledge graph.
 
@@ -436,6 +438,10 @@ async def build_or_update_graph_tool(
         embedding_model: Exact model for an explicit post-build embedding
             refresh. Must be supplied with embedding_provider. Default: disabled.
             For "local", only the CRG_EMBEDDING_MODEL name is accepted.
+        detail_level: "standard" (default) returns ``build_summary`` as
+            fields: files no parser reads, slow or large files with the line
+            that skips each in .code-review-graphignore, and a small-repo
+            note. "minimal" returns it as one ``text`` string.
     """
     # The blocking full_build / incremental_update work runs on a worker
     # thread via _offload so the stdio event loop stays responsive. Without
@@ -450,11 +456,14 @@ async def build_or_update_graph_tool(
             return _refused(refusal)
     return await _offload(
         "build_or_update_graph_tool",
-        lambda: build_or_update_graph(
-            full_rebuild=full_rebuild, repo_root=root, base=base,
-            postprocess=postprocess, recurse_submodules=recurse_submodules,
-            embedding_provider=embedding_provider,
-            embedding_model=embedding_model,
+        lambda: shape_build_summary(
+            build_or_update_graph(
+                full_rebuild=full_rebuild, repo_root=root, base=base,
+                postprocess=postprocess, recurse_submodules=recurse_submodules,
+                embedding_provider=embedding_provider,
+                embedding_model=embedding_model,
+            ),
+            detail_level,
         ),
         root,
         # Writes graph.db for as long as the repository takes. A timeout
