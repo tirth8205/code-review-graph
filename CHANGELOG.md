@@ -38,6 +38,12 @@
   the baseline. Reports add `extra_tokens` and `extra_percent` in that case
   and keep savings nonnegative for existing clients and history readers.
 
+### Fixed
+
+- If an importer could not be read after an export was renamed, the next
+  update retries it even with an empty diff. Callers can now reappear in
+  the graph without another edit or a full rebuild.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which

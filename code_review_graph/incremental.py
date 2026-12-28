@@ -3638,6 +3638,8 @@ def incremental_update(
     if followed_gone:
         stale_files = sorted(set(stale_files) | set(followed_gone))
 
+    # A failed importer still needs a retry even if the diff is now empty.
+    dependents_pending = _load_dependents_pending(store)
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
     # still fall through to the freshness write below — otherwise an empty
     # commit leaves the graph looking stale (#952 / PR #673 review).
@@ -3645,6 +3647,7 @@ def incremental_update(
         not changed_files
         and not stale_files
         and not identity_pending
+        and not dependents_pending
         and not authoritative_git_sync
     ):
         return {
@@ -3661,7 +3664,6 @@ def incremental_update(
         }
 
     # Find dependent files (files that import from changed files)
-    dependents_pending = _load_dependents_pending(store)
     dependent_files: set[str] = set(dependents_pending)
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
