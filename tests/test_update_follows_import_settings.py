@@ -1150,25 +1150,27 @@ def test_manifest_with_a_name_that_is_not_text_stops_nothing(tmp_path, parsed, m
         store.close()
 
 
-def _barrel_repo(tmp_path: Path) -> Path:
-    # packages/ui/index.ts passes Button on through its own tsconfig alias.
-    # apps/web/main.ts calls Button through it, and apps/web/view.ts through
-    # a second barrel in apps/web.
+def _barrel_repo(tmp_path: Path, second_barrel: str) -> Path:
+    # packages/ui/index.ts passes Button on through its own tsconfig alias,
+    # which points outside packages/ui. apps/web/main.ts calls Button through
+    # it, and apps/web/view.ts through a second barrel, apps/web/lib.ts, that
+    # only re-exports. view.ts is two steps from the reached index.ts, and its
+    # old call target is not under packages/ui.
     return _repo(tmp_path, {
         "package.json": {"name": "root", "private": True, "workspaces": ["packages/*", "apps/*"]},
         "packages/ui/package.json": {"name": "@acme/ui", "main": "index.ts"},
         "packages/ui/tsconfig.json": {
-            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v1/*"]}},
+            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["../../shared/v1/*"]}},
         },
-        "packages/ui/src/v1/button.ts": "export function Button(): number { return 1; }\n",
-        "packages/ui/src/v2/button.ts": "export function Button(): number { return 2; }\n",
+        "shared/v1/button.ts": "export function Button(): number { return 1; }\n",
+        "shared/v2/button.ts": "export function Button(): number { return 2; }\n",
         "packages/ui/index.ts": 'export { Button } from "@/button";\n',
         "apps/web/package.json": {"name": "web", "dependencies": {"@acme/ui": "workspace:*"}},
         "apps/web/main.ts": (
             'import { Button } from "@acme/ui";\n'
             "export function page(): number { return Button(); }\n"
         ),
-        "apps/web/lib.ts": 'export { Button } from "@acme/ui";\n',
+        "apps/web/lib.ts": second_barrel,
         "apps/web/view.ts": (
             'import { Button } from "./lib";\n'
             "export function view(): number { return Button(); }\n"
@@ -1179,25 +1181,34 @@ def _barrel_repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("mode", UPDATE_MODES)
-def test_importer_of_a_reached_barrel_follows_the_new_target(tmp_path, parsed, mode):
-    repo = _barrel_repo(tmp_path)
+@pytest.mark.parametrize("second_barrel", [
+    'export { Button } from "@acme/ui";\n',
+    'export * from "@acme/ui";\n',
+])
+def test_importer_of_a_reached_barrel_follows_the_new_target(
+    tmp_path, parsed, mode, second_barrel,
+):
+    repo = _barrel_repo(tmp_path, second_barrel)
     store = _build(repo, parsed)
     try:
-        assert _calls(store, repo, "apps/web/main.ts") == {"packages/ui/src/v1/button.ts::Button"}
-        assert _calls(store, repo, "apps/web/view.ts") == {"packages/ui/src/v1/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/main.ts") == {"shared/v1/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/view.ts") == {"shared/v1/button.ts::Button"}
+        # A file that only re-exports still records what it imports.
+        assert _imports(store, repo, "apps/web/lib.ts") == {"packages/ui/index.ts"}
 
         _write(repo, "packages/ui/tsconfig.json", {
-            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/v2/*"]}},
+            "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["../../shared/v2/*"]}},
         })
         result = _update(repo, store, mode, ["packages/ui/tsconfig.json"])
 
         assert result["config_changes"] == ["packages/ui/tsconfig.json"]
-        # The barrel's bytes did not change, but what it passes on did, so
-        # the files that call through it are parsed too.
-        assert {"apps/web/main.ts", "apps/web/view.ts"} <= parsed.sources
+        # The barrels' bytes did not change, but what they pass on did, so the
+        # files that call through them are parsed too: main.ts and lib.ts one
+        # step from index.ts, view.ts two steps.
+        assert {"apps/web/main.ts", "apps/web/lib.ts", "apps/web/view.ts"} <= parsed.sources
         assert "apps/docs/page.ts" not in parsed.sources
-        assert _calls(store, repo, "apps/web/main.ts") == {"packages/ui/src/v2/button.ts::Button"}
-        assert _calls(store, repo, "apps/web/view.ts") == {"packages/ui/src/v2/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/main.ts") == {"shared/v2/button.ts::Button"}
+        assert _calls(store, repo, "apps/web/view.ts") == {"shared/v2/button.ts::Button"}
         _assert_matches_full_build(repo, store)
 
         # Seen once: the next update parses nothing again.
@@ -1212,6 +1223,34 @@ def test_importer_of_a_reached_barrel_follows_the_new_target(tmp_path, parsed, m
 # ---------------------------------------------------------------------------
 # Building blocks
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["barrel.ts", "barrel.js"])
+def test_a_re_export_records_an_import(tmp_path, name):
+    _write(tmp_path, "a.ts", "export function a(): number { return 1; }\n")
+    _write(tmp_path, "t.ts", "export type T = number;\n")
+    text = (
+        'export { a } from "./a";\n'
+        'export * from "./a";\n'
+        'export * as ns from "./a";\n'
+        "export { a as b };\n"
+        "export const c = 1;\n"
+    )
+    if name.endswith(".ts"):
+        text += 'export type { T } from "./t";\n'
+    _write(tmp_path, name, text)
+    parser = CodeParser(tmp_path)
+
+    _nodes, edges = parser.parse_bytes(tmp_path / name, text.encode())
+
+    imports = [
+        (Path(edge.target).name, edge.line, edge.extra.get("import_context"))
+        for edge in edges if edge.kind == "IMPORTS_FROM"
+    ]
+    expected = [("a.ts", 1, None), ("a.ts", 2, None), ("a.ts", 3, None)]
+    if name.endswith(".ts"):
+        expected.append(("t.ts", 6, "type_only"))
+    assert imports == expected
 
 
 def test_resolver_reports_the_files_a_chain_reads(tmp_path):
@@ -1271,6 +1310,69 @@ def test_setting_kind(path, kind):
 ])
 def test_may_steer_imports(path, steers):
     assert js_config_scope.may_steer_imports(path) is steers
+
+
+def test_workspace_aliases_are_not_written_out(tmp_path):
+    # Each level holds the one before ten times: a 300-byte file whose lists,
+    # written out, would hold a million items. Only the text items count.
+    lines = ['a0: &a0 ["x"]']
+    for level in range(1, 7):
+        lines.append(f"a{level}: &a{level} [" + ", ".join([f"*a{level - 1}"] * 10) + "]")
+    _write(tmp_path, "bomb/pnpm-workspace.yaml", "\n".join([*lines, "packages: [*a6]"]) + "\n")
+    _write(tmp_path, "plain/pnpm-workspace.yaml", "packages: []\n")
+
+    bomb = js_config_scope.fingerprint(tmp_path / "bomb/pnpm-workspace.yaml", "workspace")
+    plain = js_config_scope.fingerprint(tmp_path / "plain/pnpm-workspace.yaml", "workspace")
+
+    assert bomb == plain
+
+
+def test_large_workspace_file_is_hashed_not_parsed(tmp_path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a large file must not be parsed")
+
+    monkeypatch.setattr(js_config_scope._yaml, "safe_load", refuse)
+    path = tmp_path / "pnpm-workspace.yaml"
+    path.write_text("packages: ['a/*']\n" + "#" * js_config_scope._MANIFEST_MAX_BYTES)
+
+    first = js_config_scope.fingerprint(path, "workspace")
+    path.write_text("packages: ['b/*']\n" + "#" * js_config_scope._MANIFEST_MAX_BYTES)
+
+    assert first != js_config_scope.fingerprint(path, "workspace")
+
+
+def test_very_long_extends_chain_does_not_fail_a_build(tmp_path, parsed, caplog):
+    # More links than Python's call depth allows: the chain is not followed,
+    # a warning says so, and the build still stores every file.
+    files: dict[str, str | dict] = {"tsconfig.json": {"extends": "./configs/c1.json"}}
+    for index in range(1, 1200):
+        files[f"configs/c{index}.json"] = {"extends": f"./c{index + 1}.json"}
+    files["src/a.ts"] = UTIL
+    files["src/b.ts"] = 'import { helper } from "./a";\nexport const b = helper();\n'
+    repo = _repo(tmp_path, files)
+
+    with caplog.at_level("WARNING", logger="code_review_graph.js_config_scope"):
+        store = _build(repo, parsed)
+    try:
+        assert "Cannot read the extends chain of tsconfig.json" in caplog.text
+        assert "tsconfig.json" in js_config_scope.load_record(store)
+        assert _imports(store, repo, "src/b.ts") == {"src/a.ts"}
+    finally:
+        store.close()
+
+
+def test_read_settings_never_fails(tmp_path, monkeypatch, caplog):
+    def broken(*_args, **_kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(js_config_scope, "_refresh_extends_targets", broken)
+    _write(tmp_path, "package.json", {"name": "root"})
+
+    with caplog.at_level("WARNING", logger="code_review_graph.js_config_scope"):
+        record = js_config_scope.read_settings(tmp_path, ["package.json"])
+
+    assert set(record) == {"package.json"}
+    assert "Could not read every import setting" in caplog.text
 
 
 def test_full_build_starts_the_record_from_disk(tmp_path, parsed):

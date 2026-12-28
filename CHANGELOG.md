@@ -29,6 +29,13 @@
   On a graph built before this release, the first update that sees a
   setting change re-parses all it reaches once (every JS and TS file for the
   root `package.json`); run `build` to skip that.
+- A JS or TS file that only re-exports (`export { x } from "./x"`,
+  `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
+  `import` has. `importers_of` lists such a barrel, and an update that
+  changes the module now reaches the files that import through the barrel.
+  Before, a call through two barrels could keep its old target until a full
+  build. Files parsed before this release get the edge when they are next
+  parsed; run `build` to add it everywhere at once.
 
 ## [2.4.0.1] - 2026-12-15
 

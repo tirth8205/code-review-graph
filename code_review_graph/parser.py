@@ -13323,6 +13323,17 @@ class CodeParser:
             ):
                 continue
 
+            # --- JS/TS re-exports: export { x } from "./x", export * from "./x" ---
+            # The file depends on the module it passes on, as an import does.
+            # Without the edge an update never reaches a file that imports
+            # from a re-export only file when the module behind it changes.
+            if (
+                language in ("javascript", "typescript", "tsx")
+                and node_type == "export_statement"
+                and child.child_by_field_name("source") is not None
+            ):
+                self._extract_imports(child, language, source, file_path, edges)
+
             # --- Imports ---
             if node_type in import_types:
                 if self._extract_imports(

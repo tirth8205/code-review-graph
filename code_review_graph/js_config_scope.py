@@ -242,14 +242,20 @@ def _alias_target(shape: Any) -> Optional[str]:
 
 
 def _workspace_parts(raw: bytes) -> dict[str, Any]:
-    if _yaml is None:  # pragma: no cover - pyyaml is a declared dependency
+    # A large file is hashed whole: any edit to it counts as a change.
+    if _yaml is None or len(raw) > _MANIFEST_MAX_BYTES:
         return {"ws": hashlib.sha256(raw).hexdigest()[:16]}
     try:
         data = _yaml.safe_load(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError, _yaml.YAMLError):
         return {"ws": "invalid"}
     packages = data.get("packages") if isinstance(data, dict) else None
-    return {"ws": _digest(packages if isinstance(packages, list) else None)}
+    # Only the text items, as WorkspaceResolver reads them. YAML aliases keep
+    # nested lists shared; writing them out in full could take any time and
+    # memory a small file asks for.
+    if isinstance(packages, list):
+        return {"ws": _digest([item for item in packages if isinstance(item, str)])}
+    return {"ws": _digest(None)}
 
 
 def fingerprint(path: Path, kind: str) -> dict[str, Any]:
@@ -316,16 +322,22 @@ def read_settings(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[s
     record, so the next update re-parses what it reaches. Read after the
     parse, the record would hold the new shape and the edges the old one,
     and no update would ever see the change.
+
+    Never fails a build: a setting it cannot read is left out of the record,
+    and a file left out counts as changed once an update lists it.
     """
     record: dict[str, dict[str, Any]] = {}
-    for rel_path in rel_paths:
-        key = normalize_file_path(rel_path)
-        kind = setting_kind(key)
-        if kind is not None:
-            shape = fingerprint(repo_root / key, kind)
-            if shape:
-                record[key] = shape
-    _refresh_extends_targets(record, repo_root)
+    try:
+        for rel_path in rel_paths:
+            key = normalize_file_path(rel_path)
+            kind = setting_kind(key)
+            if kind is not None:
+                shape = fingerprint(repo_root / key, kind)
+                if shape:
+                    record[key] = shape
+        _refresh_extends_targets(record, repo_root)
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        logger.warning("Could not read every import setting: %s", exc)
     return record
 
 
@@ -340,7 +352,8 @@ def _refresh_extends_targets(record: dict[str, dict[str, Any]], repo_root: Path)
     for config in [path for path in record if setting_kind(path) == "tsconfig"]:
         try:
             read = resolver.files_read_by(repo_root / config)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
+            # RuntimeError covers RecursionError: a chain of very many extends.
             logger.warning("Cannot read the extends chain of %s: %s", config, exc)
             continue
         for path in read:
