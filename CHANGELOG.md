@@ -17,7 +17,9 @@
   `callees_of` and `imports_of` the row is where the node called or imported
   starts, so a node called or imported more than once is one row, and the
   summary says how many repeats were dropped. An ambiguous
-  target lists its candidates the same way. The command prints only the rows
+  target lists its candidates the same way. A control character in a path is
+  shown as a `\u{...}` escape, not dropped, so a row never names another file.
+  The command prints only the rows
   on stdout and its notes on stderr. With `--detail-level terse`, `query` exits 3 when the
   target means more than one symbol, `query` and `search` exit 4 when nothing
   matched, and an error answer exits 1. `minimal` and `standard` answers, and

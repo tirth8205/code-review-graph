@@ -449,6 +449,27 @@ class TestSanitisedNames:
             assert raw not in text
         assert all("\n" not in row and "\t" not in row for row in rows)
 
+    def test_control_characters_in_a_path_are_escaped_not_dropped(self, tmp_path):
+        # Names lose these characters, but a path that lost its \x01 would
+        # point at the clean file next to it.
+        root = tmp_path / "hand"
+        root = _hand_built_repo(tmp_path, [
+            NodeInfo(
+                kind="Function", name="login", file_path=str(root / "pkg" / name),
+                line_start=1, line_end=2, language="python",
+            )
+            for name in ("auth.py", "auth\x01.py")
+        ])
+        clean, crafted = "pkg/auth.py:1  login", "pkg/auth\\u{0001}.py:1  login"
+
+        ambiguous = _terse("callers_of", "login", root)
+        found = semantic_search_nodes("login", repo_root=str(root), detail_level="terse")
+        summary = _terse("file_summary", "pkg/auth\x01.py", root)
+
+        assert sorted(ambiguous["candidates"]) == [clean, crafted]
+        assert sorted(found["results"]) == [clean, crafted]
+        assert summary["results"] == [crafted]
+
     def test_ambiguous_and_search_rows_are_escaped_too(self, tmp_path):
         root = tmp_path / "hand"
         nodes = [

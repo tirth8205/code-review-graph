@@ -453,11 +453,20 @@ def _terse_text(text: str, max_len: int | None = _SANITIZED_NAME_MAX) -> str:
     return cut
 
 
+#: ASCII control characters. A name loses them, but a path that lost one could
+#: name another real file (``auth\x01.py`` shown as ``auth.py``).
+_PATH_CONTROL_CHARS = re.compile("[\x00-\x1f]")
+
+
 def _terse_path(path: str | None, root: Path) -> str:
     """A stored path for a terse row: POSIX, from the root, escaped, never cut."""
     if not path:
         return "?"
-    return _terse_text(_graph_relative_path(normalize_file_path(path), root), max_len=None)
+    shown = _PATH_CONTROL_CHARS.sub(
+        lambda match: f"\\u{{{ord(match.group()):04X}}}",
+        _graph_relative_path(normalize_file_path(path), root),
+    )
+    return _terse_text(shown, max_len=None)
 
 
 def _looks_like_path(text: str) -> bool:
