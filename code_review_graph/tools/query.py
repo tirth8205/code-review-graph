@@ -2780,10 +2780,15 @@ def _neighbor_entry(node: GraphNode) -> dict[str, Any]:
 class _StoredNames:
     """The names edges are keyed on, for hits already turned into dicts.
 
-    A hit's own qualified name may be cut or escaped for display. To find the
-    stored one, each file's nodes are read and escaped once, the first time
-    a hit from that file needs it, so an answer with many such hits from one
-    big file reads that file once, not once a hit.
+    A hit's own qualified name may be cut, escaped or stripped of control
+    characters for display. To find the stored one, each file's nodes are
+    read and escaped once, the first time a hit from that file needs it, so
+    an answer with many such hits from one big file reads that file once,
+    not once a hit.
+
+    A dropped character leaves no mark in the name, but the hit's path is
+    not escaped, so a path that escaping changes says the name may have
+    lost one too (``auth\\x01.py`` shown as ``auth.py``).
     """
 
     def __init__(self, store: GraphStore) -> None:
@@ -2792,9 +2797,13 @@ class _StoredNames:
 
     def of(self, hit: dict[str, Any]) -> str | None:
         qname = hit.get("qualified_name")
-        if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
-            return qname
         file_path = hit.get("file_path") or ""
+        if not qname or (
+            len(qname) < _SANITIZED_NAME_MAX
+            and "\\u{" not in qname
+            and _sanitize_name(file_path, max_len=None) == file_path
+        ):
+            return qname
         names = self._files.get(file_path)
         if names is None:
             names = {}

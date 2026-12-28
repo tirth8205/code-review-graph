@@ -451,24 +451,38 @@ class TestSanitisedNames:
 
     def test_control_characters_in_a_path_are_escaped_not_dropped(self, tmp_path):
         # Names lose these characters, but a path that lost its \x01 would
-        # point at the clean file next to it.
+        # point at the clean file next to it. A file's name is its path, so
+        # its row shows the path in both columns.
         root = tmp_path / "hand"
+        paths = [str(root / "pkg" / name) for name in ("auth.py", "auth\x01.py")]
         root = _hand_built_repo(tmp_path, [
-            NodeInfo(
-                kind="Function", name="login", file_path=str(root / "pkg" / name),
-                line_start=1, line_end=2, language="python",
+            node
+            for path in paths
+            for node in (
+                NodeInfo(
+                    kind="File", name=path, file_path=path,
+                    line_start=1, line_end=10, language="python",
+                ),
+                NodeInfo(
+                    kind="Function", name="login", file_path=path,
+                    line_start=2, line_end=3, language="python",
+                ),
             )
-            for name in ("auth.py", "auth\x01.py")
         ])
-        clean, crafted = "pkg/auth.py:1  login", "pkg/auth\\u{0001}.py:1  login"
+        clean, crafted = "pkg/auth.py:2  login", "pkg/auth\\u{0001}.py:2  login"
+        clean_file = "pkg/auth.py:1  pkg/auth.py"
+        crafted_file = "pkg/auth\\u{0001}.py:1  pkg/auth\\u{0001}.py"
 
         ambiguous = _terse("callers_of", "login", root)
         found = semantic_search_nodes("login", repo_root=str(root), detail_level="terse")
+        files = semantic_search_nodes("auth", repo_root=str(root), detail_level="terse")
         summary = _terse("file_summary", "pkg/auth\x01.py", root)
 
         assert sorted(ambiguous["candidates"]) == [clean, crafted]
         assert sorted(found["results"]) == [clean, crafted]
-        assert summary["results"] == [crafted]
+        assert clean_file in files["results"] and crafted_file in files["results"]
+        assert "pkg/auth\\u{0001}.py:1  pkg/auth.py" not in files["results"]
+        assert summary["results"] == [crafted_file, crafted]
 
     def test_ambiguous_and_search_rows_are_escaped_too(self, tmp_path):
         root = tmp_path / "hand"
