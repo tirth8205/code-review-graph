@@ -106,6 +106,17 @@ _SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", ".code-review-graph", "node_modules", "__pycache__",
     ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
 })
+_SKIP_DIRS_FOLDED = frozenset(name.casefold() for name in _SKIP_DIRS)
+
+
+def _skipped_name(name: str) -> bool:
+    """Whether a folder called *name* is one the file tools never enter.
+
+    The name is case-folded: a case-insensitive file system, the default on
+    macOS and Windows, opens ``.GIT/config`` as ``.git/config``.
+    """
+    return name.casefold() in _SKIP_DIRS_FOLDED
+
 
 FILE_TOOL_NAMES = ("list_files", "read_file", "search_text")
 
@@ -576,9 +587,13 @@ class RepoFiles:
             raise ToolInputError(f"bad path {rel!r}: {exc}") from None
         if target != self.root and not target.is_relative_to(self.root):
             raise ToolInputError(f"{rel} is outside the repository")
-        if any(part in _SKIP_DIRS for part in target.relative_to(self.root).parts):
+        if self._in_skipped_folder(target):
             raise ToolInputError(f"{rel} is not part of the source tree")
         return target
+
+    def _in_skipped_folder(self, target: Path) -> bool:
+        """Whether *target*, resolved and inside the root, is in a skipped folder."""
+        return any(_skipped_name(part) for part in target.relative_to(self.root).parts)
 
     def _rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
@@ -588,11 +603,15 @@ class RepoFiles:
             yield base
             return
         for folder, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+            dirs[:] = sorted(d for d in dirs if not _skipped_name(d))
             for name in sorted(files):
                 path = Path(folder) / name
-                # A link that leads out of the checkout is not part of it.
-                if path.is_file() and path.resolve().is_relative_to(self.root):
+                if not path.is_file():
+                    continue
+                # A link counts only if it leads to a file in the source tree:
+                # not out of the checkout, and not into .git or the graph.
+                real = path.resolve()
+                if real.is_relative_to(self.root) and not self._in_skipped_folder(real):
                     yield path
 
     def list_files(self, rel: str = "", pattern: str = "") -> str:

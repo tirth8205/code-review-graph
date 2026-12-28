@@ -543,6 +543,50 @@ def test_file_tools_skip_links_that_leave_the_checkout(built_repo, tmp_path):
         files.read_file("leak.txt")
 
 
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("read_file", {"path": ".GIT/config"}),
+        ("list_files", {"path": ".Git"}),
+        ("search_text", {"pattern": "core", "path": ".GIT"}),
+        ("read_file", {"path": ".Code-Review-Graph/graph.db"}),
+        ("search_text", {"pattern": "x", "path": "pkg/../.CODE-REVIEW-GRAPH"}),
+    ],
+)
+def test_file_tools_skip_git_and_the_graph_in_any_case(built_repo, name, args):
+    """macOS and Windows open .GIT as .git, so the skipped folders are
+    matched whatever their case (PR #1347)."""
+    with pytest.raises(ToolInputError, match="not part of the source tree"):
+        RepoFiles(built_repo).call(name, args)
+
+
+def test_file_tools_skip_links_into_git_and_the_graph(built_repo):
+    """A link inside the tree that leads into .git or the graph folder is not
+    read, listed or searched, so the without-crg arm cannot read the graph
+    (PR #1347)."""
+    (built_repo / ".git" / "marker").write_text("TOKEN_GIT\n", encoding="utf-8")
+    (built_repo / ".code-review-graph" / "marker").write_text("TOKEN_CRG\n", encoding="utf-8")
+    links = {
+        "git.txt": "../.git/marker",
+        "crg.txt": "../.code-review-graph/marker",
+        "git_case.txt": "../.GIT/marker",  # dangling where case matters
+        "gitdir": "../.git",
+    }
+    try:
+        for link, target in links.items():
+            (built_repo / "pkg" / link).symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+    files = RepoFiles(built_repo)
+
+    assert files.search_text("TOKEN_") == "No matches."
+    assert files.search_text("TOKEN_", "pkg") == "No matches."
+    assert files.list_files("pkg").splitlines() == ["pkg/helper.py", "pkg/main.py"]
+    for path in ("pkg/git.txt", "pkg/crg.txt", "pkg/gitdir/marker"):
+        with pytest.raises(ToolInputError):
+            files.read_file(path)
+
+
 def test_long_files_are_read_in_pages_and_huge_ones_not_at_all(tmp_path, monkeypatch):
     (tmp_path / "big.py").write_text(
         "".join(f"x{n} = {n}\n" for n in range(1, 1001)), encoding="utf-8",
