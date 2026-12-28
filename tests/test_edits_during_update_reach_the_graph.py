@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import cli, incremental, locking, pending_updates
+from code_review_graph.errors import ChangeDiscoveryError
 from code_review_graph.graph import GraphStore
 from code_review_graph.install_manifest import manifest_path
 from code_review_graph.locking import WriteLock
@@ -915,6 +916,51 @@ def test_watch_startup_picks_up_a_stale_note(repo, monkeypatch):
         thread.join(timeout=_BOUND)
         store.close()
     assert outcome == {}
+
+
+@flock_only
+@pytest.mark.parametrize("anchor", ["lost", "none"])
+def test_a_watcher_note_for_a_new_file_needs_no_stored_commit(repo, anchor):
+    """With no usable stored commit, Git cannot say what changed, and a pass
+    over stored hashes never adds a file. The pass reads the named files Git
+    would take instead: the new file goes in, a Git-ignored one stays out."""
+    (repo / ".gitignore").write_text("secret.py\n", encoding="utf-8")
+    for name in ("zeta", "secret"):
+        (repo / f"{name}.py").write_text(f"def {name}Helper():\n    return 1\n", encoding="utf-8")
+    record_pending_update(_db(repo), ["zeta.py", "secret.py"])
+    with GraphStore(_db(repo)) as store:
+        store.set_metadata("git_head_sha", "0" * 40 if anchor == "lost" else "")
+        assert incremental.resolve_incremental_base(repo, store) is None
+        handler = incremental._create_watch_handler(repo, store, None)
+        drain = PendingDrain(_db(repo), repo)
+        drain.run(handler.run_pending_pass)
+
+    assert not drain.left
+    assert "zetaHelper" in _names(repo, "zeta.py")
+    assert _names(repo, "secret.py") == set()
+    assert _notes(repo) == []
+
+
+@flock_only
+def test_a_watcher_note_for_a_new_file_waits_when_git_cannot_answer(repo, monkeypatch):
+    """If Git cannot say whether the new file belongs in the graph, the note
+    stays for the next update rather than being dropped."""
+
+    def no_git(*_args, **_kwargs):
+        raise ChangeDiscoveryError("git is not answering")
+
+    monkeypatch.setattr(incremental, "get_changed_files", no_git)
+    monkeypatch.setattr(incremental, "_get_untracked_files", no_git)
+    (repo / "zeta.py").write_text("def zetaHelper():\n    return 1\n", encoding="utf-8")
+    note = record_pending_update(_db(repo), ["zeta.py"])
+    with GraphStore(_db(repo)) as store:
+        handler = incremental._create_watch_handler(repo, store, None)
+        drain = PendingDrain(_db(repo), repo)
+        drain.run(handler.run_pending_pass)
+
+    assert drain.left
+    assert note is not None and note.exists()
+    assert _names(repo, "zeta.py") == set()
 
 
 def test_a_watcher_ignores_events_for_notes(tmp_path):

@@ -754,6 +754,30 @@ def graph_holds_files(repo_root: Path, store: GraphStore, files: Iterable[str]) 
     )
 
 
+def files_git_would_take(
+    repo_root: Path, store: GraphStore, files: Iterable[str],
+) -> list[str] | None:
+    """The named *files* change discovery would read, or None when Git cannot say.
+
+    For a pass that cannot ask Git what changed since the graph's commit (there
+    is none, or it is gone). A file the graph holds is kept. A new one is kept
+    only when Git tracks it, or lists it as untracked and not ignored, and
+    install did not write it: what a full build would take.
+    """
+    root = _canonical_repo_root(repo_root)
+    named = list(files)
+    new = {path for path in named if not graph_holds_files(root, store, [path])}
+    if not new:
+        return named
+    try:
+        known = set(_get_untracked_files(root, require_vcs=True))
+    except ChangeDiscoveryError as exc:
+        logger.warning("Cannot ask Git about new files in %s: %s", root, exc)
+        return None
+    known.update(get_all_tracked_files(root))
+    return [path for path in named if path not in new or path in known]
+
+
 # Bounds for the nested build-output scan.  The scan only lists directories
 # (no file stats), stops at ``CRG_MODULE_SCAN_DEPTH`` levels, never descends
 # into an already-ignored tree, and its result is cached per repository so
@@ -5413,12 +5437,14 @@ def _create_watch_handler(
             is for someone else's edit, and a note that failed the watcher
             would fail it again on every restart. A named file the graph does
             not hold yet asks for a rescan (see :func:`graph_holds_files`).
+            Returns False, so the notes stay, when Git cannot say whether
+            such a file belongs in the graph.
             """
+            named: list[str] | None = None
             if batch.rescan or not graph_holds_files(repo_root, store, batch.files):
                 # What the run that stood down would have done: Git's changes
                 # since the graph's commit, every stored file's hash, and
-                # stale files. If Git cannot answer, the hashes and stale
-                # files still can, as at start-up.
+                # stale files.
                 result = None
                 base = resolve_incremental_base(repo_root, store)
                 if base is not None:
@@ -5431,13 +5457,24 @@ def _create_watch_handler(
                             "Pending update pass for %s could not ask Git what "
                             "changed: %s", repo_root, exc,
                         )
-                if result is None:
+                if result is None and not batch.rescan:
+                    # The hash pass below never adds a file, so the new file
+                    # the note names would be lost. Read the named files Git
+                    # would take instead.
+                    named = files_git_would_take(repo_root, store, batch.files)
+                    if named is None:
+                        return False
+                elif result is None:
+                    # The hashes and stale files can still be checked, as at
+                    # start-up.
                     result = incremental_update(
                         repo_root, store, changed_files=[], follow_symlinks=follow,
                     )
             else:
+                named = list(batch.files)
+            if named is not None:
                 result = incremental_update(
-                    repo_root, store, changed_files=list(batch.files),
+                    repo_root, store, changed_files=named,
                     reconcile_stale=False, follow_symlinks=follow, keep_anchor=True,
                 )
             if result.get("errors"):

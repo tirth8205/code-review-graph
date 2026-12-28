@@ -139,7 +139,10 @@ at once, up to three times, and it looks again just after letting go. Notes stil
 to one `update` it starts in the background. A pass over named files keeps the commit the
 graph was built at, so a commit that lands meanwhile is still found by the next update. A
 named file the graph does not hold yet makes the pass a rescan, so Git's ignore rules and the
-install manifest still apply. A note is deleted only after its pass, so one left by a killed process is read by the next update.
+install manifest still apply. If the graph has no stored commit, or Git cannot diff from it,
+the watcher's pass reads just the named files Git would take; if Git cannot say, the notes
+stay. A note is deleted only after its pass, so one left by a killed process is read by the
+next update.
 `postprocess`, `embed` and `forget` run that update once they let go.
 
 ### Review context (`tools/review.py: get_review_context()`)
