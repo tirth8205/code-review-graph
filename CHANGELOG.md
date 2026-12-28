@@ -34,6 +34,12 @@
   `install` again from Python 3.11 or newer to rewrite them.
 - `detect-changes` and the affected-flows tool answer much faster when many
   flows run through the changed files.
+- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
+  faster: line numbers no longer reread the file from the start for each
+  statement.
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
 
 ### Fixed
 
@@ -44,25 +50,10 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
-- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
-  faster: line numbers no longer reread the file from the start for each
-  statement.
-
-### Fixed
-
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
-
-### Fixed
-
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
-- The CLI and GitHub Action show the extra cost when graph context exceeds
-  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
-  and keep savings nonnegative for existing clients and history readers.
-
-### Fixed
-
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
