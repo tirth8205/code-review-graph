@@ -498,20 +498,20 @@ def _terse_qualified(node: GraphNode, root: Path) -> str:
     return path if name == path else f"{path}::{name}"
 
 
-def _terse_hit_name(store: GraphStore, hit: dict[str, Any], root: Path) -> str:
+def _terse_hit_name(stored: _StoredNames, hit: dict[str, Any], root: Path) -> str:
     """The short name of a node already turned into a dict.
 
     The dict's qualified name may be cut for display, and the cut falls at
     the end, which is the part a terse row shows, so the stored name is used.
     """
-    qualified = _stored_qualified_name(store, hit) or hit.get("name") or ""
+    qualified = stored.of(hit) or hit.get("name") or ""
     return _terse_name(qualified, hit.get("file_path"), root)
 
 
-def _terse_hit_row(store: GraphStore, hit: dict[str, Any], root: Path) -> str:
+def _terse_hit_row(stored: _StoredNames, hit: dict[str, Any], root: Path) -> str:
     """The terse row for a node already turned into a dict."""
     return _terse_row(
-        hit.get("file_path"), hit.get("line_start"), _terse_hit_name(store, hit, root), root,
+        hit.get("file_path"), hit.get("line_start"), _terse_hit_name(stored, hit, root), root,
     )
 
 
@@ -553,6 +553,7 @@ def _terse_writer_row(node: GraphNode, file_path: str, line: int, root: Path) ->
 
 def _terse_query_row(
     store: GraphStore,
+    stored: _StoredNames,
     root: Path,
     pattern: str,
     row: dict[str, Any],
@@ -582,7 +583,7 @@ def _terse_query_row(
         return _terse_unresolved_row(
             spot.file_path, spot.line, _terse_name(spot.target, None, root), root,
         )
-    return _terse_hit_row(store, row, root)
+    return _terse_hit_row(stored, row, root)
 
 
 def _terse_ambiguous(
@@ -1422,9 +1423,12 @@ def query_graph(
         # the lookup scans every inheritance edge.
         unbound_inheritance: list[GraphEdge] | None | NotLookedUp = NOT_LOOKED_UP
 
+        # Reads each file's nodes at most once for all the rows of this answer.
+        stored_names = _StoredNames(store)
+
         def terse_row_for(result: dict[str, Any], edge: Any | None) -> str:
             spot = _EdgeSpot.of(edge) if isinstance(edge, GraphEdge) else None
-            return _terse_query_row(store, root, pattern, result, spot)
+            return _terse_query_row(store, stored_names, root, pattern, result, spot)
 
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
@@ -2324,18 +2328,34 @@ def _neighbor_entry(node: GraphNode) -> dict[str, Any]:
     }
 
 
-def _stored_qualified_name(store: GraphStore, hit: dict[str, Any]) -> str | None:
-    """Return the name edges are keyed on; a hit's own may be cut for display."""
-    qname = hit.get("qualified_name")
-    if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
-        return qname
-    for node in store.get_nodes_by_file(hit.get("file_path") or ""):
-        if (
-            node.line_start == hit.get("line_start")
-            and _sanitize_name(node.qualified_name) == qname
-        ):
-            return node.qualified_name
-    return qname
+class _StoredNames:
+    """The names edges are keyed on, for hits already turned into dicts.
+
+    A hit's own qualified name may be cut or escaped for display. To find the
+    stored one, each file's nodes are read and escaped once, the first time
+    a hit from that file needs it, so an answer with many such hits from one
+    big file reads that file once, not once a hit.
+    """
+
+    def __init__(self, store: GraphStore) -> None:
+        self._store = store
+        self._files: dict[str, dict[tuple[Any, str], str]] = {}
+
+    def of(self, hit: dict[str, Any]) -> str | None:
+        qname = hit.get("qualified_name")
+        if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
+            return qname
+        file_path = hit.get("file_path") or ""
+        names = self._files.get(file_path)
+        if names is None:
+            names = {}
+            for node in self._store.get_nodes_by_file(file_path):
+                # If two nodes match a hit, the first one wins.
+                names.setdefault(
+                    (node.line_start, _sanitize_name(node.qualified_name)), node.qualified_name,
+                )
+            self._files[file_path] = names
+        return names.get((hit.get("line_start"), qname), qname)
 
 
 def _attach_neighbors(
@@ -2349,8 +2369,9 @@ def _attach_neighbors(
     plus what calls it and what it calls, so returning those here is what
     stops the caller opening the same files by hand.
     """
+    stored = _StoredNames(store)
     for hit in results[:_MAX_EXPANDED_HITS]:
-        qname = _stored_qualified_name(store, hit)
+        qname = stored.of(hit)
         if not qname:
             continue
         try:
@@ -2514,6 +2535,7 @@ def semantic_search_nodes(
             # The same shape as a terse query_graph answer: ``total`` and
             # ``truncated`` only repeat result_count and results_omitted.
             # ``search_mode`` stays, since it says how the hits were found.
+            stored_names = _StoredNames(store)
             terse_response: dict[str, Any] = {
                 "status": "ok",
                 "query": query,
@@ -2521,7 +2543,7 @@ def semantic_search_nodes(
                 "summary": summary,
                 "result_count": total,
                 "results_omitted": bounds["results_omitted"],
-                "results": [_terse_hit_row(store, hit, root) for hit in results],
+                "results": [_terse_hit_row(stored_names, hit, root) for hit in results],
             }
             if lower_bound:
                 terse_response["total_is_lower_bound"] = True

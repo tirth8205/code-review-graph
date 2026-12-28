@@ -498,6 +498,58 @@ class TestSanitisedNames:
         )
         assert found["results"] == [expected]
 
+    def test_long_names_read_each_file_once(self, tmp_path, monkeypatch):
+        """Rows with cut or escaped names read their file's nodes once, not once a row.
+
+        A deep folder or long names push every qualified name past the cap,
+        and each such row needs the stored name. Reading the whole file again
+        for each row made a terse answer from one big file very slow.
+        """
+        root = tmp_path / "hand"
+        deep = Path("d" * 120) / ("e" * 120)
+        file_path = str(root / deep / "app.py")
+        count = 30
+        nodes = [
+            NodeInfo(
+                kind="Function", name=f"f{index}‌", file_path=file_path,
+                line_start=index + 1, line_end=index + 1, language="python",
+            )
+            for index in range(count)
+        ]
+        assert len(f"{file_path}::f0") > 256
+        root = _hand_built_repo(tmp_path, nodes)
+        reads: list[str] = []
+        real = GraphStore.get_nodes_by_file
+
+        def counted(store, path):
+            reads.append(path)
+            return real(store, path)
+
+        monkeypatch.setattr(GraphStore, "get_nodes_by_file", counted)
+        prefix = f"{deep.as_posix()}/app.py"
+
+        def reads_for(detail_level: str) -> tuple[dict, int]:
+            reads.clear()
+            result = query_graph(
+                "file_summary", prefix, str(root),
+                detail_level=detail_level, max_results=count,
+            )
+            return result, len(reads)
+
+        # The standard answer reads the file to find it; terse may read it once more.
+        _, standard_reads = reads_for("standard")
+        result, terse_reads = reads_for("terse")
+        assert result["results"] == [
+            f"{prefix}:{i + 1}  f{i}\\u{{200C}}" for i in range(count)
+        ]
+        assert terse_reads <= standard_reads + 1
+
+        reads.clear()
+        found = semantic_search_nodes("f", repo_root=str(root), detail_level="terse", limit=count)
+        assert len(found["results"]) == count
+        assert all(row.startswith(f"{prefix}:") for row in found["results"])
+        assert len(reads) <= 1
+
     def test_a_huge_name_is_capped(self, tmp_path):
         root = tmp_path / "hand"
         root = _hand_built_repo(tmp_path, [
