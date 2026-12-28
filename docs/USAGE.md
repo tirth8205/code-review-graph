@@ -491,12 +491,13 @@ embeddings: search finds them by keyword.
 `detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
 name a changed, renamed or deleted symbol, or a file the change deleted or moved. To find a
 name that is gone, the old version of each changed code file is read once, but only when some
-doc names code at all. A rename preview from `refactor_tool` lists them too; applying the
-rename leaves docs alone, so update them by hand. A build checks every link; an update checks
-only the docs it stored and the sections that name a symbol or file it added or removed. Set
-`CRG_DOC_LINKS=0` to turn this off: the next update drops the doc sections and their links. A
-graph built by an older release gets doc sections for files it has not seen once you run
-`build` again.
+doc names code at all. A file that only gained lines gets a quick check, and is read in full
+only when the new lines change how the old ones parse (an opened comment, say). A rename
+preview from `refactor_tool` lists them too; applying the rename leaves docs alone, so update
+them by hand. A build checks every link; an update checks only the docs it stored and the
+sections that name a symbol or file it added or removed. Set `CRG_DOC_LINKS=0` to turn this
+off: the next update drops the doc sections and their links. A graph built by an older release
+gets doc sections for files it has not seen once you run `build` again.
 
 ## Ignore Patterns
 

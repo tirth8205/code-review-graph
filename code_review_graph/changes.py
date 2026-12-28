@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -447,15 +448,21 @@ class DiffRanges(dict):
     A deleted file has no new side, and is left out of both, as before: once
     it is gone its importers' calls lose their target, so the graph can no
     longer say who used what was in it.
+
+    ``additions_only`` holds the files whose every hunk removed no old line.
+    New lines can still hide old code (an opened comment, say), so the doc
+    lookup checks how the old lines parse before it skips such a file.
     """
 
     def __init__(
         self,
         ranges: dict[str, list[tuple[int, int]]] | None = None,
         deletions: dict[str, FileDeletions] | None = None,
+        additions_only: set[str] | None = None,
     ) -> None:
         super().__init__(ranges or {})
         self.deletions: dict[str, FileDeletions] = deletions or {}
+        self.additions_only: set[str] = additions_only or set()
 
     def edit_ranges(self) -> dict[str, list[tuple[int, int]]]:
         """The ranges of hunks that added lines, pure deletions taken out."""
@@ -487,6 +494,7 @@ class DiffRanges(dict):
                 normalize_file_path(root_path / k): v
                 for k, v in self.deletions.items()
             },
+            {normalize_file_path(root_path / k) for k in self.additions_only},
         )
 
 
@@ -499,6 +507,10 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     """
     ranges: dict[str, list[tuple[int, int]]] = {}
     deletions: dict[str, FileDeletions] = {}
+    # Files with a hunk that removed old lines. Git writes no context lines
+    # here (``--unified=0``), so a hunk's old count is what it removed; with
+    # context, as from SVN, it is 0 only for a new file.
+    removes_lines: set[str] = set()
     current_file: str | None = None
     old_file: str | None = None
 
@@ -526,6 +538,9 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
         old_count = int(hunk_match.group(2)) if hunk_match.group(2) else 1
         start = int(hunk_match.group(3))
         count = int(hunk_match.group(4)) if hunk_match.group(4) else 1
+        if old_count or old_file not in (None, current_file):
+            # A renamed file is kept too: its symbols' names changed.
+            removes_lines.add(current_file)
         if count == 0:
             # Pure deletion: nothing was added, so the new side is only the
             # line the hole follows. Still note that position, for the
@@ -543,7 +558,7 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
             end = start + count - 1
         ranges.setdefault(current_file, []).append((start, end))
 
-    return DiffRanges(ranges, deletions)
+    return DiffRanges(ranges, deletions, set(ranges) - removes_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -914,8 +929,18 @@ def _old_side_nodes(
         return None
     if shown.returncode != 0:
         return None
+    return _parse_old_side(parser, parse_path, shown.stdout, old_path)
+
+
+def _parse_old_side(
+    parser: CodeParser,
+    parse_path: str,
+    source: bytes,
+    old_path: str,
+) -> _OldSide | None:
+    """Parse old bytes already read, as :func:`_old_side_nodes` does."""
     try:
-        nodes, edges = parser.parse_bytes(Path(parse_path), shown.stdout)
+        nodes, edges = parser.parse_bytes(Path(parse_path), source)
     except Exception as exc:
         # Any parser fault means "unknown". The parser covers dozens of
         # grammars, and the update path treats a failure in any of them the
@@ -1325,6 +1350,202 @@ def _files_gone(store: GraphStore, changed_files: list[str]) -> list[tuple[str, 
     ][:_MAX_DOC_REMOVED_NAMES]
 
 
+#: Languages the parser reads with the grammar of the same name, from the
+#: file's bytes as they are, so a bare tree-sitter parse has its shape.
+_PLAIN_PARSE_LANGUAGES = frozenset({
+    "c", "csharp", "dart", "go", "java", "javascript", "kotlin", "lua", "php",
+    "python", "ruby", "rust", "scala", "swift", "tsx", "typescript",
+})
+#: Most files that only gained lines whose old lines are checked by a quick
+#: parse in one analysis. The rest are read in full, within the cap above.
+_MAX_DOC_SHAPE_CHECKS = 5 * _MAX_DOC_OLD_SIDE_FILES
+#: Bytes the update looks at to call a file binary and skip it.
+_BINARY_SNIFF_BYTES = 8192
+_DATABRICKS_HEADER = b"# Databricks notebook source"
+
+
+def _blobs_at(repo_root: str, base: str, paths: list[str]) -> dict[str, bytes | None] | None:
+    """The bytes of each repository-relative path at *base*, from one git call.
+
+    A path that held no file at *base* maps to None. None for the whole
+    answer means git could not be asked, so nothing is known.
+    """
+    asked = [path for path in paths if "\n" not in path and "\r" not in path]
+    if not asked or not _is_safe_git_ref(base):
+        return None
+    request = b"".join(
+        base.encode("utf-8") + b":" + os.fsencode(path) + b"\n" for path in asked
+    )
+    try:
+        result = run_git(
+            ["cat-file", "--batch"],
+            input=request,
+            capture_output=True,
+            cwd=repo_root,
+            timeout=_GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("git cat-file failed: %s", exc)
+        return None
+    if result.returncode != 0:
+        return None
+    out: bytes = result.stdout
+    blobs: dict[str, bytes | None] = {}
+    position = 0
+    for path in asked:
+        line_end = out.find(b"\n", position)
+        if line_end == -1:
+            return None
+        parts = out[position:line_end].split(b" ")
+        position = line_end + 1
+        found = (
+            len(parts) == 3
+            and parts[1] in (b"blob", b"tree", b"commit", b"tag")
+            and parts[2].isdigit()
+            and all(c in b"0123456789abcdef" for c in parts[0])
+        )
+        if not found:
+            # "<name> missing": nothing at that path, as ``git show`` says.
+            blobs[path] = None
+            continue
+        size = int(parts[2])
+        blobs[path] = out[position:position + size] if parts[1] == b"blob" else None
+        position += size + 1
+    return blobs
+
+
+def _added_lines_keep_shape(
+    ts_parser: Any,
+    old: bytes,
+    new: bytes,
+    blocks: list[tuple[int, int]],
+) -> bool:
+    """Whether *new* is *old* plus whole lines that left the old lines' parse alone.
+
+    *blocks* are the 1-based ``(first, last)`` new lines a diff added. They
+    are put into the old tree as edits, and tree-sitter names the ranges
+    whose nodes changed. A new line that opens a comment or a string, wraps
+    code in a block, or breaks the syntax changes nodes on old lines, and
+    then the answer is no. So it is when the new file has a syntax error, or
+    when *new* without these lines is not *old*.
+    """
+    starts = [0]
+    index = new.find(b"\n")
+    while index != -1:
+        starts.append(index + 1)
+        index = new.find(b"\n", index + 1)
+    if starts[-1] != len(new):
+        starts.append(len(new))
+    line_count = len(starts) - 1
+    ordered = sorted(blocks)
+    added_rows: set[int] = set()
+    previous = 0
+    pieces: list[bytes] = []
+    for first, last in ordered:
+        if first <= previous or last < first or last > line_count:
+            return False
+        pieces.append(new[starts[previous]:starts[first - 1]])
+        added_rows.update(range(first - 1, last))
+        previous = last
+    pieces.append(new[starts[previous]:])
+    rebuilt = b"".join(pieces)
+    if rebuilt != old and rebuilt.replace(b"\r\n", b"\n") != old.replace(b"\r\n", b"\n"):
+        return False
+    tree = ts_parser.parse(rebuilt)
+    for first, last in ordered:
+        start, end = starts[first - 1], starts[last]
+        last_line = new[starts[last - 1]:end]
+        end_point = (last, 0) if last_line.endswith(b"\n") else (last - 1, len(last_line))
+        tree.edit(
+            start_byte=start, old_end_byte=start, new_end_byte=end,
+            start_point=(first - 1, 0), old_end_point=(first - 1, 0),
+            new_end_point=end_point,
+        )
+    new_tree = ts_parser.parse(new, tree)
+    if new_tree.root_node.has_error:
+        return False
+    for changed in tree.changed_ranges(new_tree):
+        # Rows come from byte offsets: reading a range's points can crash
+        # the tree-sitter binding.
+        first_row = bisect_right(starts, changed.start_byte) - 1
+        last_row = bisect_right(starts, max(changed.start_byte, changed.end_byte - 1)) - 1
+        if any(row not in added_rows for row in range(first_row, last_row + 1)):
+            return False
+    return True
+
+
+def _old_lines_parse_alike(
+    store: GraphStore,
+    parser: CodeParser,
+    repo_root: str,
+    base: str,
+    diff: DiffRanges,
+    files: list[str],
+) -> tuple[set[str], dict[str, bytes]]:
+    """Files that only gained lines, and whose old lines still parse the same.
+
+    No symbol of such a file can be gone, so its old side need not be parsed
+    in full; nor can one of a file that did not exist at *base*. The old
+    bytes come from one git call, and those of the files that fail the check
+    are returned too, so git is not asked again. A file the graph no longer
+    holds, one the update would call binary, or one in a language parsed in
+    some other way, fails it.
+    """
+    candidates: list[tuple[str, str, str]] = []
+    for file_path in files:
+        language = parser.detect_language(Path(file_path))
+        if language is None or language in DOC_LANGUAGES:
+            continue
+        relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
+        if relative is not None and file_path in diff:
+            candidates.append((file_path, relative, language))
+    if not candidates:
+        return set(), {}
+    blobs = _blobs_at(repo_root, base, [relative for _, relative, _ in candidates])
+    if blobs is None:
+        return set(), {}
+    held = {
+        node.qualified_name
+        for node in store.get_nodes_by_qualified_names(path for path, _, _ in candidates)
+    }
+    alike: set[str] = set()
+    old_bytes: dict[str, bytes] = {}
+    for file_path, relative, language in candidates:
+        if relative not in blobs:
+            continue
+        old = blobs[relative]
+        if old is None:
+            # Nothing at this path at the base, so nothing there is gone.
+            alike.add(file_path)
+            continue
+        old_bytes[file_path] = old
+        if language not in _PLAIN_PARSE_LANGUAGES or Path(file_path).suffix.lower() == ".h":
+            continue
+        try:
+            new = Path(file_path).read_bytes()
+        except OSError:
+            continue
+        ts_parser = parser._get_parser(language)
+        if (
+            ts_parser is None
+            or file_path not in held
+            or b"\x00" in new[:_BINARY_SNIFF_BYTES]
+            or (language == "python" and (
+                new.startswith(_DATABRICKS_HEADER) or old.startswith(_DATABRICKS_HEADER)
+            ))
+        ):
+            continue
+        try:
+            same = _added_lines_keep_shape(ts_parser, old, new, diff[file_path])
+        except (ValueError, TypeError, RuntimeError) as exc:
+            logger.warning("Could not compare the parse of %s with its base: %s", relative, exc)
+            same = False
+        if same:
+            alike.add(file_path)
+            del old_bytes[file_path]
+    return alike, old_bytes
+
+
 def _symbols_gone_since_base(
     store: GraphStore,
     changed_files: list[str],
@@ -1332,27 +1553,43 @@ def _symbols_gone_since_base(
     deletions: dict[str, FileDeletions],
     repo_root: str | None,
     base: str,
+    diff: DiffRanges | None = None,
 ) -> list[tuple[str, str]]:
     """``(qualified_name, name)`` of code symbols and files at *base* the graph lost.
 
     The deletion review finds the symbols a pure deletion took; a rename by
     hand or a function rewritten under a new name leaves new lines too, so
     the old side of each changed code file is looked at here as well. A file
-    the deletion review already read is not read again. Only done when some
-    doc section names code at all, so a repository without such docs pays
-    one indexed query. Symbols in test files are left out: no doc links to
-    them. Code files the change deleted or moved away come first.
+    the deletion review already read is not read again. A file *diff* only
+    added lines to is skipped when its old lines still parse the same, so no
+    symbol of it can be gone; one where the new lines hide old code, as an
+    opened comment does, is read like the rest. Only done when some doc
+    section names code at all, so a repository without such docs pays one
+    indexed query. Symbols in test files are left out: no doc links to them.
+    Code files the change deleted or moved away come first.
     """
     if repo_root is None or not changed_files or not has_cited_doc_sections(store):
         return []
     gone = _files_gone(store, changed_files)
     seen = {qualified_name for qualified_name, _ in review.removed_names}
     seen.update(path for path, _ in gone)
-    parser: CodeParser | None = None
+    parser = CodeParser(Path(repo_root))
+    alike: set[str] = set()
+    old_bytes: dict[str, bytes] = {}
+    if diff is not None and diff.additions_only:
+        added_only = [
+            path for path in changed_files
+            if path in diff.additions_only and path not in review.old_sides
+        ][:_MAX_DOC_SHAPE_CHECKS]
+        alike, old_bytes = _old_lines_parse_alike(
+            store, parser, repo_root, base, diff, added_only,
+        )
     read = 0
     for file_path in changed_files:
         if len(gone) >= _MAX_DOC_REMOVED_NAMES:
             break
+        if file_path in alike:
+            continue
         if file_path in review.old_sides:
             old_side = review.old_sides[file_path]
         else:
@@ -1361,16 +1598,17 @@ def _symbols_gone_since_base(
             relative = _repo_relative_path(normalize_file_path(file_path), repo_root)
             if relative is None:
                 continue
-            if parser is None:
-                parser = CodeParser(Path(repo_root))
             language = parser.detect_language(Path(file_path))
             if language is None or language in DOC_LANGUAGES:
                 continue
             held = deletions.get(file_path)
             read += 1
-            old_side = _old_side_nodes(
-                parser, repo_root, base, held.old_path if held else relative, file_path,
-            )
+            if file_path in old_bytes:
+                old_side = _parse_old_side(parser, file_path, old_bytes[file_path], relative)
+            else:
+                old_side = _old_side_nodes(
+                    parser, repo_root, base, held.old_path if held else relative, file_path,
+                )
         if old_side is None:
             continue
         candidates = [
@@ -1972,6 +2210,7 @@ def analyze_changes(
     # Docs that name what changed, so a stale one is caught in review.
     gone = deletion_review.removed_names + _symbols_gone_since_base(
         store, changed_files, deletion_review, deletions, repo_root, base,
+        changed_ranges if isinstance(changed_ranges, DiffRanges) else None,
     )
     doc_sections, doc_sections_total = _doc_sections_for_change(store, changed_nodes, gone)
 

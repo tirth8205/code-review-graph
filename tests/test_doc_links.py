@@ -880,6 +880,136 @@ def test_detect_changes_reads_each_old_file_once(repo, monkeypatch):
     assert result["doc_sections_total"] == 2
 
 
+def test_detect_changes_reads_no_old_file_when_the_diff_only_adds(repo, monkeypatch):
+    from code_review_graph import changes
+
+    _write(repo, "pkg/core.py", CORE + "\n\ndef extra():\n    return build_index([])\n")
+    _write(repo, "pkg/fresh.py", "def fresh():\n    return 1\n")
+    _commit(repo, "add lines and a file, remove none")
+    _update(repo)
+    reads: list[str] = []
+    real = changes._parse_old_side
+
+    def counting(parser, parse_path, source, old_path):
+        reads.append(old_path)
+        return real(parser, parse_path, source, old_path)
+
+    monkeypatch.setattr(changes, "_parse_old_side", counting)
+    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    # The new lines leave the old ones' parse alone, and the new file had no
+    # old side, so no old side is parsed in full.
+    assert reads == []
+    assert result["status"] == "ok"
+    assert not any(entry.get("cites_removed") for entry in result["doc_sections"])
+
+
+HIDE_CASES = {
+    "python-string": (
+        "pkg/shapes.py",
+        "def build_shape(items):\n    return list(items)\n\n\ndef keep_shape():\n    return 1\n",
+        '"""\ndef build_shape(items):\n    return list(items)\n"""\n\n\n'
+        "def keep_shape():\n    return 1\n",
+        "build_shape",
+    ),
+    "js-block-comment": (
+        "web/app.js",
+        "function buildTree(items) {\n  return items;\n}\n\n"
+        "function keepTree() {\n  return 1;\n}\n",
+        "/*\nfunction buildTree(items) {\n  return items;\n}\n*/\n\n"
+        "function keepTree() {\n  return 1;\n}\n",
+        "buildTree",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HIDE_CASES))
+def test_detect_changes_lists_a_doc_when_added_lines_hide_its_symbol(repo, case):
+    path, before, after, name = HIDE_CASES[case]
+    _write(repo, path, before)
+    _write(repo, "docs/hide.md", f"# Hide\n\nCall `{name}()` first.\n")
+    _commit(repo, "add code and a doc")
+    _update(repo)
+    # Only lines are added, but they turn the function into a string or a comment.
+    _write(repo, path, after)
+    _commit(repo, "hide the function")
+    _update(repo)
+    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    removed = {
+        Path(entry["file"]).name: entry.get("cites_removed")
+        for entry in result["doc_sections"]
+    }
+    assert removed == {"hide.md": [name]}
+
+
+SHAPE_PY = "def first():\n    return 1\n\n\ndef second():\n    return 2\n"
+SHAPE_JS = "function first() {\n  return 1;\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("language", "old", "new", "blocks", "expected"),
+    [
+        ("python", SHAPE_PY, "# note\n" + SHAPE_PY, [(1, 1)], True),
+        ("python", SHAPE_PY, SHAPE_PY + "\n\ndef later():\n    return 3\n", [(7, 10)], True),
+        (
+            "python", "def first():\n    x = 1\n    return x\n",
+            "def first():\n    x = 1\n    y = 2\n    return x\n", [(3, 3)], True,
+        ),
+        ("javascript", SHAPE_JS, SHAPE_JS + "function later() {}", [(4, 4)], True),
+        # The new lines open and close a string, a comment or a block.
+        ("python", SHAPE_PY, '"""\n' + SHAPE_PY + '"""\n', [(1, 1), (8, 8)], False),
+        ("javascript", SHAPE_JS, "/*\n" + SHAPE_JS + "*/\n", [(1, 1), (5, 5)], False),
+        ("typescript", SHAPE_JS, "namespace N {\n" + SHAPE_JS + "}\n", [(1, 1), (5, 5)], False),
+        # A syntax error, and a new file that is not the old one plus these lines.
+        ("python", SHAPE_PY, "x = (\n" + SHAPE_PY, [(1, 1)], False),
+        ("python", SHAPE_PY, "# note\n" + SHAPE_PY.replace("1", "9"), [(1, 1)], False),
+        ("python", SHAPE_PY, "# note\n" + SHAPE_PY, [(1, 1), (1, 1)], False),
+    ],
+)
+def test_added_lines_keep_shape(tmp_path, language, old, new, blocks, expected):
+    from code_review_graph.changes import _added_lines_keep_shape
+
+    ts_parser = CodeParser(tmp_path)._get_parser(language)
+    assert ts_parser is not None
+    assert _added_lines_keep_shape(ts_parser, old.encode(), new.encode(), blocks) is expected
+
+
+def test_blobs_at_reads_old_files_in_one_call(repo):
+    from code_review_graph.changes import _blobs_at
+
+    blobs = _blobs_at(str(repo), "HEAD", ["pkg/core.py", "pkg/none.py", "a b blob 5.py"])
+    assert blobs == {"pkg/core.py": CORE.encode(), "pkg/none.py": None, "a b blob 5.py": None}
+    assert _blobs_at(str(repo), "HEAD;rm", ["pkg/core.py"]) is None
+
+
+def test_diff_marks_files_whose_hunks_remove_no_line():
+    from code_review_graph.changes import _parse_unified_diff
+    from code_review_graph.constants import normalize_file_path
+
+    diff = (
+        "diff --git a/added.py b/added.py\n"
+        "--- a/added.py\n+++ b/added.py\n"
+        "@@ -3,0 +4,2 @@\n+a\n+b\n"
+        "diff --git a/edited.py b/edited.py\n"
+        "--- a/edited.py\n+++ b/edited.py\n"
+        "@@ -1,0 +2 @@\n+c\n"
+        "@@ -5 +6 @@\n-d\n+e\n"
+        "diff --git a/new.py b/new.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n+++ b/new.py\n"
+        "@@ -0,0 +1 @@\n+f\n"
+        "diff --git a/old.py b/moved.py\n"
+        "--- a/old.py\n+++ b/moved.py\n"
+        "@@ -2,0 +3 @@\n+g\n"
+    )
+    ranges = _parse_unified_diff(diff)
+    # A renamed file is read too: its symbols now have other names.
+    assert ranges.additions_only == {"added.py", "new.py"}
+    root = Path("/repo")
+    assert ranges.remapped(root).additions_only == {
+        normalize_file_path(root / "added.py"), normalize_file_path(root / "new.py"),
+    }
+
+
 def test_detect_changes_skips_a_doc_the_change_also_edits(repo):
     _write(repo, "pkg/core.py", CORE.replace("list(items)", "sorted(items)"))
     _write(repo, "README.md", README.replace("first", "before anything"))
