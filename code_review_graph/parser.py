@@ -2862,7 +2862,16 @@ _DOC_COMMENT_NODE_TYPES = frozenset({
     "line_comment",
     "doc_comment",
 })
+# tree-sitter-c-sharp 0.25 reads adjacent ``///`` lines as one node of this type,
+# which also holds the line break after the last of them. Earlier versions give
+# one ``comment`` per line.
+_CSHARP_DOC_COMMENT_TYPE = "documentation_comment"
 _DOC_COMMENT_SKIP_TYPES = frozenset({"attribute_item", "decorator"})
+# The same version puts an ``#if`` around an attribute beside the definition,
+# as a ``#`` and a ``preproc_if`` that holds only the ``#if`` line and its line
+# break. Earlier versions put it inside, and their ``preproc_if`` holds the whole
+# block, so the walk must stop there.
+_CSHARP_DOC_COMMENT_SKIP_TYPES = frozenset({"#", "preproc_if"})
 _DOC_COMMENT_WRAPPER_TYPES = frozenset({
     "export_statement",
     "template_declaration",
@@ -7774,6 +7783,63 @@ class CodeParser:
             i += 1
         return " ".join(text[sig_start:].split())
 
+    @staticmethod
+    def _sql_dollar_statement_ends(
+        root: Any, source: bytes,
+    ) -> dict[tuple[int, int], tuple[int, int]]:
+        """Map CREATE positions to the last statement line and body end relative to CREATE.
+
+        The SQL grammar exposes the tokens even when CREATE PROCEDURE is
+        recovered as an ERROR. Ignore the body up to the same delimiter:
+        semicolons and CREATE tokens inside it do not end the outer statement.
+        """
+        ends: dict[tuple[int, int], tuple[int, int]] = {}
+        stack = [root]
+        start: tuple[int, int] | None = None
+        create_byte = 0
+        close_offset = 0
+        body_line = 0
+        body_end = 0
+        as_end = 0
+        while stack:
+            node = stack.pop()
+            if node.end_byte <= body_end:
+                continue
+            if node.child_count:
+                stack.extend(reversed(node.children))
+                continue
+            if node.is_missing or node.start_byte < body_end:
+                continue
+            if node.type in ("keyword_create", ";"):
+                if start is not None and body_line:
+                    last_line = node.end_point[0] + 1 if node.type == ";" else body_line
+                    ends[start] = (last_line, close_offset)
+                # Index Point tuples directly. Attribute access can crash tree-sitter 0.26.
+                start = (
+                    (node.start_point[0], node.start_point[1])
+                    if node.type == "keyword_create" else None
+                )
+                create_byte = node.start_byte
+                body_line = as_end = 0
+            elif node.type == "keyword_as":
+                as_end = node.end_byte
+            elif (
+                node.type == "dollar_quote" and start is not None and as_end
+                and not source[as_end:node.start_byte].strip()
+            ):
+                delimiter = source[node.start_byte:node.end_byte]
+                close = source.find(delimiter, node.end_byte)
+                if close != -1:
+                    body_end = close + len(delimiter)
+                    # Regex offsets count characters, while tree-sitter counts bytes.
+                    close_offset = len(source[create_byte:close].decode("utf-8", errors="replace"))
+                    body_line = node.end_point[0] + 1 + source.count(
+                        b"\n", node.end_byte, body_end,
+                    )
+        if start is not None and body_line:
+            ends[start] = (body_line, close_offset)
+        return ends
+
     def _parse_sql(
         self, path: Path, source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -7849,11 +7915,14 @@ class CodeParser:
 
         # --- tree-sitter pass ---
         parser = self._get_parser("sql")
+        dollar_statement_ends: dict[tuple[int, int], tuple[int, int]] = {}
         if parser:
             tree = parser.parse(source)
             self._walk_sql_tree(
                 tree.root_node, source, file_path_str, nodes, edges,
             )
+            if b"$" in source and self._SQL_PROC_RE.search(text):
+                dollar_statement_ends = self._sql_dollar_statement_ends(tree.root_node, source)
 
         # Whether the PL/SQL-specific passes below (body-span computation
         # and CALLS extraction) should run at all. Plain ANSI/T-SQL/MySQL
@@ -7876,6 +7945,13 @@ class CodeParser:
             if not is_plsql:
                 clean_text = text
 
+        # Indexed once from clean_text, the text every offset below comes from:
+        # recounting the prefix per match is quadratic on a large schema dump.
+        newlines = [m.start() for m in re.finditer("\n", clean_text)]
+
+        def line_at(offset: int) -> int:
+            return bisect_left(newlines, offset) + 1
+
         # Names already captured by the tree-sitter pass, so the Oracle-style
         # FUNCTION regex fallback below doesn't double-count ANSI-style
         # `CREATE FUNCTION ... LANGUAGE sql` definitions the grammar already
@@ -7886,19 +7962,25 @@ class CodeParser:
         }
 
         # --- regex fallback for CREATE PROCEDURE ---
-        # Body-span computation and CALLS extraction only run for confirmed
-        # Oracle PL/SQL; a plain ANSI/T-SQL/MySQL procedure still gets a
-        # Function node (as before this file supported PL/SQL at all), just
-        # without a computed body span.
+        # Use dollar-quoted statement spans when the grammar exposes them.
+        # Other body spans and CALLS extraction still require Oracle evidence.
         for m in self._SQL_PROC_RE.finditer(clean_text):
             raw_name = m.group(1)
             name = raw_name.split(".")[-1]  # strip schema prefix
-            line = clean_text[: m.start()].count("\n") + 1
+            line = line_at(m.start())
             qualified = f"{file_path_str}::{name}"
+            line_start = clean_text.rfind("\n", 0, m.start()) + 1
+            column = len(text[line_start:m.start()].encode("utf-8"))
+            dollar_end = dollar_statement_ends.get((line - 1, column))
             line_end = line
-            if is_plsql:
+            body_end = None
+            if dollar_end is not None:
+                line_end, close_offset = dollar_end
+                if is_plsql:
+                    body_end = m.start() + close_offset
+            elif is_plsql:
                 body_end = self._plsql_block_end(clean_text, m.end(), name)
-                line_end = clean_text[:body_end].count("\n") + 1
+                line_end = line_at(body_end)
             nodes.append(NodeInfo(
                 kind="Function",
                 name=name,
@@ -7915,9 +7997,10 @@ class CodeParser:
                 file_path=file_path_str,
                 line=line,
             ))
-            if is_plsql:
+            if body_end is not None:
                 self._extract_plsql_calls(
                     clean_text, m.end(), body_end, qualified, file_path_str, edges,
+                    line_at(m.end()),
                 )
 
         # --- regex fallback for Oracle-style CREATE FUNCTION ---
@@ -7929,7 +8012,7 @@ class CodeParser:
             name = raw_name.split(".")[-1]
             if name in existing_function_names:
                 continue
-            line = clean_text[: m.start()].count("\n") + 1
+            line = line_at(m.start())
             qualified = f"{file_path_str}::{name}"
             body_end = self._plsql_block_end(clean_text, m.end(), name)
             nodes.append(NodeInfo(
@@ -7937,7 +8020,7 @@ class CodeParser:
                 name=name,
                 file_path=file_path_str,
                 line_start=line,
-                line_end=clean_text[:body_end].count("\n") + 1,
+                line_end=line_at(body_end),
                 language="sql",
                 extra={"sql_kind": "function"},
             ))
@@ -7950,6 +8033,7 @@ class CodeParser:
             ))
             self._extract_plsql_calls(
                 clean_text, m.end(), body_end, qualified, file_path_str, edges,
+                line_at(m.end()),
             )
 
         # --- regex fallback for CREATE TRIGGER ---
@@ -7959,7 +8043,7 @@ class CodeParser:
         for m in self._SQL_TRIGGER_RE.finditer(clean_text) if is_plsql else ():
             raw_name = m.group(1)
             name = raw_name.split(".")[-1]
-            line = clean_text[: m.start()].count("\n") + 1
+            line = line_at(m.start())
             qualified = f"{file_path_str}::{name}"
             body_end = self._plsql_block_end(clean_text, m.end(), name)
             nodes.append(NodeInfo(
@@ -7967,7 +8051,7 @@ class CodeParser:
                 name=name,
                 file_path=file_path_str,
                 line_start=line,
-                line_end=clean_text[:body_end].count("\n") + 1,
+                line_end=line_at(body_end),
                 language="sql",
                 extra={"sql_kind": "trigger"},
             ))
@@ -7980,13 +8064,14 @@ class CodeParser:
             ))
             self._extract_plsql_calls(
                 clean_text, m.end(), body_end, qualified, file_path_str, edges,
+                line_at(m.end()),
             )
 
         # --- regex fallback for CREATE PACKAGE (specification) ---
         for m in self._SQL_PACKAGE_RE.finditer(clean_text) if is_plsql else ():
             raw_name = m.group(1)
             name = raw_name.split(".")[-1]
-            line = clean_text[: m.start()].count("\n") + 1
+            line = line_at(m.start())
             qualified = f"{file_path_str}::{name}"
             body_end = self._plsql_block_end(clean_text, m.end(), name)
             nodes.append(NodeInfo(
@@ -7994,7 +8079,7 @@ class CodeParser:
                 name=name,
                 file_path=file_path_str,
                 line_start=line,
-                line_end=clean_text[:body_end].count("\n") + 1,
+                line_end=line_at(body_end),
                 language="sql",
                 extra={"sql_kind": "package"},
             ))
@@ -8025,7 +8110,7 @@ class CodeParser:
             raw_name = m.group(1)
             pkg_name = raw_name.split(".")[-1]
             body_identity = f"{pkg_name}$body"
-            line = clean_text[: m.start()].count("\n") + 1
+            line = line_at(m.start())
             body_qualified = f"{file_path_str}::{body_identity}"
             body_start = m.end()
             body_end = self._plsql_block_end(clean_text, body_start, pkg_name, package=True)
@@ -8035,7 +8120,7 @@ class CodeParser:
                 identity_name=body_identity,
                 file_path=file_path_str,
                 line_start=line,
-                line_end=clean_text[:body_end].count("\n") + 1,
+                line_end=line_at(body_end),
                 language="sql",
                 extra={"sql_kind": "package_body"},
             ))
@@ -8071,7 +8156,7 @@ class CodeParser:
                 member_name = mm.group(2)
                 member_sig = self._plsql_member_signature(clean_text, member_start)
                 member_identity = f"{member_name}({member_sig})"
-                member_line = clean_text[: body_start + mm.start()].count("\n") + 1
+                member_line = line_at(body_start + mm.start())
                 member_body_end = self._plsql_block_end(
                     clean_text, member_start, member_name,
                     limit=member_limit, named_ends=named_ends,
@@ -8083,7 +8168,7 @@ class CodeParser:
                     identity_name=member_identity,
                     file_path=file_path_str,
                     line_start=member_line,
-                    line_end=clean_text[:member_body_end].count("\n") + 1,
+                    line_end=line_at(member_body_end),
                     language="sql",
                     parent_name=body_identity,
                     extra={
@@ -8103,6 +8188,7 @@ class CodeParser:
                 self._extract_plsql_calls(
                     clean_text, member_start, member_body_end,
                     member_qualified, file_path_str, edges,
+                    line_at(member_start),
                 )
 
         # --- table-reference pass (FROM / JOIN targets) ---
@@ -8116,7 +8202,7 @@ class CodeParser:
             ref = raw_ref.split(".")[-1]  # strip schema/db prefix
             if ref and ref.upper() not in _SQL_KEYWORDS and ref not in seen_refs:
                 seen_refs.add(ref)
-                line = clean_text[: m.start()].count("\n") + 1
+                line = line_at(m.start())
                 edges.append(EdgeInfo(
                     kind="IMPORTS_FROM",
                     source=file_path_str,
@@ -8341,9 +8427,12 @@ class CodeParser:
         caller_qualified: str,
         file_path_str: str,
         edges: list[EdgeInfo],
+        start_line: int | None = None,
     ) -> None:
         """Emit CALLS edges for procedure/function invocations found between
-        ``body_start`` and ``body_end``.
+        ``body_start`` and ``body_end``. ``start_line`` is the line holding
+        ``body_start``; without it the text before is counted, so a caller with
+        many bodies passes it.
 
         Regex-based (no PL/SQL grammar is available): matches
         ``identifier(`` / ``pkg.proc(``, skipping PL/SQL/SQL keywords,
@@ -8355,7 +8444,7 @@ class CodeParser:
         """
         body_text = text[body_start:body_end]
         seen: set[str] = set()
-        line = text.count("\n", 0, body_start) + 1
+        line = start_line or text.count("\n", 0, body_start) + 1
         counted_to = 0
         for m in self._PLSQL_CALL_RE.finditer(body_text):
             target = m.group(1)
@@ -17384,13 +17473,25 @@ class CodeParser:
         current_line = anchor.start_point[0]
         sibling = anchor.prev_sibling
         while sibling is not None:
-            if sibling.end_point[0] < current_line - 1:
+            csharp_doc = language == "csharp" and sibling.type == _CSHARP_DOC_COMMENT_TYPE
+            csharp_skip = (
+                language == "csharp"
+                and sibling.type in _CSHARP_DOC_COMMENT_SKIP_TYPES
+                and (
+                    sibling.type == "#"
+                    or (sibling.prev_sibling is not None and sibling.prev_sibling.type == "#")
+                )
+            )
+            end_line, end_column = sibling.end_point
+            if (csharp_doc or csharp_skip) and end_column == 0:
+                end_line -= 1
+            if end_line < current_line - 1:
                 break
-            if sibling.type in _DOC_COMMENT_SKIP_TYPES:
+            if sibling.type in _DOC_COMMENT_SKIP_TYPES or csharp_skip:
                 current_line = sibling.start_point[0]
                 sibling = sibling.prev_sibling
                 continue
-            if sibling.type not in _DOC_COMMENT_NODE_TYPES:
+            if sibling.type not in _DOC_COMMENT_NODE_TYPES and not csharp_doc:
                 break
             siblings.append(sibling)
             current_line = sibling.start_point[0]
@@ -17409,9 +17510,15 @@ class CodeParser:
         # Work from the definition upward and stop at the first adjacent
         # ordinary comment.  This attaches only the nearest documentation
         # block and avoids hoovering unrelated implementation notes into it.
-        payloads: list[str] = []
+        texts: list[str] = []
         for comment in siblings:
             text = comment.text.decode("utf-8", errors="replace")
+            if language == "csharp" and comment.type == _CSHARP_DOC_COMMENT_TYPE:
+                texts.extend(reversed(re.split(r"\r\n?|\n", text.rstrip("\r\n"))))
+            else:
+                texts.append(text)
+        payloads: list[str] = []
+        for text in texts:
             payload = self._line_doc_payload(text, language)
             if payload is None:
                 break
@@ -18804,20 +18911,38 @@ class CodeParser:
                 return _csharp_name(receiver_node), method
             return None, method
 
-        if callee.type == "conditional_access_expression":
-            bindings = [
-                child for child in callee.children
-                if child.type == "member_binding_expression"
-            ]
-            if not bindings:
-                return None, None
-            name_node = bindings[-1].child_by_field_name("name")
+        if callee.type in ("conditional_access_expression", "member_binding_expression"):
+            if callee.type == "conditional_access_expression":
+                access = callee
+                bindings = [
+                    child for child in callee.children
+                    if child.type == "member_binding_expression"
+                ]
+                if not bindings:
+                    return None, None
+                binding = bindings[-1]
+            else:
+                # tree-sitter-c-sharp 0.25 puts the call inside the conditional
+                # access instead of around it. The binding belongs to the nearest
+                # access that holds it after the ``?``: in ``a?.B()?.C()`` the
+                # call to ``B`` is the condition of the inner access, so its
+                # receiver is ``a``.
+                binding = callee
+                part, access = callee, callee.parent
+                while access is not None and (
+                    access.type != "conditional_access_expression"
+                    or access.child_by_field_name("condition") == part
+                ):
+                    part, access = access, access.parent
+            name_node = binding.child_by_field_name("name")
             if name_node is None:
                 return None, None
             method = _csharp_name(name_node)
-            receiver_node = callee.child_by_field_name("condition")
+            if access is None:
+                return None, method
+            receiver_node = access.child_by_field_name("condition")
             named_children = [
-                child for child in callee.children if child.is_named
+                child for child in access.children if child.is_named
             ]
             if (
                 receiver_node is not None
@@ -26590,7 +26715,7 @@ class CodeParser:
             "attribute", "member_expression",
             "field_expression", "selector_expression",
             "navigation_expression", "member_access_expression",
-            "conditional_access_expression",
+            "conditional_access_expression", "member_binding_expression",
         )
         if first.type in member_types:
             # Get the rightmost identifier (the method name)
