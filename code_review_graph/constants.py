@@ -461,6 +461,17 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
 
+#: Most symbols one impact call may start from (``targets``). Each costs a few
+#: indexed lookups, and a longer list is a diff, which ``changed_files`` takes.
+MAX_IMPACT_TARGETS = 50
+
+#: Most hops ``callers_of`` and ``callees_of`` walk when given ``depth``. Each
+#: hop can multiply the answer; a larger depth is cut to this and said so.
+MAX_CALL_DEPTH = 5
+
+#: The ``query_graph`` patterns that take ``depth``.
+DEPTH_PATTERNS = ("callers_of", "callees_of")
+
 #: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
 #: ``query`` command both take these, so a new one reaches both.
 QUERY_PATTERNS = {

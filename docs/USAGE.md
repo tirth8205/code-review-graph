@@ -301,7 +301,12 @@ missing paths or rebuild the graph before treating that result as complete.
 
 Review and impact responses include compact `context_savings` metadata (`estimated`, `saved_tokens`, `saved_percent`). The CLI shows the same figures as a boxed `Token Savings` panel on `detect-changes --brief` and `update --brief`, with a breakdown (Functions / Tests / Risk / Other) that sums to the graph response size. Add `--verify` to compare against OpenAI's `cl100k_base` tokenizer (needs `pip install tiktoken`). The figures are labelled estimated because they use a `chars / 4` approximation; the calibration in [REPRODUCING.md](REPRODUCING.md#calibration-table) puts the aggregate estimate within about 1% of real tokens. A small single-file change can use more context than the raw file, because the graph metadata has a fixed overhead. A change with no changed functions, such as a docs edit, gets one line instead of the panel, as there is nothing to measure.
 
-The panel shows how many tokens the graph saved compared with handing the changed files to an agent as they are:
+When a graph response costs more than the baseline, the panel shows the extra
+cost. Only these responses include `extra_tokens` and `extra_percent` in
+`context_savings`. Both `saved_tokens` and `saved_percent` stay at zero.
+Context history uses the baseline and returned counts to calculate net savings.
+
+The panel compares the graph response with the full text of the changed files.
 
 ```text
 ┌─────────────────────── Token Savings ────────────────────────┐

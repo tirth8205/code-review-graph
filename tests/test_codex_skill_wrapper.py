@@ -103,6 +103,45 @@ def test_wrapper_query_patterns_match_the_tool_and_the_cli():
     assert _options(_query_subparser(wrapper._build_parser())) == _options(cli_query)
 
 
+@pytest.mark.parametrize("argv, forwarded", [
+    (
+        ["query", "callers_of", "f", "--depth", "3"],
+        ["query", "callers_of", "f", "--depth", "3"],
+    ),
+    (["query", "callers_of", "f"], ["query", "callers_of", "f"]),
+    (
+        ["impact", "--targets", "a.py::f", "g"],
+        ["impact", "--targets", "a.py::f", "g", "--depth", "2"],
+    ),
+])
+def test_depth_and_targets_are_forwarded(tmp_path, argv, forwarded):
+    """Symbol impact and deeper caller queries reach the CLI, and only when asked."""
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args(argv)
+
+    command = wrapper._command_args(args, tmp_path)
+
+    assert command[:len(forwarded)] == forwarded
+    assert command[-2:] == ["--repo", str(tmp_path)]
+    if "--targets" not in argv:
+        assert "--targets" not in command
+    if "--depth" not in argv and argv[0] == "query":
+        assert "--depth" not in command
+
+
+def test_impact_options_cover_the_cli_ones():
+    wrapper = _load_wrapper()
+
+    def impact(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                return action.choices["impact"]
+        raise AssertionError("no impact subcommand")
+
+    assert {"--files", "--targets", "--depth"} <= _options(impact(wrapper._build_parser()))
+    assert {"--files", "--targets", "--depth"} <= _options(impact(cli.build_parser()))
+
+
 def test_path_to_forwards_its_to_argument(tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
