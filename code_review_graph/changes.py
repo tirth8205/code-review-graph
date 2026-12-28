@@ -139,6 +139,20 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
     )
 
 
+#: Options for the ``git diff`` whose text :func:`_parse_unified_diff` reads.
+#: The user's git config can change that text, and options win over config:
+#: ``color.ui=always`` puts color codes in the headers, ``diff.noprefix`` and
+#: ``diff.mnemonicPrefix`` change the ``a/`` and ``b/`` before each path, and
+#: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
+_PLAIN_DIFF_OPTIONS = (
+    "--unified=0",
+    "--inter-hunk-context=0",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
+
+
 def parse_git_diff_ranges(
     repo_root: str,
     base: str = "HEAD~1",
@@ -146,6 +160,9 @@ def parse_git_diff_ranges(
     require_vcs: bool = False,
 ) -> dict[str, list[tuple[int, int]]]:
     """Run ``git diff --unified=0`` and extract changed line ranges per file.
+
+    ``_PLAIN_DIFF_OPTIONS`` keeps the user's git config from changing the
+    text this reads.
 
     Args:
         repo_root: Absolute path to the repository root.
@@ -164,7 +181,7 @@ def parse_git_diff_ranges(
         return {}
     try:
         result = run_git(
-            ["diff", "--unified=0", base, "--"],
+            ["diff", *_PLAIN_DIFF_OPTIONS, base, "--"],
             capture_output=True,
             text=True,
             encoding="utf-8",
