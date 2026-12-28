@@ -461,6 +461,35 @@ def test_extra_names_cost_and_given_names_do_not():
     assert padded.score == 1.0
 
 
+def test_short_method_lists_cost_as_many_names_as_long_ones():
+    """``.post`` and ``Client.get/post`` score as ``Client.post`` does, so
+    they must count as many names, or a long list escapes the cost (PR #1347)."""
+    [httpx] = [q for q in real_agent.load_rubric() if q.id == "httpx-request-callers"]
+    methods = [
+        "get", "post", "put", "patch", "delete", "head", "options", "send", "stream",
+        "build_request", "close", "_send_handling_auth", "_send_handling_redirects",
+        "_send_single_request", "_build_redirect_request", "_redirect_method",
+        "_redirect_url", "_redirect_headers", "_redirect_stream", "_merge_url",
+        "_merge_cookies", "_merge_headers", "_merge_queryparams", "_transport_for_url",
+        "_init_transport", "_init_proxy_transport", "_set_timeout", "__enter__", "__exit__",
+    ]
+    forms = (
+        ", ".join(f"Client.{m}" for m in methods),
+        "Client.get, " + ", ".join(f".{m}" for m in methods[1:]),
+        "Client." + "/".join(methods),
+    )
+    scores = [
+        real_agent.score_answer(f"{form} call it.", httpx.points, httpx.question)
+        for form in forms
+    ]
+    assert [(s.names, len(s.points_hit)) for s in scores] == [(29, 7)] * 3
+    assert len({s.score for s in scores}) == 1
+    # A path is not a list of names.
+    assert real_agent.code_names("Client.get/post in httpx/_client.py") == {
+        "client.get", "client.post", "httpx/_client.py",
+    }
+
+
 def test_code_names_skip_prose():
     names = real_agent.code_names(
         "The Client.get() method, e.g. in src/app.py, calls `send` and handleHTTPRequest "
@@ -585,6 +614,28 @@ def test_file_tools_skip_links_into_git_and_the_graph(built_repo):
     for path in ("pkg/git.txt", "pkg/crg.txt", "pkg/gitdir/marker"):
         with pytest.raises(ToolInputError):
             files.read_file(path)
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("read_file", {"path": "pkg/loop_a"}),
+        ("list_files", {"path": "pkg/loop_a"}),
+        ("search_text", {"pattern": "x", "path": "pkg/loop_a"}),
+    ],
+)
+def test_file_tools_refuse_a_link_loop(built_repo, name, args):
+    """Python 3.11 and 3.12 raise RuntimeError, not OSError, on a link loop.
+    It must be a tool error, not a crash that loses the run (PR #1347)."""
+    try:
+        (built_repo / "pkg" / "loop_a").symlink_to("loop_b")
+        (built_repo / "pkg" / "loop_b").symlink_to("loop_a")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+    files = RepoFiles(built_repo)
+    with pytest.raises(ToolInputError):
+        files.call(name, args)
+    assert files.list_files("pkg").splitlines() == ["pkg/helper.py", "pkg/main.py"]
 
 
 def test_long_files_are_read_in_pages_and_huge_ones_not_at_all(tmp_path, monkeypatch):

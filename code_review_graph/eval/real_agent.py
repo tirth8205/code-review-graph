@@ -371,11 +371,13 @@ def select_questions(
 
 
 #: Things in an answer that look like code rather than English: anything in
-#: backticks, dotted names and paths, snake_case, camelCase, PascalCase with a
-#: capital inside, and a name followed by "(".
+#: backticks, dotted names and paths, a ".name" after a space, backtick, comma
+#: or "(", snake_case, camelCase, PascalCase with a capital inside, and a name
+#: followed by "(".
 _CODE_NAME = re.compile(
     r"`[^`\n]+`"
     r"|[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+"
+    r"|(?:^|(?<=[\s`,(]))\.[A-Za-z_$][\w$]*"
     r"|\b\w*_\w+"
     r"|\b[a-z]+[A-Z]\w*"
     r"|\b[A-Z]+[a-z0-9]+[A-Z]\w*"
@@ -384,14 +386,29 @@ _CODE_NAME = re.compile(
 )
 
 
+#: ``Client.get/post``: a dotted name, then bare names after slashes. A path
+#: such as ``src/app.py`` has no dot before its first slash.
+_SLASH_LIST = re.compile(r"([^/]*\.)([\w$]+(?:/[A-Za-z_$][\w$]*)+)")
+
+
 def code_names(text: str) -> set[str]:
-    """The distinct code names in *text*, lower-cased, cut at any ``(``."""
+    """The distinct code names in *text*, lower-cased, cut at any ``(``.
+
+    ``.post`` counts as ``post``, and ``Client.get/post`` as ``client.get``
+    and ``client.post``, so a short list costs as much as a long one.
+    """
     names: set[str] = set()
     for match in _CODE_NAME.finditer(text):
         name = match.group().strip("`").split("(", 1)[0].strip().lower()
-        parts = re.split(r"[./]", name)
-        if any(c.isalpha() for c in name) and max(len(part) for part in parts) > 1:
-            names.add(name)  # the length check drops "e.g" and "i.e"
+        name = re.sub(r"^\.(?=[a-z_$])", "", name)
+        slash_list = _SLASH_LIST.fullmatch(name)
+        found = [name] if slash_list is None else [
+            slash_list[1] + part for part in slash_list[2].split("/")
+        ]
+        for one in found:
+            parts = re.split(r"[./]", one)
+            if any(c.isalpha() for c in one) and max(len(part) for part in parts) > 1:
+                names.add(one)  # the length check drops "e.g" and "i.e"
     return names
 
 
@@ -583,7 +600,8 @@ class RepoFiles:
     def _resolve(self, rel: str) -> Path:
         try:
             target = (self.root / rel).resolve()
-        except (OSError, ValueError) as exc:  # a NUL byte, a link loop
+        except (OSError, RuntimeError, ValueError) as exc:
+            # A NUL byte, or a link loop: RuntimeError before Python 3.13.
             raise ToolInputError(f"bad path {rel!r}: {exc}") from None
         if target != self.root and not target.is_relative_to(self.root):
             raise ToolInputError(f"{rel} is outside the repository")
