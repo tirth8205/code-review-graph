@@ -307,16 +307,16 @@ def save_record(store: GraphStore, record: dict[str, dict[str, Any]]) -> None:
     )
 
 
-def record_full_build(store: GraphStore, repo_root: Path, rel_paths: Iterable[str]) -> None:
-    """Note the shape of every setting a full build saw, and what they extend.
+def read_settings(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """A fresh record: the shape of each setting in *rel_paths* on disk now.
 
-    A full build resolves every import afresh, so the record starts over
-    from what is on disk now.
+    The files their ``extends`` chains read are in it too. A full build
+    reads this before it parses anything and saves it once its files are
+    stored. A setting saved while the build runs then differs from the
+    record, so the next update re-parses what it reaches. Read after the
+    parse, the record would hold the new shape and the edges the old one,
+    and no update would ever see the change.
     """
-    save_record(store, _initial_record(repo_root, rel_paths))
-
-
-def _initial_record(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[str, Any]]:
     record: dict[str, dict[str, Any]] = {}
     for rel_path in rel_paths:
         key = normalize_file_path(rel_path)
@@ -763,7 +763,7 @@ def _affected_files(
         # Built before the record existed, or the record is broken: start it
         # from the settings the graph holds. The paths in this batch count as
         # unknown, so they are acted on.
-        record = _initial_record(repo_root, scope.graph.setting_paths())
+        record = read_settings(repo_root, scope.graph.setting_paths())
     for path, shape in record.items():
         if setting_kind(path) == "package":
             manifest = repo_root / path

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph import js_config_scope
+from code_review_graph import incremental, js_config_scope
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
@@ -1191,5 +1191,33 @@ def test_full_build_starts_the_record_from_disk(tmp_path, parsed):
             "packages/common/package.json",
         }
         assert record["packages/shared/package.json"]["name"] == "@acme/shared"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_setting_saved_during_a_full_build_is_followed(tmp_path, parsed, mode, monkeypatch):
+    # Saved after the build parsed main.ts, before it stored the record. The
+    # record must hold the shape the edges came from, or no update sees it.
+    repo = _alias_repo(tmp_path)
+    original = incremental._run_python_resolver
+
+    def save_midway(store):
+        _write(repo, "tsconfig.json", {
+            "compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/other/*"]}},
+        })
+        return original(store)
+
+    monkeypatch.setattr(incremental, "_run_python_resolver", save_midway)
+    store = _build(repo, parsed)
+    monkeypatch.setattr(incremental, "_run_python_resolver", original)
+    try:
+        assert _imports(store, repo, "src/app/main.ts") == {"src/lib/util.ts"}
+        result = _update(repo, store, mode, ["tsconfig.json"])
+
+        assert result["config_changes"] == ["tsconfig.json"]
+        assert "src/app/main.ts" in parsed.sources
+        assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
+        _assert_matches_full_build(repo, store)
     finally:
         store.close()

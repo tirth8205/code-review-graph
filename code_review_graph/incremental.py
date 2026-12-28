@@ -3302,6 +3302,10 @@ def full_build(
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks,
     )
+    # Read before parsing, saved once the files are stored. A setting saved
+    # while the build runs then shows as changed on the next update. Read
+    # later, the record could hold a shape the edges were not built from.
+    import_settings = js_config_scope.read_settings(repo_root, files)
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
     # behind it would let a file outlive the link that brought it in.
@@ -3419,7 +3423,7 @@ def full_build(
     _relink_stored_edges(store, repo_root, followed_dirs)
     _refresh_target_resolution(store)
     store.set_metadata(_DEPENDENTS_PENDING_KEY, "[]")
-    js_config_scope.record_full_build(store, repo_root, files)
+    js_config_scope.save_record(store, import_settings)
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
     # here on leaves a graph that ``postprocess`` can genuinely finish, told
