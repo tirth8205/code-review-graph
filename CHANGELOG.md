@@ -16,6 +16,9 @@
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
   pick this up in a graph you already have.
+- Change reviews no longer list every function in an edited file when your git
+  config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
+  `color.diff=always` or `diff.interHunkContext`.
 
 ## [2.4.0.1] - 2026-12-15
 
