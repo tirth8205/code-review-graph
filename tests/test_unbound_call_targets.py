@@ -133,8 +133,10 @@ end
 module Beta
   def self.load(text); "Beta"; end
   def self.again; self.load("[]"); JSON.load("[]"); end
+  def self.mixed; Beta.load("[]"); JSON.load("[]"); end
 end
 def beta; Beta.load("[1]"); end
+def via_self; self.beta; end
 def after_import; load "setup.rb"; Beta.load("[]"); end
 def json; JSON.load("[1]").inspect; end
 def read(input); input.load; end
@@ -150,12 +152,18 @@ def read(input); input.load; end
         ("after_import", "Beta.load"): "EXTRACTED",
         ("Beta.again", "Beta.load"): "EXTRACTED",
         ("Beta.again", "load"): "UNRESOLVED",
+        ("Beta.mixed", "Beta.load"): "INFERRED",
+        ("Beta.mixed", "load"): "UNRESOLVED",
         ("json", "load"): "UNRESOLVED",
         ("read", "load"): "UNRESOLVED",
     }
     assert query_graph("callers_of", "Alpha.load", str(tmp_path))["results"] == []
     callers = query_graph("callers_of", "Beta.load", str(tmp_path))
-    assert {row["name"] for row in callers["results"]} == {"beta", "again", "after_import"}
+    assert {row["name"] for row in callers["results"]} == {
+        "beta", "again", "mixed", "after_import",
+    }
+    top_level = query_graph("callers_of", "beta", str(tmp_path))
+    assert [row["name"] for row in top_level["results"]] == ["via_self"]
 
 
 def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):

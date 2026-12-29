@@ -11639,7 +11639,8 @@ class CodeParser:
         tests beside it, unless the file gives one name two meanings.
 
         Key by the method token, since nested calls can start at the same
-        byte and a ``load`` import on the same line emits no CALLS edge.
+        byte and a ``load`` import on the same line emits no CALLS edge. Keep
+        that offset so distinct calls survive storage until constants resolve.
         """
         shared: dict[str, Optional[_RubyClassRef]] = {}
 
@@ -11797,8 +11798,8 @@ class CodeParser:
         resolver can bind them by method name alone. Leave bare calls alone.
         """
         for edge in edges:
-            offset = edge.extra.pop("ruby_receiver_offset", None)
-            if offset is None:
+            offset = edge.extra.get("source_offset")
+            if edge.kind != "CALLS" or offset is None:
                 continue
             edge.target = edge.target.rsplit("::", 1)[-1]
             class_ref = receivers.get(offset)
@@ -18397,8 +18398,11 @@ class CodeParser:
                     ruby_method = child.child_by_field_name("method")
                     if ruby_receiver.type == "self" and enclosing_class:
                         call_extra["receiver"] = "self"
-                    elif ruby_method is not None:
-                        call_extra["ruby_receiver_offset"] = ruby_method.start_byte
+                    # At top level, self can call a function defined in this file.
+                    elif ruby_method is not None and not (
+                        ruby_receiver.type == "self" and call_name in (defined_names or ())
+                    ):
+                        call_extra["source_offset"] = ruby_method.start_byte
             if (
                 language in self._TYPED_CALL_LANGUAGES
                 or language in ("cpp", "go", "rust")
