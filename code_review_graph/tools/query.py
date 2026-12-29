@@ -1021,6 +1021,7 @@ def get_impact_radius(
         that calls or references the changed code directly also carries the
         ``call_site`` it does so at, and ``unresolved_call_sites`` counts the
         call sites that name a changed symbol but were never bound to it.
+        When that count is positive, an empty radius cannot confirm absence.
         With targets, ``targets`` lists the qualified names they resolved to.
     """
     if isinstance(max_results, bool) or max_results < 1:
@@ -1103,13 +1104,16 @@ def get_impact_radius(
             seed_files, max_depth=max_depth, max_nodes=max_results,
             resolution=resolution, seed_qualified_names=symbol_seeds,
         )
+        # Bare targets cannot join a qualified seed. The same count must
+        # inform both the result and its confidence in every detail mode.
+        unresolved_call_sites = store.count_unresolved_call_sites({
+            n.name for n in result["changed_nodes"] if n.kind != "File"
+        })
 
         if detail_level == "compact":
             compact_response = _compact_impact_response(
                 result, root, changed_files, unmatched_files, max_files, resolution,
-                store.count_unresolved_call_sites({
-                    n.name for n in result["changed_nodes"] if n.kind != "File"
-                }),
+                unresolved_call_sites,
             )
             if target_nodes:
                 # Repository-relative like every other name in this mode; a
@@ -1129,7 +1133,7 @@ def get_impact_radius(
                 )
                 confidence = empty_impact_confidence(
                     store, root, changed_files, abs_files + target_files, language,
-                    subject=subject,
+                    subject=subject, unresolved_call_sites=unresolved_call_sites,
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
@@ -1195,12 +1199,6 @@ def get_impact_radius(
             result["impacted_files"], max_results, _MAX_IMPACT_FILES,
         )
         files_omitted = files_total - len(shown_files)
-        # The traversal joins qualified names, so a call site that only ever
-        # names the changed symbol is unreachable and silently absent above.
-        # Counting it is what stops an empty-looking radius reading as proof.
-        unresolved_call_sites = store.count_unresolved_call_sites({
-            n.name for n in result["changed_nodes"] if n.kind != "File"
-        })
         # ``truncated`` has to mean "there is more", whichever cap bit.
         truncated = (
             result["truncated"]
@@ -1258,7 +1256,7 @@ def get_impact_radius(
             )
             confidence = empty_impact_confidence(
                 store, root, changed_files, abs_files + target_files, changed_language,
-                subject=subject,
+                subject=subject, unresolved_call_sites=unresolved_call_sites,
             )
 
         if detail_level == "minimal":
