@@ -11,6 +11,37 @@ release/vX.Y.Z --PR--> staging --PR--> testing --PR--> main --tag vX.Y.Z--> GitH
 Nothing is ever released from `staging` or `testing`. `publish.yml` stops
 before it builds anything if the tagged commit is not on `main`.
 
+## Release rhythm
+
+Ship a patch release every 1 to 2 weeks when `staging` has merged fixes. If
+no fixes have merged, wait. A patch release takes the steps below like any
+other: the same manual promotion through `testing` and `main`, and the
+maintainer's sign-off at each step. Nothing about the rhythm is automatic: no
+workflow tags, releases or merges anything.
+
+To see what has merged since the last release, run:
+
+```bash
+git fetch origin --tags
+uv run python scripts/unreleased_summary.py --ref origin/staging
+```
+
+It prints, in Markdown you can paste into the release pull request:
+
+- the notes under `## [Unreleased]` in `CHANGELOG.md`, as the file is in
+  `--ref`;
+- each pull request merged since the newest `vX.Y.Z` tag, grouped by the kind
+  of change its title names (`fix:`, `feat:`, `docs:` and so on), or else by
+  its branch name (`fix/...`). A merge batch is opened up, so each pull request
+  in it is listed;
+- whether a patch release is due: not yet, due (1 to 2 weeks after the last
+  tag) or overdue. A change under Other names no kind, so it is not counted:
+  check those by hand.
+
+It only reads: it never fetches, tags, merges or writes. Add `--since vX.Y.Z`
+to start from another tag. Before step 1, check that each merged fix has a
+note under `### Fixed`.
+
 ## 1. Make the release branch
 
 Branch off an up-to-date `staging`:

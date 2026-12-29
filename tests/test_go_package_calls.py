@@ -357,7 +357,8 @@ def test_go_reviewer_keeps_unique_platform_calls(caller, definition, tag, tmp_pa
 
 def test_go_reviewer_keeps_ambiguous_platform_callers(tmp_path):
     _fixture(tmp_path, {
-        "run.go": "package demo\nfunc Run() { platformInit() }\n",
+        "run.go": "package demo\nfunc Run() { platformInit(); platformInit() }\n"
+        "func Start() { Run() }\n",
         "init_linux.go": "package demo\nfunc platformInit() {}\n",
         "init_windows.go": "package demo\nfunc platformInit() {}\n",
     })
@@ -367,7 +368,18 @@ def test_go_reviewer_keeps_ambiguous_platform_callers(tmp_path):
     assert call["resolution"] == "ambiguous"
     for filename in ("init_linux.go", "init_windows.go"):
         target = _qualified(tmp_path, filename, "platformInit")
-        assert {r["name"] for r in _query(tmp_path, "callers_of", target)["results"]} == {"Run"}
+        one_hop = _query(tmp_path, "callers_of", target)["results"]
+        assert [r["name"] for r in one_hop] == ["Run"]
+        assert one_hop[0]["target_resolution"] == "unresolved"
+        two_hops = query_graph(
+            "callers_of", target, repo_root=str(tmp_path), depth=2,
+        )["results"]
+        assert [r["name"] for r in two_hops] == ["Run", "Start"]
+        assert all(r["target_resolution"] == "unresolved" for r in two_hops)
+        direct = query_graph(
+            "callers_of", target, repo_root=str(tmp_path), depth=2, resolution="direct",
+        )["results"]
+        assert direct == []
 
 
 def test_go_reviewer_update_reindexes_pre_identity_go_files(tmp_path):

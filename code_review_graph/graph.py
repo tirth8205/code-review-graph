@@ -5286,8 +5286,14 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Calculate the impact radius (dependents and tests) of changed files within depth N.
+
+        *seed_qualified_names* adds single symbols to the seeds, so a radius
+        can start from a function or a class rather than a whole file. Only
+        the names given are seeded: their file's other symbols are not.
 
         Delegates to ``get_impact_radius_sql()`` by default (faster for
         large graphs).  Set ``CRG_BFS_ENGINE=networkx`` to use the legacy
@@ -5318,11 +5324,11 @@ class GraphStore:
         if BFS_ENGINE == "networkx":
             return self._get_impact_radius_networkx(
                 changed_files, max_depth=max_depth, max_nodes=max_nodes,
-                resolution=resolution,
+                resolution=resolution, seed_qualified_names=seed_qualified_names,
             )
         return self.get_impact_radius_sql(
             changed_files, max_depth=max_depth, max_nodes=max_nodes,
-            resolution=resolution,
+            resolution=resolution, seed_qualified_names=seed_qualified_names,
         )
 
     # -- Bounded SQLite relaxation version (default) ----------------------
@@ -5333,6 +5339,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Impact radius via bounded best-score relaxation in SQLite.
 
@@ -5344,7 +5352,8 @@ class GraphStore:
         resolution_guard = _impact_resolution_guard(resolution)
         max_depth = max(0, int(max_depth))
         max_nodes = max(0, int(max_nodes))
-        if not changed_files:
+        symbol_seeds = set(seed_qualified_names)
+        if not changed_files and not symbol_seeds:
             return {
                 "changed_nodes": [],
                 "impacted_nodes": [],
@@ -5356,7 +5365,7 @@ class GraphStore:
             }
 
         # Seed qualified names
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | symbol_seeds
 
         if not seeds:
             return {
@@ -5576,6 +5585,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """BFS via NetworkX (legacy). Used when CRG_BFS_ENGINE=networkx."""
         if resolution not in IMPACT_RESOLUTIONS:
@@ -5588,7 +5599,7 @@ class GraphStore:
         max_nodes = max(0, int(max_nodes))
         nxg = self._build_networkx_graph()
 
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | set(seed_qualified_names)
 
         # Parity with the SQL engine's directory-scoped branch: a Go import
         # edge targets the package directory, so a file is reached through
@@ -5846,6 +5857,20 @@ class GraphStore:
             "SELECT * FROM nodes WHERE id = ?", (node_id,)
         ).fetchone()
         return self._row_to_node(row) if row else None
+
+    def iter_nodes_by_ids(self, node_ids: Iterable[int]) -> Iterator[GraphNode]:
+        """Yield the nodes with these ids, in no set order; unknown ids are skipped."""
+        ids = list(node_ids)
+        batch_size = 450
+        for i in range(0, len(ids), batch_size):
+            batch = ids[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(  # nosec B608
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                yield self._row_to_node(row)
 
     def get_nodes_by_kind(
         self,
