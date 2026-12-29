@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .data_links import refuse_link, write_no_follow
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +44,8 @@ def save_result(
             repo_root / ".code-review-graph" / "memory"
         )
 
+    # The default folder can come with a clone; never write through a link.
+    refuse_link(memory_dir)
     memory_dir.mkdir(parents=True, exist_ok=True)
 
     # Generate filename from question
@@ -69,7 +73,7 @@ def save_result(
     ])
 
     path = memory_dir / filename
-    path.write_text("\n".join(lines), encoding="utf-8")
+    write_no_follow(path, "\n".join(lines))
     logger.info("Saved result to %s", path)
     return path
 
