@@ -104,6 +104,13 @@ _DEF_SEARCH_LINES = 20
 _PY_SUFFIXES = (".py", ".pyi", ".pyw")
 _PY_MODULE_ENDINGS = (".py", ".pyi", ".pyw", "/__init__.py", "/__init__.pyi")
 _JS_FAMILY = frozenset({"javascript", "typescript", "tsx"})
+# C# declarations whose ``name`` is a new member, variable or parameter. Away
+# from the definition that name is never the symbol renamed, however it is
+# spelled: in ``public Status Status { get; set; }`` only the type is.
+_CSHARP_NAMED_MEMBERS = frozenset({
+    "property_declaration", "variable_declarator", "parameter", "method_declaration",
+    "event_declaration", "local_function_statement", "enum_member_declaration",
+})
 _STAR_IMPORT_RE = re.compile(rb"\bimport\s+\*")
 _DEF_KEYWORD_RE = re.compile(r"(?:async\s+)?def\s+|class\s+")
 # Tree-sitter leaf types that spell a name in code (never a string or comment).
@@ -1582,6 +1589,7 @@ def _lexical_sites(
                     found.append((line, col, site, None))
     else:
         tree = sources.tree(path)
+        csharp = tree is not None and sources.language(path) == "csharp"
         if tree is not None and lines:
             wanted = name.encode("utf-8")
             stack = [tree.root_node]
@@ -1603,6 +1611,13 @@ def _lexical_sites(
                 tokened.add(site_line)
                 if mode == "bare" and kind == "property_identifier":
                     continue  # ``x.name`` or a ``name:`` key, not the binding
+                if (
+                    csharp and lines[site_line] != "definition"
+                    and current.parent is not None
+                    and current.parent.type in _CSHARP_NAMED_MEMBERS
+                    and _ts_same(current.parent.child_by_field_name("name"), current)
+                ):
+                    continue  # a member that shares the name, not a use of it
                 replacement = (
                     f"{name}: {new_name}" if kind == "shorthand_property_identifier" else None
                 )

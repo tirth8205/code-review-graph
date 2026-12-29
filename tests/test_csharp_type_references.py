@@ -606,6 +606,37 @@ def test_references_to_lists_the_members_that_use_a_type(tmp_path):
     assert sorted(r["name"] for r in customer["results"]) == ["Repo", "Save"]
 
 
+def test_rename_edits_the_type_and_not_a_member_that_shares_its_name(tmp_path):
+    from code_review_graph.refactor import rename_preview
+
+    _write(tmp_path, {
+        "Status.cs": "namespace App { public class Status {} }",
+        "Ship.cs": (
+            "namespace App {\n"
+            "class Ship {\n"
+            "  public Status Status { get; set; }\n"
+            "  private Status Status2, Status;\n"
+            "  public Status Get(Status Status) => null;\n"
+            "}\n"
+            "}\n"
+        ),
+    })
+    with _store(tmp_path) as store:
+        full_build(tmp_path, store)
+        preview = rename_preview(store, "Status", "State")
+    assert preview is not None
+    edits = sorted(
+        (Path(e["file"]).name, e["line"], e["column"]) for e in preview["edits"]
+    )
+    assert edits == [
+        ("Ship.cs", 3, 10),
+        ("Ship.cs", 4, 11),
+        ("Ship.cs", 5, 10),
+        ("Ship.cs", 5, 21),
+        ("Status.cs", 1, 30),
+    ]
+
+
 def test_a_file_that_only_uses_a_type_is_in_the_impact_radius(tmp_path):
     _write(tmp_path, {
         "Domain.cs": _DOMAIN,
