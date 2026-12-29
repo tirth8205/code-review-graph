@@ -50,6 +50,10 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
+- Change reviews now find the changed and removed functions when the graph's
+  root is a subfolder of the git repository, such as one service of a monorepo.
+  They used to report no changed functions and a risk of 0.00. Risk scores for
+  such a graph now also count how often each file changes (#594).
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
 - A rename preview that finds nothing now says whether the graph is empty, out

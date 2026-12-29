@@ -144,7 +144,10 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
 #: ``color.ui=always`` puts color codes in the headers, ``diff.noprefix`` and
 #: ``diff.mnemonicPrefix`` change the ``a/`` and ``b/`` before each path, and
 #: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
+#: ``--relative`` writes paths from the graph's root, not from the top of the
+#: git repository, and leaves out files outside it: the root may be a subfolder.
 _PLAIN_DIFF_OPTIONS = (
+    "--relative",
     "--unified=0",
     "--inter-hunk-context=0",
     "--no-color",
@@ -741,6 +744,7 @@ def compute_file_churn_with_status(
                 "log",
                 f"--since={window_days}.days.ago",
                 f"--max-count={_CHURN_MAX_COMMITS}",
+                "--relative",
                 "--numstat",
                 "--no-renames",
                 "--format=",
@@ -901,7 +905,8 @@ def _old_side_nodes(
         return None
     try:
         shown = run_git(
-            ["show", f"{base}:{old_path}"],
+            # "./": the path is relative to the graph's root, as in the diff.
+            ["show", f"{base}:./{old_path}"],
             capture_output=True,
             cwd=repo_root,
             timeout=_GIT_TIMEOUT,
