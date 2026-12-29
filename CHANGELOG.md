@@ -206,6 +206,15 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- `detect-changes` and the review tools now count a decorator, attribute or
+  template header as part of the definition below it. A diff that only dropped
+  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
+  changed function and no risk in Python and Rust, and the same went for
+  TypeScript methods and exported classes, Dart and C++ templates. Adding or
+  removing a whole decorated function still marks only that function, even
+  when git puts the hunk on the next function's decorator. The parser epoch
+  is now 2, so the next `update` parses every file again; on a large graph,
+  or one with no parser record, run `build` once.
 
 ### Security
 
@@ -225,15 +234,6 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
-
-### Fixed
-
-- `detect-changes` and the review tools now count a decorator, attribute or
-  template header as part of the definition below it. A diff that only dropped
-  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
-  changed function and no risk in Python and Rust, and the same went for
-  TypeScript methods and exported classes, Dart and C++ templates. Run
-  `code-review-graph build` once to get it for files already in the graph.
 
 ## [2.4.0.1] - 2026-12-15
 
