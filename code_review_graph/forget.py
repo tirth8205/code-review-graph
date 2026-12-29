@@ -24,6 +24,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from . import parser_epoch
 from .graph import GraphStore
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,15 @@ def forget_files(
     for file_path in targets:
         store.remove_file_data(file_path)
     store.set_metadata("intentionally_incomplete", "1")
+    #    A dropped file has no rows left, so it comes off the parser record's
+    #    lists too: ``update`` must not parse it again.
+    relative: list[str] = []
+    for file_path in targets:
+        try:
+            relative.append(Path(file_path).relative_to(repo_root).as_posix())
+        except ValueError:
+            continue
+    parser_epoch.drop_from_file_lists(store, relative)
     # Persist deletions before store_file_nodes_edges() opens its own
     # explicit transaction (BEGIN IMMEDIATE) during the re-parse below.
     store.commit()
@@ -170,6 +180,12 @@ def forget_files(
         resolve_scoped_calls(store, repo_root)
     except Exception as exc:  # noqa: BLE001 - resolver failure is non-fatal
         logger.warning("Scoped call resolver failed after forget: %s", exc)
+
+    #    A re-parsed doc lost its links to code, and a forgotten symbol can
+    #    leave a name that now means just one symbol, so link docs again.
+    from .incremental import _run_doc_links
+
+    _run_doc_links(store)
 
     # 5. Re-run the shared post-processing pipeline. store_flows and
     #    store_communities clear their tables first, so flows and communities

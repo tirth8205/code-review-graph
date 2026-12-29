@@ -25,6 +25,7 @@ from collections.abc import Iterable
 from pathlib import Path, PurePath, PurePosixPath
 
 from . import install_plan
+from .data_links import is_link, link_error
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,11 @@ def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
     if not merged or (merged == sorted(set(existing)) and install_plan.exists(path)):
         return
     data_dir = path.parent
+    for candidate in (data_dir, path):
+        if is_link(candidate):
+            # The data folder can come with a clone: never write through a link.
+            logger.warning("Install record not written: %s", link_error(candidate))
+            return
     if not install_plan.lexists(data_dir):
         # A new data folder gets the same inner .gitignore a build would give it.
         install_plan.write_text(data_dir / ".gitignore", _DATA_DIR_GITIGNORE)
