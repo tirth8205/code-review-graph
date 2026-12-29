@@ -23,7 +23,7 @@ import threading
 import tomllib
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
@@ -3308,18 +3308,18 @@ def _php_is_container(node) -> bool:
     return False
 
 
-def _php_container_lookup_class(
-    node, is_app_facade: Callable[[Any], bool],
-) -> Optional[str]:
+def _php_container_lookup_class(node) -> Optional[str]:
     """The class a Laravel container lookup of ``X::class`` gives, else None.
 
     ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
     ``$this->app->make(X::class)`` and ``App::make(X::class)`` (and
     ``makeWith``) return an ``X``, as ``new X()`` does (#850). A string key,
-    no argument, or any other shape names no class.
+    no argument, or any other shape names no class. ``App`` counts only when
+    the file's namespace and imports make it Laravel's facade (#1304).
     """
     if node is None:
         return None
+    facade = None
     if node.type == "function_call_expression":
         function = node.child_by_field_name("function")
         if function is None or function.type not in ("name", "qualified_name"):
@@ -3344,9 +3344,9 @@ def _php_container_lookup_class(
             or method is None
             or method.text.decode("utf-8", errors="replace").casefold()
             not in _PHP_CONTAINER_METHODS
-            or not is_app_facade(scope)
         ):
             return None
+        facade = scope
     else:
         return None
 
@@ -3373,6 +3373,10 @@ def _php_container_lookup_class(
     ):
         return None
     class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
+    # Reading the facade walks the file's imports, so it comes last:
+    # ``TextInput::make('name')`` is common and has no ``X::class``.
+    if facade is not None and not CodeParser._php_is_container_facade(facade):
+        return None
     return class_name or None
 
 
@@ -9288,7 +9292,7 @@ class CodeParser:
                         expression_calls.get((line, method), 0) + 1
                     )
                     looked_up = _php_container_lookup_class(
-                        node.child_by_field_name("object"), self._php_is_container_facade,
+                        node.child_by_field_name("object"),
                     )
                     if looked_up:
                         target = self._resolve_typed_method_target(
@@ -9559,9 +9563,7 @@ class CodeParser:
                         result[name] = type_name
             elif name_node is not None and name_node.type == "variable_name":
                 # ``$x = app(X::class)`` gives an ``X`` just as ``new X()`` does.
-                looked_up = _php_container_lookup_class(
-                    value_node, self._php_is_container_facade,
-                )
+                looked_up = _php_container_lookup_class(value_node)
                 name = name_node.text.decode("utf-8", errors="replace")
                 if name and looked_up:
                     result[name] = _PhpContainerBinding(looked_up)
@@ -18591,8 +18593,7 @@ class CodeParser:
                 extra=call_extra,
             ))
             looked_up = (
-                _php_container_lookup_class(child, self._php_is_container_facade)
-                if language == "php" else None
+                _php_container_lookup_class(child) if language == "php" else None
             )
             if looked_up:
                 # ``app(X::class)`` builds an ``X`` as ``new X()`` does, so it

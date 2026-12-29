@@ -9,7 +9,9 @@ guess, the method was listed as untested, and the class itself, which nothing
 seemed to call, was listed as untested too.
 
 These lookups now type the receiver the same way ``new`` does, and the lookup
-itself counts as a call to the class.
+itself counts as a call to the class. ``App::make`` counts only where ``App``
+means Laravel's facade, read through the file's namespace and imports (#1304,
+PR #1307).
 """
 
 from __future__ import annotations
@@ -180,6 +182,7 @@ def test_each_container_lookup_pins_the_call(
     ("use Local\\Factory as App;\n", "App", False),
     ("class App {}\n", "App", False),
     ("use Illuminate\\Support\\Facades\\App as Container;\n", "Container", True),
+    ("use App;\n", "App", True),
     ("", "\\App", True),
 ])
 @pytest.mark.parametrize("form", ["variable", "inline"])
@@ -206,17 +209,20 @@ def test_container_scope_resolves_the_facade(
     assert any(e.get("receiver_resolution") == "container_receiver" for e in extra) is pinned
 
 
+@pytest.mark.parametrize("other_import", ["use Local\\Factory as App;", ""])
 @pytest.mark.parametrize("bracketed", [False, True])
 def test_container_facade_imports_are_local_to_each_namespace(
-    tmp_path: Path, bracketed: bool,
+    tmp_path: Path, bracketed: bool, other_import: str,
 ) -> None:
+    # With no import of its own, ``App`` in ``Other`` is ``Other\App``: the
+    # facade imported in ``Demo`` must not carry over.
     sections = [
         (
             "Demo",
             "use Illuminate\\Support\\Facades\\App;",
             "function first() { App::make(A::class); }",
         ),
-        ("Other", "use Local\\Factory as App;", "function second() { App::make(B::class); }"),
+        ("Other", other_import, "function second() { App::make(B::class); }"),
     ]
     lines = ["<?php"]
     for namespace, imports, function in sections:
@@ -226,6 +232,29 @@ def test_container_facade_imports_are_local_to_each_namespace(
     _, edges = CodeParser().parse_bytes(tmp_path / "sample.php", "\n".join(lines).encode())
 
     assert [e.line for e in edges if e.extra.get("laravel_kind") == "container_lookup"] == [4]
+
+
+def test_a_make_call_without_a_class_argument_skips_the_facade_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TextInput::make('name')`` is common, so it never walks the imports."""
+    seen: list[str] = []
+    original = CodeParser._php_is_container_facade
+
+    def spy(reference_node) -> bool:
+        seen.append(reference_node.text.decode())
+        return original(reference_node)
+
+    monkeypatch.setattr(CodeParser, "_php_is_container_facade", staticmethod(spy))
+    source = (
+        "<?php\nnamespace Demo;\nuse Illuminate\\Support\\Facades\\App;\n"
+        "function form() { TextInput::make('name'); App::make('key'); }\n"
+        "function run() { \\App::make(A::class); }\n"
+    )
+    _, edges = CodeParser().parse_bytes(tmp_path / "sample.php", source.encode())
+
+    assert seen and set(seen) == {"\\App"}
+    assert [e.line for e in edges if e.extra.get("laravel_kind") == "container_lookup"] == [5]
 
 
 @pytest.mark.parametrize("body", [
