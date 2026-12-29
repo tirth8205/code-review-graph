@@ -218,8 +218,9 @@
   class defined out of line, a nearer namespace or class from another file, and
   an inline namespace count as nearer too, and a class in another file's
   anonymous namespace is never matched for qualified, bare or templated bases.
-  Queries, the graph view and the exports all follow this rule. Graphs built
-  before this find such a base once its files are parsed again.
+  Queries, the graph view and the exports all follow this rule. The next
+  `update` parses every file again once (on a large graph, `status` asks for
+  `build`), so old and new C++ rows do not mix.
 
 ### Security
 
