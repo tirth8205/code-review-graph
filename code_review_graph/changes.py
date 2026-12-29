@@ -1512,7 +1512,8 @@ def analyze_changes(
 
     Args:
         store: The graph store.
-        changed_files: List of changed file paths.
+        changed_files: Files to review. With a repository root, only diff
+            ranges for these paths count toward the review.
         changed_ranges: Optional pre-parsed diff ranges. If not provided and
             ``repo_root`` is given, they are computed via the detected VCS
             (Git or SVN).
@@ -1589,6 +1590,22 @@ def analyze_changes(
         changed_files = [
             normalize_file_path(_root / fp) for fp in changed_files
         ]
+
+        # Both VCS paths supply a whole-tree diff. Only score edits and
+        # deletions in the requested files. Match relative keys as well,
+        # but keep them as supplied for callers with a relative-path graph.
+        if changed_ranges and changed_files:
+            selected = set(changed_files)
+            if not changed_ranges.keys() <= selected:
+                keep = {
+                    p for p in changed_ranges
+                    if normalize_file_path(_root / p) in selected
+                }
+                removed = changed_ranges.deletions if isinstance(changed_ranges, DiffRanges) else {}
+                changed_ranges = DiffRanges(
+                    {p: v for p, v in changed_ranges.items() if p in keep},
+                    {p: v for p, v in removed.items() if p in keep},
+                )
 
     # Computed before the mapping: removed symbols are scored as it runs.
     churn_counts, churn_status = review_churn_counts(repo_root, include_churn)

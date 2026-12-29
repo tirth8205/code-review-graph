@@ -43,6 +43,9 @@
 
 ### Fixed
 
+- With an explicit `changed_files` list, `detect_changes_tool` and
+  `get_minimal_context_tool` no longer score edits and deletions from other
+  files in the same working tree.
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

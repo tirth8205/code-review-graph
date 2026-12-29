@@ -380,6 +380,31 @@ def test_without_the_old_side_a_deletion_between_functions_marks_neither(
     assert _changed(within) == {"first"}
 
 
+def test_explicit_files_scope_both_edits_and_removals(make_repo):
+    from code_review_graph.tools.review import detect_changes_func
+
+    repo, store = make_repo({
+        "one.py": _functions(["gone", "kept"]),
+        "two.py": _functions(["other", "untouched"]),
+    })
+    (repo / "one.py").write_text(_functions(["kept"]), encoding="utf-8")
+    edited = _functions(["other", "untouched"]).replace("x + 1", "x + 9", 1)
+    (repo / "two.py").write_text(edited, encoding="utf-8")
+    incremental_update(repo, store, base="HEAD", changed_files=["one.py", "two.py"])
+
+    # The tool passes pre-parsed ranges. The opposite file must not be scored.
+    removal = detect_changes_func(
+        base="HEAD", repo_root=str(repo), changed_files=["one.py"],
+    )
+    assert _changed(removal) == set()
+    assert set(_removed(removal)) == {"gone"}
+
+    # Other callers let analyze_changes read the diff itself.
+    edit = analyze_changes(store, ["two.py"], repo_root=str(repo), base="HEAD")
+    assert _changed(edit) == {"other"}
+    assert not _removed(edit)
+
+
 def test_detect_changes_tool_reports_removed_symbols_in_both_modes(make_repo):
     from code_review_graph.tools.review import detect_changes_func
 
@@ -446,7 +471,10 @@ def test_removed_symbols_stay_inside_the_detect_changes_budget(make_repo):
     # ~120 tokens a row at the documented len/4 estimate, plus the repository
     # path five times over (it is in every qualified name), which is left out
     # here so the number does not depend on where pytest puts its temp dirs.
-    rows = json.dumps(worst["removed_symbols"]).replace(str(repo), "")
+    # Qualified names use forward slashes on Windows too. Escape non-ASCII
+    # paths the same way as the response before removing the quoted prefix.
+    prefix = json.dumps(repo.as_posix())[1:-1]
+    rows = json.dumps(worst["removed_symbols"]).replace(prefix, "")
     assert len(rows) // 4 < 25 * 150
 
 
