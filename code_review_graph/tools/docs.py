@@ -16,7 +16,7 @@ from ._common import (
     _validate_positive_int,
     _validate_repo_root,
 )
-from .build import _lock_or_skip
+from .build import _lock_or_skip, run_pending_updates
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,8 @@ def embed_graph(
             store.close()
     finally:
         lock.release()
+        # An update that started meanwhile stood down and left a note.
+        run_pending_updates(root, db_path)
 
 
 # ---------------------------------------------------------------------------

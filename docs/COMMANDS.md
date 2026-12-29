@@ -247,7 +247,8 @@ is stdio only and cannot be combined with `--http`.
 | `130` | Stopped with Ctrl-C. | Ctrl-C at `install`'s question; nothing was written |
 
 A hook or CI job can tell these apart without reading the message. `75` is
-"skipped", not "failed": the running write covers the same work.
+"skipped", not "failed": a skipped `build` or `update` leaves a note, and the
+running write updates the graph again for it before it ends.
 
 ### Notes
 
@@ -320,7 +321,10 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `forget` and `embed` take a lock on `write.lock` next to `graph.db`; if
   another one holds it, they say so, do nothing and exit 75. Pass `--wait` to
   wait for it instead. `watch` takes the lock for each write and keeps its
-  changes to retry if the lock is held.
+  changes to retry if the lock is held. A skipped `build`, `update` or watch
+  write leaves a note in the data directory, so the write that holds the lock
+  runs one more update for it before it ends, and an edit made during a write
+  still reaches the graph.
 - `install` with no `--platform` (the same as `--platform all`) writes MCP
   entries, skills, hooks and instruction files only for the tools it finds on
   this machine, then names the rest:
@@ -592,10 +596,14 @@ each with `ignore_line`, `seconds` and `bytes`), `ignore_file`, and
 
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`
-return at once with `status: "contended"`, `skipped: true` and the `holder_pid`;
-retry once it ends. An embedding refresh on a graph with no embeddings yet embeds
-nothing and sets `embeddings_refresh_skipped: true`; run `embed_graph_tool` once
-first.
+return at once with `status: "contended"`, `skipped: true` and the `holder_pid`.
+This tool also sets `pending_noted: true`: it left a note, and the running write
+updates the graph again for it, so there is no need to retry. A run that did such
+extra passes reports `pending_passes`, `pending_background: true` if it started an
+update in the background for the rest, and `pending_left: true` if a pass failed and
+its notes wait for the next update. An embedding refresh on a graph with no
+embeddings yet embeds nothing and sets `embeddings_refresh_skipped: true`; run
+`embed_graph_tool` once first.
 
 #### `run_postprocess_tool`
 ```

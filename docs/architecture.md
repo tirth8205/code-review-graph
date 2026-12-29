@@ -64,7 +64,7 @@ All modules live in `code_review_graph/`.
 | `graph.py` | `GraphStore`: SQLite storage, queries, impact radius |
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
-| `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `locking.py`, `pending_updates.py`, `build_state.py` | The per-repository write lock, the notes a skipped update leaves, and how much of a build finished |
 | `build_summary.py` | The short summary `build` and `update` end with: source files no parser reads, slow or large files with the ignore line for each, a small-repository note |
 | `data_links.py` | Refuses a default data folder that is a link or that Git tracks files in, and opens the files crg writes there without following a link |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
@@ -132,6 +132,21 @@ All modules live in `code_review_graph/`.
 exits `75` instead of doing the same work again; `--wait` waits for the first to finish.
 `watch` takes the lock for each write and lets go between them. Two repositories never
 block each other. A link at `write.lock` is replaced with a plain file, never followed.
+
+The running write may have read a file before the edit that started the second run, so a
+`build`, `update` or watch batch that stands down leaves a note (`pending_updates.py`):
+`<data dir>/pending-update.<pid>.<random>.json`, naming the changed files or asking for a
+rescan. Before the lock holder lets go, it runs one more incremental pass for all the notes
+at once, up to three times, and it looks again just after letting go. Notes still waiting go
+to one `update` it starts in the background. A pass over named files keeps the commit the
+graph was built at, so a commit that lands meanwhile is still found by the next update. A
+named file the graph does not hold yet makes the pass a rescan, so Git's ignore rules and the
+install manifest still apply; so does a name with a backslash, which graph paths read as a folder
+break. If the graph has no stored commit, or Git cannot diff from it,
+the watcher's pass reads just the named files Git would take; if Git cannot say, the notes
+stay. A note is deleted only after its pass, so one left by a killed process is read by the
+next update.
+`postprocess`, `embed` and `forget` run that update once they let go.
 
 ### Review context (`tools/review.py: get_review_context()`)
 1. Changed files come from a git diff or an explicit list.

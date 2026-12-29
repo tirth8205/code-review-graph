@@ -57,6 +57,23 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- An edit saved while another update holds the write lock is no longer lost.
+  A hook, `build`, `update` or watch write that stands down now leaves a note
+  in the data directory (`pending-update.<pid>.<random>.json`) naming the
+  changed files, or asking for a rescan. An edit to an ignore file or a
+  manifest always asks for a rescan, so the new rules apply, and so does a
+  file the graph does not hold yet, so Git-ignored and install files stay
+  out, and a file name with a backslash. Before the running write lets go of
+  the lock it runs one more update for all the notes at once, up to three
+  times, then starts one `update` in the background for any still waiting.
+  An update for named files keeps the commit the graph was built at, so a
+  commit that lands meanwhile is still found by the next update. A note is
+  deleted only after its update, so one left by a killed process is read next
+  time. At most 100 notes are kept, and a note that is older than an hour,
+  dated in the future or cannot be read counts as a rescan. `postprocess`,
+  `embed` and `forget` run that update once they finish. The skip message now
+  says `left a note`, and MCP results carry `pending_noted`, `pending_passes`,
+  `pending_background` and `pending_left`.
 
 ### Security
 

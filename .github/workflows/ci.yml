@@ -302,6 +302,7 @@ jobs:
           tests/test_search.py
           tests/test_tools.py
           tests/test_watch_robustness.py
+          tests/test_edits_during_update_reach_the_graph.py
           tests/test_wiki.py
           tests/test_repo_code_never_runs_on_build.py
           tests/test_skills.py::TestInstallCodexHooks

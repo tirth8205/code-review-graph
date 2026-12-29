@@ -419,7 +419,8 @@ async def build_or_update_graph_tool(
     editor-save hook is already building, this returns
     immediately with ``status="contended"``, ``skipped=true`` and the
     ``holder_pid`` that owns the work, rather than queueing a second parse of
-    the same files behind it; retry once that build finishes. From a shell,
+    the same files behind it. It leaves a note, so that build updates the
+    graph again for changes made meanwhile. From a shell,
     ``code-review-graph update --wait`` blocks instead of skipping.
 
     Args:
