@@ -77,8 +77,8 @@ _SEARCH_LINE_CHARS = 300
 MAX_ANSWER_WORDS = 200
 #: An answer may name this many code names for each rubric point, plus
 #: NAMES_SLACK, without cost. Past that its score shrinks in step: naming
-#: twice the allowance halves it. Names the question itself gives, and tool
-#: names, do not count.
+#: twice the allowance halves it. Words the question uses, and tool names,
+#: do not count.
 NAMES_PER_POINT = 2
 NAMES_SLACK = 4
 
@@ -370,51 +370,108 @@ def select_questions(
     return picked
 
 
-#: Things in an answer that look like code rather than English: anything in
-#: backticks, dotted names and paths, a ".name" after a space, backtick, comma
-#: or "(", snake_case, camelCase, PascalCase with a capital inside, and a name
-#: followed by "(".
-_CODE_NAME = re.compile(
-    r"`[^`\n]+`"
-    r"|[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+"
-    r"|(?:^|(?<=[\s`,(]))\.[A-Za-z_$][\w$]*"
-    r"|\b\w*_\w+"
-    r"|\b[a-z]+[A-Z]\w*"
-    r"|\b[A-Z]+[a-z0-9]+[A-Z]\w*"
-    r"|\b[A-Z]{2,}[a-z]\w*"
-    r"|\b[A-Za-z_]\w*(?=\()"
+#: One name: a dotted identifier such as ``Client.get``. Any other character
+#: (a space, ``/``, ``|``, ``+``, a comma) ends it.
+_IDENTIFIER = re.compile(r"(?<!\w)[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+#: Words joined by ``/`` or ``\``: a path, or a short list like ``Client.get/post``.
+_SLASHED = re.compile(r"[\w.-]+(?:[/\\][\w.-]+)+")
+_BACKTICKED = re.compile(r"`[^`\n]+`")
+#: A capital inside a word: camelCase, PascalCase such as EventEmitter, APIRoute.
+_CAPITAL_INSIDE = re.compile(r"[a-z0-9][A-Z]|[A-Z]{2}[a-z]{2}")
+#: A file name with one of these types counts as one name: ``app.py``, not
+#: ``app`` and ``py``.
+_FILE_TYPES = frozenset(
+    "c cc cfg cjs cpp cs css dart ex exs go h hcl hpp html ini ipynb java js json jsx kt kts "
+    "lua md mjs php proto py pyi rb rs rst scala sh sql svelte swift tf toml ts tsx txt vue "
+    "xml yaml yml".split()
 )
+#: Keywords, filler and language names (as after a code fence): never a name,
+#: even in backticks or in a dotted name.
+_NOT_NAMES = frozenset(
+    "an and as async await bash be by class cls const def elif else except false finally fn "
+    "for from func function go if import in is it javascript js lambda let nil none not null "
+    "of on or pass py python raise return self shell the then this to true try ts typescript "
+    "var while with yield".split()
+)
+#: A word after one of these, with only spaces between, is the name being defined.
+_DEFINERS = frozenset({"def", "fn", "func"})
 
 
-#: ``Client.get/post``: a dotted name, then bare names after slashes. The
-#: head may hold slashes too (``httpx/Client.get/post``). A path such as
-#: ``src/app.py`` has a dot in its last part, so it stays one name.
-_SLASH_LIST = re.compile(r"(.*\.)([\w$]+(?:/[A-Za-z_$][\w$]*)+)")
+def _is_file(name: str) -> bool:
+    stem, dot, kind = name.rpartition(".")
+    return bool(dot and stem.strip(".")) and kind.lower() in _FILE_TYPES
+
+
+def _is_path(text: str) -> bool:
+    """Whether *text* is a file path such as ``httpx/_client.py``: folders with
+    no dot in them, then a file name. ``Client.get/post`` is not one."""
+    *folders, name = re.split(r"[/\\]", text)
+    return _is_file(name) and all(f in (".", "..") or "." not in f for f in folders)
 
 
 def code_names(text: str) -> set[str]:
-    """The distinct code names in *text*, lower-cased, cut at any ``(``.
+    """The distinct code names in *text*, lower-cased.
 
-    ``.post`` counts as ``post``, ``Client.get/post`` as ``client.get`` and
-    ``client.post``, and a list in one pair of backticks as each name in it,
-    so a short list costs as much as a long one.
+    Each identifier is a name on its own, so the way a list is written does
+    not change its count: ``Client.get/post``, ``Client.get|Client.post``,
+    ``.get, .post``, ``get(), post()``, ``def get, def post`` and the two
+    words in backticks all hold ``get`` and ``post``. A word counts when it
+    looks like code: it has a dot, an underscore or a capital inside, it is
+    next to backticks or in them (outside brackets), it follows ``.`` or
+    ``def``, it comes before ``(``, or it is joined by ``/`` to a word that
+    counts. Every part of a dotted name counts, keywords and filler aside. A
+    file path or file name counts once.
     """
     names: set[str] = set()
-    for match in _CODE_NAME.finditer(text):
-        name = match.group()
-        if name.startswith("`") and re.search(r"[\s,;]", name):
-            names |= code_names(name.strip("`"))
+    paths: list[tuple[int, int]] = []
+    slashed: list[tuple[int, int]] = []
+    for match in _SLASHED.finditer(text):
+        run = match.group().rstrip(".")
+        span = (match.start(), match.start() + len(run))
+        if _is_path(run):
+            names.add(run.replace("\\", "/").lower())
+            paths.append(span)
+        else:
+            slashed.append(span)
+    ticked = [match.span() for match in _BACKTICKED.finditer(text)]
+
+    words: list[tuple[int, int, str]] = []
+    code: list[bool] = []
+    last_word, last_end = "", 0
+    for match in _IDENTIFIER.finditer(text):
+        start, end = match.span()
+        word = match.group()
+        after_definer = last_word in _DEFINERS or (last_word == "class" and word[0].isupper())
+        looks_like_code = (
+            "." in word or "_" in word or _CAPITAL_INSIDE.search(word) is not None
+            or text[start - 1:start] in (".", "`") or text[end:end + 1] in ("(", "`")
+            # In backticks, but not inside brackets there: ``url`` in
+            # ``Client.get(url)`` is an argument, not a name the answer gives.
+            or any(
+                a < start < b and text.count("(", a, start) <= text.count(")", a, start)
+                for a, b in ticked
+            )
+            or (after_definer and text[last_end:start].isspace())
+        )
+        last_word, last_end = word.lower(), end
+        if not any(a <= start < b for a, b in paths):
+            words.append((start, end, word))
+            code.append(looks_like_code)
+    for a, b in slashed:
+        joined = [i for i, (start, end, _) in enumerate(words) if a <= start and end <= b]
+        if any(code[i] for i in joined):
+            for i in joined:
+                code[i] = True
+
+    for (_, _, word), counts in zip(words, code):
+        if not counts:
             continue
-        name = name.strip("`").split("(", 1)[0].strip().lower()
-        name = re.sub(r"^\.(?=[a-z_$])", "", name)
-        slash_list = _SLASH_LIST.fullmatch(name)
-        found = [name] if slash_list is None else [
-            slash_list[1] + part for part in slash_list[2].split("/")
-        ]
-        for one in found:
-            parts = re.split(r"[./]", one)
-            if any(c.isalpha() for c in one) and max(len(part) for part in parts) > 1:
-                names.add(one)  # the length check drops "e.g" and "i.e"
+        if "." in word and _is_file(word):
+            names.add(word.lower())
+            continue
+        for part in word.lower().split("."):
+            if len(part) > 1 and part not in _NOT_NAMES and any(c.isalpha() for c in part):
+                names.add(part)
     return names
 
 
@@ -427,12 +484,9 @@ def _first_words(text: str, limit: int) -> str:
 
 
 def _is_given(name: str, given: set[str]) -> bool:
-    """Whether *name* restates one of *given*: ``dispatch_request`` restates
-    ``Flask.dispatch_request``, and ``app.py`` restates ``src/flask/app.py``."""
-    return any(
-        name == g or name.endswith(("." + g, "/" + g)) or g.endswith(("." + name, "/" + name))
-        for g in given
-    )
+    """Whether *name* restates one of *given*: ``app.py`` and ``flask/app.py``
+    restate ``src/flask/app.py``."""
+    return any(name == g or name.endswith("/" + g) or g.endswith("/" + name) for g in given)
 
 
 @dataclass(frozen=True)
@@ -451,12 +505,17 @@ def score_answer(
     """Score *answer* against *points*, the same way for both arms.
 
     Only the first :data:`MAX_ANSWER_WORDS` words are read. Code names past
-    the allowance (names in *question* and tool names aside) shrink the
+    the allowance (words of *question* and tool names aside) shrink the
     score in step, so an answer cannot gain by listing every name it saw.
     """
     scored = _first_words(answer, MAX_ANSWER_WORDS)
     hit = [p for p in points if p.matches(scored)]
-    given = code_names(question)
+    # Any word of the question is free: ``httpx`` and ``Client`` in an answer
+    # about ``Client.request`` in httpx restate it.
+    given = code_names(question) | {
+        match.group().lower() for match in _IDENTIFIER.finditer(question)
+        if "." not in match.group()
+    }
     names = {
         name for name in code_names(scored)
         if not _is_given(name, given)

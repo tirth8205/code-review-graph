@@ -462,9 +462,8 @@ def test_extra_names_cost_and_given_names_do_not():
 
 
 def test_short_method_lists_cost_as_many_names_as_long_ones():
-    """``.post``, ``Client.get/post`` and a list in one pair of backticks score
-    as ``Client.post`` does, so they must count as many names, or a long list
-    escapes the cost (PR #1347)."""
+    """However a list of methods is written, each method costs one name, so a
+    short spelling cannot escape the cost of a long list (PR #1347)."""
     [httpx] = [q for q in real_agent.load_rubric() if q.id == "httpx-request-callers"]
     methods = [
         "get", "post", "put", "patch", "delete", "head", "options", "send", "stream",
@@ -474,14 +473,36 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
         "_merge_cookies", "_merge_headers", "_merge_queryparams", "_transport_for_url",
         "_init_transport", "_init_proxy_transport", "_set_timeout", "__enter__", "__exit__",
     ]
+    rest = methods[1:]
     forms = (
         ", ".join(f"Client.{m}" for m in methods),
-        "Client.get, " + ", ".join(f".{m}" for m in methods[1:]),
+        "Client.get, " + ", ".join(f".{m}" for m in rest),
+        "Client.get\n" + "\n".join(f"- .{m}" for m in rest),
+        "Client.get " + " ".join(f"(.{m})" for m in rest),
+        "Client.get\u00a0" + "\u00a0".join(f".{m}" for m in rest),
+        ", ".join(f"{m}()" for m in methods),
+        " ".join(f"self.{m}(url)" for m in methods),
+        ", ".join(f"`{m}`" for m in methods),
+        " ".join(f"`{m}" for m in methods),
+        ", ".join(f"def {m}" for m in methods),
+        ", ".join(f"`def {m}`" for m in methods),
+        ", ".join(f"`async def {m}`" for m in methods),
+        "```python\n" + "\n".join(f"def {m}(self):" for m in methods) + "\n```",
         "Client." + "/".join(methods),
+        "self." + "/".join(methods),
+        "httpx.Client." + "/".join(methods),
         "httpx/Client." + "/".join(methods),
-        "AsyncClient/Client." + "/".join(methods),
+        "(Client." + "/".join(methods) + ").",
+        "`Client." + "/".join(methods) + "`",
+        "/".join(f"Client.{m}" for m in methods),
+        "Client.get/" + "/".join(f"self.{m}" for m in rest),
+        "`" + "/".join(f"Client.{m}" for m in methods) + "`",
+        "`" + "|".join(f"Client.{m}" for m in methods) + "`",
+        "`" + "+".join(f"Client.{m}" for m in methods) + "`",
+        "|".join(f"Client.{m}" for m in methods),
         "`" + ", ".join(f"Client.{m}" for m in methods) + "`",
-        "`Client.get, " + ", ".join(f".{m}" for m in methods[1:]) + "`",
+        "`Client.get, " + ", ".join(f".{m}" for m in rest) + "`",
+        "`Client.get`" + "".join(f",`.{m}`" for m in rest),
     )
     scores = [
         real_agent.score_answer(f"{form} call it.", httpx.points, httpx.question)
@@ -489,22 +510,32 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
     ]
     assert [(s.names, len(s.points_hit)) for s in scores] == [(29, 7)] * len(forms)
     assert len({s.score for s in scores}) == 1
-    # A path is not a list of names.
+    # A method still counts when it is not the last part of a dotted name.
+    tail = ", ".join(f"Client.{m}.zz" for m in methods)
+    scored = real_agent.score_answer(tail, httpx.points, httpx.question)
+    assert (scored.names, len(scored.points_hit)) == (30, 7)
+    # Each part of a dotted name counts, and so does a name before a slash list.
     assert real_agent.code_names("Client.get/post in httpx/_client.py") == {
-        "client.get", "client.post", "httpx/_client.py",
+        "client", "get", "post", "httpx/_client.py",
     }
-    assert real_agent.code_names("src/flask/app.py, `send` and `Client.request(url)`") == {
-        "src/flask/app.py", "send", "client.request",
+    assert real_agent.code_names("AsyncClient/Client.get/post") == {
+        "asyncclient", "client", "get", "post",
     }
+    # A path or a file name is one name; "and/or" is not code, and nor is an
+    # argument in backticks.
+    assert real_agent.code_names(
+        r"src/flask/app.py, src\flask\cli.py, app.py and/or `Client.request(url)`"
+    ) == {"src/flask/app.py", "src/flask/cli.py", "app.py", "client", "request"}
 
 
 def test_code_names_skip_prose():
     names = real_agent.code_names(
         "The Client.get() method, e.g. in src/app.py, calls `send` and handleHTTPRequest "
-        "or EventEmitter or APIRoute; reset(w) runs. Plain words are not names."
+        "or EventEmitter or APIRoute; reset(w) runs. Plain words, URLs and IDs are not "
+        "names, nor is the class that calls it, nor `the` or `self`."
     )
-    assert names == {"client.get", "src/app.py", "send", "handlehttprequest", "eventemitter",
-                     "apiroute", "reset"}
+    assert names == {"client", "get", "src/app.py", "send", "handlehttprequest",
+                     "eventemitter", "apiroute", "reset"}
 
 
 def test_session_cost_uses_the_price_of_each_token_kind():

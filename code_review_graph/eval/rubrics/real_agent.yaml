@@ -16,11 +16,13 @@
 # - The score is the weight of the points hit over the weight of all points,
 #   from 0.0 to 1.0.
 # - Extra names cost. An answer may name 2 code names for each point, plus
-#   4, for free; names the question gives and tool names do not count. Past
+#   4, for free; words the question uses and tool names do not count. Past
 #   that the score shrinks in step: twice the allowance halves it. So an
-#   answer cannot gain by listing every name it saw. Short forms count each
-#   name: `Client.get/post`, `httpx/Client.get/post` and `Client.get, .post`
-#   are two names each, even inside one pair of backticks.
+#   answer cannot gain by listing every name it saw. A name counts once
+#   however it is written: `Client.post`, `.post`, `post()`, `` `post` ``,
+#   `def post`, or one item in `Client.get/post` or `Client.get|Client.post`.
+#   Each part of a dotted name counts, so `Client` is a name too unless the
+#   question uses it. A file path counts once.
 # - A session that ends without an answer (it hit the turn limit, the model
 #   refused, or ran out of output tokens) is scored on whatever text it gave,
 #   which is usually nothing, so 0. A session that never reached the API is
