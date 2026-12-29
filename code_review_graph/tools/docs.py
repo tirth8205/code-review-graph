@@ -16,7 +16,7 @@ from ._common import (
     _validate_positive_int,
     _validate_repo_root,
 )
-from .build import _lock_or_skip
+from .build import _lock_or_skip, run_pending_updates
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,8 @@ def embed_graph(
             store.close()
     finally:
         lock.release()
+        # An update that started meanwhile stood down and left a note.
+        run_pending_updates(root, db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -256,10 +258,14 @@ def generate_wiki_func(
     Returns:
         Status with pages_generated, pages_updated, pages_unchanged counts.
     """
+    from ..errors import DataFolderError
     from ..incremental import get_data_dir
     from ..wiki import generate_wiki, wiki_dir_for
 
-    store, root = _get_store(repo_root)
+    try:
+        store, root = _get_store(repo_root)
+    except DataFolderError as exc:
+        return {"status": "error", "error": str(exc)}
     try:
         wiki_dir = wiki_dir_for(get_data_dir(root))
         result = generate_wiki(store, wiki_dir, force=force)
@@ -311,7 +317,7 @@ def get_wiki_page_func(
     Returns:
         Page content or not_found status, with ``truncated`` when cut.
     """
-    from ..errors import WikiPathError
+    from ..errors import DataFolderError, WikiPathError
     from ..incremental import get_data_dir
     from ..wiki import get_wiki_page, wiki_dir_for
 
@@ -320,7 +326,7 @@ def get_wiki_page_func(
     root = _resolve_root(repo_root)
     try:
         content = get_wiki_page(wiki_dir_for(get_data_dir(root)), community_name)
-    except WikiPathError as exc:
+    except (DataFolderError, WikiPathError) as exc:
         # A linked data folder is read as "no page", the same as a linked
         # page or wiki folder: nothing outside the repository is returned.
         logger.warning("get_wiki_page: %s", exc)
