@@ -4699,6 +4699,7 @@ class CodeParser:
 
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
+            self._link_elixir_calls(nodes, edges)
         if language == "ruby" and test_file:
             edges = self._apply_ruby_test_receivers(
                 edges, self._collect_ruby_test_receivers(tree.root_node),
@@ -4743,7 +4744,8 @@ class CodeParser:
             edges.extend(python_property_read_edges)
 
         # Resolve bare call targets to qualified names using same-file definitions
-        edges = self._resolve_call_targets(nodes, edges, file_path_str)
+        if language != "elixir":
+            edges = self._resolve_call_targets(nodes, edges, file_path_str)
 
         if language == "java":
             edges = self._qualify_java_same_package_constructors(
@@ -13212,6 +13214,13 @@ class CodeParser:
         """Recursively walk the AST and extract nodes/edges."""
         if _depth > self._MAX_AST_DEPTH:
             return
+        # An Elixir alias is visible to subsequent siblings and their children,
+        # but does not escape a module, function or nested block.
+        if language == "elixir" and root.type in (
+            "source", "do_block", "else_block", "rescue_block", "stab_clause",
+            "anonymous_function", "keywords", "after_block", "catch_block",
+        ):
+            import_map = dict(import_map or {})
         class_types = set(self._class_types.get(language, []))
         func_types = set(self._function_types.get(language, []))
         import_types = set(self._import_types.get(language, []))
@@ -13507,10 +13516,59 @@ class CodeParser:
                 return child.text.decode("utf-8", errors="replace")
         return None
 
+    @staticmethod
+    def _elixir_expand(module: str, aliases: dict[str, str]) -> str:
+        """Only the first component is an alias. Elixir.Foo is absolute."""
+        head, sep, tail = module.partition(".")
+        if head == "Elixir" and sep:
+            return tail
+        return aliases.get(head, head) + sep + tail
+
+    @staticmethod
+    def _elixir_directive(arguments, aliases: dict[str, str], kind: str) -> list[str]:
+        """Expand an alias group and apply any local name in source order."""
+        children = arguments.named_children
+        if not children:
+            return []
+        first = children[0]
+        if first.type == "alias":
+            names = [first.text.decode("utf-8", errors="replace")]
+        elif first.type == "dot":
+            left = first.child_by_field_name("left")
+            right = first.child_by_field_name("right")
+            if not left or left.type != "alias" or not right or right.type != "tuple":
+                return []
+            prefix = left.text.decode("utf-8", errors="replace")
+            names = [
+                prefix + "." + part.text.decode("utf-8", errors="replace")
+                for part in right.named_children if part.type == "alias"
+            ]
+        else:
+            return []
+        renamed = None
+        for options in children:
+            if options.type != "keywords":
+                continue
+            for pair in options.named_children:
+                key = pair.child_by_field_name("key")
+                value = pair.child_by_field_name("value")
+                if key and key.text.strip() == b"as:" and value and value.type == "alias":
+                    renamed = value.text.decode("utf-8", errors="replace")
+        modules = [CodeParser._elixir_expand(name, aliases) for name in names]
+        if kind == "alias" or (kind == "require" and renamed):
+            for module in modules:
+                aliases[renamed or module.rpartition(".")[2]] = module
+        return modules
+
+    @staticmethod
+    def _elixir_arguments(call) -> list:
+        args = next((c for c in call.children if c.type == "arguments"), None)
+        return [c for c in args.named_children if c.type != "comment"] if args else []
+
     def _elixir_function_name_and_params(
-        self, arguments, source: bytes,
-    ) -> tuple[Optional[str], Optional[str]]:
-        """Extract the function name and parameter list from a ``def``/
+        self, arguments,
+    ) -> tuple[Optional[str], Optional[str], list[int]]:
+        """Extract the function name, parameter text and arities from a ``def``/
         ``defp``/``defmacro`` arguments node.
 
         The ``arguments`` of a ``def`` call wraps another ``call`` whose
@@ -13547,12 +13605,17 @@ class CodeParser:
                 # Strip the function name off the front.
                 if name and params_text.startswith(name):
                     params_text = params_text[len(name):]
-                return name, params_text
+                args = self._elixir_arguments(child)
+                defaults = sum(
+                    1 for arg in args
+                    if (op := arg.child_by_field_name("operator")) and op.text == b"\\\\"
+                )
+                return name, params_text, list(range(len(args) - defaults, len(args) + 1))
             if child.type == "identifier":
                 # Zero-arity def like `def reset, do: ...` has no inner
                 # call; just the identifier.
-                return child.text.decode("utf-8", errors="replace"), None
-        return None, None
+                return child.text.decode("utf-8", errors="replace"), None, [0]
+        return None, None, []
 
     def _extract_elixir_constructs(
         self,
@@ -13578,9 +13641,11 @@ class CodeParser:
         ident = self._elixir_call_identifier(node)
         if ident is None:
             return False
+        aliases = import_map if import_map is not None else {}
+        dotted = node.children[0].type == "dot"
 
         # ---- defmodule Name do ... end ----------------------------------
-        if ident == "defmodule":
+        if not dotted and ident == "defmodule":
             arguments = None
             do_block = None
             for sub in node.children:
@@ -13593,6 +13658,12 @@ class CodeParser:
             mod_name = self._elixir_module_name(arguments)
             if mod_name is None:
                 return False
+            if mod_name.startswith("Elixir."):
+                mod_name = mod_name.removeprefix("Elixir.")
+            elif enclosing_class:
+                head = mod_name.partition(".")[0]
+                aliases[head] = f"{enclosing_class}.{head}"
+                mod_name = f"{enclosing_class}.{mod_name}"
             qualified = self._qualify(mod_name, file_path, None)
             nodes.append(NodeInfo(
                 kind="Class",
@@ -13622,7 +13693,11 @@ class CodeParser:
             return True
 
         # ---- def / defp / defmacro / defmacrop -------------------------
-        if ident in ("def", "defp", "defmacro", "defmacrop"):
+        exunit = (
+            ident == "test" and enclosing_func is None and enclosing_class is not None
+            and aliases.get("__exunit__") == enclosing_class
+        )
+        if not dotted and (ident in ("def", "defp", "defmacro", "defmacrop") or exunit):
             arguments = None
             do_block = None
             for sub in node.children:
@@ -13632,12 +13707,28 @@ class CodeParser:
                     do_block = sub
             if arguments is None:
                 return False
-            fn_name, params = self._elixir_function_name_and_params(
-                arguments, source,
-            )
+            arities: list[int]
+            if exunit:
+                args = self._elixir_arguments(node)
+                if not args or args[0].type != "string" or not (
+                    do_block or any(
+                        pair.type == "pair" and pair.children[0].text.strip() == b"do:"
+                        for arg in args if arg.type == "keywords" for pair in arg.named_children
+                    )
+                ):
+                    return False
+                description = self._get_test_description(node, source)
+                if not description:
+                    return False
+                # Two describe blocks may each have a test with the same name.
+                group = aliases.get("__describe__", "")
+                fn_name = f"test {group}{description}".replace("::", ".")
+                params, arities = None, []
+            else:
+                fn_name, params, arities = self._elixir_function_name_and_params(arguments)
             if fn_name is None:
                 return False
-            is_test = _is_test_function(fn_name, file_path, repo_root=self._repo_root)
+            is_test = exunit or _is_test_function(fn_name, file_path, repo_root=self._repo_root)
             kind = "Test" if is_test else "Function"
             qualified = self._qualify(fn_name, file_path, enclosing_class)
             nodes.append(NodeInfo(
@@ -13650,6 +13741,7 @@ class CodeParser:
                 parent_name=enclosing_class,
                 params=params,
                 is_test=is_test,
+                extra={"elixir_exports": arities} if ident == "def" else {},
             ))
             container = (
                 self._qualify(enclosing_class, file_path, None)
@@ -13685,17 +13777,19 @@ class CodeParser:
             return True
 
         # ---- alias / import / require / use ----------------------------
-        if ident in ("alias", "import", "require", "use"):
+        if not dotted and ident in ("alias", "import", "require", "use"):
             for sub in node.children:
                 if sub.type == "arguments":
-                    mod = self._elixir_module_name(sub)
-                    if mod is not None:
+                    for mod in self._elixir_directive(sub, aliases, ident):
+                        if ident == "use" and mod == "ExUnit.Case" and enclosing_class:
+                            aliases["__exunit__"] = enclosing_class
                         edges.append(EdgeInfo(
                             kind="IMPORTS_FROM",
                             source=file_path,
                             target=mod,
                             file_path=file_path,
                             line=node.start_point[0] + 1,
+                            extra={"elixir_module": mod},
                         ))
                     break
             return True
@@ -13703,17 +13797,34 @@ class CodeParser:
         # ---- Everything else = a regular function/method call ----------
         # Module-scope calls attribute to the File node (same rule as the
         # generic _extract_calls path).
-        # For dotted calls like `IO.puts(msg)`, prefer the dotted
-        # identifier; for bare calls use the first identifier.
-        call_name = ident
+        # Keep module and arity even after binding. A second declaration
+        # added later can invalidate a previously unique module.
+        target = ident
+        extra: dict = {}
+        if dotted:
+            left = node.children[0].child_by_field_name("left")
+            if left and left.type == "alias":
+                module = self._elixir_expand(left.text.decode("utf-8", errors="replace"), aliases)
+                target = f"{module}.{ident}"
+                parent = node.parent
+                op = parent.child_by_field_name("operator") if parent else None
+                piped = bool(
+                    op and op.text == b"|>" and parent.child_by_field_name("right") == node
+                )
+                block = any(c.type == "do_block" for c in node.children)
+                extra = {
+                    "elixir_module": module, "elixir_function": ident,
+                    "elixir_arity": len(self._elixir_arguments(node)) + piped + block,
+                    "source_offset": node.start_byte,
+                }
+            else:
+                extra = {"receiver_form": "expression", "unresolved_targets": []}
+        elif enclosing_class:
+            extra["elixir_local"] = enclosing_class
         caller = (
             self._qualify(enclosing_func, file_path, enclosing_class)
             if enclosing_func
             else file_path
-        )
-        target = self._resolve_call_target(
-            call_name, file_path, language,
-            import_map or {}, defined_names or set(),
         )
         edges.append(EdgeInfo(
             kind="CALLS",
@@ -13721,7 +13832,12 @@ class CodeParser:
             target=target,
             file_path=file_path,
             line=node.start_point[0] + 1,
+            extra=extra,
         ))
+        if not dotted and ident == "describe" and aliases.get("__exunit__"):
+            description = self._get_test_description(node, source)
+            if description:
+                import_map = {**aliases, "__describe__": description + " "}
         # Recurse into arguments + do_block so nested calls are caught.
         for sub in node.children:
             if sub.type in ("arguments", "do_block"):
@@ -13733,6 +13849,26 @@ class CodeParser:
                     _depth=_depth + 1,
                 )
         return True
+
+    def _link_elixir_calls(self, nodes: list[NodeInfo], edges: list[EdgeInfo]) -> None:
+        """An alias imports a module name, never all of that module's functions."""
+        local = {
+            (n.parent_name, n.name): n for n in nodes if n.kind in ("Function", "Test")
+        }
+        for edge in edges:
+            if edge.kind != "CALLS" or "receiver_form" in edge.extra:
+                continue
+            module = edge.extra.get("elixir_module")
+            if module:
+                fn = local.get((module, edge.extra["elixir_function"]))
+                if fn and edge.extra["elixir_arity"] in fn.extra.get("elixir_exports", []):
+                    edge.target = self._node_qualified(fn)
+            else:
+                fn = local.get((edge.extra.pop("elixir_local", None), edge.target))
+                if fn:
+                    edge.target = self._node_qualified(fn)
+                else:
+                    edge.extra["unresolved_targets"] = []
 
     def _merge_elixir_clauses(
         self, nodes: list[NodeInfo], edges: list[EdgeInfo],
@@ -13759,6 +13895,10 @@ class CodeParser:
                 continue
             first.line_start = min(first.line_start, node.line_start)
             first.line_end = max(first.line_end, node.line_end)
+            if "elixir_exports" in node.extra:
+                first.extra["elixir_exports"] = sorted(
+                    set(first.extra.get("elixir_exports", [])) | set(node.extra["elixir_exports"])
+                )
 
         contained: set[tuple[str, str]] = set()
         merged_edges: list[EdgeInfo] = []

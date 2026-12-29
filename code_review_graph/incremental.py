@@ -60,6 +60,7 @@ from .constants import (
     read_only_requested,
 )
 from .csharp_resolver import restore_csharp_references
+from .elixir_resolver import resolve_elixir_modules
 from .errors import ChangeDiscoveryError, GraphRootMismatchError, GraphStoreError
 from .git_runner import run_git
 from .graph import GraphStore
@@ -364,6 +365,10 @@ _NESTED_SCOPE_UNCHANGED_LANGUAGES = ("python", "cpp", "julia", "ruby", "csharp")
 JAVA_RECORD_IDENTITY_VERSION = "1"
 _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
+# Older graphs discarded the module in dotted Elixir calls. Reparse those
+# files once, using the same retry list as the nested scope upgrade.
+_ELIXIR_MODULE_KEY = "elixir_module_version"
+_ELIXIR_MODULE_VERSION = "1"
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 
@@ -3466,6 +3471,7 @@ def full_build(
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
     store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
+    store.set_metadata(_ELIXIR_MODULE_KEY, _ELIXIR_MODULE_VERSION)
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
@@ -3476,6 +3482,7 @@ def full_build(
     # says in progress: a process killed here gets a full rebuild.
     python_stats = _run_python_resolver(store)
     rescript_stats = _run_rescript_resolver(store)
+    resolve_elixir_modules(store)
     spring_stats = _run_spring_resolver(store)
     aop_stats = _run_aop_resolver(store)
     spring_event_stats = _run_spring_event_resolver(store)
@@ -3637,6 +3644,19 @@ def incremental_update(
         store.get_metadata(_NESTED_SCOPE_METADATA_KEY) != NESTED_SCOPE_IDENTITY_VERSION
     )
     pending_nested = _load_pending_paths(store, _NESTED_SCOPE_PENDING_KEY)
+    elixir_upgrade = store.get_metadata(_ELIXIR_MODULE_KEY) != _ELIXIR_MODULE_VERSION
+    if elixir_upgrade:
+        elixir_files = {
+            Path(row[0]).relative_to(repo_root).as_posix()
+            for row in store._conn.execute(
+                "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'elixir'"
+            )
+            if Path(row[0]).is_relative_to(repo_root)
+        }
+        pending_nested |= elixir_files
+        if not elixir_files:
+            store.set_metadata(_ELIXIR_MODULE_KEY, _ELIXIR_MODULE_VERSION)
+            elixir_upgrade = False
     if nested_upgrade:
         pending_nested |= _nested_scope_files(store, repo_root)
         if not pending_nested:
@@ -3967,6 +3987,7 @@ def incremental_update(
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
+    removing_elixir = any(path.lower().endswith((".ex", ".exs")) for path in to_remove)
     if to_remove:
         remove_paths = expand_changed_file_paths(
             store, to_remove, repo_root=repo_root,
@@ -3975,6 +3996,8 @@ def incremental_update(
         # Return incoming C# calls to their raw references while the deleted
         # declarations can still be joined, so a recreated type binds again.
         restore_csharp_references(store, to_remove)
+        if removing_elixir:
+            resolve_elixir_modules(store, excluding=set(to_remove))
         removed_files = store.remove_files_permanently(
             to_remove, stored_paths=True,
         )
@@ -4002,6 +4025,8 @@ def incremental_update(
         )
     if java_record_upgrade:
         store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
+    if elixir_upgrade:
+        store.set_metadata(_ELIXIR_MODULE_KEY, _ELIXIR_MODULE_VERSION)
     if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
@@ -4027,6 +4052,11 @@ def incremental_update(
     rescript_stats = (
         _run_rescript_resolver(store) if rescript_changed else None
     )
+    # A deletion already ran this pass after the new rows were stored.
+    if has_graph_changes and not removing_elixir and any(
+        path.lower().endswith((".ex", ".exs")) for path in candidate_paths
+    ):
+        resolve_elixir_modules(store)
 
     # Like python_changed above, include stale/missing paths so a deletion
     # that only surfaces through reconciliation still clears derived state

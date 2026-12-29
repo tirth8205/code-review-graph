@@ -43,6 +43,9 @@
 
 ### Fixed
 
+- Elixir impact now follows module directives and calls such as `Money.round()`
+  across files. ExUnit tests calling a public function appear in `tests_for`.
+  Run `update` once to pick this up in an existing graph (#1322).
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

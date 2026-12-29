@@ -443,6 +443,14 @@ Languages not covered can be added through a `.code-review-graph/languages.toml`
 
 ## What Gets Indexed
 
+Elixir builds link `alias`, `import`, `require` and `use` to a file when exactly
+one indexed module has that name. Calls like `Money.round(amount)` and
+`amount |> Money.round()` follow aliases to a public function with a matching
+argument count. ExUnit `test` blocks in modules using `ExUnit.Case` count as
+tests. A dynamic receiver, an external module or a duplicate module name can
+leave a call unresolved. A bare call through `import` gets a file dependency
+only. Run `update` once to reparse Elixir files in an older graph.
+
 PHP projects also get Composer PSR-4 imports kept inside the repository, Blade template
 references, and Laravel Route and Eloquent edges when the source shows explicit framework
 imports, model inheritance and receiver evidence. Static Laravel routes in `routes/*.php` give
