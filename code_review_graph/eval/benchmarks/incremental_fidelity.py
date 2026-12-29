@@ -47,6 +47,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ...git_runner import run_git
+from ...parser_epoch import (
+    FAILED_KEY,
+    FILES_KEY,
+    LAST_WRITE_KEY,
+    PENDING_KEY,
+    SECONDS_KEY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,11 +100,17 @@ COMPARED_TABLES: tuple[str, ...] = (
 )
 
 #: Metadata keys that legitimately differ between a full build and an
-#: incremental update: build provenance, not graph content.
+#: incremental update: build provenance, not graph content. So are the parser
+#: record's times, file count and file lists.
 _VOLATILE_METADATA_KEYS = frozenset({
     "last_updated",
     "last_build_type",
     "last_postprocessed_at",
+    LAST_WRITE_KEY,
+    SECONDS_KEY,
+    FILES_KEY,
+    PENDING_KEY,
+    FAILED_KEY,
 })
 
 #: Line-comment token per extension, for the semantically neutral edit.
