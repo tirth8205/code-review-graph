@@ -139,6 +139,8 @@
   and a repository can ship that file in `.code-review-graph`. The command now
   logs a warning and puts a plain lock file in its place, so the lock still
   works.
+- A bare method call in a Java or Swift class no longer links to an
+  unrelated method declared earlier in the same file (#1376).
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

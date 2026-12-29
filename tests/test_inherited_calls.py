@@ -310,6 +310,42 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
     assert direct["target"] == f"{root}/src/owner/Pet.java::Pet.addVisit"
 
 
+def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
+    store = _build(tmp_path, {
+        "Use.java": (
+            "class Json { String write() { return \"json\"; } }\n"
+            "class Sink {\n"
+            "    String all() { return write(); }\n"
+            "    String write() { return \"sink\"; }\n"
+            "    String other(Json j) { return j.write(); }\n"
+            "}\n"
+            "class Tee extends Sink { String both() { return write(); } }\n"
+        ),
+    })
+    try:
+        for caller in ("Sink.all", "Tee.both"):
+            assert _call_from(store, caller, "write")["target"].endswith("::Sink.write")
+        assert _call_from(store, "Sink.other", "write")["target"].endswith("::Json.write")
+    finally:
+        store.close()
+
+
+def test_swift_bare_call_uses_the_enclosing_type(tmp_path):
+    store = _build(tmp_path, {
+        "main.swift": (
+            "class Doc { func save() -> String { return \"doc\" } }\n"
+            "class Img {\n"
+            "    func done() -> String { return save() }\n"
+            "    func save() -> String { return \"img\" }\n"
+            "}\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "Img.done", "save")["target"].endswith("::Img.save")
+    finally:
+        store.close()
+
+
 def test_java_this_call_reaches_the_ancestor(tmp_path):
     store = _build(tmp_path, {
         **JAVA_MODEL,
