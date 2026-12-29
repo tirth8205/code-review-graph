@@ -56,6 +56,12 @@ class TestLiveHeadProvenance:
         assert provenance["head_sha"] == sha
         assert provenance["head_matches_build"] is True
         assert "is_stale" not in provenance
+        # Finding the data folder asks Git what it tracks there; that is not
+        # part of the provenance.
+        calls = [
+            call for call in calls
+            if "--git-path" not in call[0] and "ls-files" not in call[0]
+        ]
         assert calls == [
             (
                 git_argv(["rev-parse", "--verify", "HEAD"]),
