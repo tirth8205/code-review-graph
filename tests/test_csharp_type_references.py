@@ -606,6 +606,22 @@ def test_references_to_lists_the_members_that_use_a_type(tmp_path):
     assert sorted(r["name"] for r in customer["results"]) == ["Repo", "Save"]
 
 
+def test_references_to_skips_a_name_the_binder_left_unbound(tmp_path):
+    # ``Uri`` here is ``System.Uri``: ``Svc`` cannot see ``Web``. The binder
+    # leaves it unbound, so the bare-name fallback must not offer ``Web.Uri``.
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path, {
+        "Web.cs": "namespace Web { public class Uri {} class Page { Uri Home; } }",
+        "Svc.cs": "using System; class Svc { Uri U; }",
+    })
+    with _store(tmp_path) as store:
+        full_build(tmp_path, store)
+        assert ("Svc.cs::Svc", "Uri") in _references(store, tmp_path)
+    result = query_graph("references_to", "Uri", str(tmp_path))
+    assert result["status"] == "ok", result.get("summary")
+    assert [r["name"] for r in result["results"]] == ["Page"]
+
+
 def test_rename_edits_the_type_and_not_a_member_that_shares_its_name(tmp_path):
     from code_review_graph.refactor import rename_preview
 
