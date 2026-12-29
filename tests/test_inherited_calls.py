@@ -343,6 +343,29 @@ def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
         store.close()
 
 
+def test_java_inner_class_with_a_parent_still_calls_the_outer_method(tmp_path):
+    # An inner class that extends a library class (AsyncTask, a Swing adapter)
+    # or a base in this file still calls its outer class's method by name.
+    store = _build(tmp_path, {
+        "a/Act.java": (
+            "package a;\n"
+            "import android.os.AsyncTask;\n"
+            "class Decoy { void updateUi() {} }\n"
+            "class Base { void other() {} }\n"
+            "class Act {\n"
+            "    void updateUi() {}\n"
+            "    class Task extends AsyncTask { void work() { updateUi(); } }\n"
+            "    class Step extends Base { void work() { updateUi(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("Act.Task.work", "Act.Step.work"):
+            assert _call_from(store, caller, "updateUi")["target"].endswith("::Act.updateUi")
+    finally:
+        store.close()
+
+
 def test_swift_bare_call_uses_the_enclosing_type(tmp_path):
     store = _build(tmp_path, {
         "main.swift": (

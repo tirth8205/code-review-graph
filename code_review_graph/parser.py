@@ -8877,22 +8877,30 @@ class CodeParser:
                 entries = candidate_entries(edge.target, edge.kind)
                 candidates = [qualified for qualified, _ in entries]
                 if unqualified and scope:
+                    # A bare Java or Swift call means the enclosing type or an
+                    # outer one. The nearest type that declares the method wins.
+                    # Otherwise the nearest type with a parent takes it, as for
+                    # this.run(), and the graph pass follows INHERITS (#1376).
+                    # An inner class that extends a library class can still
+                    # call its outer class's method that way.
                     methods = callable_symbols.get(edge.target, [])
-                    if any(parent == scope for _, parent in methods):
-                        candidates = [self._qualify(edge.target, file_path, scope)]
-                    elif methods and self._qualify(scope, file_path, None) in subclasses:
-                        # Resolve as for this.run(). The graph pass follows INHERITS
-                        # if the enclosing type does not declare the method (#1376).
-                        candidates = [self._qualify(edge.target, file_path, scope)]
-                    else:
-                        outer = scope.rsplit(".", 1)[0] if "." in scope else None
-                        while outer:
-                            if any(parent == outer for _, parent in methods):
-                                candidates = [
-                                    self._qualify(edge.target, file_path, outer),
-                                ]
-                                break
-                            outer = outer.rsplit(".", 1)[0] if "." in outer else None
+                    declared = {parent for _, parent in methods}
+                    levels: list[str] = []
+                    level: Optional[str] = scope
+                    while level:
+                        levels.append(level)
+                        level = level.rsplit(".", 1)[0] if "." in level else None
+                    owner = next((lvl for lvl in levels if lvl in declared), None)
+                    if owner is None and methods:
+                        owner = next(
+                            (
+                                lvl for lvl in levels
+                                if self._qualify(lvl, file_path, None) in subclasses
+                            ),
+                            None,
+                        )
+                    if owner is not None:
+                        candidates = [self._qualify(edge.target, file_path, owner)]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
                     preferred_scopes: list[Optional[str]] = []
