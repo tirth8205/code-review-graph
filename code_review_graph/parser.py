@@ -11063,7 +11063,19 @@ class CodeParser:
             type_name = self._base_type_name(annotation)
             # An annotation the type reader rejects names a builtin or a
             # container: still evidence, just not a class.
-            return ("class", type_name) if type_name else ("builtin", "")
+            if not type_name:
+                return "builtin", ""
+            type_path = self._base_type_path(annotation) or type_name
+            # ``task: pkg.shapes.Task = ...`` is read as a parameter is.
+            dotted = (
+                self._python_dotted_annotation_evidence(
+                    type_path, context.file_path, context,
+                    unplaced_by_name=True,
+                )
+                if "." in type_path
+                else None
+            )
+            return dotted or ("class", type_name)
         if value is None:
             return None
         if value.type == "none":

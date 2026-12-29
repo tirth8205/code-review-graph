@@ -797,6 +797,35 @@ def test_a_dotted_parameter_keeps_its_link_when_the_package_is_hard_to_place(
     }
 
 
+def test_a_dotted_variable_annotation_is_read_as_a_parameter_is(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "shapes.py").write_text(_SHAPES, encoding="utf-8")
+    (package / "runner.py").write_text(
+        "import asyncio\n\nimport pkg.shapes\n\n\n"
+        "class Task:\n"
+        "    def cancel(self):\n"
+        "        return None\n\n\n"
+        "def stop_variable(make):\n"
+        "    task: pkg.shapes.Task = make()\n"
+        "    return task.cancel()\n\n\n"
+        "def stop_outside(make):\n"
+        "    task: asyncio.Task = make()\n"
+        "    return task.cancel()\n\n\n"
+        "class Holder:\n"
+        "    task: pkg.shapes.Task\n\n"
+        "    def stop_field(self):\n"
+        "        return self.task.cancel()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert not _callers(tmp_path, _qn(tmp_path, "pkg/runner.py", "Task.cancel"))
+    assert _callers(tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel")) == {
+        "stop_variable", "stop_field",
+    }
+
+
 # ---------------------------------------------------------------------------
 # (g) a tuple return annotation
 # ---------------------------------------------------------------------------
