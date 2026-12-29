@@ -20,7 +20,8 @@ Only the ``target_qualified`` column is updated, except that a bare call bound
 through an ``open`` / ``include`` also records that module in
 ``extra.rescript_open_module``: the source did not name it, so the edge is an
 inference. Source and edge kind are preserved. Edges that cannot be resolved
-are left unchanged.
+are left unchanged, and so is every edge from a file that is not ``.res`` or
+``.resi``: a Python ``import Config`` never points at ``Config.res``.
 """
 
 from __future__ import annotations
