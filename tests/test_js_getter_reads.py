@@ -103,7 +103,6 @@ def test_other_dialects(tmp_path, name):
 @pytest.mark.parametrize("body", [
     # Writes go to the setter, not the getter.
     "m.isB = true;",
-    "m.isB ||= true;",
     "[m.isB] = [true];",
     "({ x: m.isB } = { x: true });",
     "delete (m as any).isB;",
@@ -114,6 +113,8 @@ def test_other_dialects(tmp_path, name):
     "Mode.fallback;",
     # Nothing says what an untyped receiver holds.
     "(globalThis as any).m.isB;",
+    # A type query is checked by the compiler, never run.
+    "let b: typeof m.isB;",
 ])
 def test_not_a_getter_read(tmp_path, body):
     source = (
@@ -121,6 +122,34 @@ def test_not_a_getter_read(tmp_path, body):
         f"export function touch(m: Mode) {{ {body} }}\n"
     )
     assert _getter_calls(tmp_path, source) == []
+
+
+@pytest.mark.parametrize("body", [
+    # Each of these reads the old value before it writes a new one.
+    "m.isB ||= true;",
+    "m.isB &&= false;",
+    "m.isB ??= true;",
+])
+def test_compound_assignment_reads_the_getter(tmp_path, body):
+    source = (
+        'import { Mode } from "./mode";\n'
+        f"export function touch(m: Mode) {{ {body} }}\n"
+    )
+    assert _getter_calls(tmp_path, source) == [("use.ts::touch", "mode.ts::Mode.isB")]
+
+
+@pytest.mark.parametrize("body", ["this.now += 1;", "this.now++;", "--this.now;"])
+def test_update_of_this_reads_the_getter(tmp_path, body):
+    source = (
+        "export class Clock {\n"
+        "  get now() { return 1; }\n"
+        "  set now(value) {}\n"
+        f"  tick() {{ {body} }}\n"
+        "}\n"
+    )
+    assert _getter_calls(tmp_path, source, "use.js") == [
+        ("use.js::Clock.tick", "use.js::Clock.now"),
+    ]
 
 
 def test_destructuring_default_is_a_read(tmp_path):
@@ -149,6 +178,31 @@ def test_this_inside_a_function_is_not_the_instance(tmp_path):
         "}\n"
     )
     assert _getter_calls(tmp_path, source) == [("use.ts::Clock.soon", "use.ts::Clock.now")]
+
+
+def test_this_in_an_object_method_or_static_block_is_not_the_instance(tmp_path):
+    source = (
+        "export class Clock {\n"
+        "  get now() { return 1; }\n"
+        "  static { this.now; }\n"
+        "  wrap() { return { now: 2, read() { return this.now; } }; }\n"
+        "  view() { return { get shown() { return this.now; } }; }\n"
+        "}\n"
+    )
+    assert _getter_calls(tmp_path, source) == []
+
+
+def test_clear_caches_forgets_getters_of_other_files(tmp_path):
+    from code_review_graph import parser as parser_module
+
+    parser = CodeParser(tmp_path)
+    (tmp_path / "mode.ts").write_text(MODE, encoding="utf-8")
+    assert parser._js_file_class_getters(str(tmp_path / "mode.ts")) == {
+        "Mode": frozenset({"isB"}),
+    }
+    assert parser_module._JS_CLASS_GETTERS_CACHE
+    parser.clear_caches(release_memory=False)
+    assert not parser_module._JS_CLASS_GETTERS_CACHE
 
 
 def test_dead_branch_is_not_a_read(tmp_path):

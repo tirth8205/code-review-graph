@@ -113,6 +113,11 @@ _PYTHON_RETURN_ANNOTATION_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 _PYTHON_RETURN_ANNOTATION_CACHE_LOCK = threading.RLock()
 # ``{module file: (property returns, method returns)}``, each keyed by
 # ``(class, member)``. Held under the return-annotation lock above.
+_PYTHON_CLASS_RETURN_ANNOTATION_CACHE: dict[
+    tuple[str, int, int],
+    tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]],
+] = {}
+
 # Getter names per class of one JavaScript/TypeScript file, read from disk for
 # a class another file imports. Keyed by (path, mtime_ns, size), like the
 # Python caches above, so an edited file is read again.
@@ -128,10 +133,7 @@ _JS_THIS_BINDING_FUNCTIONS = frozenset({
 _JS_CLASS_DECLARATIONS = frozenset({
     "class_declaration", "abstract_class_declaration", "class",
 })
-_PYTHON_CLASS_RETURN_ANNOTATION_CACHE: dict[
-    tuple[str, int, int],
-    tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]],
-] = {}
+
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
     tuple[str, int, int], dict[str, tuple[str, str]],
 ] = {}
@@ -4344,6 +4346,8 @@ class CodeParser:
         with _PYTHON_RETURN_ANNOTATION_CACHE_LOCK:
             _PYTHON_RETURN_ANNOTATION_CACHE.clear()
             _PYTHON_CLASS_RETURN_ANNOTATION_CACHE.clear()
+        with _JS_CLASS_GETTERS_CACHE_LOCK:
+            _JS_CLASS_GETTERS_CACHE.clear()
         for _cached_fn in (
             _read_cargo_manifest,
             _python_unreachable_call_positions,
@@ -4715,7 +4719,7 @@ class CodeParser:
             file_path_str,
             import_map,
             defined_names,
-            js_member_reads if language in _JS_LANGUAGES else None,
+            member_reads=js_member_reads if language in _JS_LANGUAGES else None,
         )
         if language == "python":
             (
@@ -9092,6 +9096,7 @@ class CodeParser:
         file_path: str,
         import_map: dict[str, str],
         defined_names: set[str],
+        *,
         member_reads: Optional[dict[tuple[int, str, str], str]] = None,
     ) -> dict[tuple[int, str, str], tuple[Optional[str], str, str]]:
         """Collect evidence-backed targets for calls on typed receivers.
@@ -9359,9 +9364,11 @@ class CodeParser:
     def _js_is_member_read(node) -> bool:
         """Whether a JS/TS ``member_expression`` reads its member.
 
-        A call (``obj.run()``), an assignment or update target (``obj.x = 1``,
-        ``obj.x += 1``, ``obj.x++``), ``delete obj.x`` and a destructuring or
-        ``for (obj.x of ...)`` target are not reads of the member.
+        A call (``obj.run()``), a plain assignment target (``obj.x = 1``),
+        ``delete obj.x`` and a destructuring or ``for (obj.x of ...)`` target
+        are not reads of the member. ``obj.x += 1``, ``obj.x ||= y`` and
+        ``obj.x++`` read the old value first, so they are reads, as Python
+        augmented assignment is.
         """
         parent = node.parent
         if parent is None:
@@ -9369,12 +9376,12 @@ class CodeParser:
         if parent.type == "call_expression":
             return parent.child_by_field_name("function") != node
         if parent.type in (
-            "assignment_expression", "augmented_assignment_expression",
-            "for_in_statement", "assignment_pattern", "object_assignment_pattern",
+            "assignment_expression", "for_in_statement",
+            "assignment_pattern", "object_assignment_pattern",
         ):
             # ``{ a = obj.x } = ...`` reads ``obj.x`` as the default value.
             return parent.child_by_field_name("left") != node
-        if parent.type == "update_expression" or parent.type.endswith("_pattern"):
+        if parent.type.endswith("_pattern"):
             return False
         if parent.type == "unary_expression":
             operator = parent.child_by_field_name("operator")
@@ -9409,33 +9416,34 @@ class CodeParser:
         return None, None
 
     @staticmethod
-    def _js_getters_in_tree(root) -> dict[str, frozenset[str]]:
-        """Return the instance ``get`` accessors of each named class in a tree.
+    def _js_add_class_getters(node, getters: dict[str, set[str]]) -> None:
+        """Add the instance ``get`` accessors of the class *node* to *getters*.
 
         A static getter is read on the class, not on an instance, so it is
         left out.
         """
+        name = node.child_by_field_name("name")
+        body = node.child_by_field_name("body")
+        if name is None or body is None:
+            return
+        found = getters.setdefault(name.text.decode("utf-8", errors="replace"), set())
+        for member in body.named_children:
+            if member.type != "method_definition":
+                continue
+            kinds = {child.type for child in member.children}
+            accessor = member.child_by_field_name("name")
+            if "get" in kinds and "static" not in kinds and accessor is not None:
+                found.add(accessor.text.decode("utf-8", errors="replace"))
+
+    @classmethod
+    def _js_getters_in_tree(cls, root) -> dict[str, frozenset[str]]:
+        """Return the instance ``get`` accessors of each named class in a tree."""
         getters: dict[str, set[str]] = {}
         stack = [root]
         while stack:
             node = stack.pop()
             if node.type in _JS_CLASS_DECLARATIONS:
-                name = node.child_by_field_name("name")
-                body = node.child_by_field_name("body")
-                if name is not None and body is not None:
-                    found = getters.setdefault(
-                        name.text.decode("utf-8", errors="replace"), set(),
-                    )
-                    for member in body.named_children:
-                        kinds = {child.type for child in member.children}
-                        accessor = member.child_by_field_name("name")
-                        if (
-                            member.type == "method_definition"
-                            and "get" in kinds
-                            and "static" not in kinds
-                            and accessor is not None
-                        ):
-                            found.add(accessor.text.decode("utf-8", errors="replace"))
+                cls._js_add_class_getters(node, getters)
             stack.extend(node.children)
         return {name: frozenset(found) for name, found in getters.items() if found}
 
@@ -9475,16 +9483,21 @@ class CodeParser:
     def _js_this_class(node) -> Optional[str]:
         """Name the class whose instance ``this`` is at *node*, or None.
 
-        A ``function`` gives ``this`` a new value and a static method's
-        ``this`` is the class itself, so neither counts. Arrow functions keep
-        the ``this`` of the method around them.
+        A ``function`` gives ``this`` a new value, a method of an object
+        literal binds ``this`` to that object, and in a static method or a
+        ``static { }`` block ``this`` is the class itself, so none of them
+        counts. Arrow functions keep the ``this`` of the method around them.
         """
         static_method = False
         parent = node.parent
         while parent is not None:
             if parent.type in _JS_THIS_BINDING_FUNCTIONS:
                 return None
+            if parent.type == "class_static_block":
+                return None
             if parent.type == "method_definition":
+                if parent.parent is not None and parent.parent.type == "object":
+                    return None
                 static_method = any(child.type == "static" for child in parent.children)
             elif parent.type in ("public_field_definition", "field_definition"):
                 static_method = any(child.type == "static" for child in parent.children)
@@ -9515,17 +9528,17 @@ class CodeParser:
         the member counts only if that class declares a ``get`` accessor of
         that name. Other receivers stay unresolved, as for method calls.
         """
-        own_getters = self._js_getters_in_tree(root)
+        # This file's own classes are read in the same walk as the reads.
+        own_getters: dict[str, set[str]] = {}
         functions = [
             node for node in nodes
             if node.kind in ("Function", "Test") and node.file_path == file_path
         ]
 
-        def class_getters(class_file: str, class_name: str) -> frozenset[str]:
-            found = own_getters if class_file == file_path else (
-                self._js_file_class_getters(class_file)
-            )
-            return found.get(class_name, frozenset())
+        def class_getters(class_file: str, class_name: str) -> set[str] | frozenset[str]:
+            if class_file == file_path:
+                return own_getters.get(class_name, set())
+            return self._js_file_class_getters(class_file).get(class_name, frozenset())
 
         def caller(line: int) -> str:
             enclosing = [n for n in functions if n.line_start <= line <= n.line_end]
@@ -9534,11 +9547,17 @@ class CodeParser:
             inner = min(enclosing, key=lambda n: (n.line_end - n.line_start, -n.line_start))
             return self._qualify(inner.name, file_path, inner.parent_name)
 
-        edges: list[EdgeInfo] = []
+        reads: list[tuple[str, int]] = []
         stack = [root]
         while stack:
             node = stack.pop()
+            # ``typeof m.isB`` in a TypeScript type is checked, never run.
+            if node.type == "type_query":
+                continue
             stack.extend(node.children)
+            if node.type in _JS_CLASS_DECLARATIONS:
+                self._js_add_class_getters(node, own_getters)
+                continue
             if node.type != "member_expression" or not self._js_is_member_read(node):
                 continue
             receiver = node.child_by_field_name("object")
@@ -9562,8 +9581,11 @@ class CodeParser:
                 receiver_name, _ = self._js_member_read_parts(node)
                 if receiver_name:
                     target = member_reads.get((line, receiver_name, member_name))
-            if not target or _is_in_static_dead_guard(node):
-                continue
+            if target and not _is_in_static_dead_guard(node):
+                reads.append((target, line))
+
+        edges: list[EdgeInfo] = []
+        for target, line in reads:
             class_file, _, qualified = target.rpartition("::")
             class_name, _, getter = qualified.rpartition(".")
             if (
