@@ -206,6 +206,13 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- In Python, a method called on an instance of a subclass now links to the
+  base class that defines it. `manager = PoolManager()` followed by
+  `manager.request()`, where `request` is defined on `PoolManager`'s base
+  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
+  report the base method as dead. When two classes share the subclass's name
+  and the file that defines it is not known, the call is left as before. Run
+  `build` once to relink calls already stored (#1261).
 
 ### Security
 
@@ -225,16 +232,6 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
-
-### Fixed
-
-- In Python, a method called on an instance of a subclass now links to the
-  base class that defines it. `manager = PoolManager()` followed by
-  `manager.request()`, where `request` is defined on `PoolManager`'s base
-  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
-  report the base method as dead. When two classes share the subclass's name
-  and the file that defines it is not known, the call is left as before. Run
-  `build` once to relink calls already stored (#1261).
 
 ## [2.4.0.1] - 2026-12-15
 
