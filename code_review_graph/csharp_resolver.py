@@ -152,6 +152,9 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
     partial_types: dict[str, str] = {}
     type_files: dict[str, str] = {}
     nested_names: set[str] = set()
+    # Type paths leave out arity, so ``Base`` and ``Base<T>`` share one.
+    nested_by_path: dict[str, set[str]] = {}
+    paths_by_name: dict[str, set[str]] = {}
     namespaces = {""}
     for node in nodes:
         extra = _extra(node["extra"])
@@ -173,8 +176,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             type_key = _join(parent, name)
             types.setdefault(type_key, []).append(qualified)
             type_files[qualified] = node["file_path"]
+            paths_by_name.setdefault(node["name"], set()).add(_join(parent, node["name"]))
             if parent != namespace:
                 nested_names.add(name)
+                nested_by_path.setdefault(parent, set()).add(name)
             if extra.get("csharp_partial"):
                 partial_types[qualified] = type_key
         elif node["kind"] in ("Function", "Method", "Test"):
@@ -185,17 +190,46 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
 
     # Types with a base list. Inherited members are not modelled, so a type
     # that may inherit the called name ends outward lookup unresolved.
-    based = {
-        row[0] for row in conn.execute(
-            "SELECT DISTINCT e.source_qualified FROM edges e "
-            "JOIN nodes n ON n.qualified_name = e.source_qualified "
-            "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
-        )
-    }
-    # By path, so a base list on any part or arity of a type counts.
-    based_paths = {
-        _join(n["parent_name"] or "", n["name"]) for n in nodes if n["qualified_name"] in based
-    }
+    base_rows = conn.execute(
+        "SELECT DISTINCT e.source_qualified, e.target_qualified FROM edges e "
+        "JOIN nodes n ON n.qualified_name = e.source_qualified "
+        "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
+    ).fetchall()
+    based = {row[0] for row in base_rows}
+    # Each base's last name, by path, so a base list on any part or arity of a
+    # type counts: ``Lib.Base<int>`` gives ``Base``.
+    node_paths = {n["qualified_name"]: _join(n["parent_name"] or "", n["name"]) for n in nodes}
+    bases_by_path: dict[str, set[str]] = {}
+    for source, target in base_rows:
+        if source in node_paths:
+            base = target.partition("<")[0].rpartition("::")[2].rpartition(".")[2]
+            bases_by_path.setdefault(node_paths[source], set()).add(base)
+    inherited: dict[str, frozenset[str]] = {}
+
+    def inherited_nested(path: str) -> frozenset[str]:
+        """Names of the nested types the bases of the type at *path* may declare.
+
+        Bases are followed to any depth. A base matches every type of its last
+        name, in any namespace and of any arity, so one it may mean counts.
+        """
+        if path not in inherited:
+            found: set[str] = set()
+            seen = {path}
+            pending = [path]
+            while pending:
+                for base in bases_by_path.get(pending.pop(), ()):
+                    for base_path in paths_by_name.get(base, ()):
+                        if base_path in seen:
+                            continue
+                        seen.add(base_path)
+                        found.update(nested_by_path.get(base_path, ()))
+                        if base_path in inherited:
+                            found.update(inherited[base_path])
+                        else:
+                            pending.append(base_path)
+            inherited[path] = frozenset(found)
+        return inherited[path]
+
     imports: dict[tuple[str, int], list[tuple[str, dict]]] = {}
     global_imports: dict[str, list[tuple[str, dict]]] = {}
     csharp_files_sql = "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'csharp'"
@@ -273,9 +307,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 break
             if _join(enclosing, first) in types:
                 return types.get(_join(enclosing, raw), [])
-            if signature and enclosing in based_paths and first in nested_names:
+            if signature and first in nested_names and first in inherited_nested(enclosing):
                 # An inherited nested type hides an outer one. Bases are not
-                # searched, so a name one may declare ends the lookup unresolved.
+                # searched, so a name a base may declare ends the lookup unresolved.
+                # A base no type here can be (``IDisposable``) declares nothing.
                 return []
         scope_by_namespace = {name: scope for name, scope in scopes}
         for enclosing in _parents(namespace):

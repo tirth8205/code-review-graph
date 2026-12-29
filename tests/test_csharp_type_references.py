@@ -518,10 +518,30 @@ def test_a_base_from_either_body_of_a_reopened_namespace_stays_unresolved(tmp_pa
     "class D : Base, System.IDisposable { Item I; }",  # nothing nests an ``Item``
     "class D : Base { class Item<T> {} Item I; }",  # another arity
     "class D { class N { class Item {} } } class E { Item I; }",  # no base list
+    # A type that is no base of ``D`` nests an ``Item``.
+    "class D : Base, System.IDisposable { Item I; } class Other { public class Item {} }",
+    "interface IFace {} class D : IFace { Item I; } class Other { public class Item {} }",
 ])
 def test_a_name_no_base_can_declare_still_binds(tmp_path, use):
     _write(tmp_path, {"Item.cs": "public class Item {} public class Base {}", "Use.cs": use})
     assert [target for _, target in _build(tmp_path)] == ["Item.cs::Item"]
+
+
+def test_a_sibling_nested_type_binds_past_a_base_that_does_not_declare_it(tmp_path):
+    # One static class per request, each with its own ``Query``: the handler's
+    # base list must not hide the sibling it means.
+    _write(tmp_path, {
+        "Slices.cs": (
+            "namespace App { public interface IHandler<TIn> {} "
+            "public static class GetOrder { public record Query(int Id); "
+            "public class Handler : IHandler<Query>, System.IDisposable { "
+            "public void Handle(Query q) {} } } "
+            "public static class GetCustomer { public record Query(int Id); } }"
+        ),
+    })
+    assert _build(tmp_path) == [
+        ("Slices.cs::App.GetOrder.Handler.Handle", "Slices.cs::App.GetOrder.Query"),
+    ]
 
 
 def test_a_nested_type_the_user_declares_binds_despite_a_base(tmp_path):

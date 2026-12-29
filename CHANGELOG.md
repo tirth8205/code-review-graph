@@ -8,8 +8,8 @@
   as a parameter, return, field, property, event or delegate type, also inside
   `List<Order>`, `Order[]` and `Order?`. Changing a type shows that code in the
   impact too. A name that fits several types is not linked. Neither is a name used
-  inside a type with a base, if any type in the repository has a nested type of
-  that name, because the base may declare it. The next `update` reads existing C#
+  inside a type whose base in the repository has a nested type of that name, as
+  that nested type may be the one meant. The next `update` reads existing C#
   files once to add the links (#1225).
 - A short answer form, `detail_level="terse"`, for `query_graph_tool` and
   `semantic_search_nodes_tool`, and `--detail-level terse` for the `query` and

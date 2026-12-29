@@ -304,10 +304,12 @@ an unbound call, for:
 - a type nested in a constructed generic (`Outer<Order>.Inner`), or an alias of one
   (`using Ints = Lib.Box<int>;`);
 - a name used inside a type with a base list, if the type does not declare it itself and
-  any type in the repository nests a type of that name. The base may declare it, which
-  would hide an outer type, and bases are not searched. If nothing in the repository
-  nests a type of that name, an outer type of the name is bound, as `INFERRED`, even
-  where a base outside the repository, or a nested delegate, declares it.
+  a type in the repository that one of its bases may be, at any depth, nests a type of
+  that name. A base is matched by its last name, in any namespace and of any arity. Its
+  nested type would hide an outer one, and bases are not searched. A base no type in the
+  repository can be, such as `IDisposable`, declares nothing here, so an outer type of
+  the name is bound, as `INFERRED`, even where a base outside the repository, or a
+  nested delegate, declares it.
 
 Rebinding, and the raw restore before a target file is deleted, treat these edges like
 calls. They do not touch `TESTED_BY` mirrors or flows, which only follow `CALLS`.
