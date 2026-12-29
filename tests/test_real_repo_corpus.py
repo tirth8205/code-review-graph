@@ -218,7 +218,9 @@ def test_canary_perturbing_each_property_fails_the_comparison(
         names = [r.name for r in broken]
         assert names == [prop], (
             f"{name}: perturbing {prop} should fail exactly that property, "
-            f"got {names}"
+            f"got {names}. If the build now measures far from the baseline, "
+            f"the band no longer guards it: check the move is intended, then "
+            f"re-record with `python -m tests.real_repo_corpus --record --repo {name}`"
         )
         message = broken[0].message
         assert prop in message, f"{name}: failure message does not name {prop}"

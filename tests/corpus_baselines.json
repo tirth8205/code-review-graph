@@ -114,13 +114,13 @@
       "repo": "newtonsoft-json",
       "language": "csharp",
       "commit": "09bb545d72969ad7fb4ea07db0d5c34f4fc07877",
-      "files_parsed": 977,
+      "files_parsed": 982,
       "parse_errors": 0,
       "files_without_nodes": 0,
-      "total_nodes": 10491,
-      "total_edges": 76920,
-      "file_nodes": 977,
-      "resolved_edge_share": 0.5286,
+      "total_nodes": 10513,
+      "total_edges": 94698,
+      "file_nodes": 982,
+      "resolved_edge_share": 0.5486,
       "imports_resolved_share": 0.0,
       "dangling_contains_edges": 0,
       "control_char_names": 0,
@@ -128,6 +128,7 @@
       "languages": [
         "csharp",
         "json",
+        "markdown",
         "powershell",
         "yaml"
       ]

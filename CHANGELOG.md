@@ -150,6 +150,11 @@
   graph, so edits inside the body can be attributed to the procedure.
 - When a wiki page cannot be read, the debug log says why but no longer
   repeats the page name the caller asked for, or its path.
+- The release gate's corpus check can catch lost edges on newtonsoft-json
+  again. The C# `new T()` and `?.` calls and the xUnit and MSTest test
+  attributes added about 23% more edges there on purpose, so a later drop of
+  up to a quarter still sat inside the band of the old baseline. Its baseline
+  is re-recorded; the time budget keeps its old value.
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
 - If an importer could not be read after an export was renamed, the next
