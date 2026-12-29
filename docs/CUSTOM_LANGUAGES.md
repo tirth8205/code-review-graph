@@ -64,6 +64,9 @@ log line that says why:
 
 - Built-ins win. A custom language cannot claim a built-in extension (`.py`,
   `.ts`, `.ex`, ...) or reuse a built-in language name (`python`, `elixir`, ...).
+- Markdown and RST are the exception. A custom language may claim `.md`,
+  `.markdown`, `.mdx` or `.rst`, or use the name `markdown` or `rst`. It then
+  replaces the built-in doc sections for those files, and they link to no code.
 - `grammar` must load from `tree_sitter_language_pack`.
 - Every extension must start with a dot.
 - Two custom languages cannot claim the same extension; the first one wins.

@@ -33,7 +33,7 @@ def test_pre_commit_block_goes_before_a_trailing_exit(tmp_path, monkeypatch):
     text = hook.read_text()
     _block_before_exit(text, skills._git_hook_block(), "exit 0")
     commit_file(clone, "local.txt")
-    assert any(line.startswith("update --quiet") for line in calls(log))
+    assert any(line.startswith("hook-sync --max-wait") for line in calls(log))
 
     report = uninstall.UninstallReport()
     uninstall._remove_git_hook(clone, report, dry_run=False)
@@ -53,7 +53,7 @@ def test_sync_block_goes_before_a_trailing_exit(tmp_path, monkeypatch):
     )
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_reinstall_moves_a_block_stranded_after_exit(tmp_path, monkeypatch):
