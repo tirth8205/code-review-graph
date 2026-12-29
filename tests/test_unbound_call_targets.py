@@ -166,6 +166,48 @@ def read(input); input.load; end
     assert [row["name"] for row in top_level["results"]] == ["via_self"]
 
 
+def test_ruby_self_class_and_bare_new_name_the_current_class(tmp_path):
+    """``self.class.load`` and ``new.total`` call the class they are written in (#1381)."""
+    with _build(tmp_path, {"cfg.rb": """\
+class Other
+  def self.load; end
+  def total; end
+end
+class Cfg
+  def self.load; end
+  def total; end
+  def read
+    self.class.load
+    [1].each { self.class.load }
+  end
+  def self.build
+    new.total
+    self.class.load
+  end
+  class << self
+    def again; self.class.load; end
+  end
+end
+module Mixin
+  def read_mixin; self.class.load; end
+end
+"""}) as store:
+        calls = {
+            (row["source"].split("::")[-1], row["target"].split("::")[-1], row["line"])
+            for row in _edges(store)
+            if row["target"].endswith(("load", "total"))
+        }
+
+    assert calls == {
+        ("Cfg.read", "Cfg.load", 9),
+        ("Cfg.read", "Cfg.load", 10),
+        ("Cfg.build", "Cfg.total", 13),
+        ("Cfg.build", "load", 14),
+        ("Cfg.again", "load", 17),
+        ("Mixin.read_mixin", "load", 21),
+    }
+
+
 def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):
     """The parameter is an Img. An array cannot call the only local append (#1377)."""
     with _build(tmp_path, {"main.swift": """\

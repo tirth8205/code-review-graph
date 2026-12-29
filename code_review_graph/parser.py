@@ -2005,6 +2005,8 @@ _RUBY_TEST_BLOCK_NAMES = frozenset({
 })
 _RUBY_MEMO_BLOCK_NAMES = frozenset({"let", "let!", "subject", "subject!"})
 _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
+#: Ruby nodes that give ``self`` a new value. A block keeps the one around it.
+_RUBY_SELF_SCOPES = frozenset({"method", "singleton_method", "class", "module", "singleton_class"})
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
@@ -11703,6 +11705,33 @@ class CodeParser:
             path = f"{nesting[0]}.{path}"
         return (path, *nesting)
 
+    @staticmethod
+    def _ruby_self_class(node, nesting: tuple[str, ...]) -> Optional[_RubyClassRef]:
+        """Return the class ``self.class`` names, where the file says.
+
+        Only in an instance method written straight in a ``class`` body. In a
+        class method it is ``Class``, and in a module it is whatever class
+        includes the module.
+        """
+        if not nesting or node.type != "call" or node.child_by_field_name("arguments"):
+            return None
+        inner = node.child_by_field_name("receiver")
+        method = node.child_by_field_name("method")
+        if inner is None or inner.type != "self" or method is None or method.text != b"class":
+            return None
+        scope = node.parent
+        while scope is not None and scope.type not in _RUBY_SELF_SCOPES:
+            scope = scope.parent
+        if scope is None or scope.type != "method":
+            return None
+        owner = scope.parent
+        # A method defined in a block belongs to whatever runs the block.
+        while owner is not None and owner.type not in (
+            *_RUBY_SELF_SCOPES, "block", "do_block",
+        ):
+            owner = owner.parent
+        return (nesting[0], ()) if owner is not None and owner.type == "class" else None
+
     def _collect_ruby_receivers(
         self, root, *, test_file: bool,
     ) -> dict[int, Optional[_RubyClassRef]]:
@@ -11710,7 +11739,8 @@ class CodeParser:
 
         Only what the file itself states counts: a constant
         (``Shop::Cart.build``), a constructor (``Shop::Cart.new.tax``), a name
-        last assigned from a constructor, and in tests, ``described_class``.
+        last assigned from a constructor, ``self.class`` in an instance method,
+        and in tests, ``described_class``.
         Only test files share bindings across examples: ``@ivars`` and
         ``let`` names are read file-wide, since ``before`` sets them for the
         tests beside it, unless the file gives one name two meanings.
@@ -11821,10 +11851,16 @@ class CodeParser:
                 name = text_of(receiver)
                 if name == "described_class":
                     return described
-                return local[name] if name in local else shared.get(name)
+                if name in local:
+                    return local[name]
+                if name == "new":
+                    # ``new.total`` in a class method builds the current class.
+                    return constructed(receiver, described, nesting)
+                return shared.get(name)
             return (
                 self._ruby_class_ref(receiver, nesting)
                 or constructed(receiver, described, nesting)
+                or self._ruby_self_class(receiver, nesting)
             )
 
         def walk(
