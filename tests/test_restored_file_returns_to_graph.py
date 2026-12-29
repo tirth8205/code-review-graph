@@ -131,3 +131,21 @@ def test_full_build_clears_the_record(repo, store):
     _update(repo, store)
     full_build(repo, store)
     assert _recorded(store) == []
+
+
+def test_watch_batch_records_without_reading_the_whole_graph(repo, store, monkeypatch):
+    """Watch batches stay in step with their events, so only the paths in
+    question are looked up, never every file in the graph."""
+    def whole_graph():
+        raise AssertionError("read every file in the graph")
+
+    monkeypatch.setattr(store, "get_all_files", whole_graph)
+    (repo / "util.py").unlink()
+    incremental_update(repo, store, changed_files=["util.py"], reconcile_stale=False)
+    assert _recorded(store) == ["util.py"]
+
+    (repo / "util.py").write_text(UTIL)
+    incremental_update(repo, store, changed_files=["util.py"], reconcile_stale=False)
+    assert _recorded(store) == []
+    monkeypatch.undo()
+    assert _files(repo, store) == {"main.py", "util.py"}

@@ -3235,8 +3235,9 @@ def _removed_files_back(
     """Return the *removed* files that a build would take again."""
     return sorted(
         rel_path for rel_path in removed
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
-        and not _outside_or_below_symlink(repo_root, rel_path)
+        # The link check first: it reads no file.
+        if not _outside_or_below_symlink(repo_root, rel_path)
+        and _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
     )
 
 
@@ -3255,8 +3256,17 @@ def _record_removed_files(
     from disk and not in *still_listed*, the changes since the last synced
     commit: that commit no longer has it, so a diff will show its return.
     ``None`` skips that second check.
+
+    Only the paths in question are looked up, so a watch batch stays in
+    step with its events rather than reading the whole graph.
     """
-    held = {normalize_file_path(path) for path in store.get_all_files()}
+    if not recorded and not to_remove:
+        return
+    asked = {normalize_file_path(path) for path in to_remove} | {
+        normalize_file_path(repo_root / rel_path) for rel_path in recorded
+    }
+    held = store.get_files_with_edges(asked)
+    held.update(path for path in asked - held if store.get_nodes_by_file(path))
     dropped = {normalize_file_path(path) for path in to_remove} & held
     keep = {
         rel_path for rel_path in recorded
