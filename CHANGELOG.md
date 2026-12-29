@@ -135,6 +135,37 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
+- `update`, the git hooks and watch mode now re-parse the JS and TS files
+  whose imports a changed `tsconfig.json` or `jsconfig.json` (or a file it
+  extends), `package.json` or `pnpm-workspace.yaml` can move. Their
+  IMPORTS_FROM and CALLS edges used to point at the old place until a full
+  build. Only files the setting can reach are parsed again: those under its
+  folder, those whose `extends` chain reads it, and those that import the
+  package it names, plus the files that import those (up to two steps, as
+  for an edited file), so a call through a re-export such as an `index.ts`
+  follows too. A change the import lookup does not read, such as a new
+  script or `strict`, re-parses nothing. The graph keeps what it last saw of
+  each setting, and of each file a `tsconfig.json` extends, in the new
+  `js_import_settings` metadata key; the schema stays at 15. Every update
+  checks those files, so an edit undone before a commit, or a deleted file
+  put back with `git checkout`, is followed too. A setting file over 1 MiB,
+  or a `pnpm-workspace.yaml` with YAML aliases, is not read for this: any
+  edit to it counts as a change. A setting file that cannot be read never
+  stops a build or update. A tsconfig `extends` chain is followed for 64
+  steps at most.
+  On a graph built before this release, the first update that sees a
+  setting change re-parses all it reaches once (every JS and TS file for the
+  root `package.json`); run `build` to skip that.
+- A JS or TS file that only re-exports (`export { x } from "./x"`,
+  `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
+  `import` has. `importers_of` lists such a barrel. An update that changes
+  the module parses the barrel again, and one that changes an import
+  setting also reaches the files that import through the barrel. Before, a
+  call through two barrels could keep its old target until a full build.
+  When an edit reaches more than 500 files, the files that use the edited
+  one directly are kept before those one step further away. Files parsed
+  before this release get the edge when they are next parsed; run `build`
+  to add it everywhere at once.
 
 ## [2.4.0.1] - 2026-12-15
 

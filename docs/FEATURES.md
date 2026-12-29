@@ -7,7 +7,7 @@ What code-review-graph does, then the highlights of each release. Every change i
 
 | Feature | Details |
 |---------|---------|
-| **Incremental updates** | Parses again only files whose hash changed. On a ~3,000-file repo a two-file edit takes ~2.5 s on the hook path ([measured](REPRODUCING.md#incremental-update-latency)). |
+| **Incremental updates** | Parses again only files whose hash changed, and the JS and TS files whose imports a changed `tsconfig.json`, `jsconfig.json`, `package.json` or `pnpm-workspace.yaml` can move. On a ~3,000-file repo a two-file edit takes ~2.5 s on the hook path ([measured](REPRODUCING.md#incremental-update-latency)). |
 | **Languages and notebooks** | See [Supported languages](USAGE.md#supported-languages). |
 | **Framework-aware PHP parsing** | Composer PSR-4 imports kept inside the repository, Blade template references, Laravel Route-to-controller and Eloquent relationship edges when the source shows evidence for them, and classes taken from the Laravel container |
 | **Framework-aware Java parsing** | Spring dependency-injection call resolution, request endpoints and WebFlux routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice edges, Temporal workflow and activity edges, and Spring Boot config keys indexed without their values |

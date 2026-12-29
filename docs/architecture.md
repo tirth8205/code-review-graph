@@ -64,6 +64,7 @@ All modules live in `code_review_graph/`.
 | `graph.py` | `GraphStore`: SQLite storage, queries, impact radius |
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
+| `js_config_scope.py` | Which JS and TS files an update re-parses when a `tsconfig.json`, `jsconfig.json`, `package.json` or `pnpm-workspace.yaml` changes |
 | `locking.py`, `pending_updates.py`, `build_state.py` | The per-repository write lock, the notes a skipped update leaves, and how much of a build finished |
 | `build_summary.py` | The short summary `build` and `update` end with: source files no parser reads, slow or large files with the ignore line for each, a small-repository note |
 | `data_links.py` | Refuses a default data folder that is a link or that Git tracks files in, and opens the files crg writes there without following a link |

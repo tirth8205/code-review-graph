@@ -35,6 +35,7 @@ from .constants import (
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
     IMPORT_CONTEXT_TYPE_ONLY,
+    IMPORT_REEXPORT_KEY,
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
@@ -13412,6 +13413,19 @@ class CodeParser:
             ):
                 continue
 
+            # --- JS/TS re-exports: export { x } from "./x", export * from "./x" ---
+            # The file depends on the module it passes on, as an import does.
+            # Without the edge an update never reaches a file that imports
+            # from a re-export only file when the module behind it changes.
+            if (
+                language in ("javascript", "typescript", "tsx")
+                and node_type == "export_statement"
+                and child.child_by_field_name("source") is not None
+            ):
+                self._extract_imports(
+                    child, language, source, file_path, edges, reexport=True,
+                )
+
             # --- Imports ---
             if node_type in import_types:
                 if self._extract_imports(
@@ -18096,6 +18110,8 @@ class CodeParser:
         source: bytes,
         file_path: str,
         edges: list[EdgeInfo],
+        *,
+        reexport: bool = False,
     ) -> bool:
         """Extract import edges from an import statement node.
 
@@ -18134,11 +18150,13 @@ class CodeParser:
                 # does not index. Keep the bare module string, which is what
                 # the edge said before -- never a guessed path.
                 target, scope = spec.module, None
-            extra: dict[str, str] = {}
+            extra: dict[str, Any] = {}
             if scope:
                 extra[IMPORT_SCOPE_KEY] = scope
             if spec.context:
                 extra[IMPORT_CONTEXT_KEY] = spec.context
+            if reexport:
+                extra[IMPORT_REEXPORT_KEY] = True
             edges.append(EdgeInfo(
                 kind="IMPORTS_FROM",
                 source=file_path,

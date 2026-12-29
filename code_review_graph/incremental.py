@@ -41,7 +41,7 @@ from typing import (
     Optional,
 )
 
-from . import install_plan, parser_epoch
+from . import install_plan, js_config_scope, parser_epoch
 from .build_state import advance_to_postprocess_pending
 from .build_summary import (
     IGNORE_FILE_NAME,
@@ -3163,13 +3163,18 @@ _MAX_DEPENDENT_HOPS = env_int("CRG_DEPENDENT_HOPS", 2)
 _MAX_DEPENDENT_FILES = 500
 
 
-def _single_hop_dependents(store: GraphStore, file_path: str) -> set[str]:
+def _single_hop_dependents(
+    store: GraphStore, file_path: str, *, through_reexports: bool = True,
+) -> set[str]:
     """Find files that directly depend on *file_path* (single hop).
 
     A file depends on *file_path* when it imports it, or when one of its
-    edges calls, imports, inherits or implements a node defined in it.
+    edges calls, imports, inherits or implements a node defined in it. With
+    *through_reexports* false, a file that only re-exports it is left out.
     """
-    return store.get_direct_dependent_files(file_path)
+    return store.get_direct_dependent_files(
+        file_path, through_reexports=through_reexports,
+    )
 
 
 # These languages are parsed by bounded fallbacks or config readers, so no
@@ -3251,39 +3256,90 @@ def find_dependents(
 ) -> DependentList:
     """Find files that import from or depend on the given file.
 
-    Performs up to *max_hops* iterations of expansion (default 2).
-    Stops early if the total exceeds 500 files.
+    Performs up to *max_hops* iterations of expansion (default 2). A file
+    that only re-exports one already found (``export * from "./x"``) is
+    found too, but the files that import it are not: a body edit behind a
+    popular barrel would otherwise re-parse every importer of the barrel.
+    Their calls already point at the defining file, so they are first-step
+    dependents of it anyway. A setting change does follow the barrel on
+    (:func:`_importers_of_reached_files`).
+
+    Stops once more than 500 files are found. Nearer hops are kept first, in
+    path order, so a second-step file never pushes out a direct caller.
 
     Returns a :class:`DependentList` — a regular ``list[str]`` that also
     carries a ``.truncated`` flag.  When ``truncated is True`` the
     returned list is capped at ``_MAX_DEPENDENT_FILES`` and the full
     set of dependents was not explored.  See issue #261.
     """
-    all_dependents: set[str] = set()
+    kept: list[str] = []
     visited: set[str] = {file_path}
     frontier: set[str] = {file_path}
-    for _hop in range(max_hops):
-        next_frontier: set[str] = set()
+    for hop in range(max_hops):
+        onward_needed = hop + 1 < max_hops
+        reached: set[str] = set()
+        onward: set[str] = set()
         for fp in frontier:
-            deps = _single_hop_dependents(store, fp)
-            new_deps = deps - visited
-            all_dependents.update(new_deps)
-            next_frontier.update(new_deps)
-        visited.update(next_frontier)
+            deps = _single_hop_dependents(store, fp) - visited
+            reached |= deps
+            if onward_needed and deps:
+                onward |= deps & _single_hop_dependents(
+                    store, fp, through_reexports=False,
+                )
+        visited |= reached
+        fresh = sorted(reached)
+        room = max(_MAX_DEPENDENT_FILES - len(kept), 0)
+        kept.extend(fresh[:room])
+        if len(fresh) > room:
+            logger.warning(
+                "Dependent expansion capped at %d files for %s",
+                len(kept) + len(fresh) - room,
+                file_path,
+            )
+            return DependentList(kept, truncated=True)
+        frontier = onward
+        if not frontier:
+            break
+    return DependentList(kept)
+
+
+def _importers_of_reached_files(
+    store: GraphStore, repo_root: Path, reached: set[str],
+) -> set[str]:
+    """Files that import the files a setting change reached, and theirs.
+
+    A reached file is parsed again with the same bytes, so the loop over
+    changed files never asks who imports it. Yet it can pass on what it
+    imports (``export { x } from "@/x"``), and a file that calls through it
+    must be resolved again too. Same hops and limit as
+    :func:`find_dependents`, from all reached files at once. Returns
+    repository-relative paths outside *reached*.
+    """
+    visited = {normalize_file_path(repo_root / rel_path) for rel_path in reached}
+    frontier = set(visited)
+    found: set[str] = set()
+    for _hop in range(_MAX_DEPENDENT_HOPS):
+        next_frontier: set[str] = set()
+        for file_path in frontier:
+            next_frontier |= _single_hop_dependents(store, file_path) - visited
+        visited |= next_frontier
+        found |= next_frontier
         frontier = next_frontier
         if not frontier:
             break
-        if len(all_dependents) > _MAX_DEPENDENT_FILES:
+        if len(found) > _MAX_DEPENDENT_FILES:
             logger.warning(
-                "Dependent expansion capped at %d files for %s",
-                len(all_dependents),
-                file_path,
+                "Importers of the files a setting change reached capped at %d files",
+                len(found),
             )
-            return DependentList(
-                list(all_dependents)[:_MAX_DEPENDENT_FILES],
-                truncated=True,
-            )
-    return DependentList(list(all_dependents))
+            break
+    relative: set[str] = set()
+    for file_path in found:
+        try:
+            relative.add(str(Path(file_path).relative_to(repo_root)))
+        except ValueError:
+            relative.add(file_path)
+    return relative
 
 
 class _ParsedFile(tuple):
@@ -3449,6 +3505,10 @@ def full_build(
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks, no_parser=no_parser,
     )
+    # Read before parsing, saved once the files are stored. A setting saved
+    # while the build runs then shows as changed on the next update. Read
+    # later, the record could hold a shape the edges were not built from.
+    import_settings = js_config_scope.read_settings(repo_root, files)
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
     # behind it would let a file outlive the link that brought it in.
@@ -3592,6 +3652,7 @@ def full_build(
         ],
         built_at=built_at,
     )
+    js_config_scope.save_record(store, import_settings)
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
     # here on leaves a graph that ``postprocess`` can genuinely finish, told
@@ -3893,6 +3954,15 @@ def incremental_update(
     if followed_gone:
         stale_files = sorted(set(stale_files) | set(followed_gone))
 
+    # A changed tsconfig, jsconfig, package.json or pnpm-workspace.yaml can
+    # send an unchanged file's imports elsewhere, so the files under its reach
+    # are re-parsed too (their bytes are the same, so only edges are replaced).
+    # Worked out before the check below: a setting can change back with no
+    # path listed at all.
+    config_scope = js_config_scope.affected_files(
+        store, repo_root, [*changed_files, *stale_files],
+    )
+
     # A failed importer still needs a retry even if the diff is now empty.
     dependents_pending = _load_dependents_pending(store)
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
@@ -3904,7 +3974,10 @@ def incremental_update(
         and not identity_pending
         and not dependents_pending
         and not authoritative_git_sync
+        and not config_scope.files
     ):
+        if config_scope.record is not None:
+            js_config_scope.save_record(store, config_scope.record)
         return {
             "files_updated": 0,
             "total_nodes": 0,
@@ -3948,6 +4021,10 @@ def incremental_update(
                 dependent_files.add(str(Path(d).relative_to(repo_root)))
             except ValueError:
                 dependent_files.add(d)
+
+    if config_scope.files:
+        dependent_files |= config_scope.files
+        dependent_files |= _importers_of_reached_files(store, repo_root, config_scope.files)
 
     # Combine changed + dependent
     all_files = set(changed_files) | dependent_files | (identity_pending or set())
@@ -4152,6 +4229,10 @@ def incremental_update(
             parser_epoch.store_file_lists(
                 store, pending=already | stored_here, failed=parser_check.failed_files,
             )
+    # Only now: an update stopped before this point sees the same settings as
+    # changed again. A file that failed above is retried as a pending dependent.
+    if config_scope.record is not None:
+        js_config_scope.save_record(store, config_scope.record)
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
@@ -4329,6 +4410,7 @@ def incremental_update(
         "hcl_resolution": hcl_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
+        "config_changes": config_scope.changed,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
         **({"build_summary": build_summary} if build_summary else {}),
     }
@@ -5556,10 +5638,12 @@ def _create_watch_handler(
                     paths.add(source)
                 elif source is not None and (
                     self._parseable_file(source) or _is_csharp_project(source)
+                    or js_config_scope.may_steer_imports(source)
                 ):
                     paths.add(source)
                 if destination is not None and (
                     self._parseable_file(destination) or _is_csharp_project(destination)
+                    or js_config_scope.may_steer_imports(destination)
                 ):
                     paths.add(destination)
             return paths
