@@ -1017,6 +1017,87 @@ class TestJavaScriptAndTypeScript:
         assert _read(root, "src/util.ts").startswith("export interface GadgetProps {")
 
 
+class TestVueComponents:
+    """A Vue file's ``<script>`` blocks are read like a JS/TS module (#1342).
+
+    Name-only call edges join Vue files to JS/TS symbols, so a rename must
+    read each script to tell a call of the symbol from a call of a
+    same-named import.
+    """
+
+    _COMPOSABLE = "export function useCounter() { return 1 }\n"
+
+    def test_imports_and_auto_imported_calls_are_renamed(self, tmp_path):
+        root = _repo(tmp_path, {
+            "composables/useCounter.ts": self._COMPOSABLE,
+            "pages/auto.vue": (
+                '<script setup lang="ts">\n'
+                "const value = useCounter()\n"
+                "</script>\n"
+                "<template>{{ value }}</template>\n"
+            ),
+            "pages/imported.vue": (
+                "<template>{{ value }}</template>\n"
+                "<script setup>\n"
+                "import { useCounter } from '../composables/useCounter'\n"
+                "const value = useCounter()\n"
+                "</script>\n"
+            ),
+        })
+        _rename_and_apply(root, "useCounter", "useTally")
+        assert _read(root, "pages/auto.vue") == (
+            '<script setup lang="ts">\n'
+            "const value = useTally()\n"
+            "</script>\n"
+            "<template>{{ value }}</template>\n"
+        )
+        assert _read(root, "pages/imported.vue") == (
+            "<template>{{ value }}</template>\n"
+            "<script setup>\n"
+            "import { useTally } from '../composables/useCounter'\n"
+            "const value = useTally()\n"
+            "</script>\n"
+        )
+
+    def test_same_named_import_from_a_package_is_left_alone(self, tmp_path):
+        package_use = (
+            '<script setup lang="ts">\n'
+            "import { useCounter } from '@vueuse/core'\n"
+            "const value = useCounter()\n"
+            "</script>\n"
+        )
+        root = _repo(tmp_path, {
+            "composables/useCounter.ts": self._COMPOSABLE,
+            "pages/other.vue": package_use,
+        })
+        preview = _rename(root, "useCounter", "useTally")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"useCounter.ts"}
+        _apply(root, preview)
+        assert _read(root, "pages/other.vue") == package_use
+
+    def test_function_in_a_component_leaves_package_calls_alone(self, tmp_path):
+        package_use = (
+            "import { format } from 'date-fns'\n"
+            "export const s = format(new Date(), 'y')\n"
+        )
+        root = _repo(tmp_path, {
+            "comps/Clock.vue": (
+                '<script setup lang="ts">\n'
+                "function format(x: number) { return x }\n"
+                "const v = format(1)\n"
+                "</script>\n"
+                "<template>{{ v }}</template>\n"
+            ),
+            "utils/when.ts": package_use,
+        })
+        _rename_and_apply(root, "format", "fmt")
+        assert _read(root, "comps/Clock.vue").splitlines()[1:3] == [
+            "function fmt(x: number) { return x }",
+            "const v = fmt(1)",
+        ]
+        assert _read(root, "utils/when.ts") == package_use
+
+
 class TestOtherLanguagesStillRename:
     """Languages without import handling keep their definition and calls,
     now matched as whole code tokens."""

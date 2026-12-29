@@ -909,6 +909,14 @@ class TestQueryGraphCallTargetFallbacks:
         (caller,) = result["results"]
         assert Path(caller["file_path"]) == tmp_path / "pages/index.vue"
         assert caller["call_site"]["line"] == 2
+        # Only the name matches, so the answer says it is a guess.
+        assert caller["target_resolution"] == "unresolved"
+
+        # The same call keeps the composable off the dead-code list.
+        from code_review_graph.refactor import find_dead_code
+
+        with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+            assert "useCounter" not in {item["name"] for item in find_dead_code(store)}
 
     @pytest.mark.parametrize(
         "base_source,other_source,child_source,extra_files",

@@ -206,6 +206,12 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- `callers_of` and dead-code search now see a call from a Vue component to a
+  TypeScript or JavaScript function it uses without an import, such as an
+  auto-imported composable. The caller is marked `unresolved`, as only the
+  name matches. A rename now reads a Vue file's `<script>` blocks, so it
+  renames the import there too and leaves alone a call to a same-named
+  function from a package.
 
 ### Security
 
@@ -225,11 +231,6 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
-
-### Fixed
-
-- `callers_of` now finds calls from Vue components to auto-imported TypeScript
-  and JavaScript composables even without an explicit import.
 
 ## [2.4.0.1] - 2026-12-15
 

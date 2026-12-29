@@ -104,6 +104,10 @@ _DEF_SEARCH_LINES = 20
 _PY_SUFFIXES = (".py", ".pyi", ".pyw")
 _PY_MODULE_ENDINGS = (".py", ".pyi", ".pyw", "/__init__.py", "/__init__.pyi")
 _JS_FAMILY = frozenset({"javascript", "typescript", "tsx"})
+# Files whose ``<script>`` blocks a rename reads as one JS/TS module.
+_JS_SCRIPT_HOSTS = frozenset({"vue"})
+_JS_SCANNED = _JS_FAMILY | _JS_SCRIPT_HOSTS
+_VUE_TS_LANG_RE = re.compile(rb"""\slang\s*=\s*(["']?)(?:ts|typescript)\1(?=[\s/>])""")
 _STAR_IMPORT_RE = re.compile(rb"\bimport\s+\*")
 _DEF_KEYWORD_RE = re.compile(r"(?:async\s+)?def\s+|class\s+")
 # Tree-sitter leaf types that spell a name in code (never a string or comment).
@@ -332,7 +336,9 @@ class _Sources:
             tree = None
             source = self.get(path)
             language = self.language(path)
-            if source is not None and language:
+            if source is not None and language in _JS_SCRIPT_HOSTS:
+                tree = self._script_tree(source.data)
+            elif source is not None and language:
                 ts_parser = self.parser._get_parser(language)
                 if ts_parser is not None:
                     try:
@@ -341,6 +347,35 @@ class _Sources:
                         tree = None
             self._trees[path] = tree
         return self._trees[path]
+
+    def _script_tree(self, data: bytes) -> Any:
+        """A Vue file's ``<script>`` blocks, parsed as one JS/TS module.
+
+        The rest of the file is left out of the parse, so the tree keeps the
+        file's own lines and columns and the JS/TS scan reads it as it is.
+        """
+        host = self.parser._get_parser("vue")
+        if host is None:
+            return None
+        ranges = []
+        language = "javascript"
+        try:
+            for block in host.parse(data).root_node.children:
+                if block.type != "script_element":
+                    continue
+                for part in block.children:
+                    if part.type == "raw_text":
+                        ranges.append(part.range)
+                    elif part.type == "start_tag" and _VUE_TS_LANG_RE.search(part.text or b""):
+                        language = "typescript"
+            script = self.parser._get_parser(language) if ranges else None
+            if script is None:
+                return None
+            from tree_sitter import Parser
+
+            return Parser(script.language, included_ranges=ranges).parse(data)
+        except (ValueError, TypeError, RuntimeError):
+            return None
 
     def resolve_js_module(self, spec: str, from_file: str) -> Optional[str]:
         language = self.language(from_file) or "typescript"
@@ -1471,7 +1506,7 @@ def _js_rename_sites(
     while pending:
         path = pending.popleft()
         queued.discard(path)
-        if sources.language(path) not in _JS_FAMILY:
+        if sources.language(path) not in _JS_SCANNED:
             continue
         src = sources.get(path)
         tree = sources.tree(path)
@@ -1702,7 +1737,8 @@ def rename_preview(
     Import statements are covered: ``from module import name``, its
     multi-line and aliased forms, relative imports, package re-exports with
     their ``__all__`` entries, ``import module`` with ``module.name``, and
-    the JS/TS ``import { name }`` family. An alias keeps its own name, and
+    the JS/TS ``import { name }`` family, in Vue ``<script>`` blocks too.
+    An alias keeps its own name, and
     a comment, a string or an unrelated name that contains the old one is
     never an edit. An edit carries no ``column`` only when its file could
     not be read; applying it then takes the first whole-word match.
@@ -1836,7 +1872,7 @@ def _rename_edits(
     else:
         for edge in bare_edges:
             note(edge.file_path, edge.line, "call")
-        if language in _JS_FAMILY and not member:
+        if language in _JS_SCANNED and not member:
             scans = _js_rename_sites(store, node, new_name, sources, resolved_files | bare_files)
             if scans is not None:
                 js_module_symbol = True
