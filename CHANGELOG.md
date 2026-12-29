@@ -154,9 +154,11 @@
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
 - Ruby and Swift calls such as `Beta.load` and `i.save()` on an `Img` now
-  point to the matching method. Calls on unknown receivers stay unresolved
-  instead of pointing to the first method with that name in the file.
-  Run `code-review-graph build` to refresh an existing graph (#1377).
+  point to the matching method, and Ruby's `self.class.load` to the class it
+  is written in. Calls on unknown receivers stay unresolved instead of
+  pointing to the first method with that name in the file. The parser epoch
+  is now 2, so the next `update` parses every file again once, or `status`
+  asks for `build` on a large graph (#1377).
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
