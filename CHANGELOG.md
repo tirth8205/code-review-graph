@@ -2,14 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Reading a JavaScript or TypeScript `get` accessor is now a call to the getter.
-  `this.isB` in the class's own methods, `m.isB` where `m` is declared as the
-  class, and `new Mode().isB` give the getter a caller, so `callers_of`,
-  `references_to` and the impact radius no longer report 0 for a getter that is
-  only ever read. Receivers of unknown type are still not linked. Rebuild the
-  graph to pick this up.
 ### Added
 
 - A short answer form, `detail_level="terse"`, for `query_graph_tool` and
@@ -142,6 +134,14 @@
 
 ### Fixed
 
+- Reading a JavaScript or TypeScript `get` accessor is now a call to the getter
+  (#1311). `this.isB` in the class's own methods, `m.isB` where `m` is
+  declared as the class, and `new Mode().isB` give the getter a caller, so
+  `callers_of` and the impact radius no longer report 0 for a getter that is
+  only ever read. `m.isB += 1` and `m.isB++` count as reads; a plain
+  `m.isB = x` does not. Receivers of unknown type are not linked yet, and a
+  getter that shares its name with a setter still shows no callers. Rebuild
+  the graph to pick this up.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
