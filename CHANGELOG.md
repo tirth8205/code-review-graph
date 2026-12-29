@@ -160,25 +160,6 @@
   `embed` and `forget` run that update once they finish. The skip message now
   says `left a note`, and MCP results carry `pending_noted`, `pending_passes`,
   `pending_background` and `pending_left`.
-
-### Security
-
-- A cloned repository can no longer make code-review-graph write outside it
-  through a link in `.code-review-graph`. A committed `write.lock` linked to,
-  say, `~/.zshrc` used to have that file emptied and a PID written in it by
-  `build`, `update`, `watch`, the MCP build tool or a hook. Now the default
-  data folder is refused, with one `Error:` line that says what to remove,
-  when it is a link or Git tracks files in it, in any case of the name
-  (only `languages.toml` may be committed there). A link at `write.lock` is
-  replaced with a plain file, so the lock still works. A `graph.db`, or a
-  SQLite side file of it, that is a link is refused before SQLite opens it.
-  An old `.code-review-graph.db` that is a link or that Git tracks is left
-  where it is, and a new graph is built. A running `watch` stops, and says
-  why, if a checkout puts a link where its data folder was. The search hook
-  reads the graph where it really is, and only reads it. The history log,
-  the inner `.gitignore`, exports, saved notes and the install record are
-  never written through a link either. A folder you chose with `--data-dir`
-  or `CRG_DATA_DIR` may still be a link, but the files in it may not.
 - `update`, the git hooks and watch mode now re-parse the JS and TS files
   whose imports a changed `tsconfig.json` or `jsconfig.json` (or a file it
   extends), `package.json` or `pnpm-workspace.yaml` can move. Their
@@ -210,14 +191,30 @@
   one directly are kept before those one step further away. Files parsed
   before this release get the edge when they are next parsed; run `build`
   to add it everywhere at once.
-
-### Fixed
-
 - The `impact_accuracy` co-change mode now starts from a changed file the
   graph holds code for, not the first changed file by name. That file was
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+
+### Security
+
+- A cloned repository can no longer make code-review-graph write outside it
+  through a link in `.code-review-graph`. A committed `write.lock` linked to,
+  say, `~/.zshrc` used to have that file emptied and a PID written in it by
+  `build`, `update`, `watch`, the MCP build tool or a hook. Now the default
+  data folder is refused, with one `Error:` line that says what to remove,
+  when it is a link or Git tracks files in it, in any case of the name
+  (only `languages.toml` may be committed there). A link at `write.lock` is
+  replaced with a plain file, so the lock still works. A `graph.db`, or a
+  SQLite side file of it, that is a link is refused before SQLite opens it.
+  An old `.code-review-graph.db` that is a link or that Git tracks is left
+  where it is, and a new graph is built. A running `watch` stops, and says
+  why, if a checkout puts a link where its data folder was. The search hook
+  reads the graph where it really is, and only reads it. The history log,
+  the inner `.gitignore`, exports, saved notes and the install record are
+  never written through a link either. A folder you chose with `--data-dir`
+  or `CRG_DATA_DIR` may still be a link, but the files in it may not.
 
 ## [2.4.0.1] - 2026-12-15
 
