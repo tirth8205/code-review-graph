@@ -166,3 +166,24 @@ def test_change_inside_postgres_procedure_maps_to_its_symbol(tmp_path, declared,
         analysis = analyze_changes(store, [path], {path: [(3, 3)]})
 
     assert [symbol["name"] for symbol in analysis["changed_functions"]] == [expected]
+
+
+def test_unclosed_nested_comments_are_scanned_once(monkeypatch):
+    """A comment PostgreSQL never closes runs to the end, so later ones are not scanned again."""
+    pattern = CodeParser._PG_COMMENT_DELIMITER
+    scans = []
+
+    class CountingPattern:
+        def finditer(self, source, pos):
+            scans.append(pos)
+            return pattern.finditer(source, pos)
+
+    monkeypatch.setattr(CodeParser, "_PG_COMMENT_DELIMITER", CountingPattern())
+    sql = (
+        "CREATE PROCEDURE p(\n" + "/* a /* b */ x int,\n" * 50
+        + ") AS $$ SELECT 1; $$ LANGUAGE sql;\n"
+    )
+    nodes, _ = CodeParser().parse_bytes(Path("migration.sql"), sql.encode())
+
+    assert len(scans) == 1
+    assert [n.name for n in nodes if n.kind == "Function"] == ["p"]

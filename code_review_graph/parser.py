@@ -7855,6 +7855,10 @@ class CodeParser:
                         if depth == 0:
                             skip_until = token.end()
                             break
+                    else:
+                        # Never closed: PostgreSQL reads the rest as comment. Stop
+                        # here, so each later comment does not scan to the end again.
+                        skip_until = len(source)
                 if not arguments:
                     header.append(source[part_start:node.start_byte])
                     part_start = skip_until
