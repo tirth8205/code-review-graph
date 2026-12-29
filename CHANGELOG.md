@@ -47,6 +47,16 @@
   doc nor many symbols with one name can stall a build. Set `CRG_DOC_LINKS=0`
   to turn this off. Run `build` once to index the docs of an existing graph.
   The graph schema stays at 15.
+- `eval --real-agent` asks a real model the same review questions twice, once
+  with only file tools and once with crg's MCP tools as well, and reports
+  tokens, their cost, time and an answer score for each, and how long the
+  graph took to build (not the clone, which both need). Questions where crg
+  scored lower are listed as losses.
+  It is opt-in and paid: it needs the flag and an API key in
+  `ANTHROPIC_API_KEY`, is not part of `eval --all`, and will not run in CI.
+  The default model is `claude-sonnet-5-5`; `--model` picks another. The
+  questions and scoring are in `code_review_graph/eval/rubrics/real_agent.yaml`,
+  and `docs/REPRODUCING.md` says how to run it and what it costs.
 - `build` and `update` end with a short summary, and
   `build_or_update_graph_tool` returns it as `build_summary`. It says how many
   source files no parser reads, with the top extensions; names up to five

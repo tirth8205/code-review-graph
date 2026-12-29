@@ -174,6 +174,10 @@ code-review-graph eval --report                # Write evaluate/reports/summary.
                                                 #   (--output-dir sets the results folder that runs write and --report reads)
 code-review-graph eval --benchmark search_quality --embed [--embed-provider local|openai|google|minimax|voyage] [--embed-model M]  # --embed builds vectors; agent_baseline,
                                                 #   search_quality and multi_hop_retrieval need it
+code-review-graph eval --real-agent [--repo R] [--question ID] [--model M] [--max-turns N] [--effort E] [--dry-run]
+                                                # Opt-in and paid: asks a model the rubric's review questions with and
+                                                #   without crg's tools; needs ANTHROPIC_API_KEY, refuses to run in CI
+                                                #   (default model claude-sonnet-5-5; see docs/REPRODUCING.md for the cost)
 
 # Hook entry points (the hooks install writes run these; all but hook-sync read the hook event JSON on stdin).
 # --help and the command list leave them out, but they still run.
