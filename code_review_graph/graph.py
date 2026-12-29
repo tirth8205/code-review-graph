@@ -16,6 +16,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -318,12 +319,46 @@ def _cpp_spells(scope: _CppScope, names: list[str], whole: bool = True) -> bool:
     return walk(0, 0)
 
 
+def _cpp_placed(node: GraphNode) -> _CppScope | None:
+    """Where a C++ class sits, or None when no qualified name can reach it."""
+    node_scope = _cpp_scope(node)
+    if node_scope is None or CPP_LOCAL_SCOPE in node_scope.parts:
+        return None
+    return node_scope
+
+
+def _cpp_fact_scope(scopes: tuple[str, ...], inline: tuple[int, ...]) -> _CppScope:
+    return _CppScope(scopes, frozenset(inline), False)
+
+
+def _cpp_deepest_match(
+    scopes: tuple[str, ...], inline: tuple[int, ...], around: tuple[str, ...],
+) -> int | None:
+    """How many of *around*'s scopes, outermost first, a fact's scope spells."""
+    fact_scope = _cpp_fact_scope(scopes, inline)
+    return next(
+        (
+            depth for depth in range(len(around), -1, -1)
+            if _cpp_spells(fact_scope, list(around[:depth]))
+        ),
+        None,
+    )
+
+
+def _cpp_spellings(parts: tuple[str, ...], inline: frozenset[int]) -> set[tuple[str, ...]]:
+    """Every way to write *parts*, as each inline namespace may be left out."""
+    spellings: set[tuple[str, ...]] = {()}
+    for index, part in enumerate(parts):
+        longer = {spelling + (part,) for spelling in spellings}
+        spellings = longer | spellings if index in inline else longer
+    return spellings
+
+
 def cpp_base_matches(
     edge_extra: dict,
     candidates: Iterable[GraphNode],
     derived: GraphNode,
-    declaring: Callable[[str], Iterable[GraphNode]] | None = None,
-    file_facts: _CppFileScopeFacts | None = None,
+    scopes: CppBaseScopes | None = None,
 ) -> list[GraphNode]:
     """The *candidates* a C++ base of class *derived* can mean, in their order.
 
@@ -336,11 +371,12 @@ def cpp_base_matches(
     never ``ext::util::Plain``. A leading ``::`` names the whole chain. A name
     may skip an inline namespace, as C++ lets it.
 
-    *declaring* gives the other C++ classes that can show a scope declares
-    the first written part: those ``GraphStore.get_cpp_classes_declaring``
-    returns. When one shows that a scope nearer than every match declares
-    it, as ``lib::util::Helper`` shows ``lib`` declares ``util``, lookup stops
-    there and nothing matches.
+    *scopes* reads the rest of the graph: the declarations and ``using
+    namespace`` directives *derived*'s file can see in other files, and the
+    other C++ classes that can show a scope declares the first written part.
+    When one shows that a scope nearer than every match declares it, as
+    ``lib::util::Helper`` shows ``lib`` declares ``util``, lookup stops there
+    and nothing matches. Without *scopes* only the candidates are checked.
 
     The graph holds classes only, so the parser marks a nearer name it cannot
     follow: a template parameter, alias, typedef, ``using`` declaration,
@@ -373,38 +409,17 @@ def cpp_base_matches(
     if not absolute and (not written or derived_scope is None):
         return []
     around = [] if derived_scope is None else list(derived_scope.parts)
-
-    declarations, directives = file_facts or ([], [])
-
-    def fact_scope(scopes: tuple[str, ...], inline: tuple[int, ...]) -> _CppScope:
-        return _CppScope(scopes, frozenset(inline), False)
-
-    def deepest_match(scopes: tuple[str, ...], inline: tuple[int, ...]) -> int | None:
-        decl_scope = fact_scope(scopes, inline)
-        return next(
-            (
-                depth for depth in range(len(around), -1, -1)
-                if _cpp_spells(decl_scope, around[:depth])
-            ),
-            None,
-        )
+    facts = None if scopes is None else scopes.facts(derived.file_path)
 
     def has_alias_at(name: str, prefix: list[str]) -> bool:
-        return any(
+        return facts is not None and any(
             declaration.alias
-            and declaration.name == name
-            and _cpp_spells(fact_scope(declaration.scopes, declaration.inline), prefix)
-            for declaration in declarations
+            and _cpp_spells(_cpp_fact_scope(declaration.scopes, declaration.inline), prefix)
+            for declaration in facts.named(name)
         )
 
     if absolute and written and has_alias_at(written[0], []):
         return []
-
-    def placed(node: GraphNode) -> _CppScope | None:
-        node_scope = _cpp_scope(node)
-        if node_scope is None or CPP_LOCAL_SCOPE in node_scope.parts:
-            return None
-        return node_scope
 
     def found_at(node_scope: _CppScope | None) -> int | None:
         """The deepest of *derived*'s scopes from which the base reaches it."""
@@ -420,27 +435,15 @@ def cpp_base_matches(
             None,
         )
 
-    scopes = [placed(node) for node in candidates]
-    depths = [found_at(node_scope) for node_scope in scopes]
+    placed = [_cpp_placed(node) for node in candidates]
+    depths = [found_at(node_scope) for node_scope in placed]
     nearest = max((depth for depth in depths if depth is not None), default=None)
     raw_min_depth = edge_extra.get(CPP_BASE_MIN_DEPTH_KEY, 0)
     min_depth = raw_min_depth if isinstance(raw_min_depth, int) else 0
     if nearest is None:
         return []
-    if not absolute and written:
-        for declaration in declarations:
-            if declaration.name != written[0]:
-                continue
-            matched_depth = deepest_match(declaration.scopes, declaration.inline)
-            if matched_depth is not None:
-                min_depth = max(
-                    min_depth,
-                    matched_depth + (1 if declaration.alias else 0),
-                )
-        for directive in directives:
-            matched_depth = deepest_match(directive.scopes, directive.inline)
-            if matched_depth is not None:
-                min_depth = max(min_depth, matched_depth + 1)
+    if not absolute and written and facts is not None:
+        min_depth = max(min_depth, facts.floor(written[0], tuple(around)))
     if nearest < min_depth:
         return []
     base_prefix = [] if absolute else around[:nearest]
@@ -449,9 +452,7 @@ def cpp_base_matches(
             return []
     if not absolute and nearest < len(around):
         first = written[0]
-        others: Iterable[GraphNode] = declaring(first) if declaring is not None else ()
-        for node in [*candidates, *others]:
-            node_scope = placed(node)
+        for node, node_scope in zip(candidates, placed):
             if node_scope is None:
                 continue
             for depth in range(len(around), nearest, -1):
@@ -459,10 +460,17 @@ def cpp_base_matches(
                     _cpp_spells(node_scope, around[:depth] + [first], whole=False)
                 ):
                     return []
+        if scopes is not None:
+            declared = scopes.declared_in(first)
+            if any(
+                tuple(around[:depth]) in declared
+                for depth in range(len(around), nearest, -1)
+            ):
+                return []
     leaf_prefix = base_prefix + written
     return [
         node
-        for node, node_scope, depth in zip(candidates, scopes, depths)
+        for node, node_scope, depth in zip(candidates, placed, depths)
         if depth == nearest
         and node_scope is not None
         and not (node_scope.anonymous and node.file_path != derived.file_path)
@@ -484,6 +492,348 @@ def _cpp_int_tuple(value: object) -> tuple[int, ...] | None:
     ):
         return None
     return tuple(value)
+
+
+def _cpp_json_rows(raw: object) -> list:
+    """The rows of a C++ File node's JSON fact list, or none when it is malformed."""
+    if not isinstance(raw, str):
+        return []
+    try:
+        decoded = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+    return decoded if isinstance(decoded, list) else []
+
+
+def _cpp_declaration_facts(raw: object) -> list[_CppFileDeclarationFact]:
+    facts = []
+    for item in _cpp_json_rows(raw):
+        if not isinstance(item, list) or len(item) != 4:
+            continue
+        name, raw_scopes, raw_inline, alias = item
+        scopes = _cpp_string_tuple(raw_scopes)
+        inline = _cpp_int_tuple(raw_inline)
+        if (
+            isinstance(name, str)
+            and scopes is not None
+            and inline is not None
+            and isinstance(alias, bool)
+        ):
+            facts.append(_CppFileDeclarationFact(name, scopes, inline, alias))
+    return facts
+
+
+def _cpp_directive_facts(raw: object) -> list[_CppFileUsingDirectiveFact]:
+    facts = []
+    for item in _cpp_json_rows(raw):
+        if not isinstance(item, list) or len(item) != 2:
+            continue
+        scopes = _cpp_string_tuple(item[0])
+        inline = _cpp_int_tuple(item[1])
+        if scopes is not None and inline is not None:
+            facts.append(_CppFileUsingDirectiveFact(scopes, inline))
+    return facts
+
+
+class _CppVisibleFacts:
+    """The declarations and ``using namespace`` directives one C++ file can see."""
+
+    def __init__(
+        self,
+        shared: CppBaseScopes,
+        hidden_declarations: Counter[_CppFileDeclarationFact],
+        hidden_directives: Counter[_CppFileUsingDirectiveFact],
+        declarations: set[_CppFileDeclarationFact],
+        directives: set[_CppFileUsingDirectiveFact],
+    ) -> None:
+        self._shared = shared
+        self._hidden = hidden_declarations
+        self._own_by_name: dict[str, set[_CppFileDeclarationFact]] = {}
+        for declaration in declarations:
+            self._own_by_name.setdefault(declaration.name, set()).add(declaration)
+        self._directives = sorted(
+            {
+                directive
+                for directive, count in shared._directive_counts.items()
+                if count > hidden_directives[directive]
+            }
+            | directives
+        )
+        self._named: dict[str, list[_CppFileDeclarationFact]] = {}
+        self._directive_floors: dict[tuple[str, ...], int] = {}
+        self._floors: dict[tuple[str, tuple[str, ...]], int] = {}
+
+    def named(self, name: str) -> list[_CppFileDeclarationFact]:
+        """The declarations of *name* this file can see."""
+        found = self._named.get(name)
+        if found is None:
+            counts = self._shared._declaration_counts
+            found = sorted(
+                {
+                    declaration
+                    for declaration in self._shared._declarations_by_name.get(name, ())
+                    if counts[declaration] > self._hidden[declaration]
+                }
+                | self._own_by_name.get(name, set())
+            )
+            self._named[name] = found
+        return found
+
+    def directives(self) -> list[_CppFileUsingDirectiveFact]:
+        """The ``using namespace`` directives this file can see."""
+        return self._directives
+
+    def floor(self, first: str, around: tuple[str, ...]) -> int:
+        """How many of *around*'s scopes the class *first* names must sit in.
+
+        A declaration of *first* in one of them hides those further out, one
+        deeper for an alias, and a ``using namespace`` directive counts one
+        deeper than its own scope.
+        """
+        key = (first, around)
+        depth = self._floors.get(key)
+        if depth is None:
+            if around not in self._directive_floors:
+                self._directive_floors[around] = max(
+                    (
+                        matched + 1
+                        for directive in self._directives
+                        if (
+                            matched := _cpp_deepest_match(
+                                directive.scopes, directive.inline, around,
+                            )
+                        ) is not None
+                    ),
+                    default=0,
+                )
+            depth = max(
+                (
+                    matched + (1 if declaration.alias else 0)
+                    for declaration in self.named(first)
+                    if (
+                        matched := _cpp_deepest_match(
+                            declaration.scopes, declaration.inline, around,
+                        )
+                    ) is not None
+                ),
+                default=0,
+            )
+            depth = max(depth, self._directive_floors[around])
+            self._floors[key] = depth
+        return depth
+
+    def lists(self) -> _CppFileScopeFacts:
+        """Every visible declaration and directive, sorted."""
+        counts = self._shared._declaration_counts
+        declarations = {
+            declaration for declaration, count in counts.items()
+            if count > self._hidden[declaration]
+        }
+        for own in self._own_by_name.values():
+            declarations |= own
+        return sorted(declarations), list(self._directives)
+
+
+class CppBaseScopes:
+    """What ``cpp_base_matches`` reads from the rest of the graph, read once.
+
+    Every C++ File node's declarations and directives, each file's includes
+    and the classes that can show a scope declares a name are read on first
+    use and kept, so a query or export that checks many bases reads each only
+    once. Make one per query or export, so it never answers from a graph that
+    has changed since.
+    """
+
+    def __init__(self, store: GraphStore) -> None:
+        self._store = store
+        self._loaded = False
+        self._paths: set[str] = set()
+        self._by_basename: dict[str, list[str]] = {}
+        # What each file shows a file that includes it, and one that does not.
+        self._included_declarations: dict[str, frozenset[_CppFileDeclarationFact]] = {}
+        self._included_directives: dict[str, frozenset[_CppFileUsingDirectiveFact]] = {}
+        self._other_declarations: dict[str, frozenset[_CppFileDeclarationFact]] = {}
+        self._other_directives: dict[str, frozenset[_CppFileUsingDirectiveFact]] = {}
+        self._aliases: dict[str, frozenset[_CppFileDeclarationFact]] = {}
+        # How many files show each fact to a file that does not include them.
+        self._declaration_counts: Counter[_CppFileDeclarationFact] = Counter()
+        self._directive_counts: Counter[_CppFileUsingDirectiveFact] = Counter()
+        self._declarations_by_name: dict[str, list[_CppFileDeclarationFact]] = {}
+        self._includes: dict[str, list[str]] = {}
+        self._facts: dict[str, _CppVisibleFacts] = {}
+        self._declaring: dict[str, list[GraphNode]] = {}
+        self._declared_in: dict[str, frozenset[tuple[str, ...]]] = {}
+
+    def declaring(self, name: str) -> list[GraphNode]:
+        """``GraphStore.get_cpp_classes_declaring``, read once per name."""
+        found = self._declaring.get(name)
+        if found is None:
+            found = self._store.get_cpp_classes_declaring(name)
+            self._declaring[name] = found
+        return found
+
+    def declared_in(self, name: str) -> frozenset[tuple[str, ...]]:
+        """Each scope, as it may be written, that a C++ class shows declares *name*.
+
+        A class named *name* declares it in its own scope, and a class whose
+        namespaces or classes include *name* shows the scope just outside that
+        part declares it.
+        """
+        found = self._declared_in.get(name)
+        if found is None:
+            spellings: set[tuple[str, ...]] = set()
+            for node in self.declaring(name):
+                node_scope = _cpp_placed(node)
+                if node_scope is None:
+                    continue
+                if node.name == name:
+                    spellings |= _cpp_spellings(node_scope.parts, node_scope.inline)
+                for index, part in enumerate(node_scope.parts):
+                    if part == name:
+                        spellings |= _cpp_spellings(node_scope.parts[:index], node_scope.inline)
+            found = frozenset(spellings)
+            self._declared_in[name] = found
+        return found
+
+    def facts(self, file_path: str) -> _CppVisibleFacts:
+        """The declarations and directives visible from *file_path*.
+
+        Namespace and out-of-line class declarations count from every file.
+        Aliases and ``using namespace`` directives count from the files this
+        one includes, and those inside a namespace from every header too, as
+        some file may include that header before this one. This file's own
+        aliases count as well. An include is matched by its path, or else by
+        the paths that end in it.
+        """
+        file_path = normalize_file_path(file_path)
+        found = self._facts.get(file_path)
+        if found is None:
+            self._load()
+            included = self._included_by(file_path) if self._paths else set()
+            hidden_declarations: Counter[_CppFileDeclarationFact] = Counter()
+            hidden_directives: Counter[_CppFileUsingDirectiveFact] = Counter()
+            declarations = set(self._aliases.get(file_path, ()))
+            directives: set[_CppFileUsingDirectiveFact] = set()
+            for path in (file_path, *included):
+                hidden_declarations.update(self._other_declarations.get(path, ()))
+                hidden_directives.update(self._other_directives.get(path, ()))
+            for path in included:
+                declarations |= self._included_declarations[path]
+                directives |= self._included_directives[path]
+            found = _CppVisibleFacts(
+                self, hidden_declarations, hidden_directives, declarations, directives,
+            )
+            self._facts[file_path] = found
+        return found
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        rows = self._store._conn.execute(
+            "SELECT file_path, "
+            "CASE WHEN json_valid(extra) THEN json_extract(extra, ?) END AS declarations, "
+            "CASE WHEN json_valid(extra) THEN json_extract(extra, ?) END AS directives "
+            "FROM nodes WHERE kind = 'File' AND language = 'cpp'",
+            (f"$.{CPP_FILE_DECLS_KEY}", f"$.{CPP_FILE_USING_DIRECTIVES_KEY}"),
+        )
+        declarations_by_file: dict[str, list[_CppFileDeclarationFact]] = {}
+        directives_by_file: dict[str, list[_CppFileUsingDirectiveFact]] = {}
+        for row in rows:
+            path = normalize_file_path(row["file_path"])
+            self._paths.add(path)
+            declarations_by_file[path] = _cpp_declaration_facts(row["declarations"])
+            directives_by_file[path] = _cpp_directive_facts(row["directives"])
+        for path in self._paths:
+            self._by_basename.setdefault(PurePosixPath(path).name, []).append(path)
+            header = path.casefold().endswith(_CPP_HEADER_SUFFIXES)
+            declarations = declarations_by_file[path]
+            directives = directives_by_file[path]
+            self._included_declarations[path] = frozenset(declarations)
+            self._included_directives[path] = frozenset(directives)
+            self._aliases[path] = frozenset(
+                declaration for declaration in declarations if declaration.alias
+            )
+            other_declarations = {
+                shown for declaration in declarations
+                if (shown := self._shown_unincluded(declaration, header)) is not None
+            }
+            other_directives = {
+                shown for directive in directives
+                if (shown := self._shown_unincluded(directive, header)) is not None
+            }
+            self._other_declarations[path] = frozenset(other_declarations)
+            self._other_directives[path] = frozenset(other_directives)
+            self._declaration_counts.update(other_declarations)
+            self._directive_counts.update(other_directives)
+        for declaration in self._declaration_counts:
+            self._declarations_by_name.setdefault(declaration.name, []).append(declaration)
+
+    @staticmethod
+    def _shown_unincluded(fact: Any, header: bool) -> Any:
+        """How a file shows *fact* to a file that does not include it, or None.
+
+        A namespace or class declaration is shown to every file. An alias or a
+        directive is shown only from a header, and one that reaches the global
+        namespace only when it names a scope, with its inline namespaces then
+        taken as plain ones.
+        """
+        if isinstance(fact, _CppFileDeclarationFact) and not fact.alias:
+            return fact
+        if not header:
+            return None
+        if _cpp_spells(_cpp_fact_scope(fact.scopes, fact.inline), []):
+            return fact._replace(inline=()) if fact.scopes != () else None
+        return fact
+
+    def _included_by(self, file_path: str) -> set[str]:
+        """The C++ files *file_path* includes, directly or through others."""
+        included: set[str] = set()
+        visited = {file_path}
+        pending = [file_path]
+        while pending:
+            for included_path in self._includes_of(pending.pop()):
+                if included_path in visited:
+                    continue
+                visited.add(included_path)
+                included.add(included_path)
+                pending.append(included_path)
+        return included
+
+    def _includes_of(self, source: str) -> list[str]:
+        found = self._includes.get(source)
+        if found is None:
+            found = []
+            for row in self._store._conn.execute(
+                "SELECT target_qualified FROM edges "
+                "WHERE source_qualified = ? AND kind = 'IMPORTS_FROM'",
+                (source,),
+            ):
+                found.extend(self._matching_paths(source, row["target_qualified"]))
+            self._includes[source] = found
+        return found
+
+    def _matching_paths(self, source: str, target: str) -> list[str]:
+        raw = target.replace("\\", "/")
+        normalized = PurePosixPath(raw).as_posix()
+        if normalized in self._paths:
+            return [normalized]
+        if normalized.startswith("/"):
+            return []
+        source_dir = PurePosixPath(source).parent.as_posix()
+        joined = posixpath.normpath(f"{source_dir}/{raw}")
+        if joined in self._paths:
+            return [joined]
+        suffix = normalized
+        while suffix.startswith("./"):
+            suffix = suffix[2:]
+        if not suffix or suffix == "." or suffix.startswith(".."):
+            return []
+        marker = "/" + suffix
+        return sorted(
+            path for path in self._by_basename.get(PurePosixPath(suffix).name, ())
+            if path == suffix or path.endswith(marker)
+        )
 
 
 _OPENING_BRACKETS = "<([{"
@@ -5307,159 +5657,12 @@ class GraphStore:
         return [self._row_to_node(row) for row in rows]
 
     def get_cpp_base_scope_facts(self, file_path: str) -> _CppFileScopeFacts:
-        """C++ declarations and using-directives visible from *file_path*.
+        """C++ declarations and using-directives visible from *file_path*, sorted.
 
-        Namespace and out-of-line class declarations are conservative graph-wide
-        facts. Aliases apply only from a header or a file included by this one;
-        using-directives follow C++ inclusion visibility, with a non-global
-        directive in a header also treated as visible to its includers. A
-        relative include target is matched only against a path suffix.
+        See ``CppBaseScopes.facts``. This reads every C++ File node each time,
+        so code that checks many bases keeps one ``CppBaseScopes`` instead.
         """
-        file_path = normalize_file_path(file_path)
-        rows = self._conn.execute(
-            "SELECT file_path, "
-            "CASE WHEN json_valid(extra) THEN json_extract(extra, ?) END AS declarations, "
-            "CASE WHEN json_valid(extra) THEN json_extract(extra, ?) END AS directives "
-            "FROM nodes WHERE kind = 'File' AND language = 'cpp'",
-            (f"$.{CPP_FILE_DECLS_KEY}", f"$.{CPP_FILE_USING_DIRECTIVES_KEY}"),
-        ).fetchall()
-        if not rows:
-            return [], []
-
-        paths: set[str] = set()
-        declarations_by_file: dict[str, list[_CppFileDeclarationFact]] = {}
-        directives_by_file: dict[str, list[_CppFileUsingDirectiveFact]] = {}
-        for row in rows:
-            path = normalize_file_path(row["file_path"])
-            paths.add(path)
-            declarations: list[_CppFileDeclarationFact] = []
-            raw_declarations = row["declarations"]
-            if isinstance(raw_declarations, str):
-                try:
-                    decoded_declarations = json.loads(raw_declarations)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    decoded_declarations = []
-                if isinstance(decoded_declarations, list):
-                    for item in decoded_declarations:
-                        if not isinstance(item, list) or len(item) != 4:
-                            continue
-                        name, raw_scopes, raw_inline, alias = item
-                        scopes = _cpp_string_tuple(raw_scopes)
-                        inline = _cpp_int_tuple(raw_inline)
-                        if (
-                            isinstance(name, str)
-                            and scopes is not None
-                            and inline is not None
-                            and isinstance(alias, bool)
-                        ):
-                            declarations.append(
-                                _CppFileDeclarationFact(name, scopes, inline, alias),
-                            )
-            declarations_by_file[path] = declarations
-
-            directives: list[_CppFileUsingDirectiveFact] = []
-            raw_directives = row["directives"]
-            if isinstance(raw_directives, str):
-                try:
-                    decoded_directives = json.loads(raw_directives)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    decoded_directives = []
-                if isinstance(decoded_directives, list):
-                    for item in decoded_directives:
-                        if not isinstance(item, list) or len(item) != 2:
-                            continue
-                        scopes = _cpp_string_tuple(item[0])
-                        inline = _cpp_int_tuple(item[1])
-                        if scopes is not None and inline is not None:
-                            directives.append(
-                                _CppFileUsingDirectiveFact(scopes, inline),
-                            )
-            directives_by_file[path] = directives
-
-        def is_header(path: str) -> bool:
-            lowered = path.casefold()
-            return lowered.endswith(_CPP_HEADER_SUFFIXES)
-
-        def matching_paths(source: str, target: str) -> list[str]:
-            raw = target.replace("\\", "/")
-            normalized = PurePosixPath(raw).as_posix()
-            if normalized in paths:
-                return [normalized]
-            if not normalized.startswith("/"):
-                source_dir = PurePosixPath(source).parent.as_posix()
-                joined = posixpath.normpath(f"{source_dir}/{raw}")
-                if joined in paths:
-                    return [joined]
-            if normalized.startswith("/"):
-                return []
-            suffix = normalized
-            while suffix.startswith("./"):
-                suffix = suffix[2:]
-            if not suffix or suffix == "." or suffix.startswith(".."):
-                return []
-            marker = "/" + suffix
-            return sorted(path for path in paths if path == suffix or path.endswith(marker))
-
-        included: set[str] = set()
-        visited = {file_path}
-        pending = [file_path]
-        while pending:
-            source = pending.pop()
-            import_rows = self._conn.execute(
-                "SELECT target_qualified FROM edges "
-                "WHERE source_qualified = ? AND kind = 'IMPORTS_FROM'",
-                (source,),
-            )
-            for row in import_rows:
-                for included_path in matching_paths(source, row["target_qualified"]):
-                    if included_path == file_path or included_path in visited:
-                        continue
-                    visited.add(included_path)
-                    included.add(included_path)
-                    pending.append(included_path)
-
-        visible_declarations: set[_CppFileDeclarationFact] = set()
-        visible_directives: set[_CppFileUsingDirectiveFact] = set()
-        for declaration in declarations_by_file.get(file_path, ()):
-            if declaration.alias:
-                visible_declarations.add(declaration)
-        for path in paths - {file_path}:
-            is_included = path in included
-            header = is_header(path)
-            for declaration in declarations_by_file.get(path, ()):
-                reaches_global = _cpp_spells(
-                    _CppScope(declaration.scopes, frozenset(declaration.inline), False),
-                    [],
-                )
-                if not declaration.alias:
-                    visible_declarations.add(declaration)
-                elif reaches_global:
-                    if is_included:
-                        visible_declarations.add(declaration)
-                    elif header and declaration.scopes != ():
-                        visible_declarations.add(
-                            _CppFileDeclarationFact(
-                                declaration.name, declaration.scopes, (), True,
-                            ),
-                        )
-                elif header or is_included:
-                    visible_declarations.add(declaration)
-            for directive in directives_by_file.get(path, ()):
-                reaches_global = _cpp_spells(
-                    _CppScope(directive.scopes, frozenset(directive.inline), False),
-                    [],
-                )
-                if reaches_global:
-                    if is_included:
-                        visible_directives.add(directive)
-                    elif header and directive.scopes != ():
-                        visible_directives.add(
-                            _CppFileUsingDirectiveFact(directive.scopes, ()),
-                        )
-                elif header or is_included:
-                    visible_directives.add(directive)
-
-        return sorted(visible_declarations), sorted(visible_directives)
+        return CppBaseScopes(self).facts(file_path).lists()
 
     def iter_cpp_inherits_edges(self) -> Iterator[GraphEdge]:
         """Yield C++ ``INHERITS`` edges in stable order, including bare bases."""
@@ -6645,17 +6848,6 @@ class GraphStore:
         )
         for row in rows:
             yield row["name"], row["edges"]
-
-    def iter_edges_with_extra_key(self, kind: str, key: str) -> Iterator[GraphEdge]:
-        """Yield the edges of *kind* whose ``extra`` holds *key*, oldest first."""
-        rows = self._conn.execute(
-            "SELECT * FROM edges WHERE kind = ? AND extra LIKE ? ORDER BY id",
-            (kind, f'%"{key}"%'),
-        )
-        for row in rows:
-            edge = self._row_to_edge(row)
-            if key in edge.extra:
-                yield edge
 
     def iter_edge_targets_from(self, sources: Iterable[str]) -> Iterator[str]:
         """Yield the target of every edge leaving one of *sources*."""

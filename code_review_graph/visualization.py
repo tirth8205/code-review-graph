@@ -16,7 +16,6 @@ Supports multiple rendering modes for large graphs:
 from __future__ import annotations
 
 import base64
-import functools
 import hashlib
 import json
 import logging
@@ -32,6 +31,7 @@ from typing import Any, Iterable, Iterator, Sequence
 from .constants import CPP_BASE_SCOPE_KEY
 from .data_links import write_no_follow
 from .graph import (
+    CppBaseScopes,
     GraphEdge,
     GraphNode,
     GraphStore,
@@ -251,8 +251,7 @@ class _EdgeResolver:
         self._seen_qn = seen_qn
         self._name_index = name_index
         self._nodes: dict[str, GraphNode | None] = {}
-        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
-        self._cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
+        self._cpp_scopes = CppBaseScopes(store)
 
     def name(self, name: str, source: str) -> str | None:
         return _resolve_target(name, source, self._seen_qn, self._name_index)
@@ -307,10 +306,7 @@ class _EdgeResolver:
         }
         kept = {
             id(node)
-            for node in cpp_base_matches(
-                edge.extra, named.values(), derived, self._cpp_declaring,
-                self._cpp_file_facts(derived.file_path),
-            )
+            for node in cpp_base_matches(edge.extra, named.values(), derived, self._cpp_scopes)
         }
         admitted = [name for name, node in named.items() if id(node) in kept]
         if len(admitted) <= 1:

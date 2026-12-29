@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import logging
 import re
 from collections import defaultdict, deque
@@ -31,6 +30,7 @@ from ..graph import (
     RESOLUTION_ALL,
     RESOLUTION_DIRECT,
     RESOLUTION_UNRESOLVED,
+    CppBaseScopes,
     GraphEdge,
     GraphNode,
     GraphStore,
@@ -750,8 +750,7 @@ class _RouteGraph:
         self._direct: dict[str, list[_Hop]] = {}
         self._all: dict[str, list[_Hop]] = {}
         self._edges: dict[str, list[GraphEdge]] = {}
-        self._cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
-        self._cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
+        self._cpp_scopes = CppBaseScopes(store)
 
     def node(self, qualified_name: str) -> GraphNode | None:
         if qualified_name not in self._nodes:
@@ -795,13 +794,7 @@ class _RouteGraph:
         ):
             # A C++ base's scope is checked against every class of the name,
             # as a nearer one hides the rest even when it is not a candidate.
-            candidates = cpp_base_matches(
-                edge.extra,
-                candidates,
-                source,
-                self._cpp_declaring,
-                self._cpp_file_facts(source.file_path),
-            )
+            candidates = cpp_base_matches(edge.extra, candidates, source, self._cpp_scopes)
         matches = [
             candidate
             for candidate in candidates
@@ -2387,8 +2380,7 @@ def query_graph(
                     seen.add(t.qualified_name)
 
         elif pattern == "inheritors_of":
-            cpp_declaring = functools.cache(store.get_cpp_classes_declaring)
-            cpp_file_facts = functools.cache(store.get_cpp_base_scope_facts)
+            cpp_scopes = CppBaseScopes(store)
             same_name: list[GraphNode] | None = None
             for e in store.iter_edges_by_target(qn):
                 if e.kind in ("INHERITS", "IMPLEMENTS"):
@@ -2400,11 +2392,7 @@ def query_graph(
                             if all(
                                 match.qualified_name != qn
                                 for match in cpp_base_matches(
-                                    e.extra,
-                                    same_name,
-                                    child,
-                                    cpp_declaring,
-                                    cpp_file_facts(child.file_path),
+                                    e.extra, same_name, child, cpp_scopes,
                                 )
                             ):
                                 continue
@@ -2440,11 +2428,7 @@ def query_graph(
                             if all(
                                 match.qualified_name != node.qualified_name
                                 for match in cpp_base_matches(
-                                    e.extra,
-                                    same_name,
-                                    child,
-                                    cpp_declaring,
-                                    cpp_file_facts(child.file_path),
+                                    e.extra, same_name, child, cpp_scopes,
                                 )
                             ):
                                 continue
