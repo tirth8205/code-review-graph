@@ -146,7 +146,8 @@
 - In Java, JavaScript and TypeScript, `new Sink().write()` finds `Sink.write`
   even if another class in that file also has a `write` method. Calls on
   literals, casts and call results no longer pick an unrelated method just
-  because its name matches (#1370).
+  because its name matches (#1370). The next `update` reads every file again
+  to pick this up in a graph you already have.
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.

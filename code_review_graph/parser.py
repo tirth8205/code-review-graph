@@ -2010,6 +2010,8 @@ _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 _RubyClassRef = tuple[str, tuple[str, ...]]
 #: ``com.acme.Cart``: a Java type written with its package.
 _JAVA_PACKAGE_QUALIFIED_TYPE = re.compile(r"(?:[a-z_$][\w$]*\.)+[A-Z][\w$]*")
+#: ``Outer.Inner``: a Java class, or a class nested in one, by name alone.
+_JAVA_CLASS_PATH = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)*")
 
 # Annotations/decorators that mark test methods (JUnit, TestNG, etc.)
 _TEST_ANNOTATIONS = frozenset({
@@ -20066,6 +20068,8 @@ class CodeParser:
 
         A direct construction supplies a class. A literal, chained call or
         subscript alone says nothing about which class owns the method.
+        Java can name a class in a dotted receiver too: ``Outer.Inner.make()``,
+        ``new Outer.Inner().run()``, ``Outer.this.run()``, ``Face.super.run()``.
         """
         callee = node if language == "java" else node.child_by_field_name("function")
         if callee is None or callee.type not in ("method_invocation", "member_expression"):
@@ -20073,14 +20077,23 @@ class CodeParser:
         obj = callee.child_by_field_name("object")
         if obj is None or obj.type in ("identifier", "this", "super"):
             return {}
+        class_node = None
         if obj.type in ("object_creation_expression", "new_expression"):
-            field = "type" if language == "java" else "constructor"
-            name = obj.child_by_field_name(field)
-            if name is not None and name.type in ("identifier", "type_identifier"):
-                return {
-                    "receiver_form": "expression",
-                    "receiver_type": name.text.decode("utf-8", errors="replace"),
-                }
+            class_node = obj.child_by_field_name("type" if language == "java" else "constructor")
+            if class_node is not None and class_node.type not in (
+                "identifier", "type_identifier", "scoped_type_identifier",
+            ):
+                class_node = None
+        elif language == "java" and obj.type == "field_access":
+            last = obj.child_by_field_name("field")
+            qualified_self = last is not None and last.type in ("this", "super")
+            class_node = obj.child_by_field_name("object") if qualified_self else obj
+        if class_node is not None:
+            class_name = class_node.text.decode("utf-8", errors="replace")
+            if class_node.type in ("identifier", "type_identifier") or (
+                language == "java" and _JAVA_CLASS_PATH.fullmatch(class_name)
+            ):
+                return {"receiver_form": "expression", "receiver_type": class_name}
         return {"receiver_form": "expression", "receiver_binding": "unknown"}
 
     def _extract_jsx_component_call(

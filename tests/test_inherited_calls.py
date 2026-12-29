@@ -484,6 +484,30 @@ def test_java_expression_calls_do_not_bind_to_the_first_method_in_the_file(tmp_p
         store.close()
 
 
+def test_java_dotted_class_receivers_keep_their_class(tmp_path):
+    store = _build(tmp_path, {
+        "Shop.java": (
+            "import java.util.ArrayList;\n"
+            "class Shop {\n"
+            "    void open() {}\n"
+            "    static class Cart { static Cart make() { return null; } void add() {} }\n"
+            "    class Till { void open() {} void run() { Shop.this.open(); } }\n"
+            "    void built() { Shop.Cart.make(); }\n"
+            "    void nested() { new Shop.Cart().add(); }\n"
+            "    void list() { new ArrayList<String>().add(\"x\"); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        shop = f"{tmp_path.resolve()}/Shop.java::Shop"
+        assert _call_from(store, "Till.run", "open")["target"] == f"{shop}.open"
+        assert _call_from(store, "Shop.built", "make")["target"] == f"{shop}.Cart.make"
+        assert _call_from(store, "Shop.nested", "add")["target"] == f"{shop}.Cart.add"
+        assert _call_from(store, "Shop.list", "add")["target"] == "add"
+    finally:
+        store.close()
+
+
 def test_typescript_expression_calls_keep_constructor_evidence_only(tmp_path):
     store = _build(tmp_path, {
         "main.ts": (
