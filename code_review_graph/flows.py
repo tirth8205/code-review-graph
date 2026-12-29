@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from collections import deque
 from pathlib import Path
 from typing import Iterable, Optional
@@ -1050,6 +1051,52 @@ def get_flows(
     return results
 
 
+def _flow_details(
+    store: GraphStore,
+    rows: Iterable[sqlite3.Row],
+    step_by_id: dict[int, Optional[dict]],
+) -> list[dict]:
+    """Build the full flow dict, steps included, for each ``flows`` row.
+
+    *step_by_id* holds the step of every node loaded so far, ``None`` for a
+    node that no longer exists. Pass the same dict again to load each node
+    only once. Every flow gets its own copies of the steps.
+    """
+    paths: list[tuple[sqlite3.Row, list[int]]] = [
+        (row, json.loads(row["path_json"])) for row in rows
+    ]
+
+    missing = {nid for _, path_ids in paths for nid in path_ids if nid not in step_by_id}
+    step_by_id.update(dict.fromkeys(missing))
+    for node in store.iter_nodes_by_ids(missing):
+        step_by_id[node.id] = {
+            "node_id": node.id,
+            "name": _sanitize_name(node.name),
+            "kind": node.kind,
+            "file": node.file_path,
+            "line_start": node.line_start,
+            "line_end": node.line_end,
+            "qualified_name": _sanitize_name(node.qualified_name),
+        }
+
+    return [
+        {
+            "id": row["id"],
+            "name": _sanitize_name(row["name"]),
+            "entry_point_id": row["entry_point_id"],
+            "depth": row["depth"],
+            "node_count": row["node_count"],
+            "file_count": row["file_count"],
+            "criticality": row["criticality"],
+            "path": path_ids,
+            "steps": [step.copy() for nid in path_ids if (step := step_by_id[nid])],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row, path_ids in paths
+    ]
+
+
 def get_flow_by_id(store: GraphStore, flow_id: int) -> Optional[dict]:
     """Retrieve a single flow with full path details.
 
@@ -1062,37 +1109,7 @@ def get_flow_by_id(store: GraphStore, flow_id: int) -> Optional[dict]:
     ).fetchone()
     if row is None:
         return None
-
-    path_ids: list[int] = json.loads(row["path_json"])
-
-    # Build detailed step info.
-    steps: list[dict] = []
-    for nid in path_ids:
-        node = store.get_node_by_id(nid)
-        if node:
-            steps.append({
-                "node_id": node.id,
-                "name": _sanitize_name(node.name),
-                "kind": node.kind,
-                "file": node.file_path,
-                "line_start": node.line_start,
-                "line_end": node.line_end,
-                "qualified_name": _sanitize_name(node.qualified_name),
-            })
-
-    return {
-        "id": row["id"],
-        "name": _sanitize_name(row["name"]),
-        "entry_point_id": row["entry_point_id"],
-        "depth": row["depth"],
-        "node_count": row["node_count"],
-        "file_count": row["file_count"],
-        "criticality": row["criticality"],
-        "path": path_ids,
-        "steps": steps,
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+    return _flow_details(store, [row], {})[0]
 
 
 def get_affected_flows(
@@ -1124,10 +1141,19 @@ def get_affected_flows(
         return {"affected_flows": [], "total": 0}
 
     affected: list[dict] = []
-    for fid in flow_ids:
-        flow = get_flow_by_id(store, fid)
-        if flow:
-            affected.append(flow)
+    step_by_id: dict[int, Optional[dict]] = {}
+    for start in range(0, len(flow_ids), _SQL_BATCH):
+        batch = flow_ids[start:start + _SQL_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        rows = {
+            row["id"]: row
+            for row in store._conn.execute(  # nosec B608
+                f"SELECT * FROM flows WHERE id IN ({placeholders})", batch,
+            )
+        }
+        # Keep the order of flow_ids: the sort below leaves ties in it.
+        ordered = [rows[fid] for fid in batch if fid in rows]
+        affected.extend(_flow_details(store, ordered, step_by_id))
 
     # Sort by criticality descending.
     affected.sort(key=lambda f: f.get("criticality", 0), reverse=True)

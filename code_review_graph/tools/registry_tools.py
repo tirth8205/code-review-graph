@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ..errors import DataFolderError
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import get_db_path
 from ..search import hybrid_search
@@ -224,7 +225,12 @@ def cross_repo_search_func(
 
         for repo_index, repo_entry in enumerate(selected):
             repo_path = Path(repo_entry["path"])
-            db_path = get_db_path(repo_path)
+            try:
+                db_path = get_db_path(repo_path)
+            except DataFolderError as exc:
+                # One repository's unsafe data folder must not stop the rest.
+                logger.warning("Search skipped %s: %s", repo_path, exc)
+                continue
             if not db_path.exists():
                 continue
 
