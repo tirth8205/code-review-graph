@@ -24,6 +24,29 @@
   target means more than one symbol, `query` and `search` exit 4 when nothing
   matched, and an error answer exits 1. `minimal` and `standard` answers, and
   their exit codes, do not change.
+- Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) files are
+  indexed: each heading becomes a `DocSection` node. A section links to code
+  only when it writes a name as inline code and that name means exactly one
+  function, class or type outside test files, such as `` `build_index()` ``,
+  `` `GraphStore.get` `` or ``:func:`pkg.core.build_index` ``, or a file path
+  such as `` `pkg/core.py` `` that ends the path of exactly one code file.
+  Plain words
+  (unless written as a bare call such as `` `tokenize()` ``), common words
+  such as `get`, names that fit more than one symbol, names in code blocks
+  and release notes link nothing. `detect-changes`, `detect_changes_tool` and
+  the rename preview of `refactor_tool` list the sections that name a
+  changed, deleted or renamed symbol (or a file the change deleted or moved)
+  under `doc_sections`, so a stale doc is
+  caught in review. Applying a rename leaves docs alone. Doc sections stay
+  out of impact results (in the VS Code extension too), dead-code checks,
+  communities, hubs, gaps and embeddings, and search ranks them below code.
+  An update checks only the docs it stored and the sections that name a
+  symbol or file it added or removed. Doc links are not counted as coupling
+  in `detect-changes --details`. Lines, headings and sections are read only up
+  to a fixed size, and each name is matched in one lookup, so neither a huge
+  doc nor many symbols with one name can stall a build. Set `CRG_DOC_LINKS=0`
+  to turn this off. Run `build` once to index the docs of an existing graph.
+  The graph schema stays at 15.
 - `build` and `update` end with a short summary, and
   `build_or_update_graph_tool` returns it as `build_summary`. It says how many
   source files no parser reads, with the top extensions; names up to five

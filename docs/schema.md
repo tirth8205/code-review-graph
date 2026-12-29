@@ -122,6 +122,18 @@ anchor, such as `#cover`, and its lines are the element's. `extra` holds `html_i
 block has one, its first heading under `docstring`. Search finds a section by its anchor and that
 heading. The body text is not indexed. `CONTAINS` connects the file to each section.
 
+Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) files give one `DocSection`
+per heading, with `language` set to `markdown` or `rst`. Its name is the anchor GitHub would give
+the heading, such as `#install-from-pypi`, with `-1`, `-2` added when a heading repeats, and its
+lines run to the next heading. `extra` holds the heading under `docstring`, its level under
+`doc_level`, and the names the section writes as inline code under `doc_cites`. Release notes
+(`CHANGELOG`, `HISTORY`, `NEWS` and the like) keep their sections but cite nothing. A file over
+2 MB keeps only its `File` node, and past 500 headings the rest is not read; both set
+`doc_truncated` on the `File` node. Each line is read up to 10,000 characters and each section
+up to 200,000. Search ranks these sections below code unless the query
+asks for them with `kind="DocSection"`. They are left out of impact results, communities, hubs,
+bridges and knowledge gaps. `CRG_DOC_LINKS=0` stops indexing these files.
+
 ### Variable and Output
 Nodes from Liquid templates (`.liquid`). An `assign` gives a `Variable` node named by the
 variable, and each `{{ ... }}` gives an `Output` node named `output:` plus what it prints. Names
@@ -186,6 +198,19 @@ names the class the call went through. Both are `INFERRED`.
 | HANDLES | handler -> `Endpoint`; listener -> event | Spring and Laravel enrichment |
 | TRIGGERS | `Scheduler` -> `@Scheduled` method | Spring enrichment |
 | PUBLISHES | method -> Spring application event | Spring enrichment |
+
+A Markdown or RST section also links to code with `REFERENCES`, marked by `extra.doc_cite` (the
+name as written). It links only when the name is written as inline code and names exactly one
+function, class or type outside test files: a bare name must look like code (an underscore, a
+digit or a capital letter) or be written as a call with nothing in the brackets (`tokenize()`),
+and must not be a common word such as `get` or `run`; a qualified name such as `GraphStore.get` or
+`pkg.module.func` must match the end of one symbol's path. A file path such as `pkg/core.py` (or a
+bare `core.py`) whose extension the parser reads links to the `File` node whose path it ends, when
+exactly one does. Names in code blocks never count. These links are checked again after every
+build and update (an update checks the docs it stored and the names of symbols and files it added
+or removed), so a name that becomes ambiguous loses its link. They keep nothing alive in dead-code
+reports and are not followed by impact analysis. `detect_changes_tool` lists them as
+`doc_sections`, and the rename preview of `refactor_tool` lists them too.
 
 `OVERRIDES` has an impact weight in `constants.py` but no parser emits it.
 

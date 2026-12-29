@@ -1145,6 +1145,14 @@ mode reports `removed_symbol_count`. Up to 100 files
 are read per call (`CRG_MAX_DELETION_FILES`); the summary says when a file could
 not be read. A deleted file is not covered.
 
+Markdown and RST sections that name a changed or removed symbol as inline code,
+or a file the change deleted or moved, are listed in `doc_sections` (at most 25;
+`doc_sections_total` has the full count), each with its heading, file, line and
+the names it cites (`cites_removed` for names whose symbol or file is gone). A
+section the diff itself edits is left out. The summary names the first three,
+and minimal mode reports `doc_section_count`.
+See [Docs linked to code](USAGE.md#docs-linked-to-code).
+
 #### `refactor_tool`
 ```
 mode: str = "rename"         # "rename", "dead_code", or "suggest"
@@ -1158,6 +1166,10 @@ detail_level: str = "standard"  # "minimal" keeps identifying fields only
 ```
 Truncating a rename preview truncates only the response. The stored preview
 keeps every edit, so `apply_refactor_tool` applies the full set.
+
+A rename preview also lists, in `doc_sections`, the Markdown and RST sections
+that name the symbol (`doc_sections_total` has the full count). They are not
+edits: `apply_refactor_tool` leaves docs alone, so update them by hand.
 
 `old_name` is matched exactly: a name, `Class.method` or a qualified name such as
 `pkg/util.py::helper`. When a bare name belongs to several symbols, the first by

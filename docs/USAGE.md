@@ -255,7 +255,7 @@ code-review-graph build \
 A refresh only updates a previously embedded graph. On a graph with no embeddings yet it embeds nothing: `build`, `update` (also when it finds no changes) and `postprocess` return `embeddings_refresh_skipped: true` with a warning, and `watch` logs that warning after each update and keeps running. Run `code-review-graph embed` once to create the index. A refresh refuses to migrate vectors to a different provider, model or endpoint, removes vectors for deleted nodes, and turns provider or transport failures into build warnings.
 
 ### 7. Detect changes with risk scoring
-Ask your MCP client: "Review my recent changes with risk scoring". This calls `detect_changes_tool`, which maps the diff to affected functions, YAML and JSON paths, flows, communities and test gaps. A function or class the diff deletes is listed in `removed_symbols` with the callers, importers and tests that still use it.
+Ask your MCP client: "Review my recent changes with risk scoring". This calls `detect_changes_tool`, which maps the diff to affected functions, YAML and JSON paths, flows, communities and test gaps. A function or class the diff deletes is listed in `removed_symbols` with the callers, importers and tests that still use it. Markdown and RST sections that name a changed or deleted symbol, and that the diff does not edit, are listed in `doc_sections`, so a doc that no longer holds is caught.
 
 From the shell:
 
@@ -438,7 +438,7 @@ because it names the repo's log file. The full reference, with the `[daemon]` se
 
 ## Supported Languages
 
-The parser covers Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
+The parser covers Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) docs (each heading a `DocSection` node; see [Docs linked to code](#docs-linked-to-code)), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
 
 Extension-less scripts are detected by shebang for bash/sh/zsh/ksh/dash/ash, Python, Node, Ruby, Perl, Lua, Rscript, and PHP interpreters.
 
@@ -483,6 +483,29 @@ dead-code reports. Normal application callers and ordinary test evidence still c
 - **Confidence**: each `CALLS`, `REFERENCES` and `TESTED_BY` edge has a `confidence_tier`: `EXTRACTED` (1.0) when the source names a real node, `INFERRED` (0.8, or the resolver's own score) when a resolver chose it, `AMBIGUOUS` (0.4) when several nodes fit, and `UNRESOLVED` (0.2) when none does
 
 See [schema.md](schema.md) for details.
+
+### Docs linked to code
+
+Each heading in a Markdown or RST file becomes a `DocSection` node. A section links to a
+function, class or type only when it names it as inline code (`` `build_index()` ``, or in
+RST ``` ``GraphStore`` ``` or ``:func:`pkg.core.build_index` ``) and the name means exactly one
+symbol in the graph. Symbols in test files never count. A file path written the same way
+(`` `pkg/core.py` ``, or just `` `core.py` ``) links to the code file whose path it ends, when
+exactly one does. Plain words (unless written as a bare call such as `` `tokenize()` ``),
+common words such as `get` or `run`, names that fit more than one symbol, and names in code
+blocks link nothing. Release notes such as `CHANGELOG.md` cite nothing. Doc sections get no
+embeddings: search finds them by keyword.
+
+`detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
+name a changed, renamed or deleted symbol, or a file the change deleted or moved. To find a
+name that is gone, the old version of each changed code file is read once, but only when some
+doc names code at all. A file that only gained lines gets a quick check, and is read in full
+only when the new lines change how the old ones parse (an opened comment, say). A rename
+preview from `refactor_tool` lists them too; applying the rename leaves docs alone, so update
+them by hand. A build checks every link; an update checks only the docs it stored and the
+sections that name a symbol or file it added or removed. Set `CRG_DOC_LINKS=0` to turn this
+off: the next update drops the doc sections and their links. A graph built by an older release
+gets doc sections for files it has not seen once you run `build` again.
 
 ## Ignore Patterns
 
@@ -580,7 +603,8 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_MAX_IMPACT_DEPTH` | Search depth for blast-radius analysis | `2` |
 | `CRG_MAX_BFS_DEPTH` | Most depth for graph traversal | `15` |
 | `CRG_MAX_CHANGED_FUNCS` | Most changed functions analysed in one change report | `500` |
-| `CRG_MAX_DELETION_FILES` | Most files whose old version is read in one change report, to name the functions and classes a diff deleted | `100` |
+| `CRG_DOC_LINKS` | Set to `0` to stop indexing Markdown and RST files and linking their sections to code. The next update drops them | on |
+| `CRG_MAX_DELETION_FILES` | Most files whose old version is read in one change report, to name the functions and classes a diff deleted, and again to find docs that name a symbol the diff renamed or removed | `100` |
 | `CRG_MAX_CHANGED_YAML_PATHS` | Most changed YAML paths analysed in one change report, and separately the same number of JSON paths | `200` |
 | `CRG_MAX_TRANSITIVE_FRONTIER` | Most callees followed per hop when `tests_for` and `detect-changes` look for tests. The first by name are kept, so one graph always gives one answer | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | Hops to walk up incoming `CALLS` when looking for a tested caller of an untested changed symbol. Reported as a note, never as coverage | `2` |

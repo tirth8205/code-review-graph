@@ -1191,6 +1191,8 @@ async def detect_changes_tool(
     YAML paths, flows, communities, and test coverage gaps. Returns risk
     scores and prioritized review items. Functions and classes the diff
     deleted are listed in removed_symbols with what still uses them.
+    Markdown and RST sections that name a changed or removed symbol, and
+    that the diff does not edit, are listed in doc_sections: docs to check.
     Replaces get_review_context for change-aware reviews.
 
     Args:
@@ -1240,7 +1242,9 @@ async def refactor_tool(
 
     Modes:
     - rename: Preview renaming a symbol. Returns an edit list and a refactor_id
-      to pass to apply_refactor_tool. Requires old_name and new_name.
+      to pass to apply_refactor_tool. Requires old_name and new_name. Doc
+      sections that name the symbol are listed in doc_sections and are not
+      edited.
     - dead_code: Find unreferenced functions/classes (no callers, tests, or
       importers, and not entry points).
     - suggest: Get community-driven refactoring suggestions (move misplaced

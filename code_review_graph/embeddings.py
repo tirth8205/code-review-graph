@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 from . import __version__ as _crg_version
 from .constants import release_os_memory
 from .data_links import refuse_linked_database
+from .doc_links import is_doc_section
 from .errors import EmbeddingModelError
 from .graph import GraphNode, GraphStore, node_to_dict
 
@@ -1410,7 +1411,9 @@ class EmbeddingStore:
         provider_name = self.provider.name
 
         for node in nodes:
-            if node.kind == "File":
+            # A Markdown or RST heading is found by keyword search; a vector
+            # for each would add cost on a paid provider for little gain.
+            if node.kind == "File" or is_doc_section(node.kind, node.language):
                 continue
             text = _node_to_text(node)
             text_hash = hashlib.sha256(text.encode()).hexdigest()

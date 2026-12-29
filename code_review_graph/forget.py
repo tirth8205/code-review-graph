@@ -181,6 +181,12 @@ def forget_files(
     except Exception as exc:  # noqa: BLE001 - resolver failure is non-fatal
         logger.warning("Scoped call resolver failed after forget: %s", exc)
 
+    #    A re-parsed doc lost its links to code, and a forgotten symbol can
+    #    leave a name that now means just one symbol, so link docs again.
+    from .incremental import _run_doc_links
+
+    _run_doc_links(store)
+
     # 5. Re-run the shared post-processing pipeline. store_flows and
     #    store_communities clear their tables first, so flows and communities
     #    are fully recomputed; signatures and FTS are rebuilt; and any edge
