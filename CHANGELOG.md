@@ -52,9 +52,9 @@
   `color.diff=always` or `diff.interHunkContext`.
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
-- SQL tables, views, functions and dollar-quoted PostgreSQL procedures keep
-  dots and escaped quotes inside a quoted name. Two names ending in the
-  same suffix no longer collapse into one graph node (#744).
+- SQL tables, views and functions keep dots and escaped quotes inside a quoted
+  name. Tables named `"sale.total"` and `"refund.total"` in the same file no
+  longer collapse into one graph node (#744).
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
 - If an importer could not be read after an export was renamed, the next

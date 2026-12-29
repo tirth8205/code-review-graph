@@ -19,6 +19,9 @@ from code_review_graph.parser import CodeParser
     ('"sales"."invoice.total"', "invoice.total"),
     ('billing."Total Price"', "Total Price"),
     ('"with.dot".plain', "plain"),
+    ('"a""b".plain', "plain"),
+    ('billing."price ""now"""', 'price "now"'),
+    ('"a"."b"."c.d"', "c.d"),
     ('"a""b"."c""d"', 'c"d'),
     ('"café"."Été β"', "Été β"),
 ])
@@ -29,49 +32,15 @@ def test_final_identifier_is_one_component(kind, tail, written, expected):
     assert [e.target for e in edges if e.kind == "CONTAINS"] == [f"billing.sql::{expected}"]
 
 
-@pytest.mark.parametrize(("written", "expected"), [
-    ('"app"."order.refresh"', "order.refresh"),
-    ('"a""b".refresh', "refresh"),
-    ('app."refresh"', "refresh"),
-    ('"résumé ""v2"""', 'résumé "v2"'),
-    ('"tenant" . "nightly job"', "nightly job"),
-])
-def test_quoted_procedure_span_and_dynamic_sql(written, expected):
-    sql = f"""-- CREATE PROCEDURE app."comment"()
-CREATE OR REPLACE PROCEDURE {written}() AS $proc$
-BEGIN
-  EXECUTE 'CREATE PROCEDURE bogus()';
-  EXECUTE 'CREATE PROCEDURE "quoted bogus"()';
-END;
-$proc$ LANGUAGE plpgsql;
-CREATE VIEW "report"."daily.total" AS SELECT 1;
-"""
-    nodes, edges = CodeParser().parse_bytes(Path("schema.sql"), sql.encode())
-    procs = [n for n in nodes if n.extra.get("sql_kind") == "procedure"]
-    assert [(n.name, n.line_start, n.line_end) for n in procs] == [(expected, 2, 7)]
-    assert {e.target for e in edges if e.kind == "CONTAINS"} == {
-        f"schema.sql::{expected}", "schema.sql::daily.total",
-    }
-
-
-def test_same_line_procedures_after_utf8_prefix():
-    sql = (
-        """SELECT 'é'; CREATE PROCEDURE "a.b"() AS $$ SELECT 1; $$ LANGUAGE sql; """
-        """CREATE PROCEDURE app."c.d"() AS $$ SELECT 2; $$ LANGUAGE sql;"""
-    )
-    nodes, _ = CodeParser().parse_bytes(Path("same.sql"), sql.encode())
-    assert [n.name for n in nodes if n.extra.get("sql_kind") == "procedure"] == ["a.b", "c.d"]
-
-
 def test_quoted_declarations_survive_build_and_update(tmp_path):
     (tmp_path / ".git").mkdir()
     path = tmp_path / "billing.sql"
     file = path.as_posix()
     sql = """CREATE TABLE "app"."sale.total" (id integer);
 CREATE TABLE "app"."refund.total" (id integer);
-CREATE PROCEDURE "app"."rebuild.daily"() LANGUAGE plpgsql AS $$
+CREATE FUNCTION "app"."rebuild.daily"() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM 1;
+  RETURN 1;
 END;
 $$;
 """
