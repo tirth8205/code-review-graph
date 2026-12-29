@@ -10122,6 +10122,7 @@ class CodeParser:
                     scoped[name] = (
                         self._python_dotted_annotation_evidence(
                             type_name, context.file_path, context,
+                            unplaced_by_name=True,
                         )
                         if "." in type_name
                         else None
@@ -10851,6 +10852,8 @@ class CodeParser:
         type_path: str,
         defining_file: str,
         context: _PyReceiverContext,
+        *,
+        unplaced_by_name: bool = False,
     ) -> Optional[tuple[str, str]]:
         """What ``-> models.Pool`` says a value is.
 
@@ -10860,6 +10863,12 @@ class CodeParser:
         the repository counts; another file's module prefixes are not read.
         A prefix that is a class, as in ``Outer.Inner``, gives None: the last
         name answers, as for any other annotation.
+
+        With *unplaced_by_name*, as for a parameter or a variable, a module
+        the import reader cannot place keeps the old reading by the last
+        name, unless it is a standard library module or this file has a class
+        of that name. It may still be the repository's own, as from
+        ``tests/`` beside a ``src/`` layout.
         """
         root, _, rest = type_path.partition(".")
         type_name = type_path.rsplit(".", 1)[-1]
@@ -10871,13 +10880,13 @@ class CodeParser:
             # ``from .shapes import Outer`` then ``-> Outer.Inner``.
             return None
         modules = context.module_bindings.get(root)
-        if not modules:
-            # A class this file defines answers by name; an import from
-            # outside the repository is no class of it.
-            return ("unknown", "") if root in context.imported_names else None
+        if not modules and root not in context.imported_names:
+            # A class this file defines answers by name.
+            return None
         if "." in rest:
             # ``import pkg.shapes`` then ``pkg.shapes.Task``: the module the
-            # whole prefix names says what ``Task`` is.
+            # whole prefix names says what ``Task`` is, even when ``pkg`` is
+            # a namespace package with no ``__init__.py`` to bind it to.
             module_file = self._resolve_module_to_file(
                 type_path.rsplit(".", 1)[0], context.file_path, "python",
             )
@@ -10888,6 +10897,17 @@ class CodeParser:
             )
             if definition is not None:
                 return "class", _python_qualified_class_identity(*definition)
+        if not modules:
+            # An import from outside the repository is no class of it.
+            if (
+                unplaced_by_name
+                and root not in sys.stdlib_module_names
+                and type_name not in context.class_names
+                and type_name not in context.imported_names
+            ):
+                return "class", type_name
+            return "unknown", ""
+        if "." in rest:
             # Otherwise ``pkg.models.Pool`` is left to the name, as before,
             # unless this file has a ``Pool`` of its own, which it cannot mean.
             if type_name in context.class_names or type_name in context.imported_names:

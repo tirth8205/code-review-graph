@@ -742,6 +742,61 @@ def test_a_dotted_annotation_follows_a_package_re_export(tmp_path):
     assert not _callers(tmp_path, _qn(tmp_path, "other/tasks.py", "Task.cancel"))
 
 
+_DOTTED_PARAMETERS_NO_LOCAL = '''\
+import asyncio
+
+import pkg.shapes
+import pkg.shapes as sh
+from pkg import shapes
+
+
+def stop(task: asyncio.Task):
+    return task.cancel()
+
+
+def stop_shape(task: pkg.shapes.Task):
+    return task.cancel()
+
+
+def stop_module(task: shapes.Task):
+    return task.cancel()
+
+
+def stop_alias(task: sh.Task):
+    return task.cancel()
+'''
+
+
+@pytest.mark.parametrize(
+    ("files", "caller"),
+    [
+        # ``pkg`` is a namespace package: no ``__init__.py`` binds it.
+        ({"pkg/shapes.py": _SHAPES}, "pkg/runner.py"),
+        ({"pkg/shapes.py": _SHAPES}, "app/runner.py"),
+        # A src layout read from ``tests/``, where the import reader does not
+        # look in ``src/``: the name still answers, as before.
+        (
+            {"src/pkg/__init__.py": "", "src/pkg/shapes.py": _SHAPES},
+            "tests/test_runner.py",
+        ),
+    ],
+    ids=["namespace-package", "namespace-package-outside", "src-layout-tests"],
+)
+def test_a_dotted_parameter_keeps_its_link_when_the_package_is_hard_to_place(
+    tmp_path, files, caller,
+):
+    for relative, text in {**files, caller: _DOTTED_PARAMETERS_NO_LOCAL}.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _build(tmp_path)
+    shapes_file = next(name for name in files if name.endswith("shapes.py"))
+    # ``asyncio.Task`` is a standard library class, never a repository one.
+    assert _callers(tmp_path, _qn(tmp_path, shapes_file, "Task.cancel")) == {
+        "stop_shape", "stop_module", "stop_alias",
+    }
+
+
 # ---------------------------------------------------------------------------
 # (g) a tuple return annotation
 # ---------------------------------------------------------------------------
