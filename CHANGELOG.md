@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- `build` and `update` end with a short summary, and
+  `build_or_update_graph_tool` returns it as `build_summary`. It says how many
+  source files no parser reads, with the top extensions; names up to five
+  files that were slow to parse or large, each with its time, its size and
+  the exact line that skips it in `.code-review-graphignore`; and says when the
+  repository is so small that the graph adds little. It shows only when it has
+  something to say. `detail_level="minimal"` gives it as one text string. The
+  build does no extra reads for it.
+- `get_impact_radius_tool` and `impact` can start from symbols, not only
+  files: pass `targets` (`--targets` on the command line) with qualified names
+  or plain names, up to 50. A class brings its methods, and a symbol that is
+  all of its file gives the same radius as the file. A plain name that several
+  symbols share, or that none has, is not guessed: the answer lists the
+  candidates for it, with a short `confidence` note, and works out no radius.
+  `query_graph_tool` `callers_of` and `callees_of` (and `query --depth`) take
+  `depth`, from 1 (the default, as before) to 5, to list callers of callers.
+  Past the first hop each node gets one row, at its nearest hop, so a cycle
+  ends the walk, and at most 100 rows are shown. The server instructions and
+  hints now send "what breaks if X changes" to `targets`.
+- A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
+
 ### Changed
 
 - Go calls through embedded types such as `sync.Mutex` no longer list unrelated
@@ -11,6 +34,31 @@
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+- `detect-changes` and the affected-flows tool answer much faster when many
+  flows run through the changed files.
+- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
+  faster: line numbers no longer reread the file from the start for each
+  statement.
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
+
+### Fixed
+
+- C# calls through `?.` and `///` summaries are in the graph again on a new
+  install, which brings tree-sitter-c-sharp 0.25. It reads both in another
+  shape, so they were left out. The next `update` reads every C# file again to
+  pick this up in a graph you already have.
+- Change reviews no longer list every function in an edited file when your git
+  config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
+  `color.diff=always` or `diff.interHunkContext`.
+- Dollar-quoted PostgreSQL procedures include their body lines in the
+  graph, so edits inside the body can be attributed to the procedure.
+- A rename preview that finds nothing now says whether the graph is empty, out
+  of date or has no such name, as graph queries already did (#1329).
+- If an importer could not be read after an export was renamed, the next
+  update retries it even with an empty diff. Callers can now reappear in
+  the graph without another edit or a full rebuild.
 
 ## [2.4.0.1] - 2026-12-15
 
