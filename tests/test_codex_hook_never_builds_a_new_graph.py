@@ -33,7 +33,9 @@ def _repo(tmp_path: Path, name: str = "repo") -> Path:
 
 def _run(monkeypatch, payload: dict, *, existing_only: bool) -> list[Path]:
     calls: list[Path] = []
-    monkeypatch.setattr(hook_update, "_update_repo", calls.append)
+    monkeypatch.setattr(
+        hook_update, "_update_repo", lambda root, *_edited: calls.append(root)
+    )
     monkeypatch.setattr(hook_update.sys, "stdin", io.StringIO(json.dumps(payload)))
     hook_update.run_update_hook(existing_only=existing_only)
     return calls

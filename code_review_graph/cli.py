@@ -46,6 +46,7 @@ import fnmatch
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 from functools import partial
@@ -148,10 +149,10 @@ def _print_banner() -> None:
 """)
 
 
-#: Every command a user types, grouped, with one short line each. The three
-#: hook commands (``enrich``, ``hook-update``, ``hook-status``) are left out
-#: on purpose: only the hooks ``install`` writes call them. A test holds this
-#: list to the parser, so a new command cannot be left off.
+#: Every command a user types, grouped, with one short line each. The hook
+#: commands (``enrich``, ``hook-update``, ``hook-status``, ``hook-sync``) are
+#: left out on purpose: only the hooks ``install`` writes call them. A test
+#: holds this list to the parser, so a new command cannot be left off.
 _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Set up", (
         ("install", "Set up the MCP server, hooks and skills for your AI tools"),
@@ -200,7 +201,7 @@ _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 
 #: Commands only the hooks ``install`` writes call. Hidden from ``--help``
 #: and from the banner, and never offered as a "did you mean".
-_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status"})
+_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status", "hook-sync"})
 
 
 def _banner_commands(bold: str, green: str, reset: str) -> str:
@@ -956,6 +957,17 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_seconds(value: str) -> float:
+    """Parse a finite number of seconds, zero or more."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be zero or more seconds")
+    return parsed
+
+
 def _positive_int(value: str) -> int:
     """Parse a positive integer for CLI limits."""
     parsed = _non_negative_int(value)
@@ -996,6 +1008,28 @@ _GRAPH_TOOL_COMMANDS = {
     "large-functions",
     "refactor",
 }
+
+#: ``query`` and ``search`` answer with hits. With ``--detail-level terse``
+#: their exit code says whether there were any, so a script can branch on it
+#: without reading the output. The other levels keep exit 0 once the query ran.
+_HIT_COMMANDS = frozenset({"query", "search"})
+
+#: Exit code for a terse ``query`` when the target name means more than one node.
+EXIT_AMBIGUOUS = 3
+
+#: Exit code for a terse ``query`` or ``search`` when nothing matched.
+EXIT_NOT_FOUND = 4
+
+_QUERY_DETAIL_LEVELS = ("standard", "minimal", "terse")
+_QUERY_DETAIL_HELP = (
+    "standard (default): full JSON; minimal: smaller JSON; terse: one "
+    "'<path>:<line>  <name>' line per hit, the path from the repository root"
+)
+_HIT_EXIT_CODES_HELP = (
+    "Exit codes with --detail-level terse: 0 hits; 1 error; 2 bad usage; 3 the "
+    "query target means more than one symbol; 4 nothing matched. Other levels "
+    "exit 0 once the query ran, as before."
+)
 
 
 _PATH_REPO_COMMANDS = frozenset({
@@ -1056,6 +1090,81 @@ def _find_explicit_repo_root(start: Path) -> "Path | None":
         if current == current.parent:
             return None
         current = current.parent
+
+
+#: ``eval`` flags that only mean something with ``--real-agent``.
+_REAL_AGENT_ONLY_FLAGS = (
+    ("model", "--model"),
+    ("max_turns", "--max-turns"),
+    ("effort", "--effort"),
+    ("question", "--question"),
+    ("dry_run", "--dry-run"),
+)
+
+
+def _refuse_real_agent_only_flags(args) -> None:
+    """A real-agent setting without ``--real-agent`` is a mistake: say so."""
+    given = [
+        flag for attr, flag in _REAL_AGENT_ONLY_FLAGS
+        if getattr(args, attr, None) not in (None, False)
+    ]
+    if given:
+        raise CodeReviewGraphError(
+            f"{', '.join(given)} only works with --real-agent"
+        )
+
+
+def _split_names(value: str | None) -> list[str] | None:
+    names = [part.strip() for part in (value or "").split(",") if part.strip()]
+    return names or None
+
+
+def _run_real_agent_eval(args) -> None:
+    """``eval --real-agent``: the opt-in, paid real-model evaluation."""
+    from .eval import real_agent
+
+    clashing = [
+        flag for attr, flag in (
+            ("benchmark", "--benchmark"), ("run_all", "--all"), ("report", "--report"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if clashing:
+        raise CodeReviewGraphError(
+            f"--real-agent runs on its own; drop {', '.join(clashing)}"
+        )
+    model = args.model or real_agent.DEFAULT_MODEL
+    max_turns = real_agent.DEFAULT_MAX_TURNS if args.max_turns is None else args.max_turns
+    real_agent.validate_settings(model, max_turns, args.effort)
+    repos = _split_names(args.repo)
+    question_ids = _split_names(args.question)
+
+    questions = real_agent.select_questions(
+        real_agent.load_rubric(), repos, question_ids,
+    )
+    print(real_agent.plan(questions, model=model, max_turns=max_turns))
+    if args.dry_run:
+        print("Dry run: nothing was cloned, built or sent.")
+        return
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    result = real_agent.run_real_agent_eval(
+        repos=repos,
+        question_ids=question_ids,
+        model=model,
+        max_turns=max_turns,
+        effort=args.effort,
+        output_dir=args.output_dir,
+        embed=args.embed,
+        embedding_provider=args.embed_provider,
+        embedding_model=args.embed_model,
+    )
+    agg = result["aggregate"]
+    print(
+        f"\nCompared {agg['compared']} of {agg['questions']} question(s): crg won "
+        f"{agg['wins']}, tied {agg['ties']}, lost {agg['losses']}."
+    )
+    print(f"Summary: {result['summary_path']}")
 
 
 def _handle_doctor(args) -> None:
@@ -1146,17 +1255,76 @@ def _handle_context_history(args) -> None:
         print(f"\nRecording is off. Set {ch.HISTORY_ENV}=1 to add new calls.")
 
 
+def _answer_exit_code(result: dict) -> int:
+    """The exit code for a terse ``query`` or ``search`` answer.
+
+    0 for hits, 3 for a target that means more than one node, 4 when
+    nothing matched, and 1 for an answer that is an error.
+    """
+    status = result.get("status")
+    if status == "ambiguous":
+        return EXIT_AMBIGUOUS
+    if status == "not_found":
+        return EXIT_NOT_FOUND
+    if status == "error":
+        return 1
+    if result.get("skipped") is True:
+        # callers_of on a common builtin such as ``map`` searched nothing, so
+        # it must not say nothing matched; the note on stderr says why.
+        return 0
+    if result.get("search_incomplete") is True:
+        # path_to stopped at its visit limit, so a route may still exist: that
+        # is not "nothing matched". The note on stderr says so.
+        return 0
+    if result.get("pattern") == "path_to" and result.get("target") == result.get("to"):
+        # A node reaches itself in no hops: an answer, not a miss.
+        return 0
+    count = result.get("result_count")
+    if status == "ok" and isinstance(count, int) and not isinstance(count, bool) and count == 0:
+        return EXIT_NOT_FOUND
+    return 0
+
+
+def _print_terse_answer(result: dict) -> None:
+    """Print a terse answer: one row per line on stdout, notes on stderr.
+
+    stdout holds only rows, so it can be read line by line. For an ambiguous
+    target the rows are the nodes it could mean.
+    """
+    status = result.get("status")
+    if status == "error":
+        message = result.get("error") or result.get("summary") or "the query failed"
+        print(f"Error: {message}", file=sys.stderr)
+        return
+    for key in ("summary", "confidence"):
+        note = result.get(key)
+        if isinstance(note, str) and note:
+            print(note, file=sys.stderr)
+    sys.stderr.flush()
+    rows = result.get("candidates" if status == "ambiguous" else "results") or []
+    for row in rows:
+        if isinstance(row, str):
+            print(row)
+
+
 def _run_graph_tool_command(args, repo_root: Path) -> None:
-    """Run one graph-tool CLI wrapper and emit exactly one JSON value."""
+    """Run one graph-tool CLI wrapper and emit its answer.
+
+    Every command prints exactly one JSON value, except ``query`` and
+    ``search`` with ``--detail-level terse``, which print one row per line
+    and exit with :func:`_answer_exit_code`.
+    """
     from . import tools
 
     root = str(repo_root)
+    detail = getattr(args, "detail_level", None) if args.command in _HIT_COMMANDS else None
     if args.command == "query":
         result = tools.query_graph(
             pattern=args.pattern,
             target=args.target,
             repo_root=root,
             **({"to": args.to} if args.to else {}),
+            **({"detail_level": detail} if detail else {}),
             **({"depth": args.depth} if args.depth is not None else {}),
         )
     elif args.command == "impact":
@@ -1176,6 +1344,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             kind=args.kind,
             limit=args.limit,
             repo_root=root,
+            **({"detail_level": detail} if detail else {}),
         )
     elif args.command == "flows":
         result = tools.list_flows(
@@ -1226,7 +1395,15 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             file_pattern=args.path,
             repo_root=root,
         )
-    print(json.dumps(result, indent=2, default=str))
+    if detail != "terse":
+        # The JSON levels keep their exit code: 0 once the query ran.
+        print(json.dumps(result, indent=2, default=str))
+        return
+    _print_terse_answer(result)
+    code = _answer_exit_code(result)
+    if code:
+        sys.stdout.flush()
+        raise SystemExit(code)
 
 
 #: Exit code for "another writer holds the lock; nothing was done".
@@ -1250,6 +1427,25 @@ def _exit_if_contended(result: dict) -> None:
         return
     print(f"Skipped: {result.get('summary', 'another write is running')}", file=sys.stderr)
     sys.exit(EXIT_TEMPFAIL)
+
+
+def _report_pending_passes(result: dict, quiet: bool) -> None:
+    """Say when a run did extra passes for changes made while it ran.
+
+    Those passes are for runs that stood down and left a note; one that could
+    not finish leaves its notes for the next update, which is worth a warning.
+    """
+    passes = result.get("pending_passes")
+    if passes and not quiet:
+        print(f"Also ran {passes} more pass(es) for changes made during the run.")
+    if result.get("pending_background") and not quiet:
+        print("Started an update in the background for changes made since.")
+    if result.get("pending_left"):
+        print(
+            "Warning: some changes made during the run are left for the next "
+            "update. Run 'code-review-graph update' to add them now.",
+            file=sys.stderr,
+        )
 
 
 def _warn_failed_files(result: dict) -> None:
@@ -1376,6 +1572,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                 )
             elif parsed:
                 print(_BUILD_NEXT_STEP)
+        _report_pending_passes(result, args.quiet)
 
     elif args.command == "update":
         pp = (
@@ -1414,10 +1611,16 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             if result.get("build_type") == "full":
                 # No usable incremental base (fresh/legacy graph, or the
                 # last-synced commit was lost to a rewrite/shallow clone),
-                # so the update fell back to a full rebuild.
+                # so the update fell back to a full rebuild. Or the parser
+                # changed since the last full build, so every file was re-read.
                 parsed = result.get("files_parsed", 0)
+                why = (
+                    "the parser changed since the last full build"
+                    if result.get("recovery_reason") == "parser_changed"
+                    else "no usable incremental base"
+                )
                 print(
-                    f"Full rebuild (no usable incremental base): "
+                    f"Full rebuild ({why}): "
                     f"{parsed} files, {nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
@@ -1430,6 +1633,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                 )
             _print_build_summary(result)
         _warn_failed_files(result)
+        _report_pending_passes(result, args.quiet)
 
         # --brief: append a one-line change-impact summary with the same
         # estimated context-savings approximation that detect-changes uses.
@@ -1486,6 +1690,9 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                             store.close()
                     finally:
                         brief_lock.release()
+                from .tools.build import run_pending_updates
+
+                run_pending_updates(repo_root, db_path)
 
 
 def _print_savings_panel(
@@ -1596,6 +1803,11 @@ def _handle_forget(args, repo_root: Path, db_path: Path, *, legacy: bool = False
         finally:
             if lock is not None:
                 lock.release()
+                # Also after an early return: an update that started
+                # meanwhile stood down and left a note.
+                from .tools.build import run_pending_updates
+
+                run_pending_updates(repo_root, db_path)
 
 
 def main() -> None:
@@ -2349,6 +2561,43 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Model for --embed (default: the provider's own default)",
     )
+    eval_cmd.add_argument(
+        "--real-agent",
+        action="store_true",
+        help=(
+            "Opt in to the real-agent evaluation: ask a model the rubric's "
+            "review questions with and without crg's tools. Calls a paid API: "
+            "needs ANTHROPIC_API_KEY and never runs in CI. See "
+            "docs/REPRODUCING.md for the cost"
+        ),
+    )
+    eval_cmd.add_argument(
+        "--model",
+        default=None,
+        help="Model for --real-agent (default: claude-sonnet-5-5)",
+    )
+    eval_cmd.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Most model calls per question and arm, for --real-agent (default: 15)",
+    )
+    eval_cmd.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help="Effort level for --real-agent (default: the model's own)",
+    )
+    eval_cmd.add_argument(
+        "--question",
+        default=None,
+        help="Comma-separated rubric question ids, for --real-agent (default: all)",
+    )
+    eval_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --real-agent: print what would run and the most API calls, then stop",
+    )
 
     # detect-changes
     detect_cmd = sub.add_parser(
@@ -2422,6 +2671,34 @@ def build_parser() -> argparse.ArgumentParser:
         description="Hook command: show graph status for the folder named in "
                     "the event read from stdin.",
     )
+    hook_sync_cmd = sub.add_parser(
+        "hook-sync",
+        description="Hook command, for the Git post-checkout, post-merge, "
+                    "post-rewrite and pre-commit hooks: update the graph in the "
+                    "background at low priority, flows included, and return at "
+                    "once, or after --max-wait seconds at most. One "
+                    "update runs at a time and at most one more waits; the rest "
+                    "are not needed. It logs to hook-sync.log in the graph's data "
+                    "folder. Set CRG_HOOK_TIMEOUT to stop an update that runs "
+                    "longer than that many seconds.",
+    )
+    hook_sync_cmd.add_argument(
+        "--repo", default=None, help="Repository root (default: the Git work tree here)"
+    )
+    hook_sync_cmd.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run the update here and wait for it, instead of in the background. "
+             "Exits 75 when an update already waiting will do the work.",
+    )
+    hook_sync_cmd.add_argument(
+        "--max-wait",
+        type=_non_negative_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="Wait this long at most for the background update, then return "
+             "and leave it running (the pre-commit hook uses this).",
+    )
 
     # dead-code
     dead_cmd = sub.add_parser(
@@ -2459,7 +2736,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Graph tool wrappers
-    query_cmd = sub.add_parser("query", help="Query graph relationships")
+    query_cmd = sub.add_parser(
+        "query", help="Query graph relationships", epilog=_HIT_EXIT_CODES_HELP,
+    )
     from .constants import QUERY_PATTERNS
 
     query_cmd.add_argument(
@@ -2471,6 +2750,10 @@ def build_parser() -> argparse.ArgumentParser:
     query_cmd.add_argument("target", help="Node name, qualified name, or file path")
     query_cmd.add_argument(
         "--to", default=None, help="For path_to: the node or file to reach",
+    )
+    query_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
     )
     query_cmd.add_argument(
         "--depth", type=_positive_int, default=None,
@@ -2505,7 +2788,9 @@ def build_parser() -> argparse.ArgumentParser:
     impact_cmd.add_argument("--base", default="HEAD~1")
     impact_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
-    search_cmd = sub.add_parser("search", help="Search graph entities")
+    search_cmd = sub.add_parser(
+        "search", help="Search graph entities", epilog=_HIT_EXIT_CODES_HELP,
+    )
     search_cmd.add_argument("query", help="Search string")
     search_cmd.add_argument(
         "--kind",
@@ -2516,6 +2801,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     search_cmd.add_argument("--limit", type=_positive_int, default=20)
+    search_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
+    )
     search_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
     flows_cmd = sub.add_parser("flows", help="List stored execution flows")
@@ -2852,6 +3141,16 @@ def _dispatch() -> None:
         run_hook()
         return
 
+    if args.command == "hook-sync":
+        from . import hook_update
+
+        if args.foreground:
+            # Warnings from the update go to the log, with the time they happened.
+            hook_update.log_to_stderr()
+        sys.exit(hook_update.run_sync_hook(
+            args.repo, foreground=args.foreground, max_wait=args.max_wait,
+        ))
+
     if args.command in {"hook-update", "hook-status"}:
         from . import hook_update
 
@@ -3035,6 +3334,11 @@ def _dispatch() -> None:
     if args.command == "eval":
         from .eval.reporter import generate_full_report, generate_readme_tables
         from .eval.runner import run_eval
+
+        if getattr(args, "real_agent", False):
+            _run_real_agent_eval(args)
+            return
+        _refuse_real_agent_only_flags(args)
 
         if getattr(args, "report", False):
             output_dir = Path(getattr(args, "output_dir", None) or "evaluate/results")
@@ -3383,9 +3687,11 @@ def _dispatch() -> None:
 
         elif args.command == "status":
             from .build_state import BUILD_IN_PROGRESS, read_build_state
+            from .parser_epoch import check_store
             from .tools.build import build_was_interrupted
 
             stats = store.get_stats()
+            parser_check = check_store(store)
             interrupted = build_was_interrupted(store)
             files_missing = read_build_state(store) == BUILD_IN_PROGRESS
             stored_branch = store.get_metadata("git_branch")
@@ -3415,6 +3721,7 @@ def _dispatch() -> None:
                     "svn_branch": stored_svn_branch,
                     "svn_revision": stored_rev,
                     "build_incomplete": interrupted,
+                    "parser": parser_check.to_json(),
                 }))
             elif not args.quiet:
                 print(f"Nodes: {stats.total_nodes}")
@@ -3439,6 +3746,14 @@ def _dispatch() -> None:
                         "post-processing finished, so search and flows may be "
                         "missing. Run 'code-review-graph update' to repair it."
                     )
+                if parser_check.message:
+                    # Same shape as the build-state line above. A current
+                    # record has a message only for files still to re-parse.
+                    label = (
+                        "" if parser_check.state == "current"
+                        else f"{parser_check.state.upper()} - "
+                    )
+                    print(f"Parser: {label}{parser_check.message}")
                 if stored_branch:
                     print(f"Built on branch: {stored_branch}")
                 if stored_sha:
