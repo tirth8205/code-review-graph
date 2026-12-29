@@ -27,6 +27,17 @@ class GraphStoreError(CodeReviewGraphError):
     """
 
 
+class DataFolderError(GraphStoreError, OSError):
+    """The graph data folder, or a file crg writes in it, is not safe to use.
+
+    Raised for a link (a symlink or a Windows junction), which would send
+    crg's writes to the file it points at, and for a default data folder
+    whose files Git tracks, as those came with the checkout. Also an
+    ``OSError``, so code that already gives up on a file it cannot open
+    gives up on this one too.
+    """
+
+
 class GraphRootMismatchError(GraphStoreError):
     """The graph on disk was built for a different repository root.
 
@@ -48,6 +59,15 @@ class ChangeDiscoveryError(CodeReviewGraphError, RuntimeError):
     """
 
 
+class WikiPathError(CodeReviewGraphError):
+    """The wiki folder, or the graph data folder that holds it, is a link.
+
+    The wiki is written into a folder that came with the checkout, so a
+    link there would send the pages wherever it points. The wiki refuses it
+    instead of following it.
+    """
+
+
 # SQLite's answer to a writer that waited out ``busy_timeout`` is
 # ``OperationalError: database is locked``. Nothing between there and the
 # process boundary used to catch it, so a user whose watcher happened to be
@@ -64,6 +84,17 @@ _LOCK_ERRORS = (
 )
 
 
+class EmbeddingModelError(CodeReviewGraphError, ValueError):
+    """The local embedding model was not loaded, and the message says why.
+
+    Raised for a bare model name that matches a folder in the working
+    directory, as written or as ``sentence-transformers/<name>``, and for
+    weights that need ``torch.load`` on torch older than 2.6. Also a
+    ``ValueError``, which callers already catch for a bad provider or model
+    setting.
+    """
+
+
 def is_lock_error(exc: BaseException) -> bool:
     """True when SQLite refused because another process holds the write lock."""
     return isinstance(exc, sqlite3.OperationalError) and any(
@@ -74,7 +105,10 @@ def is_lock_error(exc: BaseException) -> bool:
 __all__ = [
     "ChangeDiscoveryError",
     "CodeReviewGraphError",
+    "DataFolderError",
+    "EmbeddingModelError",
     "GraphRootMismatchError",
     "GraphStoreError",
+    "WikiPathError",
     "is_lock_error",
 ]

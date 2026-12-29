@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A new push to the pull request cancels the review of its older commit. A
+# cancelled run does not succeed, so the comment workflow posts nothing for it.
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   review:
     runs-on: ubuntu-latest

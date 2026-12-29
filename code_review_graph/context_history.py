@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .constants import read_only_requested
+from .data_links import open_no_follow
 
 logger = logging.getLogger(__name__)
 
@@ -120,9 +121,9 @@ def record_call(call: CallInfo, *, baseline: int, returned: int, saved: int) -> 
         with _locked(path.with_name(LOCK_FILE)):
             _roll_over_if_full(path)
             # One write on an O_APPEND descriptor, so lines from the MCP
-            # server, the CLI and the daemon do not interleave.
-            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-            fd = os.open(path, flags, 0o600)
+            # server, the CLI and the daemon do not interleave. Never through
+            # a link, which would add the line to the file it points at.
+            fd = open_no_follow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
@@ -133,20 +134,22 @@ def record_call(call: CallInfo, *, baseline: int, returned: int, saved: int) -> 
 
 @contextlib.contextmanager
 def _locked(lock_path: Path) -> Iterator[None]:
-    """Hold an exclusive ``flock`` on *lock_path* for the block.
+    """Hold an exclusive lock on *lock_path* for the block.
 
     Each call opens its own descriptor, so threads in one process wait for
-    each other as well as other processes. Windows has no ``flock``; there
-    the block runs unguarded, as the graph write lock does.
+    each other as well as other processes. Windows locks the first byte of
+    the lock file, including when the file is empty.
     """
-    if sys.platform == "win32":  # pragma: no cover - POSIX in CI
-        yield
-        return
-    import fcntl
-
-    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    fd = open_no_follow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         # Closing the descriptor drops the lock.

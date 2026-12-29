@@ -15,14 +15,18 @@ the same check meaningful in a shallow checkout that has no tags.
 from __future__ import annotations
 
 import ast
+import io
+import json
 import shutil
 import subprocess
+import sys
+import tarfile
 from functools import lru_cache
 from pathlib import Path
 
 import pytest
 
-from code_review_graph import skills, uninstall
+from code_review_graph import doctor, skills, uninstall
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_PATH = "code_review_graph/skills.py"
@@ -30,6 +34,9 @@ SKILLS_PATH = "code_review_graph/skills.py"
 # Rendered from the parameter a released ``_ensure_group`` passes through; the
 # real values are captured from that call's ``hook_command`` keyword instead.
 _PASSTHROUGH = "{hook_command}"
+
+# The interpreter a released hook names, as install quotes it for the shell.
+_RELEASED_PYTHON = "'/opt/previous-release/bin/python3.12'"
 
 # Stand-ins for values a released source interpolated at runtime.
 # ``test_every_released_hook_command_is_recognised`` fails on any interpolation
@@ -54,6 +61,37 @@ PLACEHOLDERS = {
         "cat | { if command -v code-review-graph >/dev/null 2>&1; "
         "then code-review-graph hook-update; else cat >/dev/null; fi; }"
     ),
+    # v2.4.0.1 passes these helpers the copy that ran ``install``. Written out
+    # as install writes them for a Python 3.11+ copy, not rendered by today's
+    # helpers, so a later change to a helper cannot hide what this release wrote.
+    "_claude_update_hook_command(program)": (
+        f"if [ -x {_RELEASED_PYTHON} ]; then {_RELEASED_PYTHON} -P -m code_review_graph"
+        " hook-update; elif command -v code-review-graph >/dev/null 2>&1; then"
+        " code-review-graph hook-update; fi; cat >/dev/null || true"
+    ),
+    "_claude_session_hook_command(program)": (
+        f"cat >/dev/null || true; if [ -x {_RELEASED_PYTHON} ]; then"
+        " if git rev-parse --git-dir >/dev/null 2>&1; then"
+        f" {_RELEASED_PYTHON} -P -m code_review_graph status"
+        ' --repo "$(git rev-parse --show-toplevel 2>/dev/null)" || true;'
+        " else echo 'Not a git repo, skipping'; fi;"
+        " elif command -v code-review-graph >/dev/null 2>&1; then"
+        " if git rev-parse --git-dir >/dev/null 2>&1; then code-review-graph status"
+        ' --repo "$(git rev-parse --show-toplevel 2>/dev/null)" || true;'
+        " else echo 'Not a git repo, skipping'; fi; fi"
+    ),
+    "_codex_hook_command(_CODEX_UPDATE_SUBCOMMAND, program)": (
+        f"cat | {{ if [ -x {_RELEASED_PYTHON} ]; then {_RELEASED_PYTHON} -P -m"
+        " code_review_graph hook-update --existing-only;"
+        " elif command -v code-review-graph >/dev/null 2>&1; then"
+        " code-review-graph hook-update --existing-only; else cat >/dev/null; fi; }"
+    ),
+    "_codex_hook_command('hook-status', program)": (
+        f"cat | {{ if [ -x {_RELEASED_PYTHON} ]; then {_RELEASED_PYTHON} -P -m"
+        " code_review_graph hook-status;"
+        " elif command -v code-review-graph >/dev/null 2>&1; then"
+        " code-review-graph hook-status; else cat >/dev/null; fi; }"
+    ),
 }
 
 # Frozen from the tags below, so a checkout without tags still checks
@@ -73,6 +111,83 @@ RELEASED_GIT_HOOK_BODIES = (
     "    code-review-graph detect-changes --brief || true\n"
     "fi\n",
 )
+
+
+# The post-checkout, post-merge and post-rewrite blocks released so far. Each
+# ran ``update --quiet`` while Git waited; install now replaces them with the
+# block that updates in the background, found by the same markers. Frozen from
+# the tags below; ``test_released_sync_blocks_are_recognised`` renders the tags
+# themselves when they are there.
+_SYNC_BEGIN = (
+    "# >>> code-review-graph sync hook >>>\n"
+    "# Installed by code-review-graph. Keeps the graph in sync after checkout,"
+    " merge and rebase.\n"
+)
+_SYNC_FIND_ROOT = (
+    '    crg_hook_git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null)'
+    ' || crg_hook_git_dir=""\n'
+    '    crg_hook_root=$(git rev-parse --show-toplevel 2>/dev/null) || crg_hook_root=""\n'
+    '    if [ -z "$crg_hook_git_dir" ] || [ -z "$crg_hook_root" ]; then\n'
+    '        echo "code-review-graph: skipping graph sync; cannot determine the Git'
+    ' worktree." >&2\n'
+    '    elif [ -f "$crg_hook_git_dir/commondir" ] && [ "$CRG_HOOK_WORKTREES" != "1" ]; then\n'
+    '        echo "code-review-graph: skipping graph sync in a linked worktree;" \\\n'
+    '            "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2\n'
+)
+_SYNC_REBASE_GUARD = (
+    '    elif [ -d "$crg_hook_git_dir/rebase-merge" ] && grep -Eq \\\n'
+    "            '^[[:space:]]*(p|pick|r|reword|e|edit|s|squash|f|fixup|m|merge)[[:space:]]'"
+    " \\\n"
+    '            "$crg_hook_git_dir/rebase-merge/git-rebase-todo" 2>/dev/null; then\n'
+    "        :\n"
+    '    elif [ -d "$crg_hook_git_dir/rebase-apply" ]; then\n'
+    "        :\n"
+)
+_SYNC_END = "fi\n# <<< code-review-graph sync hook <<<\n"
+_PINNED_CLI = (
+    "    crg_hook_cli() {\n"
+    f"        if [ -x {_RELEASED_PYTHON} ]; then {_RELEASED_PYTHON} -P -m code_review_graph"
+    ' "$@"\n'
+    '        elif command -v code-review-graph >/dev/null 2>&1; then code-review-graph "$@"\n'
+    "        else return 127\n"
+    "        fi\n"
+    "    }\n"
+)
+_PINNED_GUARD = f"{{ [ -x {_RELEASED_PYTHON} ] || command -v code-review-graph >/dev/null 2>&1; }}"
+
+
+def _released_sync_block(condition: str, guard: str, cli: str, run: str, rebase: str) -> str:
+    return (
+        f"{_SYNC_BEGIN}if {condition}{guard}; then\n{cli}{_SYNC_FIND_ROOT}{rebase}"
+        f'    else\n        {run} update --quiet --repo "$crg_hook_root" || true\n    fi\n'
+        f"{_SYNC_END}"
+    )
+
+
+RELEASED_GIT_SYNC_HOOK_BLOCKS = {
+    # v2.4.0: the copy on PATH, and post-rewrite only after a rebase.
+    "v2.4.0 post-checkout": _released_sync_block(
+        '[ "$3" = "1" ] && ', "command -v code-review-graph >/dev/null 2>&1", "",
+        "code-review-graph", _SYNC_REBASE_GUARD,
+    ),
+    "v2.4.0 post-merge": _released_sync_block(
+        "", "command -v code-review-graph >/dev/null 2>&1", "", "code-review-graph", "",
+    ),
+    "v2.4.0 post-rewrite": _released_sync_block(
+        '[ "$1" = "rebase" ] && ', "command -v code-review-graph >/dev/null 2>&1", "",
+        "code-review-graph", "",
+    ),
+    # v2.4.0.1: the copy that ran install, by the full path of its Python.
+    "v2.4.0.1 post-checkout": _released_sync_block(
+        '[ "$3" = "1" ] && ', _PINNED_GUARD, _PINNED_CLI, "crg_hook_cli", _SYNC_REBASE_GUARD,
+    ),
+    "v2.4.0.1 post-merge": _released_sync_block(
+        "", _PINNED_GUARD, _PINNED_CLI, "crg_hook_cli", "",
+    ),
+    "v2.4.0.1 post-rewrite": _released_sync_block(
+        "", _PINNED_GUARD, _PINNED_CLI, "crg_hook_cli", "",
+    ),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -165,11 +280,14 @@ _HOOK_GENERATORS = (
 )
 
 
-def _released_hook_commands() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+def _released_hook_commands(
+    trees: list[tuple[str, ast.Module]] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Return ``(commands, unresolved)``, both mapped to the tags involved.
 
     ``unresolved`` holds command expressions this file could not render, so an
     interpolation nobody taught it about is reported rather than skipped.
+    ``trees`` defaults to the tagged releases.
     """
     found: dict[str, set[str]] = {}
     unresolved: dict[str, set[str]] = {}
@@ -181,7 +299,7 @@ def _released_hook_commands() -> tuple[dict[str, set[str]], dict[str, set[str]]]
         elif rendered != _PASSTHROUGH:
             found.setdefault(rendered, set()).add(tag)
 
-    for tag, tree in _released_trees():
+    for tag, tree in _released_trees() if trees is None else trees:
         for name in _HOOK_GENERATORS:
             function = _function(tree, name)
             if function is None:
@@ -198,10 +316,15 @@ def _released_hook_commands() -> tuple[dict[str, set[str]], dict[str, set[str]]]
     return found, unresolved
 
 
-def _released_hook_matchers() -> dict[str, set[str]]:
-    """Map every released ``event -> matcher`` pair to the tags that wrote it."""
+def _released_hook_matchers(
+    trees: list[tuple[str, ast.Module]] | None = None,
+) -> dict[str, set[str]]:
+    """Map every released ``event -> matcher`` pair to the tags that wrote it.
+
+    ``trees`` defaults to the tagged releases.
+    """
     found: dict[str, set[str]] = {}
-    for tag, tree in _released_trees():
+    for tag, tree in _released_trees() if trees is None else trees:
         for name in _HOOK_GENERATORS:
             function = _function(tree, name)
             if function is None:
@@ -312,6 +435,54 @@ def _entries_from_return(value: ast.expr) -> list[dict]:
     return []
 
 
+# Run in a fresh Python with a release's own package first on ``sys.path``.
+# Every block that release's ``_git_sync_hook_block`` writes, for the copy on
+# PATH and for a copy named by its Python, as JSON.
+_RENDER_SYNC_BLOCKS = """
+import inspect, json, sys
+sys.path.insert(0, sys.argv[1])
+from code_review_graph import skills
+render = skills._git_sync_hook_block
+programs = [None]
+if "program" in inspect.signature(render).parameters:
+    programs = [skills._PATH_HOOK_PROGRAM, skills._HookProgram(sys.argv[2], sys.argv[3])]
+print(json.dumps([
+    render(name) if program is None else render(name, program)
+    for name in skills._GIT_SYNC_HOOK_NAMES
+    for program in programs
+]))
+"""
+
+
+def _released_sync_blocks(tag: str, scratch: Path) -> list[str]:
+    """Every sync block ``tag`` writes, or [] when it writes none."""
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", tag, "code_review_graph"],
+        cwd=REPO_ROOT, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+    )
+    if archive.returncode != 0:
+        return []
+    target = scratch / tag
+    target.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(target, filter="data")
+        else:  # pragma: no cover - Python 3.11 before 3.11.4
+            tar.extractall(target)  # noqa: S202 - a tag of this repository
+    result = subprocess.run(
+        [
+            sys.executable, "-I", "-c", _RENDER_SYNC_BLOCKS, str(target),
+            f"[ -x {_RELEASED_PYTHON} ]", f"{_RELEASED_PYTHON} -P -m code_review_graph",
+        ],
+        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0, f"cannot render the sync blocks of {tag}: {result.stderr}"
+    return json.loads(result.stdout)
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+
 def _require_tags() -> tuple[str, ...]:
     tags = _version_tags()
     if not tags:
@@ -356,6 +527,71 @@ def test_every_released_hook_body_is_still_recognised(body: str) -> None:
     assert "echo user-hook" in stripped and "echo trailing" in stripped
 
 
+def _check_sync_block_is_recognised(
+    block: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Install upgrades it in place, uninstall removes it, and doctor knows it."""
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+    hooks = repo / ".git" / "hooks"
+    # A system-wide core.hooksPath must not send the hooks anywhere else.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(hooks))
+    hooks.mkdir(exist_ok=True)
+    # Any of the three files: install writes that file's own current block.
+    name = "post-merge"
+    hook = hooks / name
+    hook.write_text(f"#!/bin/sh\necho user\n{block}echo trailing\n", encoding="utf-8")
+
+    assert doctor._sync_block_waits(hook.read_text(encoding="utf-8")) == (
+        "hook-sync" not in block
+    )
+
+    skills.install_git_sync_hooks(repo)
+    text = hook.read_text(encoding="utf-8")
+    assert text == (
+        f"#!/bin/sh\necho user\n{skills._git_sync_hook_block(name)}echo trailing\n"
+    ), "install did not replace the released block in place"
+    assert not doctor._sync_block_waits(text)
+
+    hook.write_text(f"#!/bin/sh\necho user\n{block}echo trailing\n", encoding="utf-8")
+    uninstall._remove_git_sync_hooks(repo, uninstall.UninstallReport(), dry_run=False)
+    assert hook.read_text(encoding="utf-8") == "#!/bin/sh\necho user\necho trailing\n"
+
+
+@needs_git
+@pytest.mark.parametrize("release", sorted(RELEASED_GIT_SYNC_HOOK_BLOCKS))
+def test_every_released_sync_block_is_still_recognised(
+    release: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    block = RELEASED_GIT_SYNC_HOOK_BLOCKS[release]
+    assert "update --quiet" in block
+    _check_sync_block_is_recognised(block, tmp_path, monkeypatch)
+
+
+def test_released_sync_blocks_are_recognised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read from the tags: the snapshot is real, and every block is still ours."""
+    tags = _require_tags()
+    rendered: dict[str, set[str]] = {}
+    for tag in tags:
+        if "_git_sync_hook_block" not in _released_source(tag):
+            continue
+        for block in _released_sync_blocks(tag, tmp_path):
+            rendered.setdefault(block, set()).add(tag)
+    assert rendered, "no sync hook block could be rendered from any tag"
+    missing = {
+        release for release, block in RELEASED_GIT_SYNC_HOOK_BLOCKS.items()
+        if block not in rendered
+    }
+    assert missing == set(), "the frozen sync blocks differ from what the tags write"
+    for index, block in enumerate(sorted(rendered)):
+        _check_sync_block_is_recognised(block, tmp_path / f"block-{index}", monkeypatch)
+
+
 def test_every_released_hook_command_is_recognised() -> None:
     _require_tags()
     commands, unresolved = _released_hook_commands()
@@ -389,6 +625,36 @@ def test_every_released_hook_matcher_is_recorded() -> None:
         "a matcher a release filed its own hook group under is not recorded, so "
         "that group would never be replaced"
     )
+
+
+def test_the_next_tag_reads_like_the_released_ones() -> None:
+    """Once this source is tagged, the checks above read it like any release.
+
+    Run them on it now, so a hook command built from something ``PLACEHOLDERS``
+    does not list fails here, not on the first run after the tag. The tag may
+    have four numbers, as v2.4.0.1 does; nothing here reads them. Needs no tags.
+    """
+    from code_review_graph import __version__
+
+    source = (REPO_ROOT / SKILLS_PATH).read_text(encoding="utf-8")
+    trees = [(f"v{__version__}", ast.parse(source))]
+
+    commands, unresolved = _released_hook_commands(trees)
+    assert commands, "no hook command could be read from this source"
+    assert unresolved == {}, (
+        "this source builds a hook command from something PLACEHOLDERS does not "
+        "list; add it, or the released-command check fails once this is tagged"
+    )
+    assert [c for c in commands if not skills._is_generated_hook_command(c)] == []
+
+    matchers = _released_hook_matchers(trees)
+    assert matchers, "no hook matcher could be read from this source"
+    assert [
+        pair
+        for pair in matchers
+        if ast.literal_eval(pair.split(":", 1)[1])
+        not in skills._GENERATED_HOOK_MATCHERS.get(pair.split(":", 1)[0], frozenset())
+    ] == []
 
 
 def test_every_released_server_entry_is_recognised() -> None:

@@ -8,6 +8,7 @@ import subprocess
 from typing import Any
 
 from ..errors import ChangeDiscoveryError
+from ..graph import _sanitize_name
 from ..incremental import (
     discover_review_changes,
     get_db_path,
@@ -148,7 +149,7 @@ def get_minimal_context(
             rows = store._conn.execute(
                 "SELECT name FROM communities ORDER BY size DESC LIMIT 3"
             ).fetchall()
-            communities = [r[0] for r in rows]
+            communities = [_sanitize_name(r[0]) for r in rows]
         except sqlite3.OperationalError:  # nosec B110 — table may not exist yet
             logger.debug("communities table not yet populated")
 
@@ -158,7 +159,7 @@ def get_minimal_context(
             rows = store._conn.execute(
                 "SELECT name FROM flows ORDER BY criticality DESC LIMIT 3"
             ).fetchall()
-            flows = [r[0] for r in rows]
+            flows = [_sanitize_name(r[0]) for r in rows]
         except sqlite3.OperationalError:  # nosec B110 — table may not exist yet
             logger.debug("flows table not yet populated")
 

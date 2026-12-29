@@ -570,8 +570,8 @@ def test_module_too_deep_for_ast_keeps_the_file_as_the_module(repo, tmp_path, mo
     except RecursionError:
         pass  # This interpreter really fails on the chain: the case under test.
     else:
-        # Python 3.10 and 3.14 accept this chain (3.14 counts stack bytes, not
-        # depth), so the failure has to be forced there.
+        # Python 3.14 accepts this chain (it counts stack bytes, not depth),
+        # so the failure has to be forced there.
         real_parse = ast.parse
 
         def too_deep(source, *args, **kwargs):

@@ -8,17 +8,26 @@ causes at once:
   a `uvx` pin or `uv tool list` (it never starts `uvx`, so it never downloads
   anything);
 - the graph's schema, whether it is current with HEAD (a graph the pre-commit
-  hook updated counts as current), and whether the last build finished;
+  hook updated counts as current), whether the last build finished, and
+  whether this copy's parser built it;
 - the git and editor hooks, and the copy each one runs.
+
+It never runs a program the repository names. MCP configs and hook files live
+in the repository, so to learn a version `doctor` runs only a program on `PATH`
+or at a full path outside the repository, never one inside it such as a project
+`.venv`, unless that is the copy running `doctor`. For a `uv run` entry it
+prints the command to run yourself:
+`uv run code-review-graph --version`.
 
 ```text
 code-review-graph doctor: /path/to/project
 
-  ok    This copy: 2.4.0 at /path/to/project/.venv/lib/python3.12/site-packages/code_review_graph.
-  ok    On PATH: /path/to/project/.venv/bin/code-review-graph 2.4.0. Your shell runs this one, and so does a hook that names no copy.
-  fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.3.9, not 2.4.0 (the copy uv tool install put in place).
+  ok    This copy: 2.4.0.1 at /path/to/project/.venv/lib/python3.12/site-packages/code_review_graph.
+  ok    On PATH: /path/to/project/.venv/bin/code-review-graph 2.4.0.1. Your shell runs this one, and so does a hook that names no copy.
+  fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.4.0, not 2.4.0.1 (the copy uv tool install put in place).
         Fix: Upgrade the copy the MCP entry runs: uv tool upgrade code-review-graph. Then restart your AI tool.
   ok    Graph: schema v15, 4 files, 8 nodes, built at HEAD (24e03a5).
+  ok    Parser: parser epoch 1, tree-sitter-language-pack 0.13.0, built by code-review-graph 2.4.0.1.
   ok    Hooks: git pre-commit, post-checkout, post-merge, post-rewrite; Claude Code PostToolUse, SessionStart.
 
 1 problem found.
@@ -64,9 +73,12 @@ your `PATH`.
 3. Run it as a module with the interpreter you installed into:
 
    ```bash
-   python -m code_review_graph install
-   python -m code_review_graph build
+   python -P -m code_review_graph install
+   python -P -m code_review_graph build
    ```
+
+   `-P` stops Python from loading modules from your project folder in place
+   of the installed ones.
 
 4. Add the script directory to `PATH`. `pip show code-review-graph | grep Location`
    prints the `site-packages` directory; the scripts are in the sibling `bin/`
@@ -163,7 +175,8 @@ after you moved the package into a venv, deleted a venv, or switched between
 **Cause.** `install` writes the copy that ran it into the MCP entry and the
 hooks. The MCP entry uses `poetry run` or `uv run` inside a Poetry or uv
 project, `uvx` when `install` itself ran from `uvx` or a `uv tool` install, and
-otherwise the full path of the Python that ran it, with `-m code_review_graph`.
+otherwise the full path of the Python that ran it, with `-P -m code_review_graph`,
+so the folder it starts in is not searched for modules.
 The hooks name that Python, or `uvx`. An entry written
 from another environment points at that environment. When the Python a hook
 names is gone, the hook runs `code-review-graph` from `PATH` instead, and does
@@ -189,7 +202,7 @@ The entry then looks like this:
   "mcpServers": {
     "code-review-graph": {
       "command": "/path/to/.venv/bin/python",
-      "args": ["-m", "code_review_graph", "serve"],
+      "args": ["-P", "-m", "code_review_graph", "serve"],
       "cwd": "/path/to/your/project"
     }
   }
@@ -283,6 +296,52 @@ file and run `install` again. The same holds for `.qoder/settings.json`,
 `~/.cursor/hooks.json`. `install --dry-run` shows each change as a diff and
 writes nothing.
 
+### 8. `pip` or `pipx` cannot download `hatchling` (or `Errno 9` / `Bad file descriptor` to PyPI)
+
+**Symptom.** Installing from a source tree, for example `pipx install .`, fails
+with `Could not find a version that satisfies the requirement hatchling` after
+connection warnings.
+
+**Cause.** A source install needs build tools from PyPI, and the Python in that
+terminal cannot open an HTTPS connection to `pypi.org`. This is seen most often
+in an editor's built-in terminal, and sometimes with a VPN, firewall or proxy.
+
+**Fix.** Pick one:
+
+1. Run the same command from a terminal outside the editor, such as
+   Terminal.app.
+2. Install from a checkout with [uv](https://docs.astral.sh/uv/), which
+   downloads in a different way:
+
+   ```bash
+   cd /path/to/code-review-graph
+   uv tool install . --force
+   ```
+
+3. For development in a clone, use `uv sync` and `uv run code-review-graph ...`.
+
+To check the network, run `python3 scripts/diagnose_pypi_connectivity.py` in a
+clone. If it prints `FAILED`, the problem is the network, not the package.
+
+### 9. Windows: `Invalid JSON: EOF while parsing` or `MCP error -32000: Connection closed`
+
+**Symptom.** On Windows, Claude Code shows one of these errors for the
+code-review-graph server.
+
+**Cause.** The config starts the server through a `cmd /c` wrapper, which
+breaks the connection.
+
+**Fix.** Do not use `cmd /c`. Point `~/.claude.json` at the `.exe` itself and
+set UTF-8 in the config:
+
+```json
+"code-review-graph": {
+  "command": "C:\\path\\to\\your\\venv\\Scripts\\code-review-graph.exe",
+  "args": ["serve", "--repo", "C:\\path\\to\\your\\project"],
+  "env": { "PYTHONUTF8": "1" }
+}
+```
+
 ---
 
 ## How the hooks work
@@ -293,7 +352,8 @@ The Claude Code config `install` writes uses two events: `PostToolUse` (runs
 Claude Code settings. `install --steering` adds a third, opt-in event,
 `PreToolUse`, that runs `code-review-graph enrich` before each search and read;
 `install --no-steering` removes it. `--help` does not list `hook-update`,
-`hook-status` or `enrich`, because only hooks call them, but they still run.
+`hook-status`, `hook-sync` or `enrich`, because only hooks call them, but they
+still run.
 
 Each hook runs the copy of code-review-graph that ran `install`, by the full
 path of its Python (or `uvx` when `install` ran from `uvx` or a `uv tool`
@@ -316,24 +376,61 @@ database, so it counts only as the graph of the repository it was built for.
 `install` writes a `pre-commit` hook to the directory reported by
 `git rev-parse --git-path hooks`: usually `.git/hooks`, but `core.hooksPath`
 (for example `.husky`) and submodules are covered too. It runs
-`update --quiet` and then `detect-changes --brief`, so a commit shows only the
-risk summary. An existing shell hook is appended to, not overwritten. A hook in
-another language, such as Python or Node, is left unchanged with a warning, so
-call the two commands below from it yourself. If husky or pre-commit manages
+`hook-sync --max-wait 5` and then `detect-changes --brief`, so a commit shows
+only the risk summary. `hook-sync` starts the graph update in the background
+(see below) and waits 5 seconds at most for it. A quick update is in the
+summary. A slow one goes on after the commit, and so does one that must wait
+for another update to finish. The summary then reads the graph as it is, and
+the hook says so. The hook never waits for another update of the graph. An
+existing shell hook is appended to, not overwritten. A hook in another
+language, such as Python or Node, is left unchanged with a warning, so call the
+two commands below from it yourself. If husky or pre-commit manages
 your hooks, you can add the two commands there instead:
 
 ```sh
-code-review-graph update --quiet
+code-review-graph hook-sync --max-wait 5
 code-review-graph detect-changes --brief
 ```
 
 `install` also appends `post-checkout`, `post-merge` and `post-rewrite` hooks
-that run `code-review-graph update --quiet` after a branch checkout, a merge,
+that run `code-review-graph hook-sync` after a branch checkout, a merge,
 a rebase and `commit --amend`. With a hook manager, add that command to the
 same three hooks, and run it from `post-checkout` only when its third argument
 is `1`. Do the same from an
 existing hook written in a language other than shell, which `install` leaves
 unchanged.
+
+`hook-sync` starts the update in the background and returns at once, so Git
+does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
+
+- runs on its own, so closing the terminal does not stop it;
+- runs at low priority (`nice` on Linux and macOS, below normal on Windows);
+- updates flows and communities too, as `update` does;
+- runs one at a time, on Windows too. Hooks that fire back to back start at
+  most one more update, which waits for the first; the rest are not needed and
+  stop at once;
+- waits for any other update of the graph to finish. On Windows the graph has
+  no such lock, so an edit hook, `watch` or an `update` you run can write at
+  the same time;
+- runs again when a commit lands or your files change while it runs, since an
+  edit hook skips while it writes;
+- stops after `CRG_HOOK_TIMEOUT` seconds when you set it. The next update
+  finishes the work;
+- writes one line per step to `hook-sync.log` in the graph's folder
+  (`.code-review-graph/` unless you moved it). The log moves to
+  `hook-sync.log.1` when it grows past 1 MB. Each warning and error takes one
+  line too;
+- does not run when `.code-review-graph` is a link, as a checkout could make
+  it write anywhere. To keep the graph elsewhere, use `--data-dir` or
+  `CRG_DATA_DIR`. A log or lock file that is a link is not used: the update
+  then writes no log, or runs without that lock.
+
+`code-review-graph doctor` warns when the last background update failed or was
+stopped. To run the same update and wait for it, run
+`code-review-graph hook-sync --foreground`. It exits with 75 when an update is
+already waiting to run, as that one will do the work. Hooks written by older
+releases ran `update --quiet` while Git waited; `doctor` says so, and running
+`install` again replaces them.
 
 The hook skips linked worktrees, so a commit there cannot silently build a
 second graph for another branch. It finds the git dir with
@@ -479,8 +576,23 @@ exit `75` (`EX_TEMPFAIL`).
   without matching strings.
 - Pass `--wait` to block until the in-flight write finishes and then run
   anyway. Use it for a command you are starting by hand; hooks should keep the
-  default, where skipping is free because the running write covers the same
-  work.
+  default, where skipping is free because of the note below.
+- A skipped `build`, `update` or watch write leaves a note in the data
+  directory: `pending-update.<pid>.<random>.json`. It names the changed files,
+  or asks for a rescan. Before the running write lets go of the lock, it runs
+  one more update for all the notes at once, so an edit saved during a write
+  still reaches the graph. `postprocess`, `embed` and `forget` run that update
+  once they finish. The message then says `left a note`.
+- After three extra passes the write starts one `update` in the background
+  for the rest. Only when an extra pass fails does `update` print `Warning:
+  some changes made during the run are left for the next update`. Run
+  `code-review-graph update` to add them now.
+- A note is deleted only after its update finished, so a write that is killed
+  leaves its notes, and the next update reads them. A note that cannot be read,
+  is older than an hour or is dated in the future is treated as a rescan. Past 100 notes, the next
+  one asks for a rescan and replaces them all. Deleting a note by hand is safe:
+  the next update still checks every file the graph holds and asks Git for new
+  ones.
 - Two different repositories never block each other, and a graph stored
   outside the working tree (`CRG_DATA_DIR`, `--data-dir`) keeps its lock with
   it.
@@ -493,11 +605,23 @@ exit `75` (`EX_TEMPFAIL`).
 - A filesystem that does not support `flock` is not reported as another writer.
   The run logs a warning and goes ahead without the lock, so overlapping runs
   are not skipped there.
+- A `write.lock` that is a link, or has a second name, is not opened, so a
+  repository cannot make a build empty another file. The run logs a warning
+  and puts a plain `write.lock` in its place, so the lock still works. The
+  file the link pointed to is left as it was.
 
 ## Large repositories
 
 - The first `build` parses every file. Later `update` runs parse only changed
   files and their dependents.
+- Files go to the parse workers in chunks of up to 20, with at most two chunks
+  waiting per worker, so memory stays flat however big the repository is.
+  Releases before 2.4.0.1 sent every file at once and could run out of memory
+  on a very large repository (#1232); upgrade if a build is killed.
+- `CRG_PARSE_WORKERS` sets how many workers parse at once (default: the number
+  of CPUs, at most 8).
+- The check that tells Ansible YAML from other YAML reads only the first 64 KiB
+  of a file, so a large or odd YAML file no longer stalls a build.
 - Only files git tracks, plus new files it does not ignore, are indexed, so
   anything in `.gitignore` is already skipped.
 - Exclude generated code and vendored dependencies in `.code-review-graphignore`:
@@ -510,11 +634,23 @@ exit `75` (`EX_TEMPFAIL`).
 
   A directory name without a slash matches at any depth; a leading slash
   anchors the pattern to the repository root.
+- `build` and `update` name up to five files that took half a second or more
+  to parse, or are 512 KB or more, with the line that skips each one. Copy a
+  line into `.code-review-graphignore` as it is: a name with `*`, `?`, `[` or
+  a leading `#` is written so it still means only that file.
+
+  ```
+  Slow or large files. To skip one, add its line to .code-review-graphignore:
+     2.41 s    1.3 MB  web/static/bundle.min.js
+  ```
 
 ## Missing nodes after build
 
 - Check the file's language is supported (see [FEATURES.md](FEATURES.md)) or
   added through `languages.toml` (see [CUSTOM_LANGUAGES.md](CUSTOM_LANGUAGES.md)).
+  `build` says how many source files have no parser, by extension, for
+  example `No parser for 12 of 240 source files (5%), so the graph leaves them
+  out: .groovy 9, .pyi 3.`
 - Check git does not ignore the file, and it is not matched by
   `.code-review-graphignore` or the nested build-output detection described
   below.
@@ -533,6 +669,11 @@ exit `75` (`EX_TEMPFAIL`).
   only changed files, so files of the new types (HTML, XSLT, Liquid, JSON,
   plain YAML, `.cjs` and `.kts`) that have not changed since reach the graph
   only on a full build.
+- After upgrading to 2.4.0.1, run `code-review-graph build` once too, for the
+  fixes to Go, Python, PHP, JavaScript and TypeScript calls, Helm templates and
+  notebooks. C# files, and Java files that mention `record`, are parsed again
+  by themselves on the next `update`. See the CHANGELOG's
+  [upgrade notes](../CHANGELOG.md#upgrade-notes).
 - Run `code-review-graph build`, or the MCP tool `build_or_update_graph_tool`
   with `full_rebuild=True`, to re-parse everything.
 
@@ -543,6 +684,44 @@ the rows from its last successful parse, and the rest of the update is still
 recorded as current, so one bad file does not hold the graph back. `build`
 prints `Errors: N` for the same case. Fix or ignore the file, then run `update`
 again.
+
+## `Parser: OUTDATED`, `Parser: UNKNOWN` or `Parser: NEWER`
+
+**Symptom.** `status` or `doctor` says the parser changed since the graph was
+built, that the graph does not record which parser built it, or that a newer
+copy built it.
+
+**Cause.** A full build records which parser built the graph: a parser epoch,
+the tree-sitter-language-pack version and the code-review-graph version. A
+release that changes what the parser stores raises the epoch, and a new
+tree-sitter-language-pack can change it too. Rows parsed before the change can
+then differ from rows parsed after it. A new code-review-graph version alone
+is never a cause.
+
+**Fix.**
+
+- `OUTDATED` and the message says the next update re-parses every file: run
+  `code-review-graph update`, or wait for the git hook to run it. It happens
+  once. Editor hooks run `update --skip-flows`, which leaves it, as flows and
+  communities must be rebuilt after it. `watch` leaves it too.
+- `OUTDATED` and the message names `build`: parsing every file again would take
+  longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
+  seconds, so a commit hook does not wait long), or `forget` dropped files
+  that a full build would bring back. Run `code-review-graph build` once. Set
+  the variable higher to let `update` do it.
+- `UNKNOWN`: an older release built the graph, or built or updated it
+  since. `update` keeps working and leaves it; run `code-review-graph build`
+  once to record the parser.
+- `NEWER`: another copy, newer than this one, built the graph. This copy does
+  not parse everything again, or the two copies would take turns doing so on
+  every update. Upgrade this copy (`doctor` shows which copies you have), or
+  run `build` to parse every file with this one.
+- `N file(s) hold rows another copy's parser wrote`: another copy, with
+  another parser, updated them. The next `update` by this copy parses them
+  again.
+- `N file(s) failed to parse with this parser and keep older rows`: fix or
+  ignore them. Each is parsed again when it changes, and leaves the list once
+  it parses.
 
 ## Empty or incomplete graph (poisoned `graph.db`)
 
@@ -614,6 +793,25 @@ Error: cannot open the graph database for writing at <path> (attempt to write a 
 **Fix.** Make `.code-review-graph/` writable by the user running the command,
 or set `CRG_DATA_DIR` to a directory that is.
 
+## The data folder is a link, or Git tracks files in it
+
+```
+Error: <repo>/.code-review-graph is a link, so code-review-graph will not use it. ...
+Error: Git tracks files in <repo>/.code-review-graph (.code-review-graph/write.lock), so they came with the checkout ...
+Error: <path>/graph.db is a link, so code-review-graph will not use it. ...
+Error: <repo>/.code-review-graph was replaced while code-review-graph was using it, ...
+```
+
+A link there would make code-review-graph write to the file it points at,
+which could be any file you own. A repository can bring such a link with it.
+The last line comes from `watch` when a checkout swaps the folder while it
+runs; it stops rather than write there.
+
+**Fix.** Delete the link, or remove the tracked files with `git rm` (only
+`languages.toml` belongs in Git there), and run the command again. To keep
+the graph somewhere else, set `CRG_DATA_DIR` or use `--data-dir`; that folder
+may be a link, but the files in it may not.
+
 ## `detect-changes` cannot read the diff
 
 `detect-changes` never reports a clean tree it could not look at. When git is
@@ -632,6 +830,13 @@ above. `build` and
 content hash, so they still succeed without git. Outside a Git repository,
 `update` with no `--repo` updates the current folder when it holds a
 `.code-review-graph` graph, and stops with an error otherwise.
+
+Every git command code-review-graph runs turns off the repository settings
+that would start other programs, such as `core.fsmonitor`, `diff.external` and
+the hooks, and stops Git from fetching while a tool runs. So in a partial
+clone, a diff that needs a missing object fails until you fetch it, for
+example with `git backfill`. A review base that starts with `-` is refused,
+and so is a `repo_root` that Git could read as a bare repository.
 
 If only the line-level diff is unreadable while the changed-file list is not,
 the analysis degrades to whole-file scoring and says so rather than failing:
@@ -660,9 +865,10 @@ on first use. Nothing else is needed.
 
 - With hooks installed, `hook-update` updates the edited file's repository
   after each Edit/Write (see *How the hooks work* for which repositories it
-  touches), the pre-commit hook runs `update --quiet` before each commit, and
-  the post-checkout, post-merge and post-rewrite hooks run it after a branch
-  switch, a merge, a rebase and an amend (not in linked worktrees).
+  touches), and the git hooks update it in the background before each commit
+  and after a branch switch, a merge, a rebase and an amend (not in linked
+  worktrees). A background update can take a moment to finish; see
+  `.code-review-graph/hook-sync.log` for what it did.
 - `code-review-graph doctor` says whether the graph was built at HEAD, whether
   the last build finished, and which hooks are installed.
 - Run `code-review-graph update`, or ask the assistant to call
@@ -753,6 +959,14 @@ off for the whole repository.
 - Install the local provider: `pip install "code-review-graph[embeddings]"`.
 - Run `code-review-graph embed`, or the `embed_graph_tool` MCP tool.
 - The first local run downloads the `all-MiniLM-L6-v2` model.
+- MCP tool calls use only the local model `CRG_EMBEDDING_MODEL` sets.
+  `semantic_search_nodes_tool` ignores another `model` with a warning, and
+  `embed_graph_tool`, `build_or_update_graph_tool` and `run_postprocess_tool`
+  return an error. Set `CRG_EMBEDDING_MODEL` in the MCP server's `env`, or use
+  the CLI, whose `--model` takes any model.
+- A bare model name is refused when a folder in the working directory has that
+  name, as written or as `sentence-transformers/<name>`. To load that folder,
+  write it as a path, such as `./name`.
 - `--embedding-provider` on `build`, `update`, `postprocess` and `watch` only
   refreshes vectors that already exist. On a graph with none yet it warns
   `Embedding refresh skipped: this graph has no embeddings yet.` and embeds
@@ -768,14 +982,16 @@ off for the whole repository.
 ## MCP server won't start
 
 - Run `code-review-graph doctor`. It reads each MCP entry in the repository and
-  says which copy and version it runs.
+  says which copy and version it runs. It fails on an entry or hook that starts
+  the package with `-m` but no `-P`, as releases before 2.4.0.1 wrote; run
+  `code-review-graph install` again to rewrite it.
 - Run the command from your MCP config by hand, for example
-  `/path/to/.venv/bin/python -m code_review_graph serve` or
+  `/path/to/.venv/bin/python -P -m code_review_graph serve` or
   `uvx code-review-graph serve`, and read the error.
 - `install` writes the copy that ran it: `poetry run code-review-graph serve`
   or `uv run code-review-graph serve` inside a Poetry or uv project,
   `uvx code-review-graph serve` only when `install` itself ran from `uvx` or a
-  `uv tool` install, and otherwise `<python> -m code_review_graph serve` with
+  `uv tool` install, and otherwise `<python> -P -m code_review_graph serve` with
   the full path of the Python that ran it. If that Python is gone (a deleted
   venv, say), or the launcher is missing, re-run `code-review-graph install`
   from the environment you want to use, or install the launcher
@@ -788,6 +1004,56 @@ off for the whole repository.
   hand-edited entry exactly as you wrote it and says so; it only replaces
   entries whose command line it recognises as one it wrote itself. The same
   holds for hooks: a hook command you wrote is never rewritten or removed.
+
+## `serve --http` refuses a `--host` that is not localhost
+
+**Symptom.** `serve --http --host 0.0.0.0` (for example in a container) stops
+with:
+
+```
+--host '0.0.0.0' is not localhost, so anyone who can reach it could run every tool; add --allow-remote to do this on purpose
+```
+
+**Cause.** From 2.4.0.1 the HTTP server listens beyond localhost only when you
+ask for it, because it has no login.
+
+**Fix.** Add `--allow-remote`. Clients must then connect by IP address, by
+`localhost` or by the `--host` name. To connect by another name, such as a
+Compose service name, add `--allow-host NAME` once for each name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
+
+## A tool call refuses `repo_root`
+
+**Symptom.** A tool answers `status: "error"` with `repo_root is your home
+folder`, `holds your home folder`, `is the top of the file system` or `is
+code-review-graph's own state folder`.
+
+**Cause.** A tool call may not use your home folder, a folder above it, the top
+of the file system or code-review-graph's state folder (`~/.code-review-graph`,
+or `$CRG_HOME`) as `repo_root`, even when it holds `.git`, as a dotfiles
+repository does. Another spelling of the same folder, such as other letter case
+or a macOS firmlink, is refused too. So is a folder Git would read as a bare
+repository.
+
+**Fix.** Pass the project's own folder as `repo_root`. To serve one of these
+folders on purpose, name it yourself: start the server with `serve --repo PATH`,
+or set `CRG_REPO_ROOT`.
+
+## `visualize --serve` refuses the page through a tunnel or proxy
+
+**Symptom.** `visualize --serve` works on `localhost`, but a tunnel, a proxy or
+a forwarded name gets `403`.
+
+**Cause.** The server answers only requests whose `Host` is `localhost`,
+`127.0.0.1` or `[::1]` (any port, so a forwarded port still works), and it
+refuses requests made by other web pages. A tunnel or proxy that passes on its
+own host name is refused.
+
+**Fix.** Make the tunnel or proxy send `Host: localhost`, or open
+`.code-review-graph/graph.html` as a file instead.
 
 ## Windows / WSL
 

@@ -3,9 +3,10 @@
 Run as: code-review-graph serve
 Communicates via stdio (standard MCP transport), or use
 ``code-review-graph serve --http`` for Streamable HTTP on localhost (port 5555
-by default). The HTTP transport validates ``Host`` and ``Origin`` so the loopback
+by default). The HTTP transport validates ``Host`` and ``Origin`` so the
 endpoint cannot be driven cross-origin (e.g. via DNS rebinding); see
-``code_review_graph.http_origin_guard``.
+``code_review_graph.http_origin_guard``. Binding an address that is not
+localhost needs ``--allow-remote``.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -26,7 +27,9 @@ from fastmcp.prompts import Message
 
 from . import __version__
 from . import incremental as _incremental
-from .constants import MAX_IMPACT_NODES, env_int
+from .build_summary import shape_build_summary
+from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
+from .errors import DataFolderError
 
 # The graph store and incremental module load with the server anyway (the
 # watch thread needs both), so only the tool and prompt modules are deferred.
@@ -134,7 +137,7 @@ logger = logging.getLogger(__name__)
 # Set once by ``main()`` before the server starts and only read after that, so
 # concurrent HTTP requests can share them. Nothing per request is kept here.
 _default_repo_root: str | None = None
-#: ``serve --http --multi-repo``: every call must name a registered repo.
+#: ``serve --multi-repo``: every repo-scoped call must name a registered repo.
 _multi_repo: bool = False
 
 
@@ -147,12 +150,16 @@ def _resolve_repo_root(repo_root: Optional[str]) -> Optional[str]:
        (captured in ``_default_repo_root``).
     3. None — the underlying impl will fall back to the server's cwd.
 
-    With ``serve --http --multi-repo`` there is no fallback at all: see
+    With ``serve --multi-repo`` there is no fallback at all: see
     ``_registered_repo_root``.
 
     All MCP tools that accept ``repo_root`` should use this helper so
     ``serve --repo <X>`` applies consistently, including
     ``get_docs_section_tool``. See: #222.
+
+    Whichever root wins, the tool body still runs ``_validate_repo_root``.
+    That refuses the home folder, any folder above it and crg's state
+    folder, unless ``serve --repo`` or ``CRG_REPO_ROOT`` named that root.
     """
     if _multi_repo:
         return _registered_repo_root(repo_root)
@@ -162,7 +169,7 @@ def _resolve_repo_root(repo_root: Optional[str]) -> Optional[str]:
 def _registered_repo_root(repo_root: Optional[str]) -> str:
     """Return the registered repository a ``--multi-repo`` call names.
 
-    One HTTP server shared by several repositories must never guess which one
+    A server shared by several repositories must never guess which one
     a call means. Falling back to ``--repo`` or the server's working directory
     answered a call from a repository the client never named (#607), so a
     missing, relative or unregistered ``repo_root`` is refused with a message
@@ -265,8 +272,8 @@ async def _offload(
     1. The work stays off the stdio event loop, so the server can still answer
        other requests while it runs. FastMCP's own ``run_in_thread`` default
        does this for sync tool functions today, but that is a library default
-       inside a ``>=3.2.4,<4`` range, and it is not a promise this server's
-       responsiveness should rest on. See #46, #136.
+       inside a ``>=3.4.10,<5,!=4.0.*,!=4.1.0,!=4.1.1`` range, and it is not a
+       promise this server's responsiveness should rest on. See #46, #136.
     2. ``CRG_TOOL_TIMEOUT``, when set above 0, bounds the call. A bounded call
        answers -- with ``status: error`` and a message naming the tool and the
        budget -- where an unbounded one just stops responding until the client
@@ -352,10 +359,11 @@ SERVER_INSTRUCTIONS = (
     "phase of work - coding, debugging, planning, brainstorming, refactoring, review - "
     "not only code review:\n"
     "- who calls / references symbol X -> query_graph_tool pattern=callers_of / "
-    "references_to\n"
+    "references_to (depth=2 for callers of callers)\n"
     "- which files import module or file X -> query_graph_tool pattern=importers_of\n"
     "- which tests cover X -> query_graph_tool pattern=tests_for\n"
-    "- what breaks if X changes (blast radius) -> get_impact_radius_tool\n"
+    "- what breaks if X changes (blast radius) -> get_impact_radius_tool "
+    "targets=[X] for a symbol, changed_files=[...] for files\n"
     "- what a diff or branch touches -> detect_changes_tool, get_review_context_tool\n"
     "- how modules depend on each other -> get_architecture_overview_tool, "
     "list_communities_tool\n"
@@ -366,11 +374,10 @@ SERVER_INSTRUCTIONS = (
     "keys - use Grep; the graph does not index text."
 )
 
-# Added to the instructions under ``serve --http --multi-repo``, so a client
-# learns before its first call that every call must name a repository.
+# Added under ``serve --multi-repo`` so clients know how to route calls.
 MULTI_REPO_INSTRUCTIONS = (
     "\nThis server serves several repositories: pass repo_root, the absolute "
-    "path of a registered repository, on every call. list_repos_tool lists them."
+    "path of a registered repository, on calls that take repo_root. list_repos_tool lists them."
 )
 
 mcp = FastMCP(
@@ -378,6 +385,17 @@ mcp = FastMCP(
     version=__version__,
     instructions=SERVER_INSTRUCTIONS,
 )
+
+
+def _model_refusal(provider: Optional[str], model: Optional[str]) -> Optional[str]:
+    """Why this call may not name *model*; the local model is the user's to set."""
+    from .embeddings import tool_model_refusal
+
+    return tool_model_refusal(provider, model)
+
+
+def _refused(reason: str) -> dict:
+    return {"status": "error", "error": reason, "summary": reason}
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False})
@@ -389,6 +407,7 @@ async def build_or_update_graph_tool(
     recurse_submodules: Optional[bool] = None,
     embedding_provider: Optional[str] = None,
     embedding_model: Optional[str] = None,
+    detail_level: str = "standard",
 ) -> dict:
     """Build or incrementally update the code knowledge graph.
 
@@ -400,7 +419,8 @@ async def build_or_update_graph_tool(
     editor-save hook is already building, this returns
     immediately with ``status="contended"``, ``skipped=true`` and the
     ``holder_pid`` that owns the work, rather than queueing a second parse of
-    the same files behind it; retry once that build finishes. From a shell,
+    the same files behind it. It leaves a note, so that build updates the
+    graph again for changes made meanwhile. From a shell,
     ``code-review-graph update --wait`` blocks instead of skipping.
 
     Args:
@@ -420,6 +440,11 @@ async def build_or_update_graph_tool(
             the result sets embeddings_refresh_skipped; run embed_graph_tool first.
         embedding_model: Exact model for an explicit post-build embedding
             refresh. Must be supplied with embedding_provider. Default: disabled.
+            For "local", only the CRG_EMBEDDING_MODEL name is accepted.
+        detail_level: "standard" (default) returns ``build_summary`` as
+            fields: files no parser reads, slow or large files with the line
+            that skips each in .code-review-graphignore, and a small-repo
+            note. "minimal" returns it as one ``text`` string.
     """
     # The blocking full_build / incremental_update work runs on a worker
     # thread via _offload so the stdio event loop stays responsive. Without
@@ -428,13 +453,20 @@ async def build_or_update_graph_tool(
     # only event-loop thread. See #46, #136, #262. (Kept out of the docstring:
     # it ships to the model every session and says nothing about when to call.)
     root = _resolve_repo_root(repo_root)
+    if embedding_provider and embedding_model:
+        refusal = _model_refusal(embedding_provider, embedding_model)
+        if refusal:
+            return _refused(refusal)
     return await _offload(
         "build_or_update_graph_tool",
-        lambda: build_or_update_graph(
-            full_rebuild=full_rebuild, repo_root=root, base=base,
-            postprocess=postprocess, recurse_submodules=recurse_submodules,
-            embedding_provider=embedding_provider,
-            embedding_model=embedding_model,
+        lambda: shape_build_summary(
+            build_or_update_graph(
+                full_rebuild=full_rebuild, repo_root=root, base=base,
+                postprocess=postprocess, recurse_submodules=recurse_submodules,
+                embedding_provider=embedding_provider,
+                embedding_model=embedding_model,
+            ),
+            detail_level,
         ),
         root,
         # Writes graph.db for as long as the repository takes. A timeout
@@ -474,8 +506,13 @@ async def run_postprocess_tool(
             the result sets embeddings_refresh_skipped; run embed_graph_tool first.
         embedding_model: Exact model for an explicit embedding refresh.
             Must be supplied with embedding_provider. Default: disabled.
+            For "local", only the CRG_EMBEDDING_MODEL name is accepted.
     """
     root = _resolve_repo_root(repo_root)
+    if embedding_provider and embedding_model:
+        refusal = _model_refusal(embedding_provider, embedding_model)
+        if refusal:
+            return _refused(refusal)
     return await _offload(
         "run_postprocess_tool",
         lambda: run_postprocess(
@@ -532,11 +569,20 @@ async def get_impact_radius_tool(
     detail_level: str = "standard",
     resolution: str = "all",
     max_files: int = 25,
+    targets: Optional[list[str]] = None,
 ) -> dict:
-    """Analyze the blast radius of changed files in the codebase.
+    """Analyze the blast radius of changed files or symbols: what breaks if X changes.
 
     Shows which functions, classes, and files are impacted by changes.
-    Auto-detects changed files from git if not specified.
+    Pass targets to start from symbols; with neither targets nor
+    changed_files, the changed files are found from git.
+
+    A target names one symbol by qualified name (``path::Class.method``) or
+    plain name. A plain name that several symbols share, or that no symbol
+    has, is not guessed: the answer is ``status: "ambiguous"`` or
+    ``"not_found"`` with ``unresolved_targets`` listing candidates for each
+    such target, a ``confidence`` note, and no radius. Re-run with a
+    qualified_name from the candidates.
 
     An impacted node that calls or references the changed code directly also
     carries the ``call_site`` (file and line) it does so at, and
@@ -544,7 +590,8 @@ async def get_impact_radius_tool(
     were never bound to it, so an empty radius is not mistaken for proof.
 
     Args:
-        changed_files: List of changed file paths (relative to repo root). Auto-detected if omitted.
+        changed_files: List of changed file paths (relative to repo root).
+            Auto-detected if omitted and no targets are given.
         max_depth: Number of hops to traverse in the dependency graph. Default: 2.
         max_results: How many impacted nodes to traverse to. Default: the
             CRG_MAX_IMPACT_NODES setting, or 500. Each list in the response also
@@ -558,6 +605,11 @@ async def get_impact_radius_tool(
         max_files: File display limit in compact mode (default 25, maximum 200).
             Does not reduce the graph traversal budget set by max_results.
         resolution: "all" (default) or "direct" to traverse only calls bound to an indexed node.
+        targets: Up to 50 symbols to start from, by qualified name or plain
+            name. A class brings its methods. A symbol that is all of its file
+            gives the same radius as that file. Taken together with
+            changed_files when both are given. An empty list counts as not
+            given.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -566,7 +618,7 @@ async def get_impact_radius_tool(
             changed_files=changed_files, max_depth=max_depth,
             max_results=max_results,
             repo_root=root, base=base, detail_level=detail_level,
-            resolution=resolution, max_files=max_files,
+            resolution=resolution, max_files=max_files, targets=targets,
         ),
         root,
     )
@@ -581,6 +633,7 @@ async def query_graph_tool(
     max_results: int = 100,
     resolution: str = "all",
     to: Optional[str] = None,
+    depth: int = 1,
 ) -> dict:
     """Run a predefined graph query to explore code relationships.
 
@@ -611,6 +664,14 @@ async def query_graph_tool(
     indexed node and how many are bare-name matches. When some are bare-name
     matches, ``confidence`` says so in one short sentence.
 
+    callers_of and callees_of take ``depth`` to walk more than one hop:
+    depth=2 adds callers of callers. Rows past the first hop carry ``depth``
+    and ``via`` (the node one hop nearer the target), one row per node, at its
+    nearest hop, so a cycle stops instead of repeating. A row counts as
+    a guess when any hop on its way is one. For "what breaks if X changes",
+    get_impact_radius_tool(targets=[X]) also follows imports, inheritance and
+    tests.
+
     path_to picks the route whose weakest hop is strongest. Each hop's
     ``certainty`` says how it was bound: ``direct`` to that node, ``unique_name``
     through a bare name one symbol has, or ``shared_name`` through one several
@@ -622,11 +683,24 @@ async def query_graph_tool(
             that one non-test symbol has resolves to it; otherwise the answer
             is "ambiguous" and lists qualified names to choose from.
         repo_root: Repository root path. Auto-detected if omitted.
-        detail_level: "standard" for full output, "minimal" for compact summary. Default: standard.
-        max_results: Maximum results to return. Default: 100.
+        detail_level: "standard" for full output, "minimal" for compact summary,
+            "terse" for one "<path>:<line>  <name>" row per hit, path from the
+            repo root (for callers_of and references_to, the line is the call
+            site). Send <path>::<name> from a row back as a target, or the path
+            alone for a file's row. A row whose name ends in "(unresolved)",
+            such as a call to len, names no node: it shows where the name is
+            used and cannot be sent back. callees_of and imports_of rows show
+            where the node reached starts, so a node called or imported more
+            than once is one row; there result_count counts rows, and the
+            summary says how many repeats were dropped. Default: standard.
+        max_results: Maximum results to return. Default: 100. At most 5 with
+            "minimal" and 200 with "terse".
         resolution: "all" (default), "direct" for only calls bound to an indexed
             node, or "unresolved" for only the bare-name matches.
         to: For path_to, the node name, qualified name, or file path to reach.
+        depth: For callers_of and callees_of, hops to walk. Default 1. More
+            than 5 is cut to 5 and ``depth_capped`` says so. Past one hop a
+            reply shows at most 100 rows; ``results_omitted`` counts the rest.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -634,7 +708,7 @@ async def query_graph_tool(
         lambda: query_graph(
             pattern=pattern, target=target, repo_root=root,
             detail_level=detail_level, max_results=max_results,
-            resolution=resolution, to=to,
+            resolution=resolution, to=to, depth=depth,
         ),
         root,
     )
@@ -713,17 +787,21 @@ async def semantic_search_nodes_tool(
         limit: Maximum results. Default: 20. At most 100, or 5 with
                detail_level "minimal". ``total`` counts the matches ranked.
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model for query vectors. Must match the model used
-               during embed_graph. Falls back to CRG_EMBEDDING_MODEL env var
-               (local), CRG_OPENAI_MODEL (openai), or CRG_VOYAGE_MODEL (voyage).
+        model: Cloud providers: the model that made the vectors, falling back
+               to CRG_OPENAI_MODEL (openai) or CRG_VOYAGE_MODEL (voyage). The
+               local model is always CRG_EMBEDDING_MODEL; another name is
+               ignored with a warning.
         provider: Embedding provider: "local" (default), "openai", "google",
                   "minimax", or "voyage". Must match the provider used during
                   embed_graph.
-        detail_level: "standard" for full output, "minimal" for compact summary. Default: standard.
+        detail_level: "standard" for full output, "minimal" for compact summary,
+                      "terse" for one "<path>:<line>  <name>" row per hit, path
+                      from the repo root. Default: standard.
         include_source: Return the source of each hit alongside its location,
                         so you can answer without opening the files. Costs
                         tokens; leave off when you only need locations.
-                        Ignored when detail_level is "minimal". Default: False.
+                        Ignored when detail_level is "minimal" or "terse".
+                        Default: False.
         expand_neighbors: With include_source, also return each top hit's direct
                           callers and callees with their source, so one call
                           answers "how does X work". Default: False.
@@ -731,7 +809,10 @@ async def semantic_search_nodes_tool(
                           (1-60). Default: 60.
     """
     root = _resolve_repo_root(repo_root)
-    return await _offload(
+    refusal = _model_refusal(provider, model)
+    if refusal:
+        model = None
+    result = await _offload(
         "semantic_search_nodes_tool",
         lambda: semantic_search_nodes(
             query=query, kind=kind, limit=limit, repo_root=root,
@@ -741,6 +822,9 @@ async def semantic_search_nodes_tool(
         ),
         root,
     )
+    if refusal:
+        result.setdefault("warnings", []).append(refusal)
+    return result
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True})
@@ -757,10 +841,10 @@ async def embed_graph_tool(
 
     Args:
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model. Local: a HuggingFace ID or path (default
-               all-MiniLM-L6-v2); openai / google / voyage: that provider's
-               model ID. Falls back to CRG_EMBEDDING_MODEL, CRG_OPENAI_MODEL
-               or CRG_VOYAGE_MODEL.
+        model: openai / google / voyage: that provider's model ID, falling
+               back to CRG_OPENAI_MODEL or CRG_VOYAGE_MODEL. The local model is
+               always CRG_EMBEDDING_MODEL (default all-MiniLM-L6-v2); another
+               name is refused.
         provider: "local" (default), "openai", "google", "minimax", or
                   "voyage". "openai" accepts any OpenAI-compatible endpoint
                   and needs CRG_OPENAI_BASE_URL + CRG_OPENAI_API_KEY;
@@ -772,6 +856,9 @@ async def embed_graph_tool(
     # Windows. See #46, #136, #262. (Kept out of the docstring: it ships to
     # the model in every session and tells it nothing about when to call.)
     root = _resolve_repo_root(repo_root)
+    refusal = _model_refusal(provider, model)
+    if refusal:
+        return _refused(refusal)
     return await _offload(
         "embed_graph_tool",
         lambda: embed_graph(
@@ -1104,6 +1191,8 @@ async def detect_changes_tool(
     YAML paths, flows, communities, and test coverage gaps. Returns risk
     scores and prioritized review items. Functions and classes the diff
     deleted are listed in removed_symbols with what still uses them.
+    Markdown and RST sections that name a changed or removed symbol, and
+    that the diff does not edit, are listed in doc_sections: docs to check.
     Replaces get_review_context for change-aware reviews.
 
     Args:
@@ -1153,7 +1242,9 @@ async def refactor_tool(
 
     Modes:
     - rename: Preview renaming a symbol. Returns an edit list and a refactor_id
-      to pass to apply_refactor_tool. Requires old_name and new_name.
+      to pass to apply_refactor_tool. Requires old_name and new_name. Doc
+      sections that name the symbol are listed in doc_sections and are not
+      edited.
     - dead_code: Find unreferenced functions/classes (no callers, tests, or
       importers, and not entry points).
     - suggest: Get community-driven refactoring suggestions (move misplaced
@@ -1621,6 +1712,36 @@ def _apply_tool_filter(tools: str | None = None) -> None:
 
 
 
+def _remote_bind_warning(
+    host: str, port: int, *, multi_repo: bool = False, allowed_hosts: Iterable[str] = ()
+) -> str:
+    """The warning ``serve --http --allow-remote`` prints for a bind beyond localhost."""
+    shown = f"[{host}]" if ":" in host else host
+    if multi_repo:
+        reach = "Calls can name any registered repository."
+    else:
+        reach = (
+            "Calls are not kept to the served repository: repo_root can name any "
+            "folder on this machine that holds .git, .svn or .code-review-graph "
+            "(use --multi-repo to keep calls to registered repositories)."
+        )
+    ways = ["an IP address", "localhost", "the --host name", *allowed_hosts]
+    return (
+        f"Warning: the MCP server is listening on {shown}:{port}, which is not "
+        "localhost. Anyone who can reach it can run every tool, including the ones "
+        f"that write files and load models, and there is no login. {reach} Use this "
+        f"only on a network you trust. Clients must connect by {', '.join(ways[:-1])} "
+        f"or {ways[-1]}; add other names with --allow-host."
+    )
+
+
+#: Printed when ``--allow-remote`` is given but the bind is localhost anyway.
+_ALLOW_REMOTE_UNUSED_NOTE = (
+    "Note: the server listens on localhost only, so --allow-remote changes nothing. "
+    "Pass --host (for example 0.0.0.0) to listen beyond localhost."
+)
+
+
 def main(
     repo_root: str | None = None,
     tools: str | None = None,
@@ -1630,6 +1751,8 @@ def main(
     host: str | None = None,
     port: int | None = None,
     multi_repo: bool = False,
+    allow_remote: bool = False,
+    allowed_hosts: Iterable[str] = (),
 ) -> None:
     """Run the MCP server (stdio or HTTP).
 
@@ -1651,14 +1774,33 @@ def main(
         transport: ``"stdio"`` (default) or ``"streamable-http"`` for local HTTP.
         host: Bind address when using HTTP (required for HTTP; set by CLI).
         port: Port when using HTTP (required for HTTP; set by CLI).
-        multi_repo: Serve every registered repository over HTTP. Each call
-            must then name one in ``repo_root``; there is no default (#607).
+        multi_repo: Serve the registered repositories over stdio or HTTP.
+            Repo-scoped calls must name one in ``repo_root``; there is no default.
+        allow_remote: Allow an HTTP ``host`` that is not localhost. Anyone who
+            can reach it can run every tool, so it is refused without this.
+        allowed_hosts: Extra names clients may use in ``Host`` on such a bind,
+            such as a container service name (``serve --allow-host``).
     """
     global _default_repo_root, _multi_repo
+    from .http_origin_guard import is_loopback_bind, normalize_allowed_host
+
+    # Check the names before any global state changes. One bare string is one
+    # name, not a list of letters.
+    if isinstance(allowed_hosts, str):
+        allowed_hosts = (allowed_hosts,)
+    extra_names = tuple(dict.fromkeys(normalize_allowed_host(name) for name in allowed_hosts))
+
+    remote_bind = (
+        transport == "streamable-http" and host is not None and not is_loopback_bind(host)
+    )
+    if remote_bind and not allow_remote:
+        raise ValueError(
+            f"host {host!r} is not localhost, so other machines could run every "
+            "tool; pass allow_remote=True (serve --http --allow-remote) to do this "
+            "on purpose"
+        )
     root: Path | None = None
     if multi_repo:
-        if transport != "streamable-http":
-            raise ValueError("multi_repo needs the HTTP transport (serve --http)")
         if repo_root:
             raise ValueError(
                 "multi_repo serves the repositories in the registry and takes no repo_root"
@@ -1685,8 +1827,20 @@ def main(
         _default_repo_root = str(root)
     _apply_tool_filter(tools)
 
+    from .tools._common import release_repo_root, trust_repo_root
+
+    # ``serve --repo`` names the root on purpose, so it may be any folder,
+    # the home folder included. A root the server only found from its working
+    # folder, and any root a tool call sends, is checked as usual. So is the
+    # ``--repo`` a multi-worktree router found that way for its child.
+    named = os.environ.get(SERVE_ROOT_NOT_NAMED_ENV, "").strip() in ("", "0")
+    trusted_root = (
+        trust_repo_root(repo_root) if repo_root and named and not multi_repo else None
+    )
     previous_stdio_state = _incremental._MCP_STDIO_ACTIVE
+    previous_http_state = _incremental._MCP_HTTP_ACTIVE
     _incremental._MCP_STDIO_ACTIVE = transport == "stdio"
+    _incremental._MCP_HTTP_ACTIVE = transport == "streamable-http"
     previous_instructions = mcp.instructions
     _multi_repo = multi_repo
     if multi_repo:
@@ -1698,13 +1852,18 @@ def main(
         if auto_watch and root is not None:
             from .postprocessing import run_post_processing
 
-            watch_store = GraphStore(get_db_path(root))
-            watch_thread = start_watch_thread(
-                root, watch_store, daemon=True,
-                on_files_updated=run_post_processing, stop_event=watch_stop,
-            )
-            if watch_thread is None:
-                logger.warning("Auto-watch was requested but could not be started")
+            try:
+                watch_store = GraphStore(get_db_path(root))
+            except DataFolderError as exc:
+                # Serve anyway: each tool call reports the same line.
+                logger.warning("Auto-watch was not started: %s", exc)
+            else:
+                watch_thread = start_watch_thread(
+                    root, watch_store, daemon=True,
+                    on_files_updated=run_post_processing, stop_event=watch_stop,
+                )
+                if watch_thread is None:
+                    logger.warning("Auto-watch was requested but could not be started")
 
         if sys.platform == "win32":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -1726,18 +1885,25 @@ def main(
         elif transport == "streamable-http":
             if host is None or port is None:
                 raise ValueError("streamable-http transport requires host and port")
-            # Validate Host/Origin on the loopback HTTP endpoint. Without it a web
-            # page the user visits can point a hostname it controls at 127.0.0.1
-            # (DNS rebinding) and drive the tools, which read the user's code.
-            # Non-browser MCP clients send no Origin and are unaffected; see
-            # code_review_graph.http_origin_guard.
+            # Validate Host/Origin on the HTTP endpoint, whatever the bind. Without
+            # it a web page the user visits can point a hostname it controls at
+            # this server (DNS rebinding) and drive the tools, which read the
+            # user's code. Non-browser MCP clients send no Origin and are
+            # unaffected; see code_review_graph.http_origin_guard.
             from .http_origin_guard import build_http_middleware
 
+            if remote_bind:
+                warning = _remote_bind_warning(
+                    host, port, multi_repo=multi_repo, allowed_hosts=extra_names
+                )
+                print(warning, file=sys.stderr, flush=True)
+            elif allow_remote:
+                print(_ALLOW_REMOTE_UNUSED_NOTE, file=sys.stderr, flush=True)
             mcp.run(
                 transport="streamable-http",
                 host=host,
                 port=port,
-                middleware=build_http_middleware(host, port),
+                middleware=build_http_middleware(host, port, allowed_hosts=extra_names),
             )
         else:
             raise ValueError(f"unsupported transport: {transport!r}")
@@ -1753,8 +1919,10 @@ def main(
                 watch_store.close()
         finally:
             _incremental._MCP_STDIO_ACTIVE = previous_stdio_state
+            _incremental._MCP_HTTP_ACTIVE = previous_http_state
             _multi_repo = False
             mcp.instructions = previous_instructions
+            release_repo_root(trusted_root)
 
 
 if __name__ == "__main__":

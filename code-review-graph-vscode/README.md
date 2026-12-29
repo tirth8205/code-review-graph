@@ -33,7 +33,7 @@ The extension requires the `code-review-graph` Python CLI to parse your codebase
 pip install "code-review-graph>=2.4.0"   # or: pipx install "code-review-graph>=2.4.0"
 ```
 
-Requires Python 3.10+.
+Requires Python 3.11+.
 
 ### 3. Build Your Graph
 
@@ -78,18 +78,18 @@ graph's schema. Use the extension that goes with your CLI
 
 | Extension | CLI | Schema |
 |---|---|---|
-| 0.4.0 | 2.4.0 | 15 |
+| 0.4.0 | 2.4.0, 2.4.0.1 | 15 |
 | 0.3.0 | 2.3.9 | 13 |
 
 When the graph is newer than the extension, 0.2.x, 0.3.0 and later show
 "Database was created with a newer version (schema vN). Update the
 extension." 0.1.x makes no check, so it gives no warning: update it before you
-use it with CLI 2.4.0.
+use it with CLI 2.4.0 or later.
 
 ## Requirements
 
 - VS Code 1.85+
-- Python 3.10+ (for the backend CLI)
+- Python 3.11+ (for the backend CLI)
 - A workspace with source code to analyse
 
 ## Links

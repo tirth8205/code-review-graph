@@ -84,7 +84,7 @@ REPO_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 HANDSHAKE_TIMEOUT = 120.0
 _TOOL_NAME = re.compile(r"\b\w+_tool\b")
 
-# The allow-list README.md shows for ``serve --tools`` (plus the review context
+# The allow-list docs/USAGE.md shows for ``serve --tools`` (plus the review context
 # tool its MCP client config example adds).
 README_ALLOW_LIST = (
     "query_graph_tool,semantic_search_nodes_tool,detect_changes_tool,get_review_context_tool"
@@ -207,7 +207,7 @@ def test_server_discover_delivers_the_routing_instructions(tmp_path: Path) -> No
 async def test_tool_allow_list_keeps_the_routing_lines_for_allowed_tools(
     tmp_path: Path, via: str,
 ) -> None:
-    # ``serve --tools`` / ``CRG_TOOLS`` (README "Limiting tools") removes tools
+    # ``serve --tools`` / ``CRG_TOOLS`` (docs/USAGE.md "Tool filtering") removes tools
     # after the server is built. The handshake must still succeed, list exactly
     # the allowed tools, and keep the routing lines that point at them. (The
     # text may still name tools the allow-list removed, as the prompts and
@@ -331,16 +331,8 @@ def test_graph_reaches_dependents_through_a_barrel_file(barrel_repo: Path) -> No
     assert any(f.endswith("src/consumer.ts") for f in impacted), impacted
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "`export * from './lib'` creates no IMPORTS_FROM edge, so importers_of a "
-        "file reached only through a barrel is empty although the instructions "
-        "route 'which files import file X' to it; a text search for './lib' finds "
-        "the barrel. Graph limitation that predates #1096."
-    ),
-)
 def test_importers_of_includes_a_barrel_that_re_exports_the_file(barrel_repo: Path) -> None:
+    # `export * from './lib'` stores an IMPORTS_FROM edge since PR #1362.
     from code_review_graph.tools.query import query_graph
 
     assert "pattern=importers_of" in main.SERVER_INSTRUCTIONS

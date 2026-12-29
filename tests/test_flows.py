@@ -1,5 +1,6 @@
 """Tests for execution flow detection, tracing, and scoring."""
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from code_review_graph.flows import (
     trace_flows,
 )
 from code_review_graph.graph import GraphStore
-from code_review_graph.parser import CodeParser, EdgeInfo, NodeInfo
+from code_review_graph.parser import CodeParser, EdgeInfo, NodeInfo, normalize_file_path
 
 
 class TestFlows:
@@ -438,6 +439,47 @@ class TestFlows:
         # The security flow should have a higher criticality.
         assert secure_flows[0]["criticality"] >= normal_flows[0]["criticality"]
 
+    def test_criticality_ignores_security_keywords_above_the_checkout(self, tmp_path):
+        """The same flow scores the same wherever the repository is cloned.
+
+        ``sign`` is a security keyword; a checkout under ``design-system/``
+        must not add the security term to a flow whose symbols and in-repo
+        paths contain none.
+        """
+
+        def criticality(store: GraphStore, root: Path) -> float:
+            store.set_metadata("repo_root", str(root))
+            path = normalize_file_path(root / "app" / "calc.py")
+            for name in ("start", "process"):
+                store.upsert_node(
+                    NodeInfo(
+                        kind="Function", name=name, file_path=path, line_start=1,
+                        line_end=10, language="python", parent_name=None,
+                        is_test=False, extra={},
+                    ),
+                    file_hash="abc",
+                )
+            store.upsert_edge(
+                EdgeInfo(
+                    kind="CALLS", source=f"{path}::start",
+                    target=f"{path}::process", file_path=path, line=5,
+                )
+            )
+            store.commit()
+            flows = trace_flows(store)
+            assert len(flows) == 1
+            return flows[0]["criticality"]
+
+        plain = criticality(self.store, tmp_path / "plain")
+        other_db = tmp_path / "other.db"
+        other = GraphStore(str(other_db))
+        try:
+            keyword_dir = criticality(other, tmp_path / "design-system")
+        finally:
+            other.close()
+
+        assert keyword_dir == plain
+
     def test_criticality_file_spread_boost(self):
         """Flows spanning more files score higher on file-spread."""
         # Single-file flow.
@@ -571,6 +613,79 @@ class TestFlows:
         """Empty changed_files list returns no results."""
         result = get_affected_flows(self.store, [])
         assert result["total"] == 0
+
+    def _insert_flow(self, flow_id: int, path: list[int], criticality: float = 0.5) -> None:
+        conn = self.store._conn
+        conn.execute(
+            "INSERT INTO flows (id, name, entry_point_id, depth, node_count, file_count, "
+            "criticality, path_json) VALUES (?, ?, ?, 1, ?, 1, ?, ?)",
+            (flow_id, f"flow{flow_id}", path[0], len(path), criticality, json.dumps(path)),
+        )
+        conn.executemany(
+            "INSERT INTO flow_memberships (flow_id, node_id, position) VALUES (?, ?, ?)",
+            [(flow_id, nid, pos) for pos, nid in enumerate(dict.fromkeys(path))],
+        )
+
+    def test_get_affected_flows_query_count_ignores_flow_count(self):
+        """Flows that share nodes do not each query for their row and steps."""
+        path = [self._add_func(f"f{i}") for i in range(5)]
+
+        def count_queries() -> int:
+            statements: list[str] = []
+            self.store._conn.set_trace_callback(statements.append)
+            try:
+                get_affected_flows(self.store, ["app.py"])
+            finally:
+                self.store._conn.set_trace_callback(None)
+            return len(statements)
+
+        self._insert_flow(1, path)
+        one_flow = count_queries()
+        for flow_id in range(2, 41):
+            self._insert_flow(flow_id, path)
+
+        assert get_affected_flows(self.store, ["app.py"])["total"] == 40
+        assert count_queries() == one_flow
+
+    def test_get_affected_flows_matches_get_flow_by_id(self):
+        """Every flow is complete, across batches, repeated and missing nodes."""
+        first = self._add_func("first")
+        second = self._add_func("second", path="other.py")
+        gone = second + 1000
+        flow_ids = list(range(1, 1001))
+        for flow_id in flow_ids:
+            self._insert_flow(flow_id, [first, second, gone, first], (flow_id % 3) / 2)
+
+        flows = get_affected_flows(self.store, ["app.py"])["affected_flows"]
+
+        # Most critical first; equal ones stay in the order the lookup found them.
+        found = self.store.get_flow_ids_by_node_ids({first})
+        assert [f["id"] for f in flows] == sorted(found, key=lambda i: -(i % 3))
+        assert flows == [get_flow_by_id(self.store, f["id"]) for f in flows]
+        assert [s["node_id"] for s in flows[0]["steps"]] == [first, second, first]
+
+    def test_get_affected_flows_does_not_share_steps(self):
+        """Changing one flow's step leaves the other steps alone."""
+        node = self._add_func("shared")
+        self._insert_flow(1, [node, node])
+        self._insert_flow(2, [node])
+
+        flows = get_affected_flows(self.store, ["app.py"])["affected_flows"]
+        flows[0]["steps"][0]["name"] = "changed"
+
+        names = [s["name"] for f in flows for s in f["steps"]]
+        assert names == ["changed", "shared", "shared"]
+
+    def test_get_affected_flows_skips_membership_without_flow(self):
+        """A leftover membership row of a deleted flow is not reported."""
+        node = self._add_func("ep")
+        self._insert_flow(1, [node])
+        self._insert_flow(2, [node])
+        self.store._conn.execute("DELETE FROM flows WHERE id = 1")
+        self.store.commit()
+
+        result = get_affected_flows(self.store, ["app.py"])
+        assert [f["id"] for f in result["affected_flows"]] == [2]
 
     # ---------------------------------------------------------------
     # get_flows sorting
@@ -936,6 +1051,46 @@ class TestFlows:
         # Without repo_root, LIKE fallback may still resolve absolute forms.
         matched_any = expand_changed_file_paths(self.store, ["util.py"])
         assert abs_root in matched_any or abs_nested in matched_any
+
+def test_tsx_test_caller_keeps_component_flow(tmp_path):
+    parser = CodeParser(repo_root=tmp_path)
+    component = tmp_path / "Checkout.tsx"
+    test = tmp_path / "checkout.test.tsx"
+    component.write_text(
+        "function CheckoutForm() { return <form />; }\n"
+        "export function CheckoutPage() { return <CheckoutForm />; }\n",
+        encoding="utf-8",
+    )
+    test.write_text(
+        "import { CheckoutPage } from './Checkout';\n"
+        "test('renders checkout', () => render(<CheckoutPage />));\n",
+        encoding="utf-8",
+    )
+    entry = f"{component.as_posix()}::CheckoutPage"
+    with GraphStore(tmp_path / "graph.db") as store:
+        for path in (component, test):
+            nodes, edges = parser.parse_file(path)
+            store.store_file_nodes_edges(path.as_posix(), nodes, edges)
+        assert entry in store.get_all_call_targets(include_file_sources=False)
+        assert entry not in store.get_call_targets_outside_tests()
+
+        flows = trace_flows(store)
+        assert {flow["name"] for flow in flows} == {"CheckoutPage"}
+        assert flows[0]["node_count"] == 2
+        store_flows(store, flows)
+        affected = get_affected_flows(store, [component.as_posix()])
+        assert [flow["name"] for flow in affected["affected_flows"]] == ["CheckoutPage"]
+
+        app = tmp_path / "App.tsx"
+        app.write_text(
+            "import { CheckoutPage } from './Checkout';\n"
+            "export function App() { return <CheckoutPage />; }\n",
+            encoding="utf-8",
+        )
+        nodes, edges = parser.parse_file(app)
+        store.store_file_nodes_edges(app.as_posix(), nodes, edges)
+        assert {flow["name"] for flow in trace_flows(store)} == {"App"}
+
 
 def test_postprocess_incremental_flows_accept_repo_relative_changed_files(tmp_path):
     """Repo-relative changed_files must reach the flow pass as absolute paths.

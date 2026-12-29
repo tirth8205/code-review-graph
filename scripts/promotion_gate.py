@@ -146,12 +146,12 @@ CHECKS: dict[str, Check] = {
         blocking=True,
         policy=(
             "Blocks. The same suite and the same 65% coverage floor the "
-            "pull-request CI enforces, re-run across 3.10 to 3.13 against the "
+            "pull-request CI enforces, re-run across 3.11 to 3.13 against the "
             "merged state of testing, which no single pull request ever tested."
         ),
         min_tests=2500,
         min_passed=2500,
-        variants=("3.10", "3.11", "3.12", "3.13"),
+        variants=("3.11", "3.12", "3.13"),
     ),
     "e2e": Check(
         key="e2e",

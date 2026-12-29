@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from .doc_links import DOC_LANGUAGES, DOC_SECTION_KIND
 from .graph import GraphStore, _sanitize_name, identifier_words
 from .migrations import (
     FTS_STATE_METADATA_KEY,
@@ -76,6 +77,11 @@ _TEST_INTENT_WORDS = frozenset({
 # them: by kind, by a ``$`` path, or by naming a ``.json`` file.
 _JSON_RANK_PENALTY = 0.25
 
+# A Markdown or RST heading shares words with the code it describes: "Build
+# the graph" matches ``build_graph`` as well as the function does. Rank doc
+# sections below code unless the caller asks for them with kind="DocSection".
+_DOC_RANK_PENALTY = 0.25
+
 
 # ---------------------------------------------------------------------------
 # FTS5 index management
@@ -108,6 +114,11 @@ _FTS_DELTA_MIN_ROWS = 500
 
 # SQLite caps host parameters per statement; mirrors communities._SQL_BATCH.
 _FTS_SQL_BATCH = 450
+
+
+def _shown_text(text: str | None) -> str | None:
+    """Escape hidden characters in text taken from the source, with no cap."""
+    return _sanitize_name(text, max_len=None) if text else text
 
 
 def _ensure_fts_state_table(conn: sqlite3.Connection) -> None:
@@ -749,6 +760,7 @@ def _fts_search(
     limit: int = 50,
     kind: str | None = None,
     skip_json: bool = False,
+    skip_docs: bool = False,
 ) -> list[tuple[int, float]]:
     """Run an FTS5 BM25 search against the nodes_fts table.
 
@@ -758,7 +770,8 @@ def _fts_search(
     rows of another kind neither use up *limit* nor count as an answer. Without
     *kind*, ``_UNSEARCHED_KIND`` rows are left out there for the same reason.
     With *skip_json*, JSON rows are left out, so an expression that matches
-    only JSON falls through as it did before JSON was indexed.
+    only JSON falls through as it did before JSON was indexed. *skip_docs*
+    does the same for Markdown and RST rows.
 
     Returns list of ``(node_id, bm25_score)`` tuples. The BM25 score is
     negated so higher = better (FTS5 returns negative BM25).
@@ -790,6 +803,8 @@ def _fts_search(
         filters = (_UNSEARCHED_KIND,)
     if skip_json:
         conditions.append("nodes.language IS NOT 'json'")
+    if skip_docs:
+        conditions.append("COALESCE(nodes.language, '') NOT IN ('markdown', 'rst')")
     if len(conditions) > 1:
         # CROSS JOIN keeps the full-text index as the outer loop.
         sql = (  # nosec B608
@@ -960,31 +975,43 @@ def _fts_search_past_json(
     results: list[tuple[int, float]],
     limit: int,
     kind: Optional[str] = None,
+    *,
+    skip_json: bool = True,
+    skip_docs: bool = False,
 ) -> list[tuple[int, float]]:
-    """Add the best other matches when JSON rows take places in a full window.
+    """Add the best other matches when lower-ranked rows fill the window.
 
     On next-i18next, six ``translation.json`` files filled the window for
     "translation" and pushed ``appWithTranslation`` out of the results. The
     other rows are fetched on their own, up to *limit* of them, and merged in
     by score, so no number of JSON rows ahead of the code can hide it.
+    *skip_docs* does the same for Markdown and RST sections.
     """
-    if len(results) < limit:
+    if len(results) < limit or not (skip_json or skip_docs):
         return results
+    languages = [
+        *(["json"] if skip_json else []),
+        *(DOC_LANGUAGES if skip_docs else ()),
+    ]
     ids = [node_id for node_id, _ in results]
-    json_rows = 0
+    ranked_down = 0
     for start in range(0, len(ids), 450):
         batch = ids[start:start + 450]
         placeholders = ",".join("?" for _ in batch)
-        json_rows += conn.execute(
-            "SELECT count(*) FROM nodes WHERE language = 'json' "  # nosec B608
-            f"AND id IN ({placeholders})",
-            batch,
+        language_marks = ",".join("?" for _ in languages)
+        ranked_down += conn.execute(
+            "SELECT count(*) FROM nodes "  # nosec B608
+            f"WHERE language IN ({language_marks}) AND id IN ({placeholders})",
+            (*languages, *batch),
         ).fetchone()[0]
-    if not json_rows:
+    if not ranked_down:
         return results
     seen = set(ids)
     others = [
-        row for row in _fts_search(conn, query, limit=limit, kind=kind, skip_json=True)
+        row for row in _fts_search(
+            conn, query, limit=limit, kind=kind,
+            skip_json=skip_json, skip_docs=skip_docs,
+        )
         if row[0] not in seen
     ]
     if not others:
@@ -1054,10 +1081,16 @@ def hybrid_search(
         store, query, limit=fetch_limit, model=model, provider=provider, kind=kind,
     )
 
-    # JSON rows rank below code (``_JSON_RANK_PENALTY``), so they must not use
-    # up the window that code would otherwise fill, whatever the kind filter.
-    if fts_results and not _has_json_intent(query, kind):
-        fts_results = _fts_search_past_json(conn, query, fts_results, fetch_limit, kind)
+    # JSON rows and doc sections rank below code (``_JSON_RANK_PENALTY``,
+    # ``_DOC_RANK_PENALTY``), so they must not use up the window that code
+    # would otherwise fill, whatever the kind filter.
+    skip_json = not _has_json_intent(query, kind)
+    skip_docs = kind != DOC_SECTION_KIND
+    if fts_results and (skip_json or skip_docs):
+        fts_results = _fts_search_past_json(
+            conn, query, fts_results, fetch_limit, kind,
+            skip_json=skip_json, skip_docs=skip_docs,
+        )
 
     # ------ Phase 2: Merge via RRF or fallback ------
     if fts_results or emb_results:
@@ -1156,6 +1189,8 @@ def hybrid_search(
             boost *= 1.5
         if row["language"] == "json" and not json_intent:
             boost *= _JSON_RANK_PENALTY
+        if row["language"] in DOC_LANGUAGES and kind != DOC_SECTION_KIND:
+            boost *= _DOC_RANK_PENALTY
 
         if not test_intent:
             row_keys = row.keys()
@@ -1195,9 +1230,13 @@ def hybrid_search(
             "line_start": row["line_start"],
             "line_end": row["line_end"],
             "language": row["language"] or "",
-            "params": row["params"],
-            "return_type": row["return_type"],
-            "signature": row["signature"] if "signature" in row.keys() else None,
+            # These hold the name and text from the source, so they are
+            # escaped the same way, without the cap on names.
+            "params": _shown_text(row["params"]),
+            "return_type": _shown_text(row["return_type"]),
+            "signature": _shown_text(
+                row["signature"] if "signature" in row.keys() else None
+            ),
             "score": round(final_score, 6),
         })
         if _out_ids is not None:

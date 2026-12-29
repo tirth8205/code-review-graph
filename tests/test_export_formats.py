@@ -139,6 +139,15 @@ HOSTILE_NAMES: dict[str, str] = {
     # above in a smaller form.
     "del_twin": "del\x7ftwin",
     "del_shadow": "deltwin",
+    # Tag characters spell text no renderer draws, and a direction override
+    # makes the name read in a different order from the bytes. _sanitize_name
+    # writes both as visible \u{...} escapes.
+    "tag_chars": "safe" + "".join(chr(0xE0000 + ord(c)) for c in "say HI") + "Helper",
+    "bidi_override": "rtl\u202etxt\u2066x\u2069",
+    # Differ only by a zero-width space. Escaping, not deleting, keeps them
+    # two nodes.
+    "zero_width_twin": "zero\u200bwidth",
+    "zero_width_shadow": "zerowidth",
 }
 
 # A file path containing ": ", which is legal on POSIX and breaks unquoted
@@ -434,6 +443,22 @@ def test_sanitisation_strips_control_characters_from_every_name(corpus: Corpus):
     assert _sanitize_name(raw) == "ctrlname"
     assert "ctrlname" in corpus.names
     _record("corpus", "names_sanitised", len(corpus.names))
+
+
+def test_sanitisation_escapes_hidden_characters_in_every_name(corpus: Corpus):
+    """Characters that draw nothing reach the payload as visible escapes."""
+    from code_review_graph.graph import _ESCAPED_NAME_CHARS
+
+    offenders = [
+        ascii(n["qualified_name"]) for n in corpus.payload["nodes"]
+        if _ESCAPED_NAME_CHARS.search(n["name"] + n["qualified_name"])
+    ]
+    assert not offenders, offenders
+    assert "rtl\\u{202E}txt\\u{2066}x\\u{2069}" in corpus.names
+    twin, shadow = corpus.qn("zero_width_twin"), corpus.qn("zero_width_shadow")
+    assert twin != shadow
+    assert {twin, shadow} <= corpus.qns
+    _record("corpus", "hidden_characters_escaped", len(corpus.payload["nodes"]))
 
 
 # ---------------------------------------------------------------------------

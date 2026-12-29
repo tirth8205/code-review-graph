@@ -386,6 +386,15 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         candidate_file = file_of.get(candidate, "")
         if candidate_file == caller_file:
             return True
+        if (
+            language == "php"
+            and "\\" in scope.strip("\\")
+            and not php_namespace_backs(candidate_file, caller_file, scope)
+        ):
+            # A scope that names its namespace, such as
+            # ``Illuminate\Contracts\Config\Repository``, is not a class of the
+            # same short name declared elsewhere, whatever the imports say (#850).
+            return False
         if disambiguate([candidate], caller_file, class_name, language) is not None:
             return True
         folded = _fold(class_name, language)

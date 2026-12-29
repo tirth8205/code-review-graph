@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import logging
 import sqlite3
-import subprocess
 from datetime import date
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from code_review_graph.eval.benchmarks import (
     search_quality,
     token_efficiency,
 )
+from code_review_graph.git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +91,8 @@ def _assert_standalone_repo(repo_path: Path) -> None:
     developer's working tree instead of the test repo, discarding uncommitted
     work and resetting tracked files to an old commit.
     """
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+    proc = run_git(
+        ["rev-parse", "--show-toplevel"],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
@@ -129,8 +129,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
 
     if repo_path.exists():
         _assert_standalone_repo(repo_path)
-        proc = subprocess.run(
-            ["git", "fetch", "--all", "--tags"],
+        proc = run_git(
+            ["fetch", "--all", "--tags"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
@@ -140,8 +140,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
                 f"git fetch failed in {repo_path}: {proc.stderr.strip()}"
             )
     else:
-        proc = subprocess.run(
-            ["git", "clone", config["url"], str(repo_path)],
+        proc = run_git(
+            ["clone", config["url"], str(repo_path)],
             capture_output=True,
             text=True,
         )
@@ -152,8 +152,8 @@ def clone_or_update(config: dict, repos_dir: Path | None = None) -> Path:
 
     commit = config.get("commit", "HEAD")
     if commit != "HEAD":
-        proc = subprocess.run(
-            ["git", "checkout", commit],
+        proc = run_git(
+            ["checkout", commit],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
@@ -265,6 +265,86 @@ def _warn_if_semantic_index_missing(store, benchmark_names: list[str]) -> None:
     )
 
 
+def prepare_graph(
+    config: dict,
+    *,
+    embed: bool = False,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
+    benchmark_names: list[str] | None = None,
+):
+    """Clone or update one config's repository and build its graph.
+
+    Returns ``(repo_path, store)`` with the store open; the caller closes it.
+    """
+    # Resolve the repo path to an absolute Path before handing it to
+    # full_build / get_db_path so the stored qualified_names match what
+    # the CLI/MCP layer produces (those paths go through _get_store ->
+    # _validate_repo_root which .resolve()s). Without this, a later
+    # ``code-review-graph update --repo <relative>`` writes the same
+    # function under a new absolute-prefixed qualified_name, leaving the
+    # graph with duplicate nodes for the same source location.
+    repo_path = clone_or_update(config).resolve()
+    store = build_graph(
+        repo_path,
+        embed=embed,
+        embedding_provider=embedding_provider,
+        embedding_model=embedding_model,
+        benchmark_names=benchmark_names,
+    )
+    return repo_path, store
+
+
+def build_graph(
+    repo_path: Path,
+    *,
+    embed: bool = False,
+    embedding_provider: str | None = None,
+    embedding_model: str | None = None,
+    benchmark_names: list[str] | None = None,
+):
+    """Build the graph of a checkout that is already in place.
+
+    Returns the store open; the caller closes it. Shared by :func:`run_eval`
+    and the opt-in real-agent evaluation, so both measure the same graph. The
+    real-agent run times this step alone, as the clone is a cost both of its
+    arms share.
+    """
+    from code_review_graph.graph import GraphStore
+    from code_review_graph.incremental import full_build, get_db_path
+    from code_review_graph.postprocessing import run_post_processing
+
+    db_path = get_db_path(repo_path)
+    store = GraphStore(db_path)
+
+    try:
+        full_build(repo_path, store)
+        # full_build is the parsing-only primitive; the higher-level CLI/MCP
+        # wrappers run postprocessing on top. The eval framework bypasses
+        # those, so call it directly here. Without this, FTS5 stays empty
+        # and downstream benchmarks (token_efficiency, search_quality)
+        # silently produce useless results. See: search.rebuild_fts_index.
+        pp_result = run_post_processing(store)
+        for warning in pp_result.get("warnings", []):
+            logger.warning("  postprocessing: %s", warning)
+
+        # run_post_processing's embedding step is a refresh, not a bootstrap:
+        # refresh_embeddings() returns early on a graph with no existing
+        # vectors, by design, so no build path can silently load a model or
+        # incur API cost. The eval framework therefore has to build the index
+        # explicitly, or every semantic query returns zero hits and the
+        # affected rows are dropped from the aggregate as "no_graph_results".
+        if embed:
+            _build_embedding_index(
+                store, db_path, embedding_provider, embedding_model,
+            )
+        _warn_if_semantic_index_missing(store, benchmark_names or [])
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def run_eval(
     repos: list[str] | None = None,
     benchmarks: list[str] | None = None,
@@ -307,48 +387,13 @@ def run_eval(
         name = config["name"]
         logger.info("Evaluating %s...", name)
 
-        # Resolve the repo path to an absolute Path before handing it to
-        # full_build / get_db_path so the stored qualified_names match what
-        # the CLI/MCP layer produces (those paths go through _get_store ->
-        # _validate_repo_root which .resolve()s). Without this, a later
-        # ``code-review-graph update --repo <relative>`` writes the same
-        # function under a new absolute-prefixed qualified_name, leaving the
-        # graph with duplicate nodes for the same source location.
-        repo_path = clone_or_update(config).resolve()
-
-        # Build graph
-        from code_review_graph.graph import GraphStore
-        from code_review_graph.incremental import full_build, get_db_path
-        from code_review_graph.postprocessing import run_post_processing
-
-        db_path = get_db_path(repo_path)
-        store = GraphStore(db_path)
-
-        try:
-            full_build(repo_path, store)
-            # full_build is the parsing-only primitive; the higher-level CLI/MCP
-            # wrappers run postprocessing on top. The eval framework bypasses
-            # those, so call it directly here. Without this, FTS5 stays empty
-            # and downstream benchmarks (token_efficiency, search_quality)
-            # silently produce useless results. See: search.rebuild_fts_index.
-            pp_result = run_post_processing(store)
-            for warning in pp_result.get("warnings", []):
-                logger.warning("  postprocessing: %s", warning)
-
-            # run_post_processing's embedding step is a refresh, not a bootstrap:
-            # refresh_embeddings() returns early on a graph with no existing
-            # vectors, by design, so no build path can silently load a model or
-            # incur API cost. The eval framework therefore has to build the index
-            # explicitly, or every semantic query returns zero hits and the
-            # affected rows are dropped from the aggregate as "no_graph_results".
-            if embed:
-                _build_embedding_index(
-                    store, db_path, embedding_provider, embedding_model,
-                )
-            _warn_if_semantic_index_missing(store, benchmark_names)
-        except BaseException:
-            store.close()
-            raise
+        repo_path, store = prepare_graph(
+            config,
+            embed=embed,
+            embedding_provider=embedding_provider,
+            embedding_model=embedding_model,
+            benchmark_names=benchmark_names,
+        )
 
         # The embedding table is provider-scoped. A custom provider/model used
         # to build the index must also be used by every semantic query, or the

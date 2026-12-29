@@ -1951,8 +1951,7 @@ class TestWatcherUnderStress:
 # Poison one post-processing stage with a chosen sqlite3.OperationalError and
 # report the whole build result as JSON. An error constructed in Python carries
 # no ``sqlite_errorcode`` (the sqlite3 module sets that only on errors it
-# raises itself, and only from 3.11), so this drives the message fallback that
-# Python 3.10 relies on for every classification.
+# raises itself), so this drives the message fallback.
 _POISONED_BUILD = """
 import json, sqlite3, sys
 from code_review_graph.graph import GraphStore
@@ -2019,9 +2018,9 @@ class TestErrorClassification:
         run redoes the lost stage, and an error that will recur every run can
         never clear it.
 
-        Both errors here are raised by SQLite itself, so on Python 3.11+ this
-        exercises ``sqlite_errorcode``; the message fallback that 3.10 needs is
-        covered by the poisoned builds below.
+        Both errors here are raised by SQLite itself, so this exercises
+        ``sqlite_errorcode``; the message fallback is covered by the poisoned
+        builds below.
         """
         from code_review_graph.tools.build import is_lock_contention
 

@@ -11,18 +11,20 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from collections import deque
 from pathlib import Path
 from typing import Iterable, Optional
 
 from .constants import SECURITY_KEYWORDS as _SECURITY_KEYWORDS
 from .graph import FlowAdjacency, GraphNode, GraphStore, _sanitize_name
+from .parser import _repo_relative_path, normalize_file_path
 from .parser import is_test_file as _is_test_file
-from .parser import normalize_file_path
 
 logger = logging.getLogger(__name__)
 
 _SQL_BATCH = 450
+_LANGUAGES_WITH_TEST_ONLY_ROOTS = frozenset({"ruby", "java", "javascript", "typescript", "tsx"})
 
 
 def _escape_like_literal(value: str) -> str:
@@ -516,12 +518,12 @@ def detect_entry_points(
     # Scan all nodes for entry-point candidates.
     candidate_nodes = store.get_nodes_by_kind(["Function", "Test"])
 
-    # Ruby and Java test calls did not bind to the methods they call until
-    # recently, so a method used only by its tests was an entry point. Keep it
-    # one: being well tested must not hide a method from flow analysis.
+    # A resolved test caller should not hide a production entry point. Ruby
+    # and Java test methods and JS/TS test callbacks can be the only indexed
+    # callers of a feature that is invoked by a framework at runtime.
     called_outside_tests = (
         store.get_call_targets_outside_tests()
-        if any(node.language in ("ruby", "java") for node in candidate_nodes)
+        if any(node.language in _LANGUAGES_WITH_TEST_ONLY_ROOTS for node in candidate_nodes)
         else set()
     )
 
@@ -544,7 +546,7 @@ def detect_entry_points(
         # True root: no one calls this function.
         called = (
             called_outside_tests
-            if node.language in ("ruby", "java")
+            if node.language in _LANGUAGES_WITH_TEST_ONLY_ROOTS
             else called_qnames
         )
         is_entry = (
@@ -667,6 +669,26 @@ def trace_flows(
 # ---------------------------------------------------------------------------
 
 
+def is_security_sensitive(node: GraphNode, repo_root: Optional[str]) -> bool:
+    """Whether *node*'s name or in-repo location mentions a security keyword.
+
+    The qualified name begins with the file's absolute path, so matching it
+    whole would read the directories above the checkout too: a repository
+    cloned into ``design-system/`` (``sign``) or ``httpx/`` (``http``) would
+    flag every symbol. Only the path relative to *repo_root* counts, so an
+    ``auth/`` package inside the repository still does. With no known root an
+    absolute path cannot be placed, and only the symbol part is used. A File
+    node's name is its absolute path, so for a File only the relative path
+    counts.
+    """
+    file_part, sep, symbol = node.qualified_name.partition("::")
+    relative = _repo_relative_path(normalize_file_path(file_part), repo_root)
+    scoped = f"{relative}{sep}{symbol}" if relative is not None else symbol
+    name_lower = "" if node.kind == "File" else node.name.lower()
+    scoped_lower = scoped.lower()
+    return any(kw in name_lower or kw in scoped_lower for kw in _SECURITY_KEYWORDS)
+
+
 def compute_criticality(flow: dict, adj: FlowAdjacency) -> float:
     """Score a flow from 0.0 to 1.0 based on multiple weighted factors.
 
@@ -708,14 +730,7 @@ def compute_criticality(flow: dict, adj: FlowAdjacency) -> float:
     external_score = min(external_count / 5.0, 1.0)
 
     # --- Security sensitivity (0.0 - 1.0) ---
-    security_hits = 0
-    for n in nodes:
-        name_lower = n.name.lower()
-        qn_lower = n.qualified_name.lower()
-        for kw in _SECURITY_KEYWORDS:
-            if kw in name_lower or kw in qn_lower:
-                security_hits += 1
-                break  # Count each node at most once.
+    security_hits = sum(1 for n in nodes if is_security_sensitive(n, adj.repo_root))
     security_score = min(security_hits / max(len(nodes), 1), 1.0)
 
     # --- Test coverage gap (0.0 - 1.0) ---
@@ -1036,6 +1051,52 @@ def get_flows(
     return results
 
 
+def _flow_details(
+    store: GraphStore,
+    rows: Iterable[sqlite3.Row],
+    step_by_id: dict[int, Optional[dict]],
+) -> list[dict]:
+    """Build the full flow dict, steps included, for each ``flows`` row.
+
+    *step_by_id* holds the step of every node loaded so far, ``None`` for a
+    node that no longer exists. Pass the same dict again to load each node
+    only once. Every flow gets its own copies of the steps.
+    """
+    paths: list[tuple[sqlite3.Row, list[int]]] = [
+        (row, json.loads(row["path_json"])) for row in rows
+    ]
+
+    missing = {nid for _, path_ids in paths for nid in path_ids if nid not in step_by_id}
+    step_by_id.update(dict.fromkeys(missing))
+    for node in store.iter_nodes_by_ids(missing):
+        step_by_id[node.id] = {
+            "node_id": node.id,
+            "name": _sanitize_name(node.name),
+            "kind": node.kind,
+            "file": node.file_path,
+            "line_start": node.line_start,
+            "line_end": node.line_end,
+            "qualified_name": _sanitize_name(node.qualified_name),
+        }
+
+    return [
+        {
+            "id": row["id"],
+            "name": _sanitize_name(row["name"]),
+            "entry_point_id": row["entry_point_id"],
+            "depth": row["depth"],
+            "node_count": row["node_count"],
+            "file_count": row["file_count"],
+            "criticality": row["criticality"],
+            "path": path_ids,
+            "steps": [step.copy() for nid in path_ids if (step := step_by_id[nid])],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row, path_ids in paths
+    ]
+
+
 def get_flow_by_id(store: GraphStore, flow_id: int) -> Optional[dict]:
     """Retrieve a single flow with full path details.
 
@@ -1048,37 +1109,7 @@ def get_flow_by_id(store: GraphStore, flow_id: int) -> Optional[dict]:
     ).fetchone()
     if row is None:
         return None
-
-    path_ids: list[int] = json.loads(row["path_json"])
-
-    # Build detailed step info.
-    steps: list[dict] = []
-    for nid in path_ids:
-        node = store.get_node_by_id(nid)
-        if node:
-            steps.append({
-                "node_id": node.id,
-                "name": _sanitize_name(node.name),
-                "kind": node.kind,
-                "file": node.file_path,
-                "line_start": node.line_start,
-                "line_end": node.line_end,
-                "qualified_name": _sanitize_name(node.qualified_name),
-            })
-
-    return {
-        "id": row["id"],
-        "name": _sanitize_name(row["name"]),
-        "entry_point_id": row["entry_point_id"],
-        "depth": row["depth"],
-        "node_count": row["node_count"],
-        "file_count": row["file_count"],
-        "criticality": row["criticality"],
-        "path": path_ids,
-        "steps": steps,
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+    return _flow_details(store, [row], {})[0]
 
 
 def get_affected_flows(
@@ -1110,10 +1141,19 @@ def get_affected_flows(
         return {"affected_flows": [], "total": 0}
 
     affected: list[dict] = []
-    for fid in flow_ids:
-        flow = get_flow_by_id(store, fid)
-        if flow:
-            affected.append(flow)
+    step_by_id: dict[int, Optional[dict]] = {}
+    for start in range(0, len(flow_ids), _SQL_BATCH):
+        batch = flow_ids[start:start + _SQL_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        rows = {
+            row["id"]: row
+            for row in store._conn.execute(  # nosec B608
+                f"SELECT * FROM flows WHERE id IN ({placeholders})", batch,
+            )
+        }
+        # Keep the order of flow_ids: the sort below leaves ties in it.
+        ordered = [rows[fid] for fid in batch if fid in rows]
+        affected.extend(_flow_details(store, ordered, step_by_id))
 
     # Sort by criticality descending.
     affected.sort(key=lambda f: f.get("criticality", 0), reverse=True)

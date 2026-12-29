@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..constants import crg_home
+from ..git_runner import enclosing_bare_git_dir, run_git
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import find_project_root, get_db_path
 from ..parser import normalize_file_path
@@ -36,15 +42,14 @@ def _read_live_git_head(root: Path) -> str | None:
     if not (root / ".git").exists():
         return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"],
+        result = run_git(
+            ["rev-parse", "--verify", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=str(root),
             timeout=_PROVENANCE_GIT_TIMEOUT_SECONDS,
-            stdin=subprocess.DEVNULL,
             check=False,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -174,28 +179,264 @@ _BUILTIN_CALL_NAMES: set[str] = {
 }
 
 
+#: Roots the person running crg named: ``serve --repo``, a CLI ``--repo`` or
+#: the folder a CLI command ran in. Only these may be one of the broad folders
+#: :func:`_broad_root_reason` names. A root that came in a tool call never is.
+_trusted_roots: dict[str, int] = {}
+_trusted_roots_lock = threading.Lock()
+
+
+def _path_key(path: Path) -> str:
+    """Compare paths the way the file system does: Windows ignores case."""
+    return os.path.normcase(str(path))
+
+
+def _stat(path: "Path | str") -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except (OSError, ValueError):  # missing, unreadable, or a NUL in the name
+        return None
+
+
+def _same_file(a: os.stat_result | None, b: os.stat_result | None) -> bool:
+    """``os.path.samestat``, but never for a file system with no file numbers.
+
+    Some (FAT and exFAT on Windows) report 0 for every file, which would make
+    every folder on the disk look like every other.
+    """
+    if a is None or b is None or not a.st_ino or not b.st_ino:
+        return False
+    return os.path.samestat(a, b)
+
+
+def _same_folder(a: Path, a_stat: os.stat_result | None, b: Path) -> bool:
+    """Whether *a* and *b* are one folder, however each is spelt.
+
+    The spelling alone is not enough. A disk that ignores letter case, a macOS
+    firmlink (``/System/Volumes/Data/Users``), a Windows admin share or a bind
+    mount each give one folder several spellings that ``resolve()`` leaves
+    as they are. The file system's own identity for the folder does not
+    change, so compare that too.
+    """
+    if _path_key(a) == _path_key(b):
+        return True
+    return a_stat is not None and _same_file(a_stat, _stat(b))
+
+
+def _home_folders() -> list[Path]:
+    """The home folders of the account running crg, resolved.
+
+    ``HOME`` (``USERPROFILE`` on Windows) comes first. Whatever started crg
+    can change it, so the account's own home counts too: the one in the
+    account database on POSIX, ``HOMEDRIVE`` plus ``HOMEPATH`` on Windows.
+    """
+    spellings: list[str] = []
+    try:
+        spellings.append(str(Path.home()))
+    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        pass
+    if os.name == "nt":
+        drive = os.environ.get("HOMEDRIVE", "")
+        rest = os.environ.get("HOMEPATH", "")
+        if drive and rest:
+            spellings.append(drive + rest)
+    else:
+        try:
+            import pwd
+
+            spellings.append(pwd.getpwuid(os.getuid()).pw_dir)
+        except (AttributeError, ImportError, KeyError, OSError):  # no entry for this user id
+            pass
+    homes: list[Path] = []
+    for spelling in spellings:
+        if not spelling:
+            continue
+        try:
+            home = Path(spelling).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if all(_path_key(home) != _path_key(seen) for seen in homes):
+            homes.append(home)
+    return homes
+
+
+def _holds_home(resolved: Path, target: os.stat_result | None, home: Path) -> bool:
+    """Whether *resolved* is a folder above *home*, however either is spelt.
+
+    Besides each folder above home, this asks whether *resolved* plus the
+    rest of home's path reaches home itself, which also catches a spelling
+    with no matching parent, such as ``/System/Volumes/Data`` on macOS.
+    """
+    home_stat = _stat(home)
+    for parent in home.parents:
+        if _same_folder(resolved, target, parent):
+            return True
+        if target is None or home_stat is None:
+            continue
+        try:
+            # lstat: a link named like home that points at it does not make
+            # the folder holding the link a folder above home.
+            below = os.lstat(resolved / home.relative_to(parent))
+        except (OSError, ValueError):
+            continue
+        if _same_file(below, home_stat):
+            return True
+    return False
+
+
+def _crg_state_folder() -> Path | None:
+    try:
+        return crg_home().resolve()
+    except (KeyError, OSError, RuntimeError):
+        return None
+
+
+def _broad_root_reason(resolved: Path) -> str | None:
+    """Why *resolved* is too broad to be a root a tool call names, if it is.
+
+    The home folder holds keys and settings, not one project, and crg makes
+    its own state folder there, which looks like a project marker. So the
+    home folder, any folder above it and crg's state folder are never taken
+    from a tool call, even when one holds a ``.git`` (a dotfiles repository).
+    Each is matched by what it is on disk, not only by how it is spelt.
+    """
+    target = _stat(resolved)
+    homes = _home_folders()
+    for home in homes:
+        if _same_folder(resolved, target, home):
+            return "is your home folder"
+    for home in homes:
+        if _holds_home(resolved, target, home):
+            return "holds your home folder"
+    if _same_folder(resolved, target, Path(resolved.anchor)):
+        return "is the top of the file system"
+    state = _crg_state_folder()
+    if state is not None and _same_folder(resolved, target, state):
+        return "is code-review-graph's own state folder"
+    return None
+
+
+def _is_trusted_root(resolved: Path) -> bool:
+    """Whether the person running crg named *resolved*, however it is spelt."""
+    target = _stat(resolved)
+    named = os.environ.get("CRG_REPO_ROOT", "").strip()
+    if named:
+        try:
+            if _same_folder(resolved, target, Path(named).expanduser().resolve()):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+    with _trusted_roots_lock:
+        keys = list(_trusted_roots)
+    return any(_same_folder(resolved, target, Path(key)) for key in keys)
+
+
+def trust_repo_root(path: "Path | str | None") -> str | None:
+    """Let *path* be served even if it is the home folder.
+
+    Only for a root the person running crg named, never for one a tool call
+    sent. Returns a token for :func:`release_repo_root`, or None for no path.
+    """
+    if not path:
+        return None
+    try:
+        key = _path_key(Path(path).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    with _trusted_roots_lock:
+        _trusted_roots[key] = _trusted_roots.get(key, 0) + 1
+    return key
+
+
+def release_repo_root(token: str | None) -> None:
+    """Undo one :func:`trust_repo_root`."""
+    if token is None:
+        return
+    with _trusted_roots_lock:
+        count = _trusted_roots.get(token, 0) - 1
+        if count > 0:
+            _trusted_roots[token] = count
+        else:
+            _trusted_roots.pop(token, None)
+
+
+@contextmanager
+def trusted_repo_root(path: "Path | str | None") -> Iterator[None]:
+    """:func:`trust_repo_root` for the length of a ``with`` block."""
+    token = trust_repo_root(path)
+    try:
+        yield
+    finally:
+        release_repo_root(token)
+
+
+def _is_state_folder(marker: Path) -> bool:
+    """Whether *marker* is crg's own state folder, however it is spelt."""
+    state = _crg_state_folder()
+    if state is None:
+        return False
+    try:
+        resolved = marker.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return _same_folder(resolved, _stat(resolved), state)
+
+
 def _validate_repo_root(path: "Path | str") -> Path:
     """Validate that a path is a plausible project root.
 
     Ensures the path is an existing directory that contains a ``.git``,
     ``.svn``, or ``.code-review-graph`` directory, preventing arbitrary
     file-system traversal via the ``repo_root`` parameter.
+
+    Unless the person running crg named the root themselves (see
+    :func:`trust_repo_root` and ``CRG_REPO_ROOT``), it may also not be the
+    home folder, a folder above it or crg's state folder, and crg's state
+    folder does not count as a ``.code-review-graph`` marker: crg makes
+    ``~/.code-review-graph`` itself.
+
+    A folder git would read as a bare repository, or one inside it, is
+    refused too: a clone can commit a bare repository's files, and git would
+    then take that folder's ``config`` as the repository's own.
     """
     resolved = Path(path).resolve()
+    trusted = _is_trusted_root(resolved)
+    if not trusted:
+        reason = _broad_root_reason(resolved)
+        if reason is not None:
+            raise ValueError(
+                f"repo_root {reason}, not a project root: {resolved}. Pass the "
+                "project's own folder as repo_root. To serve this folder on "
+                "purpose, start the server with --repo or set CRG_REPO_ROOT."
+            )
     if not resolved.is_dir():
         raise ValueError(
             f"repo_root is not an existing directory: {resolved}"
         )
+    marker = resolved / ".code-review-graph"
     has_vcs = (
         (resolved / ".git").exists()
         or (resolved / ".svn").exists()
-        or (resolved / ".code-review-graph").exists()
+        or (marker.exists() and (trusted or not _is_state_folder(marker)))
     )
+    if not has_vcs and marker.exists():
+        raise ValueError(
+            f"repo_root holds only code-review-graph's own state folder, "
+            f"so it is not a project root: {resolved}. Pass the project's own "
+            "folder as repo_root. To serve this folder on purpose, start the "
+            "server with --repo or set CRG_REPO_ROOT."
+        )
     if not has_vcs:
         raise ValueError(
             f"repo_root does not look like a project root "
             f"(no .git, .svn, or .code-review-graph directory found): "
             f"{resolved}"
+        )
+    bare = enclosing_bare_git_dir(resolved)
+    if bare is not None:
+        raise ValueError(
+            f"repo_root is inside a folder Git reads as a bare repository ({bare}); "
+            "pass the folder of a checkout instead"
         )
     return resolved
 

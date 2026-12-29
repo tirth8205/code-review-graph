@@ -10,10 +10,11 @@ Usage:
     code-review-graph watch
     code-review-graph status
     code-review-graph serve [--auto-watch] [--http] [--host ADDR] [--port PORT] [--multi-repo]
+                            [--allow-remote] [--allow-host NAME]
     code-review-graph mcp [--auto-watch]
     code-review-graph visualize
     code-review-graph wiki
-    code-review-graph detect-changes [--base BASE] [--brief]
+    code-review-graph detect-changes [--base BASE] [--brief] [--data-dir PATH]
     code-review-graph register <path> [--alias name]
     code-review-graph unregister <path_or_alias>
     code-review-graph repos
@@ -31,11 +32,11 @@ from __future__ import annotations
 import sys
 
 # Python version check — must come before any other imports
-if sys.version_info < (3, 10):
-    print("code-review-graph requires Python 3.10 or higher.")
+if sys.version_info < (3, 11):
+    print("code-review-graph requires Python 3.11 or higher.")
     print(f"  You are running Python {sys.version}")
     print()
-    print("Install Python 3.10+: https://www.python.org/downloads/")
+    print("Install Python 3.11+: https://www.python.org/downloads/")
     sys.exit(1)
 
 import argparse
@@ -45,6 +46,7 @@ import fnmatch
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 from functools import partial
@@ -147,10 +149,10 @@ def _print_banner() -> None:
 """)
 
 
-#: Every command a user types, grouped, with one short line each. The three
-#: hook commands (``enrich``, ``hook-update``, ``hook-status``) are left out
-#: on purpose: only the hooks ``install`` writes call them. A test holds this
-#: list to the parser, so a new command cannot be left off.
+#: Every command a user types, grouped, with one short line each. The hook
+#: commands (``enrich``, ``hook-update``, ``hook-status``, ``hook-sync``) are
+#: left out on purpose: only the hooks ``install`` writes call them. A test
+#: holds this list to the parser, so a new command cannot be left off.
 _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Set up", (
         ("install", "Set up the MCP server, hooks and skills for your AI tools"),
@@ -199,7 +201,7 @@ _BANNER_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 
 #: Commands only the hooks ``install`` writes call. Hidden from ``--help``
 #: and from the banner, and never offered as a "did you mean".
-_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status"})
+_HIDDEN_COMMANDS = frozenset({"enrich", "hook-update", "hook-status", "hook-sync"})
 
 
 def _banner_commands(bold: str, green: str, reset: str) -> str:
@@ -955,12 +957,33 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_seconds(value: str) -> float:
+    """Parse a finite number of seconds, zero or more."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be zero or more seconds")
+    return parsed
+
+
 def _positive_int(value: str) -> int:
     """Parse a positive integer for CLI limits."""
     parsed = _non_negative_int(value)
     if parsed == 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return parsed
+
+
+def _allowed_host_arg(value: str) -> str:
+    """Parse ``serve --allow-host``; a port, wildcard or path is a usage error."""
+    from .http_origin_guard import normalize_allowed_host
+
+    try:
+        return normalize_allowed_host(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _detail_sections_arg(value: str) -> tuple[str, ...]:
@@ -985,6 +1008,28 @@ _GRAPH_TOOL_COMMANDS = {
     "large-functions",
     "refactor",
 }
+
+#: ``query`` and ``search`` answer with hits. With ``--detail-level terse``
+#: their exit code says whether there were any, so a script can branch on it
+#: without reading the output. The other levels keep exit 0 once the query ran.
+_HIT_COMMANDS = frozenset({"query", "search"})
+
+#: Exit code for a terse ``query`` when the target name means more than one node.
+EXIT_AMBIGUOUS = 3
+
+#: Exit code for a terse ``query`` or ``search`` when nothing matched.
+EXIT_NOT_FOUND = 4
+
+_QUERY_DETAIL_LEVELS = ("standard", "minimal", "terse")
+_QUERY_DETAIL_HELP = (
+    "standard (default): full JSON; minimal: smaller JSON; terse: one "
+    "'<path>:<line>  <name>' line per hit, the path from the repository root"
+)
+_HIT_EXIT_CODES_HELP = (
+    "Exit codes with --detail-level terse: 0 hits; 1 error; 2 bad usage; 3 the "
+    "query target means more than one symbol; 4 nothing matched. Other levels "
+    "exit 0 once the query ran, as before."
+)
 
 
 _PATH_REPO_COMMANDS = frozenset({
@@ -1045,6 +1090,81 @@ def _find_explicit_repo_root(start: Path) -> "Path | None":
         if current == current.parent:
             return None
         current = current.parent
+
+
+#: ``eval`` flags that only mean something with ``--real-agent``.
+_REAL_AGENT_ONLY_FLAGS = (
+    ("model", "--model"),
+    ("max_turns", "--max-turns"),
+    ("effort", "--effort"),
+    ("question", "--question"),
+    ("dry_run", "--dry-run"),
+)
+
+
+def _refuse_real_agent_only_flags(args) -> None:
+    """A real-agent setting without ``--real-agent`` is a mistake: say so."""
+    given = [
+        flag for attr, flag in _REAL_AGENT_ONLY_FLAGS
+        if getattr(args, attr, None) not in (None, False)
+    ]
+    if given:
+        raise CodeReviewGraphError(
+            f"{', '.join(given)} only works with --real-agent"
+        )
+
+
+def _split_names(value: str | None) -> list[str] | None:
+    names = [part.strip() for part in (value or "").split(",") if part.strip()]
+    return names or None
+
+
+def _run_real_agent_eval(args) -> None:
+    """``eval --real-agent``: the opt-in, paid real-model evaluation."""
+    from .eval import real_agent
+
+    clashing = [
+        flag for attr, flag in (
+            ("benchmark", "--benchmark"), ("run_all", "--all"), ("report", "--report"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if clashing:
+        raise CodeReviewGraphError(
+            f"--real-agent runs on its own; drop {', '.join(clashing)}"
+        )
+    model = args.model or real_agent.DEFAULT_MODEL
+    max_turns = real_agent.DEFAULT_MAX_TURNS if args.max_turns is None else args.max_turns
+    real_agent.validate_settings(model, max_turns, args.effort)
+    repos = _split_names(args.repo)
+    question_ids = _split_names(args.question)
+
+    questions = real_agent.select_questions(
+        real_agent.load_rubric(), repos, question_ids,
+    )
+    print(real_agent.plan(questions, model=model, max_turns=max_turns))
+    if args.dry_run:
+        print("Dry run: nothing was cloned, built or sent.")
+        return
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    result = real_agent.run_real_agent_eval(
+        repos=repos,
+        question_ids=question_ids,
+        model=model,
+        max_turns=max_turns,
+        effort=args.effort,
+        output_dir=args.output_dir,
+        embed=args.embed,
+        embedding_provider=args.embed_provider,
+        embedding_model=args.embed_model,
+    )
+    agg = result["aggregate"]
+    print(
+        f"\nCompared {agg['compared']} of {agg['questions']} question(s): crg won "
+        f"{agg['wins']}, tied {agg['ties']}, lost {agg['losses']}."
+    )
+    print(f"Summary: {result['summary_path']}")
 
 
 def _handle_doctor(args) -> None:
@@ -1135,17 +1255,77 @@ def _handle_context_history(args) -> None:
         print(f"\nRecording is off. Set {ch.HISTORY_ENV}=1 to add new calls.")
 
 
+def _answer_exit_code(result: dict) -> int:
+    """The exit code for a terse ``query`` or ``search`` answer.
+
+    0 for hits, 3 for a target that means more than one node, 4 when
+    nothing matched, and 1 for an answer that is an error.
+    """
+    status = result.get("status")
+    if status == "ambiguous":
+        return EXIT_AMBIGUOUS
+    if status == "not_found":
+        return EXIT_NOT_FOUND
+    if status == "error":
+        return 1
+    if result.get("skipped") is True:
+        # callers_of on a common builtin such as ``map`` searched nothing, so
+        # it must not say nothing matched; the note on stderr says why.
+        return 0
+    if result.get("search_incomplete") is True:
+        # path_to stopped at its visit limit, so a route may still exist: that
+        # is not "nothing matched". The note on stderr says so.
+        return 0
+    if result.get("pattern") == "path_to" and result.get("target") == result.get("to"):
+        # A node reaches itself in no hops: an answer, not a miss.
+        return 0
+    count = result.get("result_count")
+    if status == "ok" and isinstance(count, int) and not isinstance(count, bool) and count == 0:
+        return EXIT_NOT_FOUND
+    return 0
+
+
+def _print_terse_answer(result: dict) -> None:
+    """Print a terse answer: one row per line on stdout, notes on stderr.
+
+    stdout holds only rows, so it can be read line by line. For an ambiguous
+    target the rows are the nodes it could mean.
+    """
+    status = result.get("status")
+    if status == "error":
+        message = result.get("error") or result.get("summary") or "the query failed"
+        print(f"Error: {message}", file=sys.stderr)
+        return
+    for key in ("summary", "confidence"):
+        note = result.get(key)
+        if isinstance(note, str) and note:
+            print(note, file=sys.stderr)
+    sys.stderr.flush()
+    rows = result.get("candidates" if status == "ambiguous" else "results") or []
+    for row in rows:
+        if isinstance(row, str):
+            print(row)
+
+
 def _run_graph_tool_command(args, repo_root: Path) -> None:
-    """Run one graph-tool CLI wrapper and emit exactly one JSON value."""
+    """Run one graph-tool CLI wrapper and emit its answer.
+
+    Every command prints exactly one JSON value, except ``query`` and
+    ``search`` with ``--detail-level terse``, which print one row per line
+    and exit with :func:`_answer_exit_code`.
+    """
     from . import tools
 
     root = str(repo_root)
+    detail = getattr(args, "detail_level", None) if args.command in _HIT_COMMANDS else None
     if args.command == "query":
         result = tools.query_graph(
             pattern=args.pattern,
             target=args.target,
             repo_root=root,
             **({"to": args.to} if args.to else {}),
+            **({"detail_level": detail} if detail else {}),
+            **({"depth": args.depth} if args.depth is not None else {}),
         )
     elif args.command == "impact":
         result = tools.get_impact_radius(
@@ -1156,6 +1336,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             base=args.base,
             detail_level=args.detail_level,
             max_files=args.max_files,
+            **({"targets": args.targets} if args.targets else {}),
         )
     elif args.command == "search":
         result = tools.semantic_search_nodes(
@@ -1163,6 +1344,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             kind=args.kind,
             limit=args.limit,
             repo_root=root,
+            **({"detail_level": detail} if detail else {}),
         )
     elif args.command == "flows":
         result = tools.list_flows(
@@ -1213,7 +1395,15 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             file_pattern=args.path,
             repo_root=root,
         )
-    print(json.dumps(result, indent=2, default=str))
+    if detail != "terse":
+        # The JSON levels keep their exit code: 0 once the query ran.
+        print(json.dumps(result, indent=2, default=str))
+        return
+    _print_terse_answer(result)
+    code = _answer_exit_code(result)
+    if code:
+        sys.stdout.flush()
+        raise SystemExit(code)
 
 
 #: Exit code for "another writer holds the lock; nothing was done".
@@ -1239,6 +1429,25 @@ def _exit_if_contended(result: dict) -> None:
     sys.exit(EXIT_TEMPFAIL)
 
 
+def _report_pending_passes(result: dict, quiet: bool) -> None:
+    """Say when a run did extra passes for changes made while it ran.
+
+    Those passes are for runs that stood down and left a note; one that could
+    not finish leaves its notes for the next update, which is worth a warning.
+    """
+    passes = result.get("pending_passes")
+    if passes and not quiet:
+        print(f"Also ran {passes} more pass(es) for changes made during the run.")
+    if result.get("pending_background") and not quiet:
+        print("Started an update in the background for changes made since.")
+    if result.get("pending_left"):
+        print(
+            "Warning: some changes made during the run are left for the next "
+            "update. Run 'code-review-graph update' to add them now.",
+            file=sys.stderr,
+        )
+
+
 def _warn_failed_files(result: dict) -> None:
     """Report files that failed to parse; their previous graph rows are kept."""
     failed = result.get("errors") or []
@@ -1251,6 +1460,19 @@ def _warn_failed_files(result: dict) -> None:
         f"{names}{extra}",
         file=sys.stderr,
     )
+
+
+def _print_build_summary(result: dict) -> None:
+    """Print the short summary a build or update ends with, if it has one.
+
+    Files no parser reads, the slowest files with the line that skips each,
+    and a note when the repository is too small for the graph to help much.
+    See :mod:`code_review_graph.build_summary`.
+    """
+    from .build_summary import render_lines
+
+    for line in render_lines(result.get("build_summary")):
+        print(line)
 
 
 def _open_graph_store(db_path: Path, command: str):
@@ -1338,6 +1560,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             )
             if result.get("errors"):
                 print(f"Errors: {len(result['errors'])}")
+            _print_build_summary(result)
             if parsed == 0 and not result.get("errors"):
                 # An empty graph is a working build of the wrong folder far
                 # more often than a project with nothing in it.
@@ -1349,6 +1572,7 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                 )
             elif parsed:
                 print(_BUILD_NEXT_STEP)
+        _report_pending_passes(result, args.quiet)
 
     elif args.command == "update":
         pp = (
@@ -1387,10 +1611,16 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             if result.get("build_type") == "full":
                 # No usable incremental base (fresh/legacy graph, or the
                 # last-synced commit was lost to a rewrite/shallow clone),
-                # so the update fell back to a full rebuild.
+                # so the update fell back to a full rebuild. Or the parser
+                # changed since the last full build, so every file was re-read.
                 parsed = result.get("files_parsed", 0)
+                why = (
+                    "the parser changed since the last full build"
+                    if result.get("recovery_reason") == "parser_changed"
+                    else "no usable incremental base"
+                )
                 print(
-                    f"Full rebuild (no usable incremental base): "
+                    f"Full rebuild ({why}): "
                     f"{parsed} files, {nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
@@ -1401,7 +1631,9 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                     f"{nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
+            _print_build_summary(result)
         _warn_failed_files(result)
+        _report_pending_passes(result, args.quiet)
 
         # --brief: append a one-line change-impact summary with the same
         # estimated context-savings approximation that detect-changes uses.
@@ -1458,6 +1690,9 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
                             store.close()
                     finally:
                         brief_lock.release()
+                from .tools.build import run_pending_updates
+
+                run_pending_updates(repo_root, db_path)
 
 
 def _print_savings_panel(
@@ -1568,6 +1803,11 @@ def _handle_forget(args, repo_root: Path, db_path: Path, *, legacy: bool = False
         finally:
             if lock is not None:
                 lock.release()
+                # Also after an early return: an update that started
+                # meanwhile stood down and left a note.
+                from .tools.build import run_pending_updates
+
+                run_pending_updates(repo_root, db_path)
 
 
 def main() -> None:
@@ -2035,7 +2275,8 @@ def build_parser() -> argparse.ArgumentParser:
     embed_cmd.add_argument(
         "--model",
         default=None,
-        help="Embedding model. For local: HuggingFace ID (default all-MiniLM-L6-v2); "
+        help="Embedding model. For local: a Hugging Face ID or a folder written "
+             "as ./path (default: CRG_EMBEDDING_MODEL, else all-MiniLM-L6-v2); "
              "for openai/google/minimax/voyage: provider-specific model ID.",
     )
     embed_cmd.add_argument(
@@ -2154,7 +2395,10 @@ def build_parser() -> argparse.ArgumentParser:
     vis_cmd.add_argument(
         "--serve",
         action="store_true",
-        help="Start a local HTTP server to view the visualisation (localhost:8765)",
+        help=(
+            "Serve the visualisation on localhost:8765 (only the page, its D3 "
+            "copy and its --sidecar file)"
+        ),
     )
     vis_group = vis_cmd.add_argument_group(
         "neighbourhood view",
@@ -2317,6 +2561,43 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Model for --embed (default: the provider's own default)",
     )
+    eval_cmd.add_argument(
+        "--real-agent",
+        action="store_true",
+        help=(
+            "Opt in to the real-agent evaluation: ask a model the rubric's "
+            "review questions with and without crg's tools. Calls a paid API: "
+            "needs ANTHROPIC_API_KEY and never runs in CI. See "
+            "docs/REPRODUCING.md for the cost"
+        ),
+    )
+    eval_cmd.add_argument(
+        "--model",
+        default=None,
+        help="Model for --real-agent (default: claude-sonnet-5-5)",
+    )
+    eval_cmd.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Most model calls per question and arm, for --real-agent (default: 15)",
+    )
+    eval_cmd.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help="Effort level for --real-agent (default: the model's own)",
+    )
+    eval_cmd.add_argument(
+        "--question",
+        default=None,
+        help="Comma-separated rubric question ids, for --real-agent (default: all)",
+    )
+    eval_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --real-agent: print what would run and the most API calls, then stop",
+    )
 
     # detect-changes
     detect_cmd = sub.add_parser(
@@ -2336,6 +2617,10 @@ def build_parser() -> argparse.ArgumentParser:
              "full JSON. Read-only against the existing graph.",
     )
     detect_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    detect_cmd.add_argument(
+        "--data-dir",
+        help="Directory containing an existing graph.db for this invocation",
+    )
     detect_cmd.add_argument(
         "--churn",
         action="store_true",
@@ -2386,6 +2671,34 @@ def build_parser() -> argparse.ArgumentParser:
         description="Hook command: show graph status for the folder named in "
                     "the event read from stdin.",
     )
+    hook_sync_cmd = sub.add_parser(
+        "hook-sync",
+        description="Hook command, for the Git post-checkout, post-merge, "
+                    "post-rewrite and pre-commit hooks: update the graph in the "
+                    "background at low priority, flows included, and return at "
+                    "once, or after --max-wait seconds at most. One "
+                    "update runs at a time and at most one more waits; the rest "
+                    "are not needed. It logs to hook-sync.log in the graph's data "
+                    "folder. Set CRG_HOOK_TIMEOUT to stop an update that runs "
+                    "longer than that many seconds.",
+    )
+    hook_sync_cmd.add_argument(
+        "--repo", default=None, help="Repository root (default: the Git work tree here)"
+    )
+    hook_sync_cmd.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run the update here and wait for it, instead of in the background. "
+             "Exits 75 when an update already waiting will do the work.",
+    )
+    hook_sync_cmd.add_argument(
+        "--max-wait",
+        type=_non_negative_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="Wait this long at most for the background update, then return "
+             "and leave it running (the pre-commit hook uses this).",
+    )
 
     # dead-code
     dead_cmd = sub.add_parser(
@@ -2423,7 +2736,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Graph tool wrappers
-    query_cmd = sub.add_parser("query", help="Query graph relationships")
+    query_cmd = sub.add_parser(
+        "query", help="Query graph relationships", epilog=_HIT_EXIT_CODES_HELP,
+    )
     from .constants import QUERY_PATTERNS
 
     query_cmd.add_argument(
@@ -2436,6 +2751,14 @@ def build_parser() -> argparse.ArgumentParser:
     query_cmd.add_argument(
         "--to", default=None, help="For path_to: the node or file to reach",
     )
+    query_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
+    )
+    query_cmd.add_argument(
+        "--depth", type=_positive_int, default=None,
+        help="For callers_of and callees_of: hops to walk (default 1; more than 5 is cut to 5)",
+    )
     query_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
     impact_cmd = sub.add_parser("impact", help="Analyse the blast radius of changes")
@@ -2444,6 +2767,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         help="Changed files (auto-detected when omitted)",
+    )
+    impact_cmd.add_argument(
+        "--targets",
+        nargs="+",
+        default=None,
+        metavar="SYMBOL",
+        help="Symbols to start from, by qualified or plain name (at most 50)",
     )
     impact_cmd.add_argument("--depth", type=_non_negative_int, default=2)
     impact_cmd.add_argument("--max-results", type=_positive_int, default=500)
@@ -2458,7 +2788,9 @@ def build_parser() -> argparse.ArgumentParser:
     impact_cmd.add_argument("--base", default="HEAD~1")
     impact_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
-    search_cmd = sub.add_parser("search", help="Search graph entities")
+    search_cmd = sub.add_parser(
+        "search", help="Search graph entities", epilog=_HIT_EXIT_CODES_HELP,
+    )
     search_cmd.add_argument("query", help="Search string")
     search_cmd.add_argument(
         "--kind",
@@ -2469,6 +2801,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     search_cmd.add_argument("--limit", type=_positive_int, default=20)
+    search_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
+    )
     search_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
     flows_cmd = sub.add_parser("flows", help="List stored execution flows")
@@ -2572,7 +2908,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--host",
         default=None,
         metavar="ADDR",
-        help="Bind address for --http (default: 127.0.0.1)",
+        help=(
+            "Bind address for --http (default: 127.0.0.1); an address that is not "
+            "localhost needs --allow-remote"
+        ),
     )
     serve_cmd.add_argument(
         "--port",
@@ -2585,8 +2924,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--multi-repo",
         action="store_true",
         help=(
-            "With --http, serve every registered repository from one server; "
+            "Serve every registered repository from one server; "
             "each tool call must name one in repo_root"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help=(
+            "With --http, allow a --host that is not localhost. Anyone who can "
+            "reach the server can then run every tool; there is no login"
+        ),
+    )
+    serve_cmd.add_argument(
+        "--allow-host",
+        action="append",
+        type=_allowed_host_arg,
+        default=None,
+        metavar="NAME",
+        help=(
+            "With --allow-remote, also accept NAME in the Host header, such as a "
+            "container service name (repeatable). IP addresses, localhost and the "
+            "--host name are always accepted"
         ),
     )
 
@@ -2684,6 +3043,8 @@ def build_parser() -> argparse.ArgumentParser:
         "daemon": daemon_cmd,
         "visualize": vis_cmd,
         "detect-changes": detect_cmd,
+        "query": query_cmd,
+        "impact": impact_cmd,
     })
     return ap
 
@@ -2742,6 +3103,26 @@ def _dispatch() -> None:
     ):
         _SUBCOMMANDS["refactor"].error("rename requires --old-name and --new-name")
 
+    if args.command == "query" and args.depth not in (None, 1):
+        from .constants import DEPTH_PATTERNS
+
+        if args.pattern not in DEPTH_PATTERNS:
+            _SUBCOMMANDS["query"].error(
+                "--depth applies to callers_of and callees_of only; "
+                "use impact --targets for a wider radius"
+            )
+
+    if args.command == "impact" and args.targets:
+        from .constants import MAX_IMPACT_TARGETS
+
+        if any(not target.strip() for target in args.targets):
+            _SUBCOMMANDS["impact"].error("--targets takes symbol names, not empty values")
+        if len({target.strip() for target in args.targets}) > MAX_IMPACT_TARGETS:
+            _SUBCOMMANDS["impact"].error(
+                f"--targets takes at most {MAX_IMPACT_TARGETS} symbols; "
+                "use --files for a larger change"
+            )
+
     if args.command == "detect-changes" and args.details and args.brief:
         # The extra sections are JSON for a renderer; the panel has no room
         # for them, and dropping them without a word would look like a bug.
@@ -2759,6 +3140,16 @@ def _dispatch() -> None:
 
         run_hook()
         return
+
+    if args.command == "hook-sync":
+        from . import hook_update
+
+        if args.foreground:
+            # Warnings from the update go to the log, with the time they happened.
+            hook_update.log_to_stderr()
+        sys.exit(hook_update.run_sync_hook(
+            args.repo, foreground=args.foreground, max_wait=args.max_wait,
+        ))
 
     if args.command in {"hook-update", "hook-status"}:
         from . import hook_update
@@ -2804,10 +3195,12 @@ def _dispatch() -> None:
             )
             raise SystemExit(1)
         from .context_history import recorded_as
+        from .tools._common import trusted_repo_root
 
         # ``impact`` and ``architecture`` run the MCP tool bodies; the
         # context history log names the command that was typed instead.
-        with recorded_as(args.command):
+        # The root came from the command line, so it may be any folder.
+        with recorded_as(args.command), trusted_repo_root(repo_root):
             _run_graph_tool_command(args, repo_root)
         return
 
@@ -2829,11 +3222,22 @@ def _dispatch() -> None:
                 _SUBCOMMANDS["serve"].error("--port requires --http")
             if args.host is not None and not args.http:
                 _SUBCOMMANDS["serve"].error("--host requires --http")
+            if args.allow_remote and not args.http:
+                _SUBCOMMANDS["serve"].error("--allow-remote requires --http")
+            if args.allow_host and not args.allow_remote:
+                _SUBCOMMANDS["serve"].error("--allow-host requires --allow-remote")
+            if args.http and args.host is not None and not args.allow_remote:
+                from .http_origin_guard import is_loopback_bind
+
+                if not is_loopback_bind(args.host):
+                    _SUBCOMMANDS["serve"].error(
+                        f"--host {args.host!r} is not localhost, so anyone who can "
+                        "reach it could run every tool; add --allow-remote to do "
+                        "this on purpose"
+                    )
         multi_repo = getattr(args, "multi_repo", False)
         if multi_repo:
             serve_parser = _SUBCOMMANDS["serve"]
-            if not args.http:
-                serve_parser.error("--multi-repo requires --http")
             if multi_worktree:
                 serve_parser.error("--multi-repo cannot be combined with --multi-worktree")
             if args.repo:
@@ -2888,7 +3292,11 @@ def _dispatch() -> None:
                     port=port,
                     tools=args.tools,
                     multi_repo=multi_repo,
+                    allow_remote=args.allow_remote,
+                    allowed_hosts=tuple(args.allow_host or ()),
                 )
+            elif multi_repo:
+                serve_main(tools=args.tools, multi_repo=True)
             else:
                 serve_main(repo_root=args.repo, auto_watch=auto_watch, tools=args.tools)
         else:
@@ -2926,6 +3334,11 @@ def _dispatch() -> None:
     if args.command == "eval":
         from .eval.reporter import generate_full_report, generate_readme_tables
         from .eval.runner import run_eval
+
+        if getattr(args, "real_agent", False):
+            _run_real_agent_eval(args)
+            return
+        _refuse_real_agent_only_flags(args)
 
         if getattr(args, "report", False):
             output_dir = Path(getattr(args, "output_dir", None) or "evaluate/results")
@@ -3090,16 +3503,18 @@ def _dispatch() -> None:
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
         _ensure_project_marker(repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.build import run_postprocess
 
-        result = run_postprocess(
-            flows=not getattr(args, "no_flows", False),
-            communities=not getattr(args, "no_communities", False),
-            fts=not getattr(args, "no_fts", False),
-            repo_root=str(repo_root),
-            wait_for_lock=getattr(args, "wait", False),
-            **embedding_refresh_kwargs,
-        )
+        with trusted_repo_root(repo_root):
+            result = run_postprocess(
+                flows=not getattr(args, "no_flows", False),
+                communities=not getattr(args, "no_communities", False),
+                fts=not getattr(args, "no_fts", False),
+                repo_root=str(repo_root),
+                wait_for_lock=getattr(args, "wait", False),
+                **embedding_refresh_kwargs,
+            )
         _exit_if_contended(result)
         parts = []
         if result.get("flows_detected"):
@@ -3124,14 +3539,16 @@ def _dispatch() -> None:
     if args.command == "embed":
         repo_root = Path(args.repo) if args.repo else find_project_root()
         _handle_data_dir_option(args, repo_root)
+        from .tools._common import trusted_repo_root
         from .tools.docs import embed_graph
 
-        result = embed_graph(
-            repo_root=str(repo_root),
-            model=args.model,
-            provider=args.provider,
-            wait_for_lock=args.wait,
-        )
+        with trusted_repo_root(repo_root):
+            result = embed_graph(
+                repo_root=str(repo_root),
+                model=args.model,
+                provider=args.provider,
+                wait_for_lock=args.wait,
+            )
         _exit_if_contended(result)
         if result.get("status") == "error":
             logging.error(result.get("error", "embed_graph failed"))
@@ -3190,7 +3607,11 @@ def _dispatch() -> None:
         _handle_data_dir_option(args, repo_root)
 
     if args.command in ("build", "update"):
-        _handle_build_update(args, repo_root, embedding_refresh_kwargs)
+        from .tools._common import trusted_repo_root
+
+        # The root came from the command line, so it may be any folder.
+        with trusted_repo_root(repo_root):
+            _handle_build_update(args, repo_root, embedding_refresh_kwargs)
         return
 
     legacy_pending = False
@@ -3266,9 +3687,11 @@ def _dispatch() -> None:
 
         elif args.command == "status":
             from .build_state import BUILD_IN_PROGRESS, read_build_state
+            from .parser_epoch import check_store
             from .tools.build import build_was_interrupted
 
             stats = store.get_stats()
+            parser_check = check_store(store)
             interrupted = build_was_interrupted(store)
             files_missing = read_build_state(store) == BUILD_IN_PROGRESS
             stored_branch = store.get_metadata("git_branch")
@@ -3298,6 +3721,7 @@ def _dispatch() -> None:
                     "svn_branch": stored_svn_branch,
                     "svn_revision": stored_rev,
                     "build_incomplete": interrupted,
+                    "parser": parser_check.to_json(),
                 }))
             elif not args.quiet:
                 print(f"Nodes: {stats.total_nodes}")
@@ -3322,6 +3746,14 @@ def _dispatch() -> None:
                         "post-processing finished, so search and flows may be "
                         "missing. Run 'code-review-graph update' to repair it."
                     )
+                if parser_check.message:
+                    # Same shape as the build-state line above. A current
+                    # record has a message only for files still to re-parse.
+                    label = (
+                        "" if parser_check.state == "current"
+                        else f"{parser_check.state.upper()} - "
+                    )
+                    print(f"Parser: {label}{parser_check.message}")
                 if stored_branch:
                     print(f"Built on branch: {stored_branch}")
                 if stored_sha:
@@ -3455,35 +3887,24 @@ def _dispatch() -> None:
                 if getattr(args, "sidecar", False):
                     print(f"Payload sidecar: {html_path.parent / 'graph.data.js'}")
                 if getattr(args, "serve", False):
-                    import functools
-                    import http.server
+                    from .visualize_server import serve_page
 
-                    serve_dir = html_path.parent
-                    port = 8765
-                    http_handler = functools.partial(
-                        http.server.SimpleHTTPRequestHandler,
-                        directory=str(serve_dir),
-                    )
-                    print(f"Serving at http://localhost:{port}/graph.html")
-                    print("Press Ctrl+C to stop.")
-                    with http.server.HTTPServer(("localhost", port), http_handler) as httpd:
-                        try:
-                            httpd.serve_forever()
-                        except KeyboardInterrupt:
-                            print("\nServer stopped.")
+                    # Serves only the page, its D3 copy and this run's
+                    # sidecar, never the rest of the data folder.
+                    serve_page(html_path, sidecar=getattr(args, "sidecar", False))
                 else:
                     print("Open in browser to explore.")
 
         elif args.command == "wiki":
             from .incremental import get_data_dir
-            from .wiki import generate_wiki
+            from .wiki import generate_wiki, wiki_dir_for
 
             if getattr(args, "data_dir", None):
                 data_dir = Path(args.data_dir).expanduser().resolve()
                 data_dir.mkdir(parents=True, exist_ok=True)
             else:
                 data_dir = get_data_dir(repo_root)
-            wiki_dir = data_dir / "wiki"
+            wiki_dir = wiki_dir_for(data_dir)
             result = generate_wiki(store, wiki_dir, force=args.force)
             total = result["pages_generated"] + result["pages_updated"] + result["pages_unchanged"]
             print(

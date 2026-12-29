@@ -340,12 +340,17 @@ def _handle_status(_args: argparse.Namespace) -> None:
 
 def _handle_logs(args: argparse.Namespace) -> None:
     """Show daemon or per-repo log files."""
-    from .daemon import load_config
+    from .daemon import load_config, watcher_log_path
 
     config = load_config()
 
     if args.repo:
-        log_file = config.log_dir / f"{args.repo}.log"
+        # An alias names a file in the log folder; a path is refused.
+        try:
+            log_file = watcher_log_path(config.log_dir, args.repo)
+        except ValueError as exc:
+            print(f"Error: {exc}. Run 'crg-daemon status' to list the aliases.")
+            sys.exit(1)
     else:
         log_file = config.log_dir / "daemon.log"
 

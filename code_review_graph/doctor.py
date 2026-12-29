@@ -7,7 +7,9 @@ is easy to see once it is named:
   which then refuses a graph a newer copy wrote;
 * there is no graph yet, or it was built at another commit;
 * the last build did not finish;
-* hooks are missing, or cannot find the program they call.
+* the graph was parsed by another parser than this copy's;
+* hooks are missing, or cannot find the program they call;
+* the last update a git hook started in the background failed.
 
 ``doctor`` reads files and runs ``--version`` on each copy it finds. It never
 writes, and it never starts a download: an unpinned ``uvx`` entry with no
@@ -33,6 +35,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .constants import PY310_CLI_ARGS, PY310_CLI_BOOTSTRAP, SAFE_PATH_CLI_ARGS
+from .git_runner import run_git
 
 OK = "ok"
 INFO = "info"
@@ -49,30 +53,71 @@ _UV_TOOL_LINE_RE = re.compile(r"^code-review-graph v(\S+)", re.MULTILINE)
 _PINNED_SPEC_RE = re.compile(r"^code-review-graph(?:\[[^\]]*\])?(?:==|@)(\d[^\s,;]*)$")
 _PYTHON_RE = re.compile(r"\Apythonw?[0-9]*(?:\.[0-9]+)*\Z")
 # A hook written by a later release may name the program by its full path, or
-# a Python that runs it with -m, instead of looking it up on PATH.
+# a Python that runs it, instead of looking it up on PATH. That Python runs it
+# with ``-m``, ``-P -m`` or the ``-c`` bootstrap 2.4.0.1 wrote on Python 3.10.
 _ABSOLUTE_PROGRAM_RE = re.compile(
     r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*code-review-graph(?:\.exe)?)(?=["'\s]|$)""",
     re.MULTILINE,
 )
+_RUNS_PACKAGE_RE = (
+    r"""\s+(?:(?:-P\s+)?-m\s+code_review_graph\b|-c\s+["']?"""
+    + re.escape(PY310_CLI_BOOTSTRAP)
+    + ")"
+)
 _ABSOLUTE_PYTHON_RE = re.compile(
-    r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*pythonw?[0-9.]*(?:\.exe)?)"""
-    r"""["']?\s+-m\s+code_review_graph\b""",
+    r"""(?:^|[\s"'])((?:/|[A-Za-z]:[\\/])[^\s"']*pythonw?[0-9.]*(?:\.exe)?)["']?"""
+    + _RUNS_PACKAGE_RE,
     re.MULTILINE,
 )
 # ``install`` puts that Python in single quotes, so a folder name may hold spaces.
 _QUOTED_PYTHON_RE = re.compile(
-    r"""'((?:/|[A-Za-z]:[\\/])[^']*pythonw?[0-9.]*(?:\.exe)?)'\s+-m\s+code_review_graph\b""",
+    r"""'((?:/|[A-Za-z]:[\\/])[^']*pythonw?[0-9.]*(?:\.exe)?)'""" + _RUNS_PACKAGE_RE,
+)
+# What an MCP entry puts after its Python to run this package, by release.
+_PLAIN_MODULE_ARGS = ["-m", "code_review_graph"]
+_PYTHON_RUNS_PACKAGE_ARGS = (
+    _PLAIN_MODULE_ARGS,
+    list(SAFE_PATH_CLI_ARGS),
+    list(PY310_CLI_ARGS),
+)
+# A Python started with a plain ``-m`` (no ``-P``) looks in the folder it starts
+# in, the project, before the installed modules. MCP entries and hooks written
+# before ``-P`` start this way; ``install`` rewrites them.
+_PLAIN_MODULE_RUN_RE = re.compile(r"""pythonw?[0-9.]*(?:\.exe)?["']?\s+-m\s+code_review_graph\b""")
+_PLAIN_MODULE_RUN = (
+    "with -m and no -P, so Python loads modules from the project folder before "
+    "the installed ones"
 )
 # A hook ``install`` wrote from a ``uvx`` or ``uv tool`` copy runs ``uvx``.
 _UVX_HOOK_RE = re.compile(r"(?:^|[\s;&|({])uvx\s+code-review-graph\b", re.MULTILINE)
 
 _GIT_HOOK_NAMES = ("pre-commit", "post-checkout", "post-merge", "post-rewrite")
+_GIT_SYNC_HOOK_NAMES = ("post-checkout", "post-merge", "post-rewrite")
 _HOOK_MARKERS = ("code-review-graph", "code_review_graph", "crg-")
+# A sync or pre-commit block up to 2.4.0.1 ran ``update --quiet`` while Git
+# waited; one written since runs ``hook-sync``, which updates in the background.
+_FOREGROUND_SYNC_RE = re.compile(r"\bupdate\s+--quiet\b")
+# An outcome line in the background update's log (see ``hook_update._note``).
+_SYNC_OUTCOME_RE = re.compile(r"^\S+ \S+ \[pid \d+\] (done|fail|timeout): (.*)$")
+_SYNC_LOG_TAIL_BYTES = 64 * 1024
 
 _UPGRADE_ANY = (
     "pip install -U code-review-graph, pipx upgrade code-review-graph or "
     "uv tool upgrade code-review-graph, whichever installed it"
 )
+
+
+def _py310_fix(what: str) -> str:
+    """The fix for an entry or hooks still on the ``-c`` start-up 2.4.0.1 wrote on 3.10.
+
+    pip on Python 3.10 stops at 2.4.0.1, so upgrading in place cannot help.
+    """
+    runs = "This entry runs" if what == "entry" else "These hooks run"
+    return (
+        f"{runs} Python 3.10, which code-review-graph no longer supports. Run "
+        f"code-review-graph install again from Python 3.11 or newer to rewrite the {what}."
+    )
+
 
 
 @dataclass
@@ -164,6 +209,27 @@ def _run_quietly(argv: list[str], cwd: Path | None) -> str | None:
     return (result.stdout or "") + (result.stderr or "")
 
 
+def _git_quietly(args: list[str], root: Path) -> str | None:
+    """Run ``git <args>`` in ``root`` and return its output, or None when it failed."""
+    try:
+        result = run_git(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(root),
+            env={**os.environ, "NO_COLOR": "1"},
+            timeout=_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "") + (result.stderr or "")
+
+
 class _Prober:
     """Ask each copy for its version once per run."""
 
@@ -230,8 +296,19 @@ def copies_on_path(path_env: str | None = None) -> list[Path]:
 
 
 def _version_key(version: str) -> tuple[int, ...] | None:
-    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-    return tuple(int(part) for part in match.groups()) if match else None
+    """The release numbers of ``version``, as many as it has, for ordering.
+
+    A release can have four numbers, as 2.4.0.1 does, which comes after 2.4.0
+    and before 2.4.1. Trailing zeros are dropped so 2.4.0 and 2.4.0.0 are equal.
+    Anything after the numbers, such as ``rc1``, is ignored.
+    """
+    match = re.match(r"\d+(?:\.\d+)+", version)
+    if match is None:
+        return None
+    parts = [int(part) for part in match.group(0).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _older_than_this(version: str) -> bool | None:
@@ -422,7 +499,9 @@ def resolve_mcp_entry(tokens: list[str], root: Path, prober: _Prober) -> _Resolv
             "poetry run code-review-graph --version"
         ))
 
-    if _PYTHON_RE.match(launcher) and rest[:2] == ["-m", "code_review_graph"]:
+    if _PYTHON_RE.match(launcher) and any(
+        rest[: len(args)] == args for args in _PYTHON_RUNS_PACKAGE_ARGS
+    ):
         python = tokens[0]
         if _program_doctor_may_run(python, root) is None:
             return _Resolved(None, _NOT_RUN)
@@ -483,10 +562,20 @@ def check_mcp_entries(
         elif found.version == __version__:
             findings.append(Finding(OK, f"{label} runs {found.version} ({found.source})."))
         else:
+            runs_py310 = (
+                _PYTHON_RE.match(_launcher(tokens[0])) is not None
+                and tokens[1:3] == list(PY310_CLI_ARGS)
+            )
             findings.append(Finding(
                 FAIL,
                 f"{label} runs {found.version}, not {__version__} ({found.source}).",
+                _py310_fix("entry") if runs_py310 else
                 _mismatch_fix(found.version, "the copy the MCP entry runs", found.upgrade),
+            ))
+        if _PYTHON_RE.match(_launcher(tokens[0])) and tokens[1:3] == _PLAIN_MODULE_ARGS:
+            findings.append(Finding(
+                FAIL, f"{label} starts code-review-graph {_PLAIN_MODULE_RUN}.",
+                "Run code-review-graph install again to rewrite the entry.",
             ))
     return entries, findings
 
@@ -507,7 +596,7 @@ def _live_head(root: Path) -> str | None:
     """The checked-out commit, or None outside git or before the first commit."""
     if not (root / ".git").exists():
         return None
-    output = _run_quietly(["git", "rev-parse", "--verify", "HEAD"], root)
+    output = _git_quietly(["rev-parse", "--verify", "HEAD"], root)
     return output.strip().splitlines()[0] if output and output.strip() else None
 
 
@@ -534,10 +623,17 @@ def _holds_commits_since(root: Path, db_path: Path, built: str) -> bool:
 
 def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
     from .build_state import BUILD_STATE_KEY, INCOMPLETE_BUILD_STATES
+    from .data_links import refuse_linked_database
+    from .errors import DataFolderError
     from .incremental import get_db_path
     from .migrations import LATEST_VERSION, get_schema_version
+    from .parser_epoch import CHECK_KEYS
 
-    db_path = get_db_path(root, read_only=True)
+    try:
+        db_path = get_db_path(root, read_only=True)
+        refuse_linked_database(db_path)
+    except DataFolderError as exc:
+        return {"path": None, "exists": False}, [Finding(FAIL, str(exc))]
     info: dict[str, Any] = {
         "path": str(db_path),
         "exists": db_path.is_file(),
@@ -551,9 +647,13 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
         conn = sqlite3.connect(_read_only_uri(db_path), uri=True, timeout=2)
         try:
             schema = get_schema_version(conn)
+            keys = tuple(dict.fromkeys(
+                (BUILD_STATE_KEY, "git_head_sha", "last_updated", *CHECK_KEYS)
+            ))
             metadata = dict(conn.execute(
-                "SELECT key, value FROM metadata WHERE key IN (?, ?, ?)",
-                (BUILD_STATE_KEY, "git_head_sha", "last_updated"),
+                "SELECT key, value FROM metadata WHERE key IN "  # nosec B608
+                f"({', '.join('?' for _ in keys)})",
+                keys,
             ).fetchall())
             nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
             files = conn.execute(
@@ -624,7 +724,35 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
         findings.append(Finding(
             INFO, f"{summary}. Cannot tell which commit it was built at.",
         ))
+    info["parser"], parser_finding = _check_parser(metadata, files)
+    findings.append(parser_finding)
     return info, findings
+
+
+def _check_parser(metadata: dict[str, Any], files: int) -> tuple[dict[str, Any], Finding]:
+    """Whether this copy's parser wrote the graph's rows. Never a failure.
+
+    The graph still answers; at worst some rows are out of date, and the
+    message says which command puts that right.
+    """
+    from .parser_epoch import NEWER, check_parser_record
+
+    check = check_parser_record(metadata.get, lambda: files)
+    if check.problem is None:
+        return check.to_json(), Finding(OK, f"Parser: {check.description}.")
+    if check.fix_command:
+        fix = f"Run: {check.fix_command}"
+    elif check.state == NEWER:
+        fix = f"Upgrade this copy ({_UPGRADE_ANY}), or run: code-review-graph build"
+    else:
+        # Only files that failed to parse: no command puts them right.
+        fix = check.fix or ""
+    # The fix line names the command. For ``update`` the sentence says what
+    # it will do, since a plain update is not an obvious answer.
+    parts = [check.problem, check.note]
+    if check.fix_command == "code-review-graph update":
+        parts.append(check.fix)
+    return check.to_json(), Finding(WARN, " ".join(p for p in parts if p), fix)
 
 
 # ---------------------------------------------------------------------------
@@ -633,7 +761,7 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
 
 
 def _git_hooks_dir(root: Path) -> Path | None:
-    output = _run_quietly(["git", "rev-parse", "--git-path", "hooks"], root)
+    output = _git_quietly(["rev-parse", "--git-path", "hooks"], root)
     if output and output.strip():
         return root / output.strip().splitlines()[0]
     fallback = root / ".git" / "hooks"
@@ -654,6 +782,88 @@ def _runners(text: str) -> set[str]:
     if _UVX_HOOK_RE.search(text):
         named.add("uvx")
     return named or {"PATH"}
+
+
+def _sync_block_waits(text: str, pre_commit: bool = False) -> bool:
+    """True when ``text`` holds a sync (or pre-commit) block that updates while Git waits."""
+    from .skills import (
+        _GIT_HOOK_BEGIN_MARKER,
+        _GIT_HOOK_END_MARKER,
+        _GIT_SYNC_HOOK_BEGIN_MARKER,
+        _GIT_SYNC_HOOK_END_MARKER,
+        _git_hook_block_span,
+    )
+
+    begin, end = (
+        (_GIT_HOOK_BEGIN_MARKER, _GIT_HOOK_END_MARKER) if pre_commit
+        else (_GIT_SYNC_HOOK_BEGIN_MARKER, _GIT_SYNC_HOOK_END_MARKER)
+    )
+    span = _git_hook_block_span(text, 0, begin, end)
+    if span is None:
+        return False
+    block = text[span[0]:span[1]]
+    return "hook-sync" not in block and _FOREGROUND_SYNC_RE.search(block) is not None
+
+
+def _last_background_update(root: Path) -> tuple[str, str, Path] | None:
+    """``(outcome, message, log)`` for the last background update that ended.
+
+    A log that is a link, or sits in a data folder that is one, is ignored. The
+    message is made safe to print: the log is a file a repository can ship.
+    """
+    from .graph import _sanitize_name
+    from .hook_update import open_data_file, sync_log_path
+
+    path = sync_log_path(root, create=False)
+    if path is None:
+        return None
+    try:
+        with os.fdopen(open_data_file(path, os.O_RDONLY), "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _SYNC_LOG_TAIL_BYTES))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        match = _SYNC_OUTCOME_RE.match(line.strip())
+        if match:
+            message = _sanitize_name(match.group(2), max_len=None)
+            if len(message) > 200:
+                message = _sanitize_name(match.group(2), max_len=197) + "..."
+            return match.group(1), message, path
+    return None
+
+
+def _check_background_updates(root: Path, waits: list[str]) -> list[Finding]:
+    """What the Git sync hooks' background updates say about themselves."""
+    findings: list[Finding] = []
+    if waits:
+        which = (
+            f"git {waits[0]} hook updates" if len(waits) == 1
+            else f"git {', '.join(waits)} hooks update"
+        )
+        findings.append(Finding(
+            INFO,
+            f"The {which} the graph while Git waits. Run code-review-graph "
+            "install again to update it in the background instead.",
+        ))
+    last = _last_background_update(root)
+    if last is None or last[0] == "done":
+        return findings
+    outcome, message, log = last
+    if outcome == "timeout":
+        findings.append(Finding(
+            WARN,
+            f"The last background graph update a git hook started was stopped: {message}",
+            f"Raise or unset CRG_HOOK_TIMEOUT, or run: code-review-graph update. Log: {log}",
+        ))
+    else:
+        findings.append(Finding(
+            WARN,
+            f"The last background graph update a git hook started failed: {message}",
+            f"See {log}, then run: code-review-graph update",
+        ))
+    return findings
 
 
 def _settings_hook_events(path: Path) -> list[str]:
@@ -726,7 +936,11 @@ def check_hooks(
 ) -> tuple[list[dict[str, Any]], list[Finding]]:
     hooks: list[dict[str, Any]] = []
     runners: set[str] = set()
+    plain_module_run = False
+    py310_bootstrap = False
 
+    sync_hooks: list[str] = []
+    sync_hooks_wait: list[str] = []
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is not None:
         names: list[str] = []
@@ -739,6 +953,12 @@ def check_hooks(
             if _ours(text):
                 names.append(name)
                 runners.update(_runners(text))
+                plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+                py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
+                if name in _GIT_SYNC_HOOK_NAMES or "hook-sync" in text:
+                    sync_hooks.append(name)
+                if _sync_block_waits(text, pre_commit=name == "pre-commit"):
+                    sync_hooks_wait.append(name)
         if names:
             hooks.append({"where": "git", "file": str(hooks_dir), "events": names})
 
@@ -750,6 +970,8 @@ def check_hooks(
             hooks.append({"where": label, "file": str(path), "events": events})
             text = path.read_text(encoding="utf-8", errors="replace")
             runners.update(_runners(text))
+            plain_module_run |= bool(_PLAIN_MODULE_RUN_RE.search(text))
+            py310_bootstrap |= PY310_CLI_BOOTSTRAP in text
 
     findings: list[Finding] = []
     if not hooks:
@@ -762,6 +984,13 @@ def check_hooks(
 
     listed = "; ".join(f"{h['where']} {', '.join(h['events'])}" for h in hooks)
     findings.append(Finding(OK, f"Hooks: {listed}."))
+    if sync_hooks or sync_hooks_wait:
+        findings.extend(_check_background_updates(root, sync_hooks_wait))
+    if plain_module_run:
+        findings.append(Finding(
+            FAIL, f"The hooks start code-review-graph {_PLAIN_MODULE_RUN}.",
+            "Run code-review-graph install again to rewrite the hooks.",
+        ))
     if "PATH" in runners and not path_copies:
         findings.append(Finding(
             WARN,
@@ -779,9 +1008,10 @@ def check_hooks(
                 "Run code-review-graph install again to rewrite the hooks.",
             ))
             continue
+        is_python = _PYTHON_RE.match(_launcher(runner)) is not None
         argv = (
             [runner, "-I", "-m", "code_review_graph", "--version"]
-            if _PYTHON_RE.match(_launcher(runner)) else [runner, "--version"]
+            if is_python else [runner, "--version"]
         )
         version = prober.version(argv)
         if version is None:
@@ -792,6 +1022,7 @@ def check_hooks(
         elif version != __version__:
             findings.append(Finding(
                 FAIL, f"The hooks run {runner}, which is {version}, not {__version__}.",
+                _py310_fix("hooks") if is_python and py310_bootstrap else
                 _mismatch_fix(version, f"the copy at {runner}", _upgrade_for(runner)),
             ))
     return hooks, findings

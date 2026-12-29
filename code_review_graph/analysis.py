@@ -13,7 +13,8 @@ from .constants import (
     IMPORT_CONTEXT_PARENT_PACKAGE,
     IMPORT_CONTEXT_TYPE_ONLY,
 )
-from .graph import GraphEdge, GraphStore, _sanitize_name
+from .doc_links import is_doc_link, is_doc_section
+from .graph import GraphEdge, GraphNode, GraphStore, _sanitize_name
 from .parser import normalize_file_path
 
 logger = logging.getLogger(__name__)
@@ -24,14 +25,25 @@ _MAX_CYCLE_FILES = 10
 _MAX_CYCLE_HOPS = 10
 
 
+def _code_edges(edges: list[GraphEdge]) -> list[GraphEdge]:
+    """*edges* without the links from Markdown and RST sections to code."""
+    return [e for e in edges if not (e.kind == "REFERENCES" and is_doc_link(e.extra))]
+
+
+def _code_nodes(nodes: list[GraphNode]) -> list[GraphNode]:
+    """*nodes* without the Markdown and RST sections."""
+    return [n for n in nodes if not is_doc_section(n.kind, n.language)]
+
+
 def find_hub_nodes(store: GraphStore, top_n: int = 10) -> list[dict]:
     """Find the most connected nodes (highest in+out degree), excluding File nodes.
 
     Returns list of dicts with: name, qualified_name, kind, file,
     in_degree, out_degree, total_degree, community_id
     """
-    # Build degree counts from all edges
-    edges = store.get_all_edges()
+    # Build degree counts from all edges. Doc links are prose naming code,
+    # not structure, so they neither make a hub nor count toward one.
+    edges = _code_edges(store.get_all_edges())
     in_degree: dict[str, int] = Counter()
     out_degree: dict[str, int] = Counter()
     for e in edges:
@@ -39,7 +51,7 @@ def find_hub_nodes(store: GraphStore, top_n: int = 10) -> list[dict]:
         in_degree[e.target_qualified] += 1
 
     # Get all non-File nodes
-    nodes = store.get_all_nodes(exclude_files=True)
+    nodes = _code_nodes(store.get_all_nodes(exclude_files=True))
     community_map = store.get_all_community_ids()
 
     scored = []
@@ -256,8 +268,9 @@ def find_knowledge_gaps(
     - single_file_communities: entire community in one file
     - import_cycles: files that import each other (see find_import_cycles)
     """
-    edges = store.get_all_edges()
-    nodes = store.get_all_nodes(exclude_files=True)
+    edges = _code_edges(store.get_all_edges())
+    # A doc section with no link to code is not an isolated piece of code.
+    nodes = _code_nodes(store.get_all_nodes(exclude_files=True))
     community_map = store.get_all_community_ids()
 
     # Build degree map
@@ -300,7 +313,7 @@ def find_knowledge_gaps(
         if size < 3:
             thin.append({
                 "community_id": cid,
-                "name": str(c["name"]),
+                "name": _sanitize_name(str(c["name"])),
                 "size": size,
             })
 
@@ -332,7 +345,7 @@ def find_knowledge_gaps(
         if len(files) == 1 and size >= 3:
             single_file.append({
                 "community_id": cid,
-                "name": str(c["name"]),
+                "name": _sanitize_name(str(c["name"])),
                 "size": size,
                 "file": next(iter(files)),
             })
@@ -358,7 +371,9 @@ def find_surprising_connections(
     - Cross-file-type: test calling production or vice versa
     - Non-standard edge kind for the node types
     """
-    edges = store.get_all_edges()
+    # A doc naming code in another language and community would top this
+    # list every time, and says nothing about the code's design.
+    edges = _code_edges(store.get_all_edges())
     nodes = store.get_all_nodes(exclude_files=True)
     community_map = store.get_all_community_ids()
 

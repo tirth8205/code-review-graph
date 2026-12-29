@@ -130,6 +130,7 @@ class Harness:
         self.sqlite_connects: list[tuple] = []
         self.main_error: BaseException | None = None
         self.main_thread: threading.Thread | None = None
+        self.redispatch_thread: threading.Thread | None = None
         self.threads_before = set(threading.enumerate())
         self.stdio_before = incremental._MCP_STDIO_ACTIVE
 
@@ -165,9 +166,10 @@ class Harness:
     # -- boundary doubles -------------------------------------------------
 
     def watcher_threads(self) -> list[str]:
-        """Live threads started during the test, other than the one running main()."""
+        """Live threads started during the test, other than main() and the event sender."""
+        own = (self.main_thread, self.redispatch_thread)
         return sorted(t.name for t in threading.enumerate()
-                      if t not in self.threads_before and t is not self.main_thread
+                      if t not in self.threads_before and t not in own
                       and t.is_alive())
 
     def _new_store(self, db_path, *_args, **_kwargs) -> InstrumentedStore:
@@ -204,17 +206,32 @@ class Harness:
     def _transport(self, **_kwargs):
         self.trace.record("mcp_transport_started")
         if self.phase in BATCH and self.observer.started.wait(_BOUND):
-            # Re-dispatched (bounded) because watchdog's own debouncer, used before
-            # #1108, can miss a notification sent before its first wait.  This only
-            # gets the batch started; it does not shape the ordering under test.
-            deadline = time.monotonic() + _BOUND
-            while not self.entered.is_set() and time.monotonic() < deadline:
-                self.observer.handler.dispatch(FileModifiedEvent(str(self.source)))
-                self.entered.wait(0.25)
+            self._start_redispatch()
         # Return (client disconnect) only once the watcher is inside the held operation.
         self.entered.wait(_BOUND)
         self.trace.record("mcp_transport_returned")
         self.transport_returned.set()
+
+    def _start_redispatch(self) -> None:
+        """Send file events from a thread of its own until the batch is held.
+
+        Re-sent (bounded) because watchdog's own debouncer, used before #1108,
+        can miss a notification sent before its first wait.  This only gets the
+        batch started; it does not shape the ordering under test.  Not sent from
+        the transport: the debouncer holds its lock for the whole batch, so a send
+        that lands as a slow batch starts waits until the batch is released, and
+        the transport would then never return while the work is held.
+        """
+        def redispatch():
+            deadline = time.monotonic() + _BOUND
+            while not self.entered.is_set() and time.monotonic() < deadline:
+                self.observer.handler.dispatch(FileModifiedEvent(str(self.source)))
+                self.entered.wait(0.25)
+
+        self.redispatch_thread = threading.Thread(
+            target=redispatch, name="test-redispatch", daemon=True
+        )
+        self.redispatch_thread.start()
 
     # -- driving ------------------------------------------------------------
 

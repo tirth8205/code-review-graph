@@ -104,8 +104,12 @@ def _format_node_context(
     conn: Any,
     repo_root: str,
 ) -> list[str]:
-    """Format a single node's structural context as plain text lines."""
-    from .graph import GraphNode
+    """Format a single node's structural context as plain text lines.
+
+    Every name goes through ``_sanitize_name``, as in the tools' answers:
+    this text goes straight into the model's context.
+    """
+    from .graph import GraphNode, _sanitize_name
     assert isinstance(node, GraphNode)
 
     qn = node.qualified_name
@@ -113,13 +117,13 @@ def _format_node_context(
     if node.line_start:
         loc = f"{loc}:{node.line_start}"
 
-    header = f"{node.name} ({loc})"
+    header = f"{_sanitize_name(node.name)} ({loc})"
 
     # Community
     if node.extra.get("community_id"):
         cname = _get_community_name(conn, node.extra["community_id"])
         if cname:
-            header += f" [{cname}]"
+            header += f" [{_sanitize_name(cname)}]"
     else:
         # Check via direct query
         row = conn.execute(
@@ -128,7 +132,7 @@ def _format_node_context(
         if row and row["community_id"]:
             cname = _get_community_name(conn, row["community_id"])
             if cname:
-                header += f" [{cname}]"
+                header += f" [{_sanitize_name(cname)}]"
 
     lines = [header]
 
@@ -140,7 +144,7 @@ def _format_node_context(
             c = store.get_node(e.source_qualified)
             if c and c.name not in seen:
                 seen.add(c.name)
-                callers.append(c.name)
+                callers.append(_sanitize_name(c.name))
     if callers:
         lines.append(f"  Called by: {', '.join(callers)}")
 
@@ -152,14 +156,14 @@ def _format_node_context(
             c = store.get_node(e.target_qualified)
             if c and c.name not in seen:
                 seen.add(c.name)
-                callees.append(c.name)
+                callees.append(_sanitize_name(c.name))
     if callees:
         lines.append(f"  Calls: {', '.join(callees)}")
 
     # Execution flows
     flow_names = _get_flow_names_for_node(conn, node.id)
     if flow_names:
-        lines.append(f"  Flows: {', '.join(flow_names)}")
+        lines.append(f"  Flows: {', '.join(_sanitize_name(f) for f in flow_names)}")
 
     # Tests
     # TESTED_BY edges are stored as source=production, target=test by the
@@ -169,23 +173,37 @@ def _format_node_context(
         if e.kind == "TESTED_BY" and len(tests) < 3:
             t = store.get_node(e.target_qualified)
             if t:
-                tests.append(t.name)
+                tests.append(_sanitize_name(t.name))
     if tests:
         lines.append(f"  Tests: {', '.join(tests)}")
 
     return lines
 
 
-def enrich_search(pattern: str, repo_root: str) -> str:
+def _graph_path(repo_root: str, db_path: Path | None) -> Path:
+    """The graph to read: *db_path*, or the one :func:`get_db_path` finds.
+
+    Never a fixed ``.code-review-graph/graph.db``: with ``CRG_DATA_DIR`` or
+    ``--data-dir`` the graph lives elsewhere, and that name in the checkout
+    could be a link a clone brought.
+    """
+    if db_path is not None:
+        return db_path
+    from .incremental import get_db_path
+
+    return get_db_path(Path(repo_root), read_only=True)
+
+
+def enrich_search(pattern: str, repo_root: str, db_path: Path | None = None) -> str:
     """Search the graph for pattern and return enriched context."""
     from .graph import GraphStore
     from .search import _fts_search
 
-    db_path = Path(repo_root) / ".code-review-graph" / "graph.db"
+    db_path = _graph_path(repo_root, db_path)
     if not db_path.exists():
         return ""
 
-    store = GraphStore(db_path)
+    store = GraphStore(db_path, read_only=True)
     try:
         conn = store._conn
 
@@ -215,15 +233,15 @@ def enrich_search(pattern: str, repo_root: str) -> str:
         store.close()
 
 
-def enrich_file_read(file_path: str, repo_root: str) -> str:
+def enrich_file_read(file_path: str, repo_root: str, db_path: Path | None = None) -> str:
     """Enrich a file read with structural context for functions in that file."""
     from .graph import GraphStore
 
-    db_path = Path(repo_root) / ".code-review-graph" / "graph.db"
+    db_path = _graph_path(repo_root, db_path)
     if not db_path.exists():
         return ""
 
-    store = GraphStore(db_path)
+    store = GraphStore(db_path, read_only=True)
     try:
         conn = store._conn
         nodes = store.get_nodes_by_file(file_path)
@@ -287,7 +305,11 @@ def run_hook() -> None:
 
     repo_path = find_project_root(Path(cwd))
     repo_root = str(repo_path)
-    db_path = get_db_path(repo_path)
+    try:
+        db_path = get_db_path(repo_path, read_only=True)
+    except GraphStoreError as exc:
+        logger.warning("Could not read the graph for hook enrichment: %s", exc)
+        return
     if not db_path.exists():
         return
 
@@ -298,12 +320,12 @@ def run_hook() -> None:
         if tool_name == "Read":
             fp = tool_input.get("file_path", "")
             if fp:
-                context = enrich_file_read(fp, repo_root)
+                context = enrich_file_read(fp, repo_root, db_path)
         else:
             pattern = extract_pattern(tool_name, tool_input)
             if not pattern or len(pattern) < 3:
                 return
-            context = enrich_search(pattern, repo_root)
+            context = enrich_search(pattern, repo_root, db_path)
     except (GraphStoreError, sqlite3.Error, OSError) as exc:
         logger.warning("Could not read the graph for hook enrichment: %s", exc)
         return

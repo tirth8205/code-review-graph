@@ -56,9 +56,11 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
 
+    # This step runs in the pull request's checkout. A plain `python -m`
+    # would look there for pip before the installed one; -I does not.
     - name: Install code-review-graph
       shell: bash
-      run: python -m pip install --quiet code-review-graph
+      run: python -I -m pip install --quiet code-review-graph
 
     # Cache the SQLite knowledge graph between runs. The "schema15" segment
     # tracks LATEST_VERSION in code_review_graph/migrations.py — bump it when

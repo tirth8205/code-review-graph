@@ -8,6 +8,7 @@ from typing import Any
 
 from ..constants import read_only_requested
 from ..embeddings import EmbeddingStore, embed_all_nodes
+from ..errors import EmbeddingModelError
 from ..incremental import _prepare_db_path, find_project_root, get_db_path
 from ._common import (
     _get_store,
@@ -15,7 +16,7 @@ from ._common import (
     _validate_positive_int,
     _validate_repo_root,
 )
-from .build import _lock_or_skip
+from .build import _lock_or_skip, run_pending_updates
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +48,10 @@ def embed_graph(
 
     Args:
         repo_root: Repository root path. Auto-detected if omitted.
-        model: Embedding model name. For local: HuggingFace ID or path;
-               for openai: model ID (e.g. ``text-embedding-3-small``);
+        model: Embedding model name. For local: a Hugging Face ID, or a
+               folder written as a path (``./x``, ``/x``, ``~/x``); MCP tools
+               pass only CRG_EMBEDDING_MODEL here (see ``tool_model_refusal``).
+               For openai: model ID (e.g. ``text-embedding-3-small``);
                for google: Gemini model ID; for voyage: Voyage model ID
                (e.g. ``voyage-code-3``). Falls back to CRG_EMBEDDING_MODEL /
                CRG_OPENAI_MODEL / CRG_VOYAGE_MODEL env vars as appropriate.
@@ -97,8 +100,9 @@ def embed_graph(
                         err = (
                             f"The '{provider}' embedding provider is not available. "
                             "Check the required environment variables "
-                            "(see README and `get_provider()` docstring) and that "
-                            "the endpoint is reachable."
+                            "(see docs/USAGE.md#environment-variables and the "
+                            "`get_provider()` docstring) and that the endpoint is "
+                            "reachable."
                         )
                     else:
                         err = (
@@ -110,7 +114,11 @@ def embed_graph(
                         )
                     return {"status": "error", "error": err}
 
-                newly_embedded = embed_all_nodes(store, emb_store)
+                try:
+                    newly_embedded = embed_all_nodes(store, emb_store)
+                except EmbeddingModelError as exc:
+                    logger.error("embed_graph: %s", exc)
+                    return {"status": "error", "error": str(exc)}
                 total = emb_store.count()
                 search_status = (
                     "Semantic search is now active."
@@ -134,6 +142,8 @@ def embed_graph(
             store.close()
     finally:
         lock.release()
+        # An update that started meanwhile stood down and left a note.
+        run_pending_updates(root, db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +258,16 @@ def generate_wiki_func(
     Returns:
         Status with pages_generated, pages_updated, pages_unchanged counts.
     """
+    from ..errors import DataFolderError
     from ..incremental import get_data_dir
-    from ..wiki import generate_wiki
+    from ..wiki import generate_wiki, wiki_dir_for
 
-    store, root = _get_store(repo_root)
     try:
-        wiki_dir = get_data_dir(root) / "wiki"
+        store, root = _get_store(repo_root)
+    except DataFolderError as exc:
+        return {"status": "error", "error": str(exc)}
+    try:
+        wiki_dir = wiki_dir_for(get_data_dir(root))
         result = generate_wiki(store, wiki_dir, force=force)
         total = (
             result["pages_generated"]
@@ -303,14 +317,20 @@ def get_wiki_page_func(
     Returns:
         Page content or not_found status, with ``truncated`` when cut.
     """
+    from ..errors import DataFolderError, WikiPathError
     from ..incremental import get_data_dir
-    from ..wiki import get_wiki_page
+    from ..wiki import get_wiki_page, wiki_dir_for
 
     _validate_positive_int(max_chars, "max_chars")
 
     root = _resolve_root(repo_root)
-    wiki_dir = get_data_dir(root) / "wiki"
-    content = get_wiki_page(wiki_dir, community_name)
+    try:
+        content = get_wiki_page(wiki_dir_for(get_data_dir(root)), community_name)
+    except (DataFolderError, WikiPathError) as exc:
+        # A linked data folder is read as "no page", the same as a linked
+        # page or wiki folder: nothing outside the repository is returned.
+        logger.warning("get_wiki_page: %s", exc)
+        content = None
     if content is None:
         return {
             "status": "not_found",

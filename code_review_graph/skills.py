@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Sequence
@@ -30,6 +31,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 from . import install_plan, jsonc
 from ._legacy_instructions import LEGACY_INSTRUCTION_SECTIONS
+from .constants import PY310_CLI_ARGS, SAFE_PATH_CLI_ARGS, python_cli_args
+from .git_runner import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -536,10 +539,14 @@ def _detect_cli_launcher() -> list[str]:
     3. **uvx or a uv tool** – this copy runs from ``uvx`` or ``uv tool install``,
        and ``uvx`` is on PATH → ``uvx code-review-graph``
     4. **Anything else** – the interpreter running now
-       → ``sys.executable -m code_review_graph``
+       → ``sys.executable -P -m code_review_graph`` (see
+       :func:`~code_review_graph.constants.python_cli_args`)
 
     Step 4 is always safe: ``sys.executable`` is the exact interpreter running
-    this copy, in any virtual environment, conda env or system Python. Up to
+    this copy, in any virtual environment, conda env or system Python. ``-P``
+    keeps the folder it starts in off ``sys.path``: MCP servers and hooks
+    start in the repository being worked on, and a plain ``-m`` would import a
+    ``code_review_graph`` package or any other module found there first. Up to
     2.4.0 step 3 picked ``uvx`` whenever it was on PATH, which could start an
     older ``uv tool`` copy than the one ``pip`` had just installed.
     """
@@ -549,7 +556,7 @@ def _detect_cli_launcher() -> list[str]:
         return ["uv", "run", "code-review-graph"]
     if _running_from_uv_tool() and shutil.which("uvx"):
         return ["uvx", "code-review-graph"]
-    return [sys.executable, "-m", "code_review_graph"]
+    return [sys.executable, *python_cli_args()]
 
 
 def _detect_serve_command() -> tuple[str, list[str]]:
@@ -617,8 +624,12 @@ _GENERATED_SERVE_ARGV: dict[tuple[str, ...], frozenset[str]] = {
     ("serve",): frozenset({"code-review-graph"}),
     # ``poetry run ...`` / ``uv run ...``
     ("run", "code-review-graph", "serve"): frozenset({"poetry", "uv"}),
-    # ``<interpreter> -m code_review_graph serve``
+    # ``<interpreter> -m code_review_graph serve``, before ``-P``
     ("-m", "code_review_graph", "serve"): frozenset({"python"}),
+    # ``<interpreter> -P -m code_review_graph serve``
+    (*SAFE_PATH_CLI_ARGS, "serve"): frozenset({"python"}),
+    # ``<interpreter> -c <bootstrap> serve``, as 2.4.0.1 wrote it on Python 3.10
+    (*PY310_CLI_ARGS, "serve"): frozenset({"python"}),
 }
 
 # ``python``, ``python3``, ``python3.12``, ``pythonw`` and nothing else.
@@ -720,13 +731,6 @@ def _warn_legacy_opencode_config(repo_root: Path) -> None:
         )
 
 
-def _load_tomllib() -> Any:
-    """Return the TOML reader for this interpreter (``tomli`` before 3.11)."""
-    import importlib
-
-    return importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
-
-
 def _format_toml_value(value: Any) -> str:
     """Format a primitive Python value as TOML."""
     if isinstance(value, str):
@@ -810,7 +814,6 @@ def _merge_toml_mcp_server(
     lines = existing.splitlines(keepends=True)
     span = _toml_table_span(lines, table_path)
     if existing:
-        tomllib = _load_tomllib()
         current: Any = None
         parsed_ok = False
         try:
@@ -1883,17 +1886,28 @@ def _sh_single_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+_PLAIN_SHELL_WORD_RE = re.compile(r"\A[A-Za-z0-9_./=-]+\Z")
+
+
+def _sh_words(words: Iterable[str]) -> str:
+    """Join ``words`` for a POSIX shell, quoting only those that need it."""
+    return " ".join(
+        word if _PLAIN_SHELL_WORD_RE.match(word) else _sh_single_quote(word) for word in words
+    )
+
+
 def _hook_launcher() -> list[str]:
     """Return the command line hooks use to start the copy running now.
 
     ``uvx`` when :func:`_detect_cli_launcher` picks it. Otherwise the running
     interpreter by its absolute path, also inside a Poetry or uv project: a
     hook can run in any folder, where ``poetry run`` or ``uv run`` would find
-    another project, or none.
+    another project, or none. The interpreter leaves that folder off
+    ``sys.path`` (see :func:`~code_review_graph.constants.python_cli_args`).
     """
     if _detect_cli_launcher()[0] == "uvx":
         return ["uvx", "code-review-graph"]
-    return [sys.executable, "-m", "code_review_graph"]
+    return [sys.executable, *python_cli_args()]
 
 
 def _hook_program() -> _HookProgram:
@@ -1903,7 +1917,7 @@ def _hook_program() -> _HookProgram:
         return _UVX_HOOK_PROGRAM
     # Forward slashes, which the POSIX shells that run hooks on Windows accept.
     exe = _sh_single_quote(Path(launcher[0]).as_posix())
-    return _HookProgram(f"[ -x {exe} ]", f"{exe} -m code_review_graph")
+    return _HookProgram(f"[ -x {exe} ]", f"{exe} {_sh_words(launcher[1:])}")
 
 
 def _hook_chain(
@@ -2208,8 +2222,19 @@ def _hook_cli_function(name: str, program: _HookProgram, indent: str) -> str:
     return _shell_cli_function(name, program, indent)
 
 
+# The most seconds the pre-commit hook waits for its graph update before it
+# shows the risk summary. The update goes on in the background after that, so a
+# commit never waits long; up to 2.4.0.1 it ran ``update --quiet`` and waited
+# for all of it.
+_PRE_COMMIT_MAX_WAIT_SECONDS = 5
+
+
 def _git_hook_body(program: _HookProgram | None = None) -> str:
-    """Return the pre-commit body: update the graph quietly, then show the risk summary.
+    """Return the pre-commit body: start the graph update, then show the risk summary.
+
+    ``hook-sync`` updates the graph in the background and waits
+    ``_PRE_COMMIT_MAX_WAIT_SECONDS`` at most for it, so the summary reads a
+    fresh graph when the update is quick and the commit never waits long.
 
     It runs ``program``, by default the copy running now (see ``_hook_program``),
     or the copy on PATH when that one is gone.
@@ -2229,11 +2254,11 @@ def _git_hook_body(program: _HookProgram | None = None) -> str:
         echo "code-review-graph: skipping automatic checks in a linked worktree;" \\
             "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2
     else
-        crg_hook_cli update --quiet --repo "$crg_hook_root" || true
+        crg_hook_cli hook-sync --max-wait {wait} --repo "$crg_hook_root" || true
         crg_hook_cli detect-changes --brief --repo "$crg_hook_root" || true
     fi
 fi
-"""
+""".replace("{wait}", str(_PRE_COMMIT_MAX_WAIT_SECONDS))
     )
 
 
@@ -2456,14 +2481,13 @@ def _git_hooks_dir(repo_root: Path) -> Path | None:
         return None
 
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-path", "hooks"],
+        result = run_git(
+            ["rev-parse", "--git-path", "hooks"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             cwd=str(repo_root),
             timeout=10,
-            stdin=subprocess.DEVNULL,
         )
         if result.returncode == 0 and result.stdout.strip():
             # Output is relative to repo_root (".git/hooks", a core.hooksPath
@@ -2568,7 +2592,7 @@ def install_git_hook(repo_root: Path) -> Path | None:
 # ``pre-commit`` only refreshes the graph right before a commit. The working
 # tree also changes on a branch checkout and on a merge or rebase (including
 # ``git pull`` in either mode), none of which runs ``pre-commit``. These hooks
-# run ``update`` once after each of those, when the working tree has reached
+# update the graph once after each of those, when the working tree has reached
 # its final state:
 #
 # - post-checkout, on branch checkouts only, and not while a rebase is in
@@ -2581,6 +2605,13 @@ def install_git_hook(repo_root: Path) -> Path | None:
 #   ``commit --amend``. ``pre-commit`` updates before an amend too, but
 #   ``--no-verify`` skips it.
 #
+# They run ``hook-sync``, which starts the update in the background and returns
+# at once, so Git never waits for a parse (see ``hook_update.start_sync_update``).
+# Up to 2.4.0.1 they ran ``update --quiet`` and Git waited; the markers still
+# find those blocks, so ``install`` upgrades them and ``uninstall`` removes them.
+# ``pre-commit`` runs ``hook-sync`` too, but waits a few seconds at most for it,
+# so its risk summary reads a fresh graph when the update is quick.
+#
 # They share the pre-commit block's rules: explicit begin/end markers, appended
 # to an existing hook rather than overwriting it, and skipped in linked
 # worktrees unless ``CRG_HOOK_WORKTREES=1``.
@@ -2591,6 +2622,10 @@ _GIT_SYNC_HOOK_NOTE = (
     "# Installed by code-review-graph. Keeps the graph in sync after checkout, merge and rebase."
 )
 _GIT_SYNC_HOOK_NAMES = ("post-checkout", "post-merge", "post-rewrite")
+
+# What the block runs: the background update. Up to 2.4.0.1 it was
+# ``update --quiet``, which Git waited for.
+_GIT_SYNC_HOOK_COMMAND = "hook-sync"
 
 # Extra shell conditions per hook, checked before anything else runs.
 _GIT_SYNC_HOOK_CONDITIONS = {
@@ -2637,7 +2672,7 @@ def _git_sync_hook_block(hook_name: str, program: _HookProgram | None = None) ->
         echo "code-review-graph: skipping graph sync in a linked worktree;" \\
             "set CRG_HOOK_WORKTREES=1 to keep a graph for this worktree too." >&2
 {rebase_guard}    else
-        crg_hook_cli update --quiet --repo "$crg_hook_root" || true
+        crg_hook_cli {_GIT_SYNC_HOOK_COMMAND} --repo "$crg_hook_root" || true
     fi
 fi
 """
@@ -2671,7 +2706,7 @@ def _is_shell_hook(text: str) -> bool:
 
 
 def install_git_sync_hooks(repo_root: Path) -> list[Path]:
-    """Install post-checkout, post-merge and post-rewrite hooks that run ``update``.
+    """Install post-checkout, post-merge and post-rewrite hooks that run ``hook-sync``.
 
     Called automatically by ``code-review-graph install`` next to
     :func:`install_git_hook`, and resolves the hooks directory the same way.
@@ -2679,8 +2714,9 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
     before a final top-level ``exit``, so it runs), and a block written by an
     earlier release is replaced in place. A hook whose
     markers are unbalanced was edited by hand and is left alone, and so is a
-    hook written in a language other than shell. A failed
-    update never fails the git command that triggered it.
+    hook written in a language other than shell. The update runs in the
+    background, so Git returns at once, and a failed update never fails the
+    git command that triggered it.
     """
     hooks_dir = _git_hooks_dir(repo_root)
     if hooks_dir is None:
@@ -2699,8 +2735,9 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
             if existing is None or not _is_shell_hook(existing):
                 logger.warning(
                     "%s is not a shell script; leaving it alone. Call "
-                    "'code-review-graph update --quiet' from it to keep the graph in sync.",
+                    "'code-review-graph %s' from it to keep the graph in sync.",
                     hook_path,
+                    _GIT_SYNC_HOOK_COMMAND,
                 )
                 continue
             if (
@@ -2729,7 +2766,7 @@ def install_git_sync_hooks(repo_root: Path) -> list[Path]:
             else:
                 added = _add_hook_block(existing, block)
                 if added is None:
-                    _exit_warning(hook_path, "update --quiet")
+                    _exit_warning(hook_path, _GIT_SYNC_HOOK_COMMAND)
                     continue
                 install_plan.write_text(hook_path, added)
         else:
@@ -2817,8 +2854,14 @@ _PINNED_EXE_RE = r"'(?:[^']|'\"'\"')*'"
 _PINNED_GUARD_RE = (
     rf"(?:\[ -x (?P<exe>{_PINNED_EXE_RE}) \]|{re.escape(_UVX_HOOK_PROGRAM.guard)})"
 )
+# How the pinned interpreter runs this package: ``-P -m``, the bootstrap
+# 2.4.0.1 wrote on Python 3.10, or the plain ``-m`` that hooks carried before.
+_PINNED_CLI_ARGS_RE = "|".join(
+    re.escape(_sh_words(args))
+    for args in (SAFE_PATH_CLI_ARGS, PY310_CLI_ARGS, ("-m", "code_review_graph"))
+)
 _PINNED_COMMAND_RE = (
-    rf"(?(exe)(?P=exe) -m code_review_graph|{re.escape(_UVX_HOOK_PROGRAM.command)})"
+    rf"(?(exe)(?P=exe) (?:{_PINNED_CLI_ARGS_RE})|{re.escape(_UVX_HOOK_PROGRAM.command)})"
 )
 _PINNED_SENTINEL = _HookProgram("\x00guard\x00", "\x00command\x00")
 

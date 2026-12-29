@@ -39,13 +39,21 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from ...git_runner import run_git
+from ...parser_epoch import (
+    FAILED_KEY,
+    FILES_KEY,
+    LAST_WRITE_KEY,
+    PENDING_KEY,
+    SECONDS_KEY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +100,17 @@ COMPARED_TABLES: tuple[str, ...] = (
 )
 
 #: Metadata keys that legitimately differ between a full build and an
-#: incremental update: build provenance, not graph content.
+#: incremental update: build provenance, not graph content. So are the parser
+#: record's times, file count and file lists.
 _VOLATILE_METADATA_KEYS = frozenset({
     "last_updated",
     "last_build_type",
     "last_postprocessed_at",
+    LAST_WRITE_KEY,
+    SECONDS_KEY,
+    FILES_KEY,
+    PENDING_KEY,
+    FAILED_KEY,
 })
 
 #: Line-comment token per extension, for the semantically neutral edit.
@@ -576,13 +590,12 @@ _GIT_IDENTITY = (
 
 
 def _git(tree: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(
-        ["git", *_GIT_IDENTITY, *args],
+    proc = run_git(
+        [*_GIT_IDENTITY, *args],
         cwd=str(tree),
         capture_output=True,
         text=True,
         timeout=120,
-        stdin=subprocess.DEVNULL,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -592,12 +605,11 @@ def _git(tree: Path, *args: str, check: bool = True) -> str:
 
 
 def _tracked_files(repo_path: Path) -> list[str]:
-    proc = subprocess.run(
-        ["git", "ls-files", "-z"],
+    proc = run_git(
+        ["ls-files", "-z"],
         cwd=str(repo_path),
         capture_output=True,
         timeout=120,
-        stdin=subprocess.DEVNULL,
     )
     if proc.returncode != 0:
         return []

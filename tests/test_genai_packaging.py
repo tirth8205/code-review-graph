@@ -7,15 +7,10 @@ google-genai installed or absent.
 
 import builtins
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
-
-try:
-    import tomllib
-except ImportError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib
-
 
 ROOT = Path(__file__).parents[1]
 

@@ -65,7 +65,7 @@ The sample list and raw counts behind this table are not stored in the repositor
 
 ## Prerequisites
 
-- Python 3.10 or newer
+- Python 3.11 or newer
 - `git` on PATH
 - Network access to clone the six upstream repositories
 - For embeddings, `torch` and `sentence-transformers`, installed by the `embeddings` extra
@@ -221,6 +221,18 @@ The graph-derived rows give:
 | F1 (median) | 0.667 |
 | F1 (min / max) | 0.465 / 1.000 |
 
+Per repository:
+
+| Repo | Commits | Avg F1 | Avg Precision | Recall (graph-derived upper bound) |
+|------|--------:|-------:|--------------:|-------:|
+| httpx | 2 | 0.863 | 0.785 | 1.0 |
+| code-review-graph | 2 | 0.734 | 0.584 | 1.0 |
+| fastapi | 2 | 0.697 | 0.539 | 1.0 |
+| express | 2 | 0.667 | 0.500 | 1.0 |
+| flask | 2 | 0.633 | 0.485 | 1.0 |
+| gin | 3 | 0.609 | 0.439 | 1.0 |
+| **Average** | **13** | **0.693** | **0.546** | **1.000** |
+
 The predictor over-predicts on some commits. The worst case is flask `fbb6f0bc`: 33 files
 flagged for a 10-file change, precision 0.303. That trade-off is deliberate: a missed
 dependency costs more than an extra reviewed file.
@@ -232,6 +244,14 @@ seed never matched a node. PR #823 fixed that, and the graph-derived ground trut
 real neighbour files too, so both tables will change when the benchmark is run again. No
 co-change number is quoted until then. The two single-file commits (express) are recorded
 with `status=skipped` because there is nothing independent to grade against.
+
+The seed had a second fault. It was the first changed file by name, and on 6 of the 11
+graded commits in this capture that was a changelog, a docs page or `requirements.txt`: a
+file with no nodes, so the predictor had nothing to start from. The seed is now the first
+changed file the graph holds code for (a function, class, type or test), then the first it
+holds any node for. A commit where no changed file has a node gets `status=no_seed`. It
+stays in the CSV, is counted in `no_seed_rows` and adds to no mean. Tests:
+`tests/test_impact_accuracy_seed.py`.
 
 ### Multi-hop retrieval (`code_review_graph/eval/benchmarks/multi_hop_retrieval.py`)
 
@@ -400,11 +420,124 @@ Two things this number is not:
   cost: the tokens needed to locate the answer. A real coding agent may still open the
   files the graph named, in which case the graph cost is additive rather than a
   substitute. `semantic_search_nodes_tool(include_source=True)` exists so the agent can
-  answer from the response instead; measuring that path end-to-end is open work.
+  answer from the response instead. The opt-in [real-agent evaluation](#real-agent-evaluation-opt-in-and-paid)
+  measures that path end to end, with a real model.
 
 The ratio tracks repo size, because the graph answer stays flat (2,432 to 4,021 tokens
 here) while the grep baseline grows with the corpus. On a small repo the graph saves
 little; on fastapi it saves a lot.
+
+## Real-agent evaluation (opt-in and paid)
+
+`code_review_graph/eval/real_agent.py`. The other benchmarks count tokens. This one asks a
+real model the same review questions twice, once with only file tools and once with crg's
+MCP tools as well, and checks each answer.
+
+- **Questions and scoring:** `code_review_graph/eval/rubrics/real_agent.yaml`, 12 questions,
+  2 for each pinned repository. Each answer gets points for naming the right functions and
+  files, checked by hand against the pinned source. The score runs from 0 to 1. Only the
+  first 200 words are read. A point matches code, such as `Client.get` or `get(`, never a
+  plain word such as "get". Case matters only for text with a capital: `eventemitter` does
+  not match `EventEmitter`. Extra names cost: an answer may give 2 code names for each
+  point, plus 4, and past that its score shrinks in step, so twice that many names halves
+  it. A name counts once however it is written: `Client.post`, `.post`, `post()`,
+  `` `post` ``, `def post`, or one item in `Client.get/post` or `Client.get|Client.post`.
+  Each part of a dotted name counts. A file path or file name counts once, plus any names
+  packed into it, such as `get` in `Client.get.py`. Words the question uses and the names
+  of the tools do not count.
+- **Without crg:** three file tools, `list_files`, `read_file` and `search_text`.
+- **With crg:** the same three, plus every read-only crg MCP tool, called through a real
+  in-memory MCP client, and the server's own instructions in the system prompt. The tools
+  that write and the two that read your list of other repositories are left out.
+- **The same for both:** the model, the prompt, the turn limit (15 by default) and a
+  100,000-character cap on each tool result. The two arms take turns going first. A tool
+  the model asks for on its last turn is not run, since no turn is left to read it. The
+  file tools open no file over 2 MB. `search_text` finds plain text, never a regular
+  expression, because the model writes the pattern and Python's regex engine has no time
+  limit. It looks at the first 1,000 characters of each line.
+
+### It never runs by default
+
+It is not part of `eval --all` or of any CI job. It needs all of these:
+
+- the `--real-agent` flag;
+- an API key in the `ANTHROPIC_API_KEY` environment variable;
+- the Anthropic SDK (`pip install anthropic`, or `uv run --with anthropic`).
+
+It refuses to start when `CI` or `GITHUB_ACTIONS` is set, even with a key.
+
+### Running it
+
+```bash
+# What would run, and the most API calls it could make. Free: no key, no clone, no call.
+uv run code-review-graph eval --real-agent --dry-run
+
+# One repository first: 2 questions, 4 sessions
+export ANTHROPIC_API_KEY=...
+uv run --with anthropic code-review-graph eval --real-agent --repo flask
+
+# All 12 questions (24 sessions), or another model
+uv run --with anthropic code-review-graph eval --real-agent
+uv run --with anthropic code-review-graph eval --real-agent --model claude-opus-5-5
+```
+
+The default model is `claude-sonnet-5-5`. Other flags: `--question` (rubric ids,
+comma-separated), `--max-turns`, `--effort`, `--embed` (with `--embed-provider` and
+`--embed-model`) and `--output-dir`. It clones and builds each repository the same way as
+Step 2. With `--embed`, the crg arm searches with the provider and model the vectors were
+made with. crg's tools use only the local model that `CRG_EMBEDDING_MODEL` names, so for the
+local provider set that instead: another `--embed-model` is refused.
+
+It writes to `evaluate/results/`:
+
+- `<repo>_real_agent_<date>.csv`: one row for each question and arm, with the status, the
+  score, the answer's words and names, turns, tool calls, seconds, the four token counts the
+  API reports (input, cache writes, cache reads, output) and their cost at list price.
+- `<repo>_real_agent_<date>.jsonl`: each question, answer and tool call, so you can check a
+  score by hand.
+- `real_agent_summary_<date>.md`: totals for each arm, each question side by side, how
+  long each graph took to build (a cost only the crg arm has; the clone is left out, as
+  both arms need it), and a **Losses** section. The outcome comes from the score alone: a
+  loss is a question where crg scored lower, and the same score is a tie whatever the
+  tokens. Tokens and cost are shown beside it. Losses are listed, never dropped.
+
+A session that hits the turn limit, is refused, or runs out of output tokens is scored on
+what it said (most often 0) and still compared. A session that never reached the API is not
+a measurement: it stays in the CSV and is left out of the comparison. Three of those in a
+row, or a bad key or model name, stop the run, and what was done so far is still written.
+
+### What it costs
+
+Every session is a loop of paid API calls. Rough figures for the default model, at its
+December 2026 list price of $2 per million input tokens and $10 per million output tokens
+(cache reads $0.10 per million):
+
+- a session is likely to use 50,000 to 300,000 tokens, most of them cheap cache reads, and
+  a few thousand to 20,000 output tokens, thinking included;
+- that is about $0.10 to $0.50 a session: about $1 to $2 for one repository and $3 to $12
+  for all 24 sessions;
+- `--max-turns` caps the worst case, and `--dry-run` prints the most calls a run can make.
+
+These are estimates. The tests use a fake model, and no run has been paid for from this
+repository. The CSV's cost column weighs each kind of token by its list price for
+`claude-sonnet-5-5`, `claude-opus-5-5` and `claude-fable-5-2` (cache writes at the
+five-minute rate). For another model it is left blank. Check it against the price list of
+the day.
+
+### What it sends
+
+Each request holds the question, the tool definitions and every tool result so far: source
+code from the repository under test and file paths on your machine. Nothing else is read
+from your machine.
+
+### Limits
+
+- Scoring is plain text matching. It is cheap and gives the same score every time, but it
+  cannot judge reasoning. The word limit and the cost of extra names stop an answer from
+  scoring well by listing everything, but a wrong name inside the allowance costs nothing.
+- A model's answers change from run to run. Treat one run of 12 questions as a rough sign,
+  not a final number.
+- No numbers are quoted here yet.
 
 ## Incremental fidelity (`code_review_graph/eval/benchmarks/incremental_fidelity.py`)
 
@@ -488,7 +621,8 @@ is still marked `xfail` but now passes.
 `.github/workflows/eval.yml` runs every Monday at 06:23 UTC, and on `workflow_dispatch`,
 against the two smallest pinned configs (`httpx`, `flask`) with `token_efficiency`,
 `impact_accuracy` and `agent_baseline`. It uploads the CSVs as an artifact and writes a
-job-summary table. Regressions do not fail the default branch.
+job-summary table. Regressions do not fail the default branch. The real-agent evaluation
+never runs there.
 
 ## Which benchmark measures what
 
@@ -499,6 +633,7 @@ job-summary table. Regressions do not fail the default branch.
 | `code_review_graph/eval/token_benchmark.py` | none; absolute cost | sum of the tool responses in simulated review, architecture, debug, onboarding and pre-merge workflows | What does a complete agent workflow cost? |
 | `code_review_graph/token_benchmark.py` (standalone) | all source files in the repo | 5 search hits + 5 neighbour edges per hit | Is the graph cheaper than reading the whole repo? |
 | `code_review_graph/eval/benchmarks/incremental_fidelity.py` | a clean rebuild of the same tree | the same graph after `incremental_update` | Does an incremental update equal a rebuild? |
+| `code_review_graph/eval/real_agent.py` (opt-in, paid) | a real model with only file tools | the same model with crg's MCP tools as well | Does crg help a real agent answer review questions, and at what cost in tokens and time? |
 
 `token_efficiency` can be below 1.0x for small commits. The standalone numbers are always
 large because the baseline is the whole repo, which is why the README leads with the median
@@ -593,7 +728,7 @@ widened band shows up in a diff like any other change.
 | `total_edges` | -10% / +50% | Wider in both directions because resolvers routinely trade edges for precision. -10% still means one relationship in ten stopped being recorded. |
 | `resolved_edge_share`, `imports_resolved_share` | floor at baseline -5pp | A floor in percentage points, not a ratio, so a repo near 0.20 and one near 0.60 get the same absolute protection. 5pp is roughly a thousand edges on the larger repos. |
 | `parse_errors`, `files_without_nodes`, `dangling_contains_edges` | ceiling at the recorded value | These are all "the build silently lost something". They may fall, never rise. |
-| `control_char_names` | must be 0 | A security invariant, not a trend. |
+| `control_char_names` | must be 0 | A fixed rule, not a trend. |
 | `build_seconds` | `max(3x, +20s)` | Wall clock varies with the machine. 3x catches a quadratic resolver; the +20s term keeps the sub-2-second repos from failing on scheduler noise. |
 | `primary_language_present` | must hold | A dropped extension mapping otherwise looks like a small node-count change. |
 

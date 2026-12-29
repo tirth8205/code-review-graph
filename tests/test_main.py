@@ -118,8 +118,12 @@ class TestServeMainTransport:
 
         def fake_run(**kwargs):
             assert incremental_module._MCP_STDIO_ACTIVE is False
+            # Other requests run while a build does: no process pool here.
+            assert incremental_module._MCP_HTTP_ACTIVE is True
+            assert incremental_module._select_executor_kind() == "thread"
             calls.append(kwargs)
 
+        monkeypatch.delenv("CRG_PARSE_EXECUTOR", raising=False)
         monkeypatch.setattr(
             incremental_module, "_MCP_STDIO_ACTIVE", False, raising=False,
         )
@@ -130,6 +134,7 @@ class TestServeMainTransport:
             host="127.0.0.1",
             port=5555,
         )
+        assert incremental_module._MCP_HTTP_ACTIVE is False
         assert len(calls) == 1
         call = calls[0]
         assert call["transport"] == "streamable-http"
@@ -567,7 +572,7 @@ class TestLongRunningToolsAreAsync:
         """One bad env var must not take the whole server down.
 
         ``int(os.environ.get(...))`` here used to raise before any work ran.
-        The README calls this "Timeout in seconds", so "2.5" is a plausible
+        docs/USAGE.md calls this "Timeout in seconds", so "2.5" is a plausible
         thing to write, and an MCP config with ``"env": {"...": ""}`` produces
         the empty string for free. #912's env_int warns and falls back.
         """

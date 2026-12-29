@@ -28,8 +28,15 @@ from .constants import (
     INHERITED_ENDPOINT_KEY,
     INHERITED_THROUGH_KEY,
 )
+from .doc_links import DOC_CITE_KEY, is_doc_link, sections_citing
 from .flows import _has_framework_decorator, _has_override_decorator, _matches_entry_name
-from .graph import GraphNode, GraphStore, _compatible_edge_languages, _sanitize_name
+from .graph import (
+    GraphNode,
+    GraphStore,
+    _compatible_edge_languages,
+    _sanitize_name,
+    _unescape_name,
+)
 from .parser import _STORYBOOK_FILE_RE, CodeParser, normalize_file_path
 from .parser import is_test_file as _is_test_file
 from .parser import repo_relative_path as _repo_relative
@@ -1644,7 +1651,18 @@ def _rename_target(store: GraphStore, old_name: str) -> Optional[GraphNode]:
     preview's ``qualified_name`` says which. There is no fuzzy fallback:
     the edits rename the node's own name, so asking for ``helper`` must
     never rename ``helper_count``.
+
+    Tools show hidden characters in a name as ``\\u{...}`` escapes; a name
+    given in that form is read back when the name as given finds nothing.
     """
+    node = _exact_rename_target(store, old_name)
+    if node is None and (stored := _unescape_name(old_name)) != old_name:
+        node = _exact_rename_target(store, stored)
+    return node
+
+
+def _exact_rename_target(store: GraphStore, old_name: str) -> Optional[GraphNode]:
+    """The node *old_name* names exactly, as written; see :func:`_rename_target`."""
     node = store.get_node(old_name)
     if node is None and "::" in old_name:
         root = store.get_repo_root()
@@ -1720,6 +1738,7 @@ def rename_preview(
         "qualified_name": _sanitize_name(node.qualified_name),
         "edits": edits,
         "stats": stats,
+        "doc_sections": _rename_doc_sections(store, node),
         "created_at": time.time(),
     }
 
@@ -1742,6 +1761,23 @@ def rename_preview(
     return preview
 
 
+def _rename_doc_sections(store: GraphStore, node: GraphNode) -> list[dict[str, Any]]:
+    """The Markdown and RST sections that name *node*, for the preview.
+
+    They are not edits: ``apply_refactor`` leaves docs alone, so these are
+    the places to update by hand once the rename is done.
+    """
+    sections: list[dict[str, Any]] = []
+    for section in sections_citing(store, [node.qualified_name]):
+        sections.append({
+            "name": _sanitize_name(section.heading or section.qualified_name),
+            "file": section.file_path,
+            "line": section.line,
+            "cites": [_sanitize_name(cite) for cite in section.cites[:3]],
+        })
+    return sections
+
+
 def _rename_edits(
     store: GraphStore, node: GraphNode, new_name: str,
 ) -> Optional[list[dict[str, Any]]]:
@@ -1762,7 +1798,9 @@ def _rename_edits(
         site = {"CALLS": "call", "REFERENCES": "reference", "IMPORTS_FROM": "import"}.get(
             edge.kind
         )
-        if site:
+        # A doc that names the symbol is listed in ``doc_sections``, not
+        # edited: prose around the name may need more than a new name.
+        if site and not is_doc_link(edge.extra):
             note(edge.file_path, edge.line, site)
             resolved_files.add(edge.file_path)
 
@@ -2045,7 +2083,10 @@ def find_dead_code(
         f"CASE WHEN instr(e.extra, '\"{INHERITED_THROUGH_KEY}\"') AND json_valid(e.extra) "
         f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END "
         "FROM edges e LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
-        "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES')"
+        "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES') "
+        # A doc that names a symbol does not run it, so it keeps nothing alive.
+        "AND NOT (e.kind = 'REFERENCES' AND instr(e.extra, ?) > 0)",
+        (f'"{DOC_CITE_KEY}"',),
     ):
         edge_kind, source, target, file_path, language, claimed, through = row
         # The class hierarchy and import graph describe the code, not its use,
@@ -2560,6 +2601,32 @@ def _apply_file_edits(
     return "\n".join(lines), applied, skipped
 
 
+def _restore_originals(
+    files: list[str], planned: dict[str, tuple[str, str, int, bool]],
+) -> list[str]:
+    """Put each file in *files* back to the bytes it had before the rename.
+
+    A file that already holds its original bytes is left alone (a write that
+    failed before touching it). Returns the files that could not be restored.
+    """
+    not_restored: list[str] = []
+    for file_str in files:
+        original, _new, _count, had_bom = planned[file_str]
+        data = (("\ufeff" if had_bom else "") + original).encode("utf-8")
+        file_path = Path(file_str)
+        try:
+            if file_path.read_bytes() == data:
+                continue
+        except OSError:
+            pass
+        try:
+            file_path.write_bytes(data)
+        except OSError as exc:
+            logger.error("apply_refactor: could not restore %s: %s", file_path, exc)
+            not_restored.append(file_str)
+    return not_restored
+
+
 def apply_refactor(
     refactor_id: str,
     repo_root: Path,
@@ -2581,8 +2648,11 @@ def apply_refactor(
             call without ``dry_run``. See: #176
 
     Returns:
-        Status dict with applied count and modified files. When
-        ``dry_run=True`` the dict additionally contains:
+        Status dict with applied count and modified files. If any file
+        cannot be written, the files already written are restored, the
+        status is ``"error"`` (``files_not_restored`` lists any file that
+        could not be put back), and the refactor stays pending for a retry.
+        When ``dry_run=True`` the dict additionally contains:
 
         - ``dry_run``: ``True``
         - ``would_modify``: list of file paths that would be changed
@@ -2715,19 +2785,47 @@ def apply_refactor(
         return result
 
     # --- Real-write path: write the pre-computed new content ---
+    # A rename is all or nothing: if one file cannot be written, the files
+    # already written are put back, so the code is never left half-renamed
+    # (a definition renamed while its importers still use the old name).
     files_modified: set[str] = set()
     edits_applied = 0
+    written: list[str] = []
     for file_str, (_original, new_content, count, had_bom) in planned.items():
         file_path = Path(file_str)
         try:
             # Bytes, not text mode: text mode would turn CRLF into LF.
             prefix = "\ufeff" if had_bom else ""
             file_path.write_bytes((prefix + new_content).encode("utf-8"))
-            edits_applied += count
-            files_modified.add(str(file_path))
-            logger.info("apply_refactor: applied %d edit(s) to %s", count, file_path)
         except OSError as exc:
             logger.error("apply_refactor: could not write %s: %s", file_path, exc)
+            # The failed file is restored too: a write that fails part-way
+            # (a full disk) has already truncated it.
+            not_restored = _restore_originals([*written, file_str], planned)
+            error = (
+                f"Could not write {file_path}: {exc}. Nothing was applied; "
+                f"the {len(written)} file(s) already written were restored."
+            )
+            if not_restored:
+                error = (
+                    f"Could not write {file_path}: {exc}. These files could "
+                    f"not be restored and may hold partial edits: "
+                    f"{', '.join(sorted(not_restored))}."
+                )
+            # The refactor stays pending, so it can be applied once the file
+            # is writable.
+            return {
+                "status": "error",
+                "error": error,
+                "applied": 0,
+                "files_modified": [],
+                "edits_applied": 0,
+                "files_not_restored": sorted(not_restored),
+            }
+        written.append(file_str)
+        edits_applied += count
+        files_modified.add(str(file_path))
+        logger.info("apply_refactor: applied %d edit(s) to %s", count, file_path)
 
     # Remove from pending after successful application.
     with _refactor_lock:

@@ -287,6 +287,12 @@ IMPACT_SCORE_FLOOR = _bounded_float_env(
 )
 
 
+#: Set to 1 by ``serve --multi-worktree`` for a child server whose ``--repo``
+#: the router found from its working folder rather than from ``--repo`` or
+#: ``CRG_REPO_ROOT``. That child then checks its root like any tool-call root.
+SERVE_ROOT_NOT_NAMED_ENV = "CRG_SERVE_ROOT_NOT_NAMED"
+
+
 #: Overrides the per-user state directory that holds ``registry.json``,
 #: ``watch.toml``, ``daemon.pid``, ``daemon-state.json`` and ``logs/``.
 #: Follows the same convention as CRG_DATA_DIR.
@@ -311,6 +317,38 @@ def crg_home() -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Starting this package's CLI with a Python interpreter
+# ---------------------------------------------------------------------------
+#
+# ``python -m`` puts the folder it starts in first on ``sys.path``. Hooks, MCP
+# servers and the daemon start in the repository being worked on, so a module
+# file there (``code_review_graph/``, ``json.py``) would be imported in place
+# of the installed one. ``-P`` leaves that folder out.
+
+#: ``<python> -P -m code_review_graph``.
+SAFE_PATH_CLI_ARGS: tuple[str, ...] = ("-P", "-m", "code_review_graph")
+
+#: The one-line start-up 2.4.0.1 wrote for Python 3.10, which has no ``-P``. It
+#: drops the empty entry ``-c`` puts first on ``sys.path``. Nothing writes it
+#: now, but ``install``, ``uninstall`` and ``doctor`` still know it as ours.
+PY310_CLI_BOOTSTRAP = (
+    "import sys; sys.path[0] or sys.path.pop(0); "
+    "from code_review_graph.cli import main; main()"
+)
+
+#: ``<python> -c <bootstrap>``, as 2.4.0.1 wrote it on Python 3.10.
+PY310_CLI_ARGS: tuple[str, ...] = ("-c", PY310_CLI_BOOTSTRAP)
+
+
+def python_cli_args() -> tuple[str, ...]:
+    """Return the words after ``sys.executable`` that start this package's CLI.
+
+    They do not put the working folder on ``sys.path``.
+    """
+    return SAFE_PATH_CLI_ARGS
+
+
+# ---------------------------------------------------------------------------
 # Directory-scoped import targets
 # ---------------------------------------------------------------------------
 
@@ -324,6 +362,12 @@ def crg_home() -> Path:
 #: the importing file happened to be parsed. One edge names the directory and
 #: the read path expands it; see ``expand_import_scope`` in graph.py.
 IMPORT_SCOPE_KEY = "import_scope"
+
+#: ``edges.extra`` key on a JS or TS ``IMPORTS_FROM`` edge written for a
+#: re-export (``export { x } from "./x"``, ``export * from "./x"``). After an
+#: ordinary edit an update re-parses such a barrel but not the files that
+#: import it; after an import setting change it follows on to them.
+IMPORT_REEXPORT_KEY = "reexport"
 
 #: ``edges.extra`` key holding the qualified name an edge endpoint was written
 #: with, once that name turned out to match no node. The endpoint itself goes
@@ -422,6 +466,17 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: Python ``from . import sibling``: the edge to the package is only the route to
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
+
+#: Most symbols one impact call may start from (``targets``). Each costs a few
+#: indexed lookups, and a longer list is a diff, which ``changed_files`` takes.
+MAX_IMPACT_TARGETS = 50
+
+#: Most hops ``callers_of`` and ``callees_of`` walk when given ``depth``. Each
+#: hop can multiply the answer; a larger depth is cut to this and said so.
+MAX_CALL_DEPTH = 5
+
+#: The ``query_graph`` patterns that take ``depth``.
+DEPTH_PATTERNS = ("callers_of", "callees_of")
 
 #: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
 #: ``query`` command both take these, so a new one reaches both.

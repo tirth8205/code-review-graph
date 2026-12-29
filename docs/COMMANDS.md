@@ -5,6 +5,7 @@
   - [Notes](#notes)
 - [Standalone daemon CLI (`crg-daemon`)](#standalone-daemon-cli-crg-daemon)
 - [MCP tools](#mcp-tools)
+  - [All 30 tools](#all-30-tools)
 - [Result bounds](#result-bounds)
 - [MCP prompts](#mcp-prompts-5-workflow-templates)
 - [Skills and slash commands](#skills-and-slash-commands)
@@ -44,7 +45,8 @@ code-review-graph uninstall -y                 # Apply without asking
 # Build and update
 code-review-graph build                        # Full build
 code-review-graph build --data-dir /mnt/graphs/myrepo  # Keep graph.db outside the repo (or set CRG_DATA_DIR); also on update,
-                                                #   postprocess, embed, watch, status, context-history, forget, visualize, wiki, dead-code
+                                                #   postprocess, embed, watch, status, context-history, forget, visualize, wiki, dead-code,
+                                                #   and detect-changes (reads only; the registry is not changed)
 code-review-graph build --skip-flows           # Parse + signatures + FTS only
 code-review-graph build --skip-postprocess     # Raw parse only
 code-review-graph build -q                     # No output (-q/--quiet also on update and status)
@@ -69,7 +71,7 @@ code-review-graph update --embedding-provider local --embedding-model all-MiniLM
 
 # Monitor and inspect
 code-review-graph status                       # Graph statistics (no graph: exit 1, no DB created)
-code-review-graph status --json                # One JSON object
+code-review-graph status --json                # One JSON object (its "parser" says which parser built the graph)
 code-review-graph context-history              # Per-day trend of the opt-in context savings log
 code-review-graph context-history --by tool --days 7  # Per tool, last 7 UTC days (--json for JSON)
 code-review-graph watch                        # Auto-update on file changes (needs an existing graph)
@@ -80,6 +82,12 @@ code-review-graph visualize --format graphml   # Formats: html, json, graphml, c
                                                 #   pip install "code-review-graph[eval]" (without it: exit 1)
 code-review-graph visualize --mode community   # Modes: auto (default), full, community, file
 code-review-graph visualize --serve            # Serve graph.html on localhost:8765
+                                                #   Only the page, its D3 copy and its
+                                                #   --sidecar file; nothing else in the folder.
+                                                #   Host must be localhost, 127.0.0.1 or [::1]
+                                                #   (any port, so forwarded ports work); a tunnel
+                                                #   or proxy must pass that on, or open
+                                                #   graph.html as a file instead
 
 # Neighbourhood view: draw a symbol's surroundings instead of the repository.
 # The whole-repo page collapses to one bubble per community past 3000 nodes or
@@ -100,6 +108,7 @@ code-review-graph detect-changes               # Risk-scored change analysis (re
                                                 #   (HEAD~1) plus uncommitted and new files
 code-review-graph detect-changes --base HEAD~3 # Custom base revision (one Git does not know: exit 1)
 code-review-graph detect-changes --base origin/main # Branch refs use their merge base with HEAD
+code-review-graph detect-changes --data-dir /mnt/graphs/myrepo # Read graph.db there for this invocation
 code-review-graph detect-changes --brief       # Summary, the top three things to review, and the token-savings panel
 code-review-graph detect-changes --brief --verify  # ...and cross-check against tiktoken
 code-review-graph detect-changes --churn       # Add opt-in change-frequency risk (CRG_CHURN_WINDOW_DAYS, default 90)
@@ -124,8 +133,11 @@ code-review-graph query callers_of <target>    # Takes every query_graph_tool pa
                                                 #   advised_by, handlers_of, endpoints_for, consumers_of,
                                                 #   file_summary, path_to
 code-review-graph query path_to <a> --to <b>  # How a reaches b, hop by hop
-code-review-graph impact [--files F ...] [--depth N] [--max-results N] [--base REF] [--detail-level compact] [--max-files N]
-code-review-graph search <query> [--kind Function] [--limit N]
+code-review-graph query callers_of <target> --depth 2   # Callers and their callers (callers_of,
+                                                #   callees_of only; at most 5 hops)
+code-review-graph query <pattern> <target> [--detail-level minimal|terse]  # terse: one "<path>:<line>  <name>" line per hit
+code-review-graph impact [--files F ...] [--targets SYMBOL ...] [--depth N] [--max-results N] [--base REF] [--detail-level compact] [--max-files N]
+code-review-graph search <query> [--kind Function] [--limit N] [--detail-level minimal|terse]
 code-review-graph flows [--sort criticality] [--limit N] [--kind KIND]
 code-review-graph flow --id ID | --name NAME [--source]
 code-review-graph communities [--sort size] [--min-size N]
@@ -157,41 +169,67 @@ code-review-graph daemon remove <path_or_alias>     # Remove a repo from the dae
 # Evaluation
 code-review-graph eval --all                   # Run every benchmark on every repo config (bare `eval` runs nothing)
 code-review-graph eval --benchmark token_efficiency --repo flask  # Pick benchmarks and repos (comma-separated); --repo takes config names, not paths
-code-review-graph eval --report                # Write evaluate/reports/summary.md from evaluate/results and print README tables
+code-review-graph eval --report                # Write evaluate/reports/summary.md from evaluate/results and print Markdown tables
                                                 #   (only each repo's newest run of each benchmark)
                                                 #   (--output-dir sets the results folder that runs write and --report reads)
 code-review-graph eval --benchmark search_quality --embed [--embed-provider local|openai|google|minimax|voyage] [--embed-model M]  # --embed builds vectors; agent_baseline,
                                                 #   search_quality and multi_hop_retrieval need it
+code-review-graph eval --real-agent [--repo R] [--question ID] [--model M] [--max-turns N] [--effort E] [--dry-run]
+                                                # Opt-in and paid: asks a model the rubric's review questions with and
+                                                #   without crg's tools; needs ANTHROPIC_API_KEY, refuses to run in CI
+                                                #   (default model claude-sonnet-5-5; see docs/REPRODUCING.md for the cost)
 
-# Hook entry points (the hooks install writes run these; they read the hook event JSON on stdin).
+# Hook entry points (the hooks install writes run these; all but hook-sync read the hook event JSON on stdin).
 # --help and the command list leave them out, but they still run.
 code-review-graph hook-update                  # Update the graph of the repo that holds the edited file
 code-review-graph hook-update --existing-only  # The same, but never build a new graph (the Codex hook)
 code-review-graph hook-status                  # Graph status for the event's cwd
 code-review-graph enrich                       # Graph context for a search or read (the --steering hook)
+code-review-graph hook-sync [--repo PATH]      # Update in the background and return at once (the git post-checkout, post-merge and post-rewrite hooks)
+code-review-graph hook-sync --max-wait 5       # The same, but wait 5 seconds at most (the git pre-commit hook)
+code-review-graph hook-sync --foreground       # The same update, but here, and wait for it
 
 # Server
 code-review-graph serve                        # Start MCP server (stdio)
 code-review-graph serve --auto-watch           # Also watch for file changes while the server runs
 code-review-graph serve --http                 # Streamable HTTP on 127.0.0.1:5555 (--host, --port)
+code-review-graph serve --http --host 0.0.0.0 --allow-remote  # Listen beyond localhost (no login)
+code-review-graph serve --multi-repo           # One stdio server for every registered repository
 code-review-graph serve --http --multi-repo    # One HTTP server for every registered repository
 code-review-graph serve --tools query_graph_tool,detect_changes_tool  # Tool allowlist (or CRG_TOOLS)
 code-review-graph serve --multi-worktree --repo /path/to/repo  # One stdio session, one child per linked worktree
 code-review-graph mcp                          # Alias for serve; accepts --repo, --auto-watch and --multi-worktree
 ```
 
-`--multi-repo` lets one `serve --http` process serve several repositories, so
+`--multi-repo` lets one stdio or HTTP process serve several repositories, so
 the embedding model is loaded once. It serves the repositories in the registry
 (`code-review-graph register <path>`), read again on every call, so `register`
-and `unregister` take effect without a restart. Every tool call must pass
-`repo_root`, the absolute path of a registered repository; `list_repos_tool`
-lists them. A call with no `repo_root`, a relative path or a path that is not
+and `unregister` take effect without a restart. Tools that take `repo_root`
+require the absolute path of a registered repository. Use `list_repos_tool`
+to see those paths. A call with no `repo_root`, a relative path or a path that is not
 registered is refused with a message saying so. It never falls back to `--repo`
 or the server's working directory. The usual project-root check still applies.
-`--multi-repo` needs `--http` and cannot be combined with `--repo`,
+`--multi-repo` cannot be combined with `--repo`,
 `--auto-watch`, `--multi-worktree` or `CRG_DATA_DIR`. To keep several graphs
 current, run the daemon (`code-review-graph daemon`). Without `--multi-repo`,
-`serve --http` keeps the old fallback.
+`serve` keeps the usual repository fallback.
+
+`serve --http` listens on localhost. A `--host` that is not localhost, such as
+`0.0.0.0` in a container, is refused unless you add `--allow-remote`. Then
+anyone who can reach the port can run every tool, with no login, and the server
+prints a warning saying so. Without `--multi-repo`, a call can also pass any
+project folder on the machine (one with `.git`, `.svn` or `.code-review-graph`)
+in `repo_root`, not only the served one, except the folders no tool call may
+name (see [MCP Tools](#mcp-tools)); `--multi-repo` keeps calls to
+registered repositories. The `Host` and `Origin` checks stay on: clients must
+connect by IP address, by `localhost` or by the `--host` name, and a browser
+`Origin` must match the address it connects to. To connect by another name,
+such as a Compose service name, a `.local` name or a name a proxy passes on,
+add `--allow-host NAME` once for each name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
 
 `--multi-worktree` is an opt-in stdio mode for parallel reviews. The server
 starts one regular `serve --repo <root>` child lazily for the primary checkout
@@ -213,11 +251,22 @@ is stdio only and cannot be combined with `--http`.
 | `0` | Done, including when there was nothing to do. | `No changes detected.`; `uninstall` answered no (`Aborted.`) |
 | `1` | It failed, and one `Error:` line (or a line saying what is missing) on stderr says why. | no graph yet; an unusable `graph.db`; git missing or too slow; a `--base` Git does not know; `--repo` that is not a project root; `doctor` found a problem |
 | `2` | The command line is wrong, so nothing ran. | an unknown command (with "Did you mean ...?"); an unknown flag; flags that cannot go together, such as `detect-changes --details all --brief`; a `visualize` seed it cannot find |
+| `3` | `query --detail-level terse` only: the target name means more than one symbol. The answer lists them. | `query callers_of run --detail-level terse` when two files define `run` |
+| `4` | `query` and `search` with `--detail-level terse` only: nothing matched. | a name the graph does not hold; a function nothing calls; a search with no hits |
 | `75` | Another write to this repository's graph is running, so this one did nothing. | `build`, `update`, `postprocess`, `forget` or `embed` without `--wait` |
 | `130` | Stopped with Ctrl-C. | Ctrl-C at `install`'s question; nothing was written |
 
 A hook or CI job can tell these apart without reading the message. `75` is
-"skipped", not "failed": the running write covers the same work.
+"skipped", not "failed": a skipped `build` or `update` leaves a note, and the
+running write updates the graph again for it before it ends. With
+`--detail-level terse`, `query` and `search` exit `0` when they found
+something, `4` when nothing matched, and `1` for an answer that is an error,
+such as `path_to` with no `--to`, so a script can branch on the code alone.
+`callers_of` on a common builtin such as `map` searches nothing: it exits `0`
+and says so on stderr. A `path_to` search on a very large graph can stop
+before it finishes: it also exits `0` and says on stderr that a route may
+still exist. Without `--detail-level terse` they exit `0` once the
+query ran, as before.
 
 ### Notes
 
@@ -229,6 +278,60 @@ A hook or CI job can tell these apart without reading the message. `75` is
   full rebuild.
 - `update` prints a `Warning:` line on stderr naming files that failed to
   parse. Those files keep their previous graph rows.
+- `build` and `update` end with a short summary, only when it has something to
+  say (`-q` hides it):
+
+  ```
+  No parser for 12 of 240 source files (5%), so the graph leaves them out: .groovy 9, .pyi 3.
+  Slow or large files. To skip one, add its line to .code-review-graphignore:
+     2.41 s    1.3 MB  web/static/bundle.min.js
+  Small repository (6 files): the graph adds little over reading the files.
+  ```
+
+  The first line counts files whose extension is source code that no parser
+  reads (`.groovy`, `.pyi`, `.mm`, `.proto` and so on), not docs or data; after
+  `update`, only the changed files. The slow or large files are up to five
+  that took half a second or more to parse, or are 512 KB or more; each row
+  ends with the exact line for `.code-review-graphignore`. The last line shows
+  when the graph has fewer than 10 files and 200 nodes; after `update`, only
+  when it parsed something.
+- A full build records which parser built the graph. When this copy's parser
+  epoch or tree-sitter-language-pack version differs, a plain `update` parses
+  every file again once and prints `Full rebuild (the parser changed since
+  the last full build)`. `--skip-flows`, `--skip-postprocess`, `watch`,
+  `serve --watch` and `crg-daemon` leave it to the next plain `update`, as
+  flows and communities must be rebuilt after it.
+  If the last full build says it would take more than
+  `CRG_REPARSE_MAX_SECONDS` (default 15), `update` updates as usual. A new
+  code-review-graph version alone changes nothing. A graph built by an older
+  release, or built or updated since by one, has no record: `update` leaves
+  it, and one `build` records it. `update` never warns about the parser, as
+  hooks run it. `status` prints a `Parser:` line whenever the record is not
+  this copy's, or files hold rows another parser wrote, and `status --json`
+  always has a `parser` object:
+
+  ```json
+  "parser": {
+    "state": "outdated",
+    "action": "update",
+    "changed": ["epoch"],
+    "recorded": {"epoch": 1, "grammar_version": "0.13.0", "crg_version": "2.4.0"},
+    "running": {"epoch": 2, "grammar_version": "0.13.0", "crg_version": "2.4.0.1"},
+    "pending_files": 0,
+    "failed_files": 0,
+    "estimated_reparse_seconds": 4.2,
+    "message": "The parser changed since the graph was built (...). The next 'code-review-graph update' re-parses every file once."
+  }
+  ```
+
+  `state` is `current`, `outdated`, `newer` (a newer copy built it; this copy
+  leaves it alone) or `unknown` (no record). `action` is what to run: `none`,
+  `update`, `build` or `upgrade`. `pending_files` counts files another copy,
+  with another parser, updated; an update by a copy with the recorded parser
+  parses them again. `failed_files` counts files the recorded parser could
+  not parse, which keep older rows; each is parsed again when it changes.
+  `update` never parses every file by itself when `forget` dropped files, as
+  a full build brings them back, and `forget` takes its files off both lists.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
@@ -263,6 +366,26 @@ A hook or CI job can tell these apart without reading the message. `75` is
   ```
   Error: base 'nope' is not a known revision. Check it with `git branch -a`, or run `git fetch origin <branch>` in a shallow clone.
   ```
+- `query` and `search` take `--detail-level terse` to print one line per hit
+  instead of JSON: the file's path from the repository root, the line, two
+  spaces, and the name without its file part. Notes such as the count go to
+  stderr, so stdout holds only these lines. An ambiguous target prints the
+  symbols it could mean, in the same form, and exits 3:
+
+  ```
+  $ code-review-graph query callers_of helper --detail-level terse
+  pkg/core.py:9  entry
+  pkg/core.py:14  Widget.render
+  pkg/util.py:5  double_all
+  ```
+
+  Send `<path>::<name>` from a line back as the target, such as
+  `pkg/core.py::Widget.render`, or the path alone for a file's line. A line
+  whose name ends in `(unresolved)`, such as a call to `len`, names no
+  symbol, so it cannot be sent back. `callees_of` and `imports_of` lines show
+  where the symbol called or imported starts, so each one is printed once,
+  however many times it is called or imported; the note on stderr says how
+  many repeats were left out.
 - `status`, `detect-changes`, `visualize`, `wiki`, `watch`, `forget`,
   `dead-code` and the read-only graph queries (`query` to `refactor` above)
   exit 1 when no graph exists and do not create one. `status`,
@@ -273,7 +396,10 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `forget` and `embed` take a lock on `write.lock` next to `graph.db`; if
   another one holds it, they say so, do nothing and exit 75. Pass `--wait` to
   wait for it instead. `watch` takes the lock for each write and keeps its
-  changes to retry if the lock is held.
+  changes to retry if the lock is held. A skipped `build`, `update` or watch
+  write leaves a note in the data directory, so the write that holds the lock
+  runs one more update for it before it ends, and an edit made during a write
+  still reaches the graph.
 - `install` with no `--platform` (the same as `--platform all`) writes MCP
   entries, skills, hooks and instruction files only for the tools it finds on
   this machine, then names the rest:
@@ -298,8 +424,8 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `install`: `poetry run code-review-graph` or `uv run code-review-graph`
   inside a Poetry or uv project, `uvx code-review-graph` only when `install`
   itself ran from `uvx` or a `uv tool` install, and otherwise
-  `<python> -m code_review_graph`, with the full path of the Python that ran
-  `install`. Hooks name that Python (or `uvx`) and fall back to
+  `<python> -P -m code_review_graph`, with the full path of the Python that
+  ran `install`. Hooks name that Python (or `uvx`) and fall back to
   `code-review-graph` on PATH when it is gone, as on a teammate's machine.
   Run `install` again after you move or upgrade the package.
 - `install` keeps a record of the files it writes inside the repository in
@@ -315,7 +441,12 @@ A hook or CI job can tell these apart without reading the message. `75` is
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the
   graph's schema, whether it was built at HEAD and whether the last build
-  finished, and the git and editor hooks and the copy each one runs. Each
+  finished, and the git and editor hooks and the copy each one runs. An MCP
+  entry or hook that starts the package with `-m` but no `-P`, as older
+  releases wrote, fails: `install` rewrites it. To learn a version it runs
+  only a program on PATH or at a full path outside the repository, never one
+  the repository ships, such as a project `.venv`; for a `uv run` entry it
+  prints the command to run yourself. Each
   failed check has a `Fix:` line. It ends with `All good.` (exit 0) or a count
   such as `1 problem found.` (exit 1), so it also fails when there is no graph
   yet.
@@ -367,21 +498,27 @@ A hook or CI job can tell these apart without reading the message. `75` is
   `--mode community` or `--mode file` with a seed (they aggregate, which is
   the opposite of a neighbourhood); and a `--render-depth` above `--depth`.
 - `install` (with `--platform all`, the default, or `claude-code`, `codex` or
-  `qoder`) appends a Git `pre-commit` hook that runs `update --quiet` and then
-  `detect-changes --brief` before each commit, so a commit shows only the risk
-  summary. The hook skips linked worktrees unless
+  `qoder`) appends a Git `pre-commit` hook that runs `hook-sync
+  --max-wait 5` and then `detect-changes --brief` before each commit, so a
+  commit shows only the risk summary. The update runs in the background and
+  the commit waits 5 seconds at most for it. The hook skips linked worktrees unless
   `CRG_HOOK_WORKTREES=1` is set, so a worktree does not build a second graph
   for another branch.
 - `install` also appends `post-checkout`, `post-merge` and `post-rewrite` Git
-  hooks that run `update --quiet` after a branch switch, a merge, a rebase and
-  `commit --amend`, with the same worktree rule. An existing hook written in a
-  language other than shell is left alone, `--no-hooks` skips all four, and
-  `uninstall` removes them.
+  hooks that run `hook-sync` after a branch switch, a merge, a rebase and
+  `commit --amend`, with the same worktree rule. `hook-sync` updates the graph
+  in the background, so Git does not wait (see
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-git-pre-commit-hook)). An
+  existing hook written in a language other than shell is left alone,
+  `--no-hooks` skips all four, and `uninstall` removes them.
 - For an empty or incomplete graph, run `code-review-graph build`. See
   docs/TROUBLESHOOTING.md, "Empty or incomplete graph".
 - `context-history` reads a log that is off by default. Set
   `CRG_CONTEXT_HISTORY=1` where the MCP server or the CLI runs to turn it on.
   See [USAGE.md](USAGE.md#context-history).
+- `visualize --format json` and the other exports are written inside the
+  graph's data folder, which Git ignores by default. They can hold absolute
+  paths and the shape of your code, so look at an export before you publish it.
 
 ## Standalone Daemon CLI (`crg-daemon`)
 
@@ -417,6 +554,12 @@ path = "/home/user/project-b"
 alias = "project-b"
 ```
 
+An alias names the repo's log file, `<log_dir>/<alias>.log`, so it must be a
+plain name: no `/`, and not `.` or `..`. On Windows it also cannot hold `\`,
+`:` or any other character a file name cannot have, or be a device name such
+as `CON` or `NUL`. If an alias in `watch.toml` breaks these rules, the daemon
+uses the folder name instead and logs a warning.
+
 The daemon spawns one `code-review-graph watch` child process per repo with
 `subprocess.Popen`. It polls the config file and starts or stops children as
 repos are added or removed. A health check every 30 seconds restarts dead
@@ -424,10 +567,73 @@ watchers. No tmux or screen is needed.
 
 ## MCP Tools
 
-Every `repo_root` parameter is optional and auto-detected from the current
-directory when omitted. The one exception is `serve --http --multi-repo`, where
-every call must pass the absolute path of a registered repository (see Server
-below).
+### All 30 tools
+
+Your assistant uses these once the graph is built. Each is described in full below.
+
+| Tool | What it does |
+|------|-------------|
+| `build_or_update_graph_tool` | Build the graph, or update it with only what changed |
+| `run_postprocess_tool` | Run flow detection, community detection and FTS indexing again |
+| `get_minimal_context_tool` | Short context (about 100 tokens); call this first |
+| `get_impact_radius_tool` | Blast radius of changed files or symbols (`targets`); `detail_level="compact"` gives ranked file paths |
+| `get_review_context_tool` | Review context with a summary of the structure and source snippets |
+| `query_graph_tool` | Callers, callees, tests, imports, inheritance, and `path_to` between two symbols |
+| `traverse_graph_tool` | Breadth-first or depth-first walk from any node, within a token budget |
+| `semantic_search_nodes_tool` | Search code by name or meaning, with source if you ask |
+| `embed_graph_tool` | Compute vector embeddings for semantic search |
+| `list_graph_stats_tool` | Graph size and health |
+| `get_docs_section_tool` | One section of the short reference for AI tools |
+| `find_large_functions_tool` | Functions, classes or files above a line count |
+| `list_flows_tool` | Execution flows, sorted by criticality |
+| `get_flow_tool` | One execution flow |
+| `get_affected_flows_tool` | Flows that changed files touch |
+| `list_communities_tool` | Detected code communities |
+| `get_community_tool` | One community |
+| `get_architecture_overview_tool` | Architecture map from community structure |
+| `detect_changes_tool` | Risk-scored change analysis; the main review tool |
+| `get_hub_nodes_tool` | Most-connected nodes |
+| `get_bridge_nodes_tool` | Chokepoints, by betweenness centrality |
+| `get_knowledge_gaps_tool` | Weak spots: untested hotspots, isolated nodes, import cycles |
+| `get_surprising_connections_tool` | Unexpected links across communities |
+| `get_suggested_questions_tool` | Review questions drawn from the analysis |
+| `refactor_tool` | Rename preview, dead code, suggestions |
+| `apply_refactor_tool` | Apply a rename you previewed |
+| `generate_wiki_tool` | Markdown wiki from communities |
+| `get_wiki_page_tool` | One wiki page |
+| `list_repos_tool` | Registered repositories |
+| `cross_repo_search_tool` | Search registered repositories; `repos` picks some of them |
+
+The server also offers 5 [prompts](#mcp-prompts-5-workflow-templates):
+`review_changes`, `architecture_map`, `debug_issue`, `onboard_developer` and
+`pre_merge_check`. To offer only some tools, see
+[Tool filtering](USAGE.md#tool-filtering).
+
+### Rules every tool follows
+
+Tools with a `repo_root` parameter usually detect the repository from the
+current directory when no default is configured. With `serve --multi-repo`
+on stdio or HTTP, those tools require the absolute path of a registered
+repository (see Server above).
+
+A tool call cannot use your home folder, a folder above it, the top of the
+file system or code-review-graph's own state folder (`~/.code-review-graph`, or
+`$CRG_HOME`) as `repo_root`, even when one of them holds `.git`. These are
+matched by what the folder is on disk, so a path in other letter case, a macOS
+firmlink or a share path to the same folder is refused too. The answer says
+`repo_root is your home folder` (or `holds your home folder`, `is the top of
+the file system`, `is code-review-graph's own state folder`). To serve such a
+folder on purpose, name it yourself: `serve --repo`, `CRG_REPO_ROOT` and the
+CLI's own `--repo` still can. A folder Git would read as a bare repository is
+refused too.
+
+Names of nodes, communities and flows come back with characters that draw
+nothing or change the order text is shown in (zero-width characters, direction
+overrides, tag characters and the like) written as visible `\u{...}` escapes,
+so a name reads the same to a person and to an AI tool. Pass such a name back
+as given: the escaped form still finds its node in `query_graph_tool` and in
+`refactor_tool` renames. Source snippets and file paths keep the text as
+stored.
 
 Every tool carries `readOnlyHint: true` except the five that write:
 `build_or_update_graph_tool`, `run_postprocess_tool`, `embed_graph_tool`,
@@ -451,16 +657,37 @@ postprocess: str = "full"            # "full", "minimal" (signatures + FTS), or 
 recurse_submodules: bool | None      # None falls back to CRG_RECURSE_SUBMODULES
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
 embedding_model: str | None          # Exact model for embedding_provider
+detail_level: str = "standard"       # "minimal" gives build_summary as one text string
 ```
+With `embedding_provider="local"`, `embedding_model` must be the model
+`CRG_EMBEDDING_MODEL` sets (default `all-MiniLM-L6-v2`); another name is an
+error. The CLI's `--embedding-model` takes any model.
+
 If some files fail to parse, `status` is `"partial"` and the `summary` names
 them. Their previous graph rows are kept.
 
+`build_summary` holds what the CLI summary says, and is left out when there
+is nothing to say: `no_parser` (`files`, `of`, `share`, the top three
+extensions in `by_extension`, the rest in `other`), `slow_files` (up to five,
+each with `ignore_line`, `seconds` and `bytes`), `ignore_file`, and
+`small_repo`. With `detail_level="minimal"` it is one `text` string.
+When the parser changed since the last full build, an update with
+`postprocess: "full"` (the default) parses every file again and sets
+`build_type: "full"` and `recovery_reason: "parser_changed"`. At a lighter
+level, when that would be slow, or when the graph has no record, the update
+runs as usual and says nothing about it; `list_graph_stats_tool`
+reports it (see the CLI notes above).
+
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`
-return at once with `status: "contended"`, `skipped: true` and the `holder_pid`;
-retry once it ends. An embedding refresh on a graph with no embeddings yet embeds
-nothing and sets `embeddings_refresh_skipped: true`; run `embed_graph_tool` once
-first.
+return at once with `status: "contended"`, `skipped: true` and the `holder_pid`.
+This tool also sets `pending_noted: true`: it left a note, and the running write
+updates the graph again for it, so there is no need to retry. A run that did such
+extra passes reports `pending_passes`, `pending_background: true` if it started an
+update in the background for the rest, and `pending_left: true` if a pass failed and
+its notes wait for the next update. An embedding refresh on a graph with no
+embeddings yet embeds nothing and sets `embeddings_refresh_skipped: true`; run
+`embed_graph_tool` once first.
 
 #### `run_postprocess_tool`
 ```
@@ -469,7 +696,7 @@ communities: bool = True
 fts: bool = True
 repo_root: str | None
 embedding_provider: str | None       # Refresh an existing embedding index; needs embedding_model
-embedding_model: str | None
+embedding_model: str | None          # With "local", only the CRG_EMBEDDING_MODEL model; another is an error
 ```
 
 #### `get_minimal_context_tool`
@@ -491,7 +718,7 @@ the server registers them, ending in `_tool`.
 
 #### `get_impact_radius_tool`
 ```
-changed_files: list[str] | None  # Auto-detected from VCS
+changed_files: list[str] | None  # Auto-detected from VCS when no targets are given
 max_depth: int = 2               # Hops in graph
 max_results: int                 # Nodes to traverse to; default CRG_MAX_IMPACT_NODES, or 500
 repo_root: str | None
@@ -499,7 +726,28 @@ base: str = "HEAD~1"
 detail_level: str = "standard"   # "standard", "minimal", or "compact"
 max_files: int = 25             # Compact-mode display limit (hard ceiling 200)
 resolution: str = "all"          # "all" or "direct" (only calls bound to a node)
+targets: list[str] | None        # Symbols to start from (at most 50)
 ```
+Use `targets` to ask what breaks if a function or class changes, without
+naming its whole file. A target is a qualified name (`src/auth.py::login`, or
+the absolute form the graph shows) or a plain name (`login`). A class brings
+its methods with it. A symbol seeds only itself, so the files that import its
+file are not counted, as they may import something else from it. A symbol
+that is everything in its file gives the same radius as the file. With
+`targets` and no `changed_files`, nothing is read from Git; with both, both
+are seeded. An empty `targets` list counts as not given. The answer lists
+the qualified names used in `targets` (repository-relative in compact mode).
+
+A plain name is never guessed. When several symbols share it, the answer is
+`status: "ambiguous"`; when none has it, `status: "not_found"`. Either way no
+radius is worked out: `unresolved_targets` lists each unclear target with
+`match`, `candidate_count`, up to 10 `candidates` (5 in minimal and compact
+mode) and `candidates_truncated`, plus `resolved_targets` and a short
+`confidence` note. Close matches from search are offered as candidates for a
+missing name, never used. A test with the same name as a real symbol gives way
+to it, as in `query_graph_tool`, and the summary says so. Send a candidate's
+`qualified_name` back in `targets`.
+
 An impacted node that calls or references the changed code in one hop carries
 `call_site` (`line`, plus `file` only when the call is written outside the node's
 own `file_path`) and `call_site_count` when there is more than one.
@@ -528,6 +776,7 @@ The CLI exposes the same controls:
 ```bash
 code-review-graph impact --files src/auth.py --detail-level compact --max-files 20
 code-review-graph impact --files src/auth.py --detail-level minimal
+code-review-graph impact --targets src/auth.py::login --detail-level compact
 ```
 
 #### `query_graph_tool`
@@ -538,11 +787,39 @@ pattern: str    # callers_of, references_to, callees_of, imports_of, importers_o
                 # endpoints_for, consumers_of, file_summary, path_to
 target: str     # Node name, qualified name, or file path
 repo_root: str | None
-detail_level: str = "standard"   # "standard" or "minimal"
-max_results: int = 100           # Minimal mode also caps visible results at 5
+detail_level: str = "standard"   # "standard", "minimal", or "terse"
+max_results: int = 100           # At most 5 in minimal mode, 200 in terse mode
 resolution: str = "all"          # "all", "direct", or "unresolved"
 to: str | None                   # path_to only: the node or file to reach
+depth: int = 1                   # callers_of and callees_of only: hops to walk
 ```
+`detail_level="terse"` answers with one text row per hit in `results`:
+`<path>:<line>  <name>`. The path is from the repository root, with forward
+slashes on every system; a file outside the repository keeps its full path.
+The name is the qualified name without its file part, such as
+`Widget.render`. The path is always the file of the node the row names, so
+`<path>::<name>` from a row selects that node again. A file's own row shows
+its path as the name; send the path alone. Line `0` means the graph holds no
+line. For `callers_of` and `references_to`, the row names the node the call
+is written in, and the line is the call, so each row is still one call.
+`importers_of` works the same way, with the import line. For `callees_of` and
+`imports_of`, the row names the node called or imported, at the line where it
+starts. So a node called twice, or a file imported twice, would give the same
+row twice: the terse answer keeps one. There, `result_count`,
+`results_omitted` and the cap count rows, not call sites or imports, and the
+summary says how many repeats were dropped, such as `Found 4 call site(s)
+across 2 node(s) ... — 3 row(s) after dropping 1 repeat(s)`. A name the graph
+holds no node for, such as a call to `len` or an
+import of an outside module, has no file of its own, so its row shows where
+it is used, and the name ends in `(unresolved)`:
+`pkg/util.py:9  len (unresolved)`. Do not send such a row back: it names no
+node, and that file may hold a different symbol of the same name. For
+`path_to`, each row is one hop: the node it leaves, at the line where the hop
+is written. An ambiguous target lists its candidates as rows too. Names are
+made safe the same way as in the other modes, and a tab or line break is
+written as `\u{0009}` or `\u{000A}`, so a row is always one line. A name is
+cut at 256 characters, escapes included.
+
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the
 call is written outside the row's own `file_path`), and rows whose target was
@@ -553,6 +830,24 @@ sentence says how many. Call sites
 are ordered so every distinct node appears before any node's second call site,
 so truncation never costs a caller. Within that order, calls bound to a node come
 before bare-name guesses.
+
+`depth` walks `callers_of` or `callees_of` further: `depth=2` adds the callers of
+each caller. The default, 1, answers exactly as before. More than 5 is cut to 5,
+and `depth_capped` says so. Rows past the first hop carry `depth` and `via`, the
+qualified name of the node one hop nearer the target, and come after the nearer
+rows. Past the first hop each node gets one row, at the nearest hop it is found,
+so a cycle (or a call back to the target) ends the walk rather than going round
+again; a certain route to it is shown before a guessed one. A row counts as a
+guess when its own call or any hop before it is a bare-name match, and a nearer
+guess wins over a farther certain route. `resolution="direct"` leaves guesses
+out of the walk, so a node is listed at the nearest hop a fully bound route
+reaches it. Past the first hop, a node with a common builtin name such as
+`get` is walked through its bound calls only. The response adds `depth` and
+`nodes_by_depth`. Past the first hop, at most 100 rows are shown whatever
+`max_results` asks, and the walk expands at most 1,000 nodes; when that limit
+stops it, `depth_incomplete` is set. `depth` on another pattern is an error.
+For "what breaks if X changes", `get_impact_radius_tool(targets=[X])` also
+follows imports, inheritance and tests.
 
 A full name that one real symbol has resolves to it, even when tests or test
 helpers share the name; the summary says how many it skipped. When two real
@@ -579,8 +874,17 @@ call is written outside the source's own file.
 `tests_for` rows that are guesses carry `inferred_by`, in minimal mode too:
 `naming_convention` for a test found by its name, and `ambiguous_call` for a PHP
 test whose call could mean this method or a same-named one in another class the
-test imports, as with `app(Service::class)->run()`. The summary says how many
-rows are guesses. A guess is never counted as coverage.
+test imports, as with `$this->service->run()` on a service kept in a property.
+A call on `app(Service::class)`, or on a variable set from it or from
+`new Service()`, is pinned instead. The summary says how many rows are guesses.
+A guess is never counted as coverage.
+
+`inheritors_of` cannot yet bind a base written with type arguments or a
+qualifier, such as C# `: GenericBase<string>` or `: App.Plain`, Java
+`extends GenericBase<String>`, PHP `extends \App\Base` or Python
+`class C(pkg.Base)`. The `confidence` note counts those edges and names the
+spelling, and the edges are listed, so a zero is never read as a real absence
+(#935, #943).
 
 #### `get_review_context_tool`
 ```
@@ -608,6 +912,10 @@ Changed files the graph has no nodes for are listed in `unmatched_files`, and
 when none of the changed files is in the graph, `risk` is `"unknown"`.
 Responses may include estimated `context_savings` metadata.
 
+Source is shown only for files Git tracks, or files the graph holds that Git
+does not ignore, judged by the file each path really leads to. Other files
+get no snippet.
+
 #### `traverse_graph_tool`
 ```
 query: str
@@ -627,20 +935,26 @@ limit: int = 20      # At most 100; at most 5 with detail_level "minimal"
 repo_root: str | None
 model: str | None    # Embedding model (falls back to provider-specific env vars)
 provider: str | None # local, openai, google, minimax, voyage
-detail_level: str = "standard"
+detail_level: str = "standard"   # "standard", "minimal", or "terse" (rows as in query_graph_tool)
 include_source: bool = False     # Attach each hit's source lines
 expand_neighbors: bool = False   # With include_source: also the top hits' callers and callees
 max_source_lines: int = 60       # Lines per snippet (1-60)
 ```
+With the local provider, a `model` other than the one `CRG_EMBEDDING_MODEL`
+sets is ignored with a warning, and the search uses the set model. No model is
+loaded when no stored vector was made by it.
+
 Search ranks three times what it shows. `total` and `result_count` count the
 matches it ranked, `results_omitted` those not shown, and `total_is_lower_bound`
-says there may be more.
+says there may be more. A terse answer has the same shape as a terse
+`query_graph_tool` answer: it keeps `result_count`, `results_omitted` and
+`total_is_lower_bound`, and `search_mode`, and drops `total` and `truncated`.
 
 `include_source=True` lets you answer from the reply instead of opening the
 files. All snippets share one budget of 240 lines, or 700 with
 `expand_neighbors=True`, which adds up to four callers and callees for each of
 the top three hits. A cut snippet carries `source_truncated`. Source is not
-attached when `detail_level="minimal"`.
+attached when `detail_level` is `"minimal"` or `"terse"`.
 
 `kind` is applied before the hits are cut. Test code ranks below production
 code unless the query asks about tests (`kind="Test"`, or a word such as
@@ -657,12 +971,17 @@ provider: str | None # local, openai, google, minimax, voyage
 Local embeddings need `pip install "code-review-graph[embeddings]"`, and Google
 needs `pip install "code-review-graph[google-embeddings]"`. The OpenAI-compatible,
 MiniMax and Voyage providers use the standard library HTTP client. Every cloud
-provider reads its key from environment variables (see the README).
+provider reads its key from environment variables (see
+[USAGE.md](USAGE.md#environment-variables)). With the local provider, `model`
+must be the one `CRG_EMBEDDING_MODEL` sets; another name is an error. The
+CLI's `embed --model` takes any model.
 
 #### `list_graph_stats_tool`
 ```
 repo_root: str | None
 ```
+The result has a `parser` object, the same as `status --json` has, and the
+`summary` has a `Parser:` line.
 
 #### `find_large_functions_tool`
 ```
@@ -823,11 +1142,20 @@ full count) with up to three of the callers, subclasses, importers or tests that
 still use it (`used_by_total` has the full count). A removed symbol that is still
 used breaks its users, so it gets a `risk_score` on the same scale as a changed
 one (the flows it was part of, callers from other communities, test coverage,
-security names, caller count) and counts towards the overall `risk_score`; one
+names that suggest sensitive code such as `auth`, read only from the path inside
+the repository, caller count) and counts towards the overall `risk_score`; one
 that nothing uses scores 0. The summary names the ones still in use, and minimal
 mode reports `removed_symbol_count`. Up to 100 files
 are read per call (`CRG_MAX_DELETION_FILES`); the summary says when a file could
 not be read. A deleted file is not covered.
+
+Markdown and RST sections that name a changed or removed symbol as inline code,
+or a file the change deleted or moved, are listed in `doc_sections` (at most 25;
+`doc_sections_total` has the full count), each with its heading, file, line and
+the names it cites (`cites_removed` for names whose symbol or file is gone). A
+section the diff itself edits is left out. The summary names the first three,
+and minimal mode reports `doc_section_count`.
+See [Docs linked to code](USAGE.md#docs-linked-to-code).
 
 #### `refactor_tool`
 ```
@@ -843,10 +1171,16 @@ detail_level: str = "standard"  # "minimal" keeps identifying fields only
 Truncating a rename preview truncates only the response. The stored preview
 keeps every edit, so `apply_refactor_tool` applies the full set.
 
+A rename preview also lists, in `doc_sections`, the Markdown and RST sections
+that name the symbol (`doc_sections_total` has the full count). They are not
+edits: `apply_refactor_tool` leaves docs alone, so update them by hand.
+
 `old_name` is matched exactly: a name, `Class.method` or a qualified name such as
 `pkg/util.py::helper`. When a bare name belongs to several symbols, the first by
 file and line is renamed and the preview's `qualified_name` says which; pass a
-qualified name to pick another. A name that matches no symbol gives `not_found`.
+qualified name to pick another. A name that matches no symbol gives `not_found`,
+and so does a symbol that moved since the last build. A `confidence` note then
+says whether the graph is empty, out of date or has no such name.
 The preview also edits the import and export lines that name the symbol. Each
 edit carries the `column` where the old name starts and its `site` (`definition`,
 `call`, `reference`, `import`, `export`, `attribute` or `__all__`), and applying
@@ -860,6 +1194,11 @@ repo_root: str | None
 dry_run: bool = False        # Return a diff without writing files
 max_diff_files: int = 25     # Per-file diffs in a dry run (max 150)
 ```
+A rename is applied all or nothing: if a file cannot be written (read-only,
+locked or a full disk), the files already written are put back, the result is
+an error naming that file, and the same `refactor_id` can be applied again once
+the file is writable. `files_not_restored` lists any file that could not be put
+back.
 
 ### Wiki Tools
 
@@ -964,8 +1303,16 @@ Review a PR or branch diff.
 - Covers every commit in the PR
 - Output is a structured review with a risk assessment
 
-`install` also writes four workflow skills, `explore-codebase`, `review-changes`,
-`debug-issue` and `refactor-safely`, to `.claude/skills/` for Claude Code,
+`install` also writes four workflow skills. Ask for one by name:
+
+| Skill | What it does |
+|-------|-------------|
+| `explore-codebase` | Find your way around the code with the graph |
+| `review-changes` | A structured review from change detection and impact |
+| `debug-issue` | Debug step by step with graph-powered code navigation |
+| `refactor-safely` | Plan and make a refactor with the dependencies in view |
+
+They go to `.claude/skills/` for Claude Code,
 `.gemini/skills/` for Gemini CLI, `.codebuddy/skills/` for CodeBuddy and
 `~/.hermes/skills/code-review-graph/` (or `$HERMES_HOME/skills/code-review-graph/`)
 for Hermes Agent. Qoder gets all seven skills in `.qoder/skills/`, and Codex gets
