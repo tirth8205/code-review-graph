@@ -10,6 +10,7 @@ import re
 import tempfile
 from pathlib import Path
 
+from .data_links import open_no_follow, refuse_link, write_no_follow
 from .graph import GraphStore, _sanitize_name
 from .visualization import export_graph_data
 
@@ -177,7 +178,7 @@ def export_graphml(store: GraphStore, output_path: Path) -> Path:
     lines.append('  </graph>')
     lines.append('</graphml>')
 
-    output_path.write_text("\n".join(lines), encoding="utf-8")
+    write_no_follow(output_path, "\n".join(lines))
     logger.info("GraphML exported to %s (%d nodes, %d edges)",
                 output_path, len(nodes), written_edges)
     return output_path
@@ -230,7 +231,7 @@ def export_neo4j_cypher(store: GraphStore, output_path: Path) -> Path:
             f"CREATE (a)-[:{kind}]->(b);"
         )
 
-    output_path.write_text("\n".join(lines), encoding="utf-8")
+    write_no_follow(output_path, "\n".join(lines))
     logger.info("Neo4j Cypher exported to %s (%d nodes, %d edges)",
                 output_path, len(nodes), len(edges))
     return output_path
@@ -280,6 +281,7 @@ def export_obsidian_vault(
     edges = data["edges"]
     communities = data.get("communities", [])
 
+    refuse_link(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Build adjacency for wikilinks
@@ -343,7 +345,7 @@ def export_obsidian_vault(
                     )
 
         page_path = output_dir / f"{slug}.md"
-        page_path.write_text("\n".join(lines), encoding="utf-8")
+        write_no_follow(page_path, "\n".join(lines))
 
     # Write community overview pages
     community_map: dict[int, list[str]] = {}
@@ -374,7 +376,7 @@ def export_obsidian_vault(
                 lines.append(f"- [[{slug}]]")
 
         page_path = output_dir / f"_COMMUNITY_{cid}.md"
-        page_path.write_text("\n".join(lines), encoding="utf-8")
+        write_no_follow(page_path, "\n".join(lines))
 
     # Write index
     index_lines = ["# Code Graph Index", ""]
@@ -393,9 +395,7 @@ def export_obsidian_vault(
                 f"- [[{slug}]] ({n.get('kind', '')})"
             )
 
-    (output_dir / "_INDEX.md").write_text(
-        "\n".join(index_lines), encoding="utf-8"
-    )
+    write_no_follow(output_dir / "_INDEX.md", "\n".join(index_lines))
 
     logger.info(
         "Obsidian vault exported to %s (%d pages)",
@@ -552,10 +552,9 @@ def export_svg(store: GraphStore, output_path: Path) -> Path:
         ax.set_title("Code Review Graph", fontsize=14)
         ax.axis("off")
 
-        fig.savefig(
-            str(output_path), format="svg",
-            bbox_inches="tight", dpi=150
-        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        with os.fdopen(open_no_follow(output_path, flags), "wb") as handle:
+            fig.savefig(handle, format="svg", bbox_inches="tight", dpi=150)
         plt.close(fig)
 
     logger.info("SVG exported to %s (%d nodes)",

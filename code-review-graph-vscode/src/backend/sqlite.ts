@@ -157,6 +157,17 @@ interface MetadataRow {
 const MAX_OPEN_RETRIES = 3;
 const RETRY_BACKOFF_MS = 100;
 
+/** How an edge's `extra` marks a Markdown or RST section's link to code. */
+const DOC_CITE_NEEDLE = '"doc_cite"';
+
+/** Whether a node is a Markdown or RST section (not an HTML one). */
+function isDocSection(node: GraphNode): boolean {
+  return (
+    (node.kind as string) === 'DocSection'
+    && (node.language === 'markdown' || node.language === 'rst')
+  );
+}
+
 export class SqliteReader {
   private db: DatabaseType | null = null;
 
@@ -434,8 +445,10 @@ export class SqliteReader {
    * Matches the Python `GraphStore.get_impact_radius` logic exactly:
    *  1. Collect all nodes in `changedFiles` as seed set.
    *  2. BFS forward (outgoing) AND backward (incoming) edges up to `maxDepth`.
-   *  3. Return impacted nodes (excluding seeds), impacted files, and edges
-   *     among all involved nodes.
+   *     A Markdown or RST section's link to the code it names is not
+   *     followed: a doc does not depend on code the way code does.
+   *  3. Return impacted nodes (excluding seeds and doc sections), impacted
+   *     files, and edges among all involved nodes.
    */
   getImpactRadius(
     changedFiles: string[],
@@ -461,7 +474,7 @@ export class SqliteReader {
         visited.add(qn);
 
         // Forward edges (things this node affects)
-        for (const e of this.getEdgesBySource(qn)) {
+        for (const e of this._impactEdges('source_qualified', qn)) {
           if (!visited.has(e.targetQualified)) {
             nextFrontier.add(e.targetQualified);
             impacted.add(e.targetQualified);
@@ -469,7 +482,7 @@ export class SqliteReader {
         }
 
         // Reverse edges (things that depend on this node)
-        for (const e of this.getEdgesByTarget(qn)) {
+        for (const e of this._impactEdges('target_qualified', qn)) {
           if (!visited.has(e.sourceQualified)) {
             nextFrontier.add(e.sourceQualified);
             impacted.add(e.sourceQualified);
@@ -491,7 +504,7 @@ export class SqliteReader {
     for (const qn of impacted) {
       if (seeds.has(qn)) { continue; }
       const node = this.getNode(qn);
-      if (node) { impactedNodes.push(node); }
+      if (node && !isDocSection(node)) { impactedNodes.push(node); }
     }
 
     const impactedFiles = [
@@ -503,6 +516,24 @@ export class SqliteReader {
     const edges = allQns.size > 0 ? this.getEdgesAmong(allQns) : [];
 
     return { changedNodes, impactedNodes, impactedFiles, edges };
+  }
+
+  /**
+   * Edges at one end of a node that impact follows: every edge but a doc
+   * section's link to code (`REFERENCES` marked with `extra.doc_cite`).
+   * *column* is one of two fixed names, never a caller value.
+   */
+  private _impactEdges(
+    column: 'source_qualified' | 'target_qualified',
+    qualifiedName: string,
+  ): GraphEdge[] {
+    const rows = this._db()
+      .prepare(
+        `SELECT * FROM edges WHERE ${column} = ? ` +
+          "AND NOT (kind = 'REFERENCES' AND instr(extra, ?) > 0)"
+      )
+      .all(qualifiedName, DOC_CITE_NEEDLE) as EdgeRow[];
+    return rows.map((r) => this._rowToEdge(r));
   }
 
   // -----------------------------------------------------------------------

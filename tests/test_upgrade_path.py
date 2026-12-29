@@ -274,6 +274,12 @@ def _snapshot(corpus: Path) -> dict[str, Any]:
                 ) if r[0]
             },
         }
+        record = dict(conn.execute(
+            "SELECT key, value FROM metadata WHERE key IN (?, ?)",
+            ("parser_epoch", "parser_parse_files"),
+        ).fetchall())
+        snapshot["parser_epoch"] = record.get("parser_epoch")
+        snapshot["parser_parse_files"] = record.get("parser_parse_files")
         snapshot["null_symbols"] = (
             conn.execute(
                 "SELECT count(*) FROM nodes WHERE symbol IS NULL"
@@ -875,6 +881,32 @@ def test_update_succeeds_and_does_not_shrink_the_graph(
         f"{len(lost_names)} of {before['nodes']} node identities did not "
         f"survive the first update, e.g. {sorted(lost_names)[:5]}"
     )
+
+
+def test_status_names_the_missing_parser_record(upgrade_run: UpgradeRun) -> None:
+    """A released graph records no parser, and ``status`` says to run ``build``."""
+    assert upgrade_run.before["parser_epoch"] is None, (
+        "canary: the released build already wrote a parser record"
+    )
+    out = upgrade_run.status_result.stdout
+    assert "Parser: UNKNOWN" in out, out
+    assert "code-review-graph build" in out, out
+
+
+def test_the_first_update_never_claims_a_parser_record(upgrade_run: UpgradeRun) -> None:
+    """``update`` leaves a graph with no parser record as it is.
+
+    Only a full parse may write the record. The first update can still do one
+    for reasons of its own (a C++ identity change, say); then the record must
+    describe the graph it parsed.
+    """
+    after = upgrade_run.after_update
+    if after["parser_epoch"] is None:
+        return
+    from code_review_graph.parser_epoch import PARSER_EPOCH
+
+    assert after["parser_epoch"] == str(PARSER_EPOCH)
+    assert after["parser_parse_files"] == str(after["files"])
 
 
 def test_update_keeps_every_file_in_the_graph(upgrade_run: UpgradeRun) -> None:
