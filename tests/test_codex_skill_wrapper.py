@@ -103,6 +103,45 @@ def test_wrapper_query_patterns_match_the_tool_and_the_cli():
     assert _options(_query_subparser(wrapper._build_parser())) == _options(cli_query)
 
 
+@pytest.mark.parametrize("argv, forwarded", [
+    (
+        ["query", "callers_of", "f", "--depth", "3"],
+        ["query", "callers_of", "f", "--depth", "3"],
+    ),
+    (["query", "callers_of", "f"], ["query", "callers_of", "f"]),
+    (
+        ["impact", "--targets", "a.py::f", "g"],
+        ["impact", "--targets", "a.py::f", "g", "--depth", "2"],
+    ),
+])
+def test_depth_and_targets_are_forwarded(tmp_path, argv, forwarded):
+    """Symbol impact and deeper caller queries reach the CLI, and only when asked."""
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args(argv)
+
+    command = wrapper._command_args(args, tmp_path)
+
+    assert command[:len(forwarded)] == forwarded
+    assert command[-2:] == ["--repo", str(tmp_path)]
+    if "--targets" not in argv:
+        assert "--targets" not in command
+    if "--depth" not in argv and argv[0] == "query":
+        assert "--depth" not in command
+
+
+def test_impact_options_cover_the_cli_ones():
+    wrapper = _load_wrapper()
+
+    def impact(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                return action.choices["impact"]
+        raise AssertionError("no impact subcommand")
+
+    assert {"--files", "--targets", "--depth"} <= _options(impact(wrapper._build_parser()))
+    assert {"--files", "--targets", "--depth"} <= _options(impact(cli.build_parser()))
+
+
 def test_path_to_forwards_its_to_argument(tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -404,3 +443,47 @@ def test_fallback_refuses_a_graph_it_cannot_migrate(tmp_path, command):
     assert "Traceback" not in result.stderr
     assert "code-review-graph update" in result.stderr
     assert _snapshot(db) == before
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["query", "callers_of", "run", "--detail-level", "terse"],
+            ["query", "callers_of", "run", "--detail-level", "terse"],
+        ),
+        (
+            ["search", "run", "--detail-level", "minimal"],
+            ["search", "run", "--limit", "20", "--detail-level", "minimal"],
+        ),
+        # Left off, so the CLI's own default applies.
+        (["query", "callers_of", "run"], ["query", "callers_of", "run"]),
+    ],
+)
+def test_detail_level_is_forwarded(argv, expected, tmp_path):
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args(argv)
+    assert wrapper._command_args(args, tmp_path) == [*expected, "--repo", str(tmp_path)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a script through its shebang")
+@pytest.mark.parametrize("code", [3, 4])
+def test_ambiguous_and_not_found_exit_codes_pass_through(code, tmp_path):
+    """The wrapper's caller sees the CLI's 3 and 4, not a flattened 1."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    fake_cli = tmp_path / "fake crg"
+    fake_cli.write_text(f"#!/usr/bin/env python3\nraise SystemExit({code})\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+
+    result = subprocess.run(
+        [
+            sys.executable, str(WRAPPER), "query", "callers_of", "run",
+            "--detail-level", "terse", "--repo", str(repo),
+        ],
+        env={**os.environ, "CRG_BIN": str(fake_cli)},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == code, result.stderr

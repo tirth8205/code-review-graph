@@ -27,6 +27,17 @@ class GraphStoreError(CodeReviewGraphError):
     """
 
 
+class DataFolderError(GraphStoreError, OSError):
+    """The graph data folder, or a file crg writes in it, is not safe to use.
+
+    Raised for a link (a symlink or a Windows junction), which would send
+    crg's writes to the file it points at, and for a default data folder
+    whose files Git tracks, as those came with the checkout. Also an
+    ``OSError``, so code that already gives up on a file it cannot open
+    gives up on this one too.
+    """
+
+
 class GraphRootMismatchError(GraphStoreError):
     """The graph on disk was built for a different repository root.
 
@@ -104,6 +115,7 @@ def is_damage_error(exc: BaseException) -> bool:
 __all__ = [
     "ChangeDiscoveryError",
     "CodeReviewGraphError",
+    "DataFolderError",
     "EmbeddingModelError",
     "GraphRootMismatchError",
     "GraphStoreError",

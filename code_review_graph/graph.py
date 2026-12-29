@@ -40,6 +40,7 @@ from .constants import (
     IMPACT_EDGE_DIRECTIONS,
     IMPACT_EDGE_WEIGHTS,
     IMPACT_SCORE_FLOOR,
+    IMPORT_REEXPORT_KEY,
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
@@ -52,6 +53,8 @@ from .constants import (
     read_only_requested,
     release_os_memory,
 )
+from .data_links import refuse_linked_database
+from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
 from .errors import GraphStoreError, is_damage_error, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
@@ -958,6 +961,13 @@ _IMPACT_AOP_DIRECTION_CASE = (
     "CASE WHEN e.extra LIKE ? THEN ? ELSE COALESCE(p.direction, ?) END"
 )
 
+# Markdown and RST sections are left out of impact results: a doc that names a
+# symbol does not depend on it the way code does, and change reports list such
+# docs on their own (``doc_sections``). They are sinks, so leaving them out of
+# the answer is the same as never reaching them.
+_DOC_SECTION_N = doc_section_sql("n")
+_DOC_CITE_NEEDLE = f'"{DOC_CITE_KEY}"'
+
 
 def _impact_candidate_sql(resolution_guard: str) -> str:
     """One hop of the impact relaxation.
@@ -1250,6 +1260,7 @@ class GraphStore:
         self.read_only = read_only_requested() if read_only is None else read_only
         conn: sqlite3.Connection | None = None
         try:
+            refuse_linked_database(self.db_path)
             if self.read_only:
                 if not self.db_path.is_file():
                     raise GraphStoreError(
@@ -2341,9 +2352,36 @@ class GraphStore:
         )
         self._conn.commit()
 
+    def set_metadata_many(self, items: dict[str, str]) -> None:
+        """Write several metadata keys at once, so no reader sees some without the rest."""
+        rows = list(items.items())
+        if self._conn.in_transaction:
+            # As set_metadata does: join what is open, and commit it all.
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def get_metadata(self, key: str) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def count_file_nodes(self) -> int:
+        """How many files the graph holds (its ``File`` nodes)."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE kind = ?", ("File",)
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_repo_root(self) -> Optional[str]:
         """Absolute root of the repository this graph describes, if known.
@@ -2475,24 +2513,41 @@ class GraphStore:
         params = short + full + full + namespaces + namespaces
         return self._conn.execute(sql, params).fetchone() is not None
 
-    def get_direct_dependent_files(self, file_path: str) -> set[str]:
+    def get_direct_dependent_files(
+        self, file_path: str, *, through_reexports: bool = True,
+    ) -> set[str]:
         """Files that import *file_path* or point an edge at a node in it.
 
         One indexed query instead of one lookup per node in the file. The
         node edges counted are CALLS, IMPORTS_FROM, INHERITS and IMPLEMENTS;
-        *file_path* itself is never its own dependent.
+        *file_path* itself is never its own dependent. With
+        *through_reexports* false, a file that only re-exports *file_path*
+        (see ``IMPORT_REEXPORT_KEY``) is left out.
         """
         norm_fp = normalize_file_path(file_path)
+        # The file's own File node is named by its path, so the second
+        # query sees import edges as well and needs the same filter.
+        skip_reexports = (
+            "" if through_reexports else
+            " AND NOT (COALESCE(e.extra, '') LIKE ? AND json_valid(e.extra) "
+            "AND json_extract(e.extra, ?) IS NOT NULL)"
+        )
+        reexport_params: tuple[str, ...] = (
+            () if through_reexports
+            else (f'%"{IMPORT_REEXPORT_KEY}"%', f"$.{IMPORT_REEXPORT_KEY}")
+        )
         rows = self._conn.execute(
-            "SELECT file_path FROM edges INDEXED BY idx_edges_target_kind "
-            "WHERE target_qualified IN (?, ?) AND kind = 'IMPORTS_FROM' "
-            "UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified IN (?, ?) AND e.kind = 'IMPORTS_FROM'"
+            + skip_reexports +
+            " UNION "
             "SELECT e.file_path FROM nodes n "
             "JOIN edges e INDEXED BY idx_edges_target_kind "
             "ON e.target_qualified = n.qualified_name "
             "WHERE n.file_path = ? "
-            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')",
-            (file_path, norm_fp, norm_fp),
+            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')"
+            + skip_reexports,
+            (file_path, norm_fp, *reexport_params, norm_fp, *reexport_params),
         ).fetchall()
         dependents = {row[0] for row in rows}
         dependents.discard(file_path)
@@ -5168,8 +5223,14 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Calculate the impact radius (dependents and tests) of changed files within depth N.
+
+        *seed_qualified_names* adds single symbols to the seeds, so a radius
+        can start from a function or a class rather than a whole file. Only
+        the names given are seeded: their file's other symbols are not.
 
         Delegates to ``get_impact_radius_sql()`` by default (faster for
         large graphs).  Set ``CRG_BFS_ENGINE=networkx`` to use the legacy
@@ -5200,11 +5261,11 @@ class GraphStore:
         if BFS_ENGINE == "networkx":
             return self._get_impact_radius_networkx(
                 changed_files, max_depth=max_depth, max_nodes=max_nodes,
-                resolution=resolution,
+                resolution=resolution, seed_qualified_names=seed_qualified_names,
             )
         return self.get_impact_radius_sql(
             changed_files, max_depth=max_depth, max_nodes=max_nodes,
-            resolution=resolution,
+            resolution=resolution, seed_qualified_names=seed_qualified_names,
         )
 
     # -- Bounded SQLite relaxation version (default) ----------------------
@@ -5215,6 +5276,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Impact radius via bounded best-score relaxation in SQLite.
 
@@ -5226,7 +5289,8 @@ class GraphStore:
         resolution_guard = _impact_resolution_guard(resolution)
         max_depth = max(0, int(max_depth))
         max_nodes = max(0, int(max_nodes))
-        if not changed_files:
+        symbol_seeds = set(seed_qualified_names)
+        if not changed_files and not symbol_seeds:
             return {
                 "changed_nodes": [],
                 "impacted_nodes": [],
@@ -5238,7 +5302,7 @@ class GraphStore:
             }
 
         # Seed qualified names
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | symbol_seeds
 
         if not seeds:
             return {
@@ -5375,6 +5439,7 @@ class GraphStore:
                 "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                 "WHERE s.qn IS NULL "
                 "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                f"AND NOT {_DOC_SECTION_N} "
                 "ORDER BY b.score DESC, b.node_qn "
                 "LIMIT ?",
                 (max_nodes + 1,),
@@ -5387,7 +5452,8 @@ class GraphStore:
                     "JOIN nodes n ON n.qualified_name = b.node_qn "
                     "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                     "WHERE s.qn IS NULL "
-                    "AND n.extra NOT LIKE '%\"verilog_kind\"%'"
+                    "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                    f"AND NOT {_DOC_SECTION_N}"
                 ).fetchone()[0]
             else:
                 total_impacted = len(rows)
@@ -5458,6 +5524,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """BFS via NetworkX (legacy). Used when CRG_BFS_ENGINE=networkx."""
         if resolution not in IMPACT_RESOLUTIONS:
@@ -5470,7 +5538,7 @@ class GraphStore:
         max_nodes = max(0, int(max_nodes))
         nxg = self._build_networkx_graph()
 
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | set(seed_qualified_names)
 
         # Parity with the SQL engine's directory-scoped branch: a Go import
         # edge targets the package directory, so a file is reached through
@@ -5527,6 +5595,7 @@ class GraphStore:
         impacted_nodes = [
             node for node in impacted_nodes
             if not node.extra.get("verilog_kind")
+            and not is_doc_section(node.kind, node.language)
         ]
         impacted_nodes.sort(
             key=lambda node: (
@@ -5728,6 +5797,20 @@ class GraphStore:
             "SELECT * FROM nodes WHERE id = ?", (node_id,)
         ).fetchone()
         return self._row_to_node(row) if row else None
+
+    def iter_nodes_by_ids(self, node_ids: Iterable[int]) -> Iterator[GraphNode]:
+        """Yield the nodes with these ids, in no set order; unknown ids are skipped."""
+        ids = list(node_ids)
+        batch_size = 450
+        for i in range(0, len(ids), batch_size):
+            batch = ids[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(  # nosec B608
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                yield self._row_to_node(row)
 
     def get_nodes_by_kind(
         self,
@@ -6215,18 +6298,32 @@ class GraphStore:
         Counts edges of every kind, which is the measure
         :func:`~code_review_graph.analysis.find_hub_nodes` ranks hubs by,
         without loading every edge into Python. ``include_tests=False``
-        leaves out nodes marked as test code.
+        leaves out nodes marked as test code. Markdown and RST sections and
+        their links to code are not code structure, so they are not counted.
         """
         sql = (
-            "SELECT n.qualified_name, "
+            "SELECT n.qualified_name, "  # nosec B608
             "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name), "
             "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name) "
-            "FROM nodes n WHERE n.kind != 'File'"
+            f"FROM nodes n WHERE n.kind != 'File' AND NOT {_DOC_SECTION_N}"
         )
         if not include_tests:
             sql += " AND n.is_test = 0 AND n.kind != 'Test'"
         rows = self._conn.execute(sql).fetchall()
-        return {row[0]: (int(row[1]), int(row[2])) for row in rows}
+        # A doc section's only outgoing edges are its links to code, so they
+        # are the edges whose source is one. Taking them off by that, rather
+        # than by reading every edge's extra, keeps the counts index-only.
+        doc_links = {
+            row[0]: int(row[1]) for row in self._conn.execute(
+                "SELECT e.target_qualified, COUNT(*) FROM nodes n "  # nosec B608
+                "JOIN edges e ON e.source_qualified = n.qualified_name "
+                f"WHERE {_DOC_SECTION_N} GROUP BY e.target_qualified"
+            )
+        }
+        return {
+            row[0]: (int(row[1]) - doc_links.get(row[0], 0), int(row[2]))
+            for row in rows
+        }
 
     def get_communities_by_ids(self, ids: Iterable[int]) -> dict[int, sqlite3.Row]:
         """``id -> row`` with ``id``, ``name`` and ``size`` for these communities."""
@@ -6305,6 +6402,10 @@ class GraphStore:
                 source = r["source_qualified"]
                 target = r["target_qualified"]
                 kind = r["kind"]
+                # A doc's link to code is no dependency: impact and the
+                # bridge ranking both read this graph as code structure.
+                if kind == "REFERENCES" and _DOC_CITE_NEEDLE in (r["extra"] or ""):
+                    continue
                 candidate_weight = IMPACT_EDGE_WEIGHTS.get(
                     kind, IMPACT_DEFAULT_EDGE_WEIGHT,
                 )
