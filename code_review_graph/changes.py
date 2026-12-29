@@ -522,6 +522,14 @@ class DiffRanges(dict):
             {normalize_file_path(root_path / k) for k in self.additions_only},
         )
 
+    def restricted(self, keep: set[str]) -> DiffRanges:
+        """Only the files in *keep*, with their deletions and additions-only mark."""
+        return DiffRanges(
+            {k: v for k, v in self.items() if k in keep},
+            {k: v for k, v in self.deletions.items() if k in keep},
+            self.additions_only & keep,
+        )
+
 
 def _parse_unified_diff(diff_text: str) -> DiffRanges:
     """Parse unified diff output into file -> line-range mappings.
@@ -2120,15 +2128,12 @@ def analyze_changes(
         if changed_ranges and changed_files:
             selected = set(changed_files)
             if not changed_ranges.keys() <= selected:
-                keep = {
+                if not isinstance(changed_ranges, DiffRanges):
+                    changed_ranges = DiffRanges(changed_ranges)
+                changed_ranges = changed_ranges.restricted({
                     p for p in changed_ranges
                     if normalize_file_path(_root / p) in selected
-                }
-                removed = changed_ranges.deletions if isinstance(changed_ranges, DiffRanges) else {}
-                changed_ranges = DiffRanges(
-                    {p: v for p, v in changed_ranges.items() if p in keep},
-                    {p: v for p, v in removed.items() if p in keep},
-                )
+                })
 
     # Computed before the mapping: removed symbols are scored as it runs.
     churn_counts, churn_status = review_churn_counts(repo_root, include_churn)

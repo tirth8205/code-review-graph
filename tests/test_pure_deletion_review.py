@@ -405,6 +405,41 @@ def test_explicit_files_scope_both_edits_and_removals(make_repo):
     assert not _removed(edit)
 
 
+def test_scoping_a_diff_keeps_the_marks_of_the_kept_files(make_repo, monkeypatch):
+    import code_review_graph.changes as changes
+    from code_review_graph.constants import normalize_file_path
+
+    diff = _parse_unified_diff(
+        "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n"
+        "@@ -2,2 +1,0 @@\n-a\n-b\n"
+        "diff --git a/two.py b/two.py\n--- a/two.py\n+++ b/two.py\n"
+        "@@ -3,0 +4 @@\n+c\n"
+        "diff --git a/three.py b/three.py\n--- a/three.py\n+++ b/three.py\n"
+        "@@ -1,0 +2 @@\n+d\n"
+    )
+    kept = diff.restricted({"one.py", "two.py"})
+    assert set(kept) == {"one.py", "two.py"}
+    assert set(kept.deletions) == {"one.py"}
+    assert kept.additions_only == {"two.py"}
+
+    # The doc lookup skips an added-lines-only file by its mark, so the
+    # scope filter in analyze_changes must not drop it.
+    repo, store = make_repo({"two.py": _functions(["other"]), "three.py": "x = 1\n"})
+    seen: list[changes.DiffRanges | None] = []
+
+    def spy(*args: object) -> list[tuple[str, str]]:
+        seen.append(args[-1])  # type: ignore[arg-type]
+        return []
+
+    monkeypatch.setattr(changes, "_symbols_gone_since_base", spy)
+    analyze_changes(
+        store, ["two.py"], changed_ranges=diff.remapped(repo), repo_root=str(repo),
+        base="HEAD",
+    )
+    assert seen and seen[0] is not None
+    assert seen[0].additions_only == {normalize_file_path(repo / "two.py")}
+
+
 def test_detect_changes_tool_reports_removed_symbols_in_both_modes(make_repo):
     from code_review_graph.tools.review import detect_changes_func
 
