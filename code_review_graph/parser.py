@@ -24167,7 +24167,7 @@ class CodeParser:
                 sub.type == "default" for sub in child.children
             ):
                 result = self._resolve_default_export(
-                    child, module_file, language, import_map, seen,
+                    child, module_file, language, import_map, defined_names, seen,
                 )
                 self._export_symbol_cache[cache_key] = result
                 return result
@@ -24208,22 +24208,21 @@ class CodeParser:
                             result = self._resolve_exported_symbol(
                                 resolved_module, original_name, seen,
                             )
-                            if result is None and exported_name != "default":
-                                # An unnamed default export is best known by the
-                                # name that this module gives it.
-                                result = self._qualify(
-                                    exported_name if original_name == "default" else original_name,
-                                    resolved_module,
-                                    None,
-                                )
+                            # An unnamed default export is best known by the
+                            # name that this module gives it.
+                            fallback = (
+                                exported_name if original_name == "default" else original_name
+                            )
+                            if result is None and fallback != "default":
+                                result = self._qualify(fallback, resolved_module, None)
                             self._export_symbol_cache[cache_key] = result
                             return result
                     result = self._qualify(original_name, module_file, None)
                     self._export_symbol_cache[cache_key] = result
                     return result
 
-            # Star re-export: export * from './x'
-            if has_star_export and target_module:
+            # Star re-export: export * from './x'. It never re-exports ``default``.
+            if has_star_export and target_module and symbol_name != "default":
                 resolved_module = self._resolve_module_to_file(
                     target_module, module_file, language,
                 )
@@ -24244,6 +24243,7 @@ class CodeParser:
         module_file: str,
         language: str,
         import_map: dict[str, str],
+        defined_names: set[str],
         seen: set[tuple[str, str]],
     ) -> Optional[str]:
         """Resolve what an ``export default`` *statement* exports, if it has a name."""
@@ -24255,10 +24255,15 @@ class CodeParser:
         if exported is None or exported.type not in ("identifier", "type_identifier"):
             return None
         name = exported.text.decode("utf-8", errors="replace")
+        if f"{_JS_NAMESPACE_IMPORT_KEY}{name}" in import_map:
+            # A whole module object (``import * as ns``, ``require``) is no
+            # function or class of that module.
+            return None
         # A file can define ``Graph`` and import a type of that name as well.
         if (
             declaration is not None
             or name not in import_map
+            or name in defined_names
             or self._js_file_declares(statement.parent, name)
         ):
             return self._qualify(name, module_file, None)

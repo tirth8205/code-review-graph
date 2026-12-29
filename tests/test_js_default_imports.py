@@ -3,6 +3,8 @@
 ``import run from "./handler"`` gives a local name to whatever ``handler.ts``
 exports as its default. Calls through that name belong to the exported function
 or class, not to a ``run`` that ``handler.ts`` does not have.
+
+Added in PR #1328.
 """
 
 from pathlib import Path
@@ -107,6 +109,8 @@ def test_a_default_export_is_followed_through_other_modules(tmp_path, importer):
         "export default function Graph() { return 1; }\n",
         "function Graph() { return 1; }\nexport default Graph;\n",
         "const Graph = () => 1;\nexport default Graph;\n",
+        "export function Graph() { return 1; }\nexport default Graph;\n",
+        "export const Graph = () => 1;\nexport default Graph;\n",
     ],
 )
 def test_a_definition_wins_over_an_imported_type_of_the_same_name(tmp_path, definition):
@@ -182,3 +186,56 @@ def test_an_update_follows_a_renamed_default_export(tmp_path):
 
         assert callers("createHandler") == []
         assert callers("makeHandler") == [start]
+
+
+def test_export_star_does_not_pass_on_a_default_export(tmp_path):
+    # ``export *`` never re-exports ``default``: the barrel's own default wins.
+    _write(
+        tmp_path,
+        {
+            "handler.ts": HANDLER,
+            "index.ts": 'export * from "./handler";\nexport default function main() {}\n',
+            "only.ts": 'export * from "./handler";\n',
+            "app.ts": (
+                'import run from "./index";\n'
+                'import other from "./only";\n'
+                "export function start() { run(); other(); }\n"
+            ),
+        },
+    )
+
+    assert _targets(tmp_path, "app.ts", "CALLS") == ["index.ts::main", "only.ts::other"]
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        'import * as utils from "./utils";',
+        'const utils = require("./utils");',
+    ],
+)
+def test_a_default_exported_module_object_is_not_one_of_its_functions(tmp_path, binding):
+    _write(
+        tmp_path,
+        {
+            "utils.ts": "export function utils() { return 1; }\n",
+            "index.ts": f"{binding}\nexport default utils;\n",
+            "app.ts": 'import run from "./index";\nexport function start() { return run(); }\n',
+        },
+    )
+
+    assert _targets(tmp_path, "app.ts", "CALLS") == ["index.ts::run"]
+
+
+def test_a_default_re_export_keeps_its_name_when_the_origin_is_unknown(tmp_path):
+    # ``factory.ts`` makes ``createHandler`` in a way the parser cannot follow.
+    _write(
+        tmp_path,
+        {
+            "factory.ts": "export const { createHandler } = make();\n",
+            "index.ts": 'export { createHandler as default } from "./factory";\n',
+            "app.ts": 'import run from "./index";\nexport function start() { return run(); }\n',
+        },
+    )
+
+    assert _targets(tmp_path, "app.ts", "CALLS") == ["factory.ts::createHandler"]

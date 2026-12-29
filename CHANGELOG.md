@@ -212,8 +212,11 @@
   the call went to `handler.ts::run`, which either does not exist or is another
   export. `export { createHandler as default }`, `export { default } from` and
   `export { default as run } from` are followed as well. A default export
-  without a name, such as `export default () => 1`, stays unresolved. Run
-  `build` once to fix a graph already stored.
+  without a name, such as `export default () => 1`, stays unresolved.
+  `export *` never passes on a default export, and a module object exported
+  as default (`import * as ns`, `require`) is not taken for one of its
+  functions. The parser epoch is now 2, so the next `update` parses every file
+  again once (on a large graph, `status` asks for one `build`).
 
 ### Security
 
