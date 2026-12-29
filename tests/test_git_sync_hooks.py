@@ -91,7 +91,7 @@ def calls(log):
 def test_branch_checkout_updates_but_file_checkout_does_not(tmp_path, monkeypatch):
     _upstream, clone, log = sync_repo(tmp_path, monkeypatch)
     git(clone, "checkout", "-b", "feature")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=missing"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=missing"]
 
     (clone / "initial.txt").write_text("edited\n")
     git(clone, "checkout", "--", "initial.txt")
@@ -102,7 +102,7 @@ def test_fast_forward_pull_updates_once(tmp_path, monkeypatch):
     upstream, clone, log = sync_repo(tmp_path, monkeypatch)
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_merge_pull_updates_once(tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_merge_pull_updates_once(tmp_path, monkeypatch):
     commit_file(upstream, "probe.txt")
     commit_file(clone, "local.txt")
     git(clone, "pull", "--no-edit")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_pull_updates_once_after_local_commits_are_replayed(tmp_path, monkeypatch):
@@ -123,7 +123,7 @@ def test_rebase_pull_updates_once_after_local_commits_are_replayed(tmp_path, mon
     commit_file(upstream, "upstream.txt")
     commit_file(clone, "probe.txt")
     git(clone, "pull", "--rebase")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_with_no_local_commits_updates_once(tmp_path, monkeypatch):
@@ -135,7 +135,7 @@ def test_rebase_with_no_local_commits_updates_once(tmp_path, monkeypatch):
     commit_file(upstream, "probe.txt")
     git(clone, "fetch")
     git(clone, "rebase", "origin/main")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_whose_local_commits_are_already_upstream_updates_once(
@@ -147,7 +147,7 @@ def test_rebase_whose_local_commits_are_already_upstream_updates_once(
     commit_file(clone, "local.txt", "same\n")
     git(clone, "fetch")
     git(clone, "rebase", "origin/main")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_merges_with_nothing_to_replay_updates_once(tmp_path, monkeypatch):
@@ -156,7 +156,7 @@ def test_rebase_merges_with_nothing_to_replay_updates_once(tmp_path, monkeypatch
     commit_file(upstream, "probe.txt")
     git(clone, "fetch")
     git(clone, "rebase", "--rebase-merges", "origin/main")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_with_commits_to_replay_ignores_its_first_checkout(tmp_path, monkeypatch):
@@ -165,7 +165,7 @@ def test_rebase_with_commits_to_replay_ignores_its_first_checkout(tmp_path, monk
     commit_file(clone, "probe.txt")
     git(clone, "fetch")
     git(clone, "rebase", "origin/main")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_conflicted_merge_does_not_update(tmp_path, monkeypatch):
@@ -191,7 +191,7 @@ def test_linked_worktree_is_skipped_unless_opted_in(tmp_path, monkeypatch):
 
     monkeypatch.setenv("CRG_HOOK_WORKTREES", "1")
     git(linked, "checkout", "-b", "other")
-    assert calls(log) == [f"update --quiet --repo {linked} probe=missing"]
+    assert calls(log) == [f"hook-sync --repo {linked} probe=missing"]
 
 
 def test_install_appends_to_user_hook_and_is_idempotent(tmp_path, monkeypatch):
@@ -209,7 +209,7 @@ def test_install_appends_to_user_hook_and_is_idempotent(tmp_path, monkeypatch):
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
     assert marker.read_text().splitlines() == ["user"]
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_reinstall_replaces_an_older_block_in_place(tmp_path, monkeypatch):
@@ -328,7 +328,7 @@ def test_hooks_run_the_copy_that_ran_install_not_the_one_on_path(tmp_path, monke
 
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_hooks_fall_back_to_the_copy_on_path_when_theirs_is_gone(tmp_path, monkeypatch):
@@ -341,4 +341,4 @@ def test_hooks_fall_back_to_the_copy_on_path_when_theirs_is_gone(tmp_path, monke
 
     commit_file(upstream, "probe.txt")
     git(clone, "pull")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
