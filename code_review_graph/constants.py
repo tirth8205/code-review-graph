@@ -385,6 +385,12 @@ INHERITED_ENDPOINT_KEY = "inherited_endpoint"
 #: resolver bound it to a method that class inherits.
 INHERITED_THROUGH_KEY = "inherited_through"
 
+#: ``edges.extra`` key on a plain Python call inside a function, such as
+#: ``sorted(xs)``, that the parser kept away from a same-named method in its
+#: file. Python never looks a bare name up in a class body from a function, so
+#: no later pass may bind it to a method either. See: #1333
+SKIPS_CLASS_SCOPE_KEY = "skips_class_scope"
+
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
 IMPORT_SCOPE_PACKAGE = "package"
