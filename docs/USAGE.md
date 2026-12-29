@@ -447,6 +447,11 @@ PHP projects also get Composer PSR-4 imports kept inside the repository, Blade t
 references, and Laravel Route and Eloquent edges when the source shows explicit framework
 imports, model inheritance and receiver evidence. Static Laravel routes in `routes/*.php` give
 `Endpoint` nodes and controller `HANDLES` edges, including literal group prefixes.
+For a constructor parameter such as `private readonly Billing $billing`, the graph
+links `$this->billing->charge()` to the method on the declared class when its
+namespace and name identify one match. Nullable class types and `?->` work too.
+Union types and dynamic property names give no such evidence. Rebuild an older
+graph to pick up calls in unchanged files.
 
 Java projects get Spring dependency-injection call resolution, request endpoints and WebFlux
 routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP

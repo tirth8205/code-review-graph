@@ -235,8 +235,8 @@ def _scope_and_method(
 def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> dict:
     """Rewrite evidence-backed scoped CALLS targets to node qualified names.
 
-    Safe to call repeatedly. PHP/Rust skip resolved edges; C# re-evaluates
-    retained source references and only writes bindings that have changed.
+    Safe to call repeatedly. PHP promoted properties and C# calls retain
+    source references so a later edit can invalidate a binding.
 
     Returns a dict with resolution counts for telemetry.
     """
@@ -276,7 +276,7 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         method_map.setdefault(key, []).append(row["qualified_name"])
         file_of[row["qualified_name"]] = row["file_path"]
 
-    if not method_map:
+    if not method_map and "php" not in file_language.values():
         return {
             "files_indexed": len(file_language) + csharp_stats["files_indexed"],
             "calls_resolved": csharp_stats["calls_resolved"],
@@ -418,7 +418,7 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             ).fetchall()
         )
 
-    resolved = 0
+    resolved = reverted = 0
     for row in calls_rows:
         language = file_language.get(row["file_path"])
         if language is None:
@@ -433,7 +433,11 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
 
         resolution_target = target
         receiver_scope = extra.get("receiver_scope")
-        if (
+        raw = extra.get("php_promoted_target") if language == "php" else None
+        promoted = isinstance(raw, str) and _is_unresolved_scoped_target(raw)
+        if promoted:
+            resolution_target = raw
+        elif (
             language in _RECEIVER_SCOPE_LANGUAGES
             and "::" not in target
             and isinstance(receiver_scope, str)
@@ -456,12 +460,23 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         assert class_name is not None  # non-enclosing parse always sets a class
 
         candidates = method_map.get(
-            (language, _fold(class_name, language), _fold(method, language))
+            (language, _fold(class_name, language), _fold(method, language)), []
         )
-        if not candidates:
+        if promoted:
+            # The declaration already resolved use aliases and the caller's
+            # namespace. Only one method in that exact namespace can match.
+            namespace = resolution_target.partition("::")[0].strip("\\").rpartition("\\")[0]
+            expected = {namespace.casefold()} if namespace else set()
+            matches = [
+                qn for qn in candidates if php_namespaces.get(file_of[qn], set()) == expected
+            ]
+            new_target = matches[0] if len(matches) == 1 else resolution_target
+            if new_target == target:
+                continue
+            via = "promoted_property"
+        elif not candidates:
             continue
-
-        if len(candidates) == 1:
+        elif len(candidates) == 1:
             new_target = candidates[0]
             via = "single_match"
             if not needs_enclosing and not backed(
@@ -477,14 +492,22 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 continue
             via = "import"
 
-        extra["scoped_resolved"] = True
-        extra["scoped_via"] = via
+        if promoted and new_target == resolution_target:
+            extra.pop("scoped_resolved", None)
+            extra.pop("scoped_via", None)
+            tier = "EXTRACTED"
+            reverted += 1
+        else:
+            extra["scoped_resolved"] = True
+            extra["scoped_via"] = via
+            tier = "INFERRED"
+            resolved += 1
         serialized_extra = json.dumps(extra)
 
         conn.execute(
             "UPDATE edges SET target_qualified = ?, extra = ?, "
-            "confidence_tier = 'INFERRED' WHERE id = ?",
-            (new_target, serialized_extra, row["id"]),
+            "confidence_tier = ? WHERE id = ?",
+            (new_target, serialized_extra, tier, row["id"]),
         )
         # The parser mirrors calls made by Test nodes as TESTED_BY edges.
         # Keep that mirror aligned when a scoped target becomes canonical;
@@ -492,25 +515,25 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         # source even though callers_of sees the resolved CALLS target.
         conn.execute(
             "UPDATE edges SET source_qualified = ?, extra = ?, "
-            "confidence_tier = 'INFERRED' "
+            "confidence_tier = ? "
             "WHERE kind = 'TESTED_BY' AND source_qualified = ? "
             "AND target_qualified = ? AND file_path = ? AND line = ?",
             (
                 new_target,
                 serialized_extra,
+                tier,
                 target,
                 row["source_qualified"],
                 row["file_path"],
                 row["line"],
             ),
         )
-        resolved += 1
         logger.debug(
             "Scoped resolver: %s → %s (via %s)",
             resolution_target, new_target, via,
         )
 
-    if resolved:
+    if resolved or reverted:
         store.commit()
 
     logger.info(

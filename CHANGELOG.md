@@ -23,6 +23,9 @@
   Past the first hop each node gets one row, at its nearest hop, so a cycle
   ends the walk, and at most 100 rows are shown. The server instructions and
   hints now send "what breaks if X changes" to `targets`.
+- PHP calls through constructor-promoted properties now appear in `callers_of`
+  when the declared type identifies a single method in the project. Rebuild an
+  existing graph to pick up calls in unchanged files (#851).
 - A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
 
 ### Changed
