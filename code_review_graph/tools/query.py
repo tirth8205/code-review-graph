@@ -6,7 +6,7 @@ import logging
 import re
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..config_keys import normalize_spring_config_key
 from ..constants import (
@@ -47,6 +47,7 @@ from ..incremental import (
     path_within_repo,
 )
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
+from ..parser_epoch import check_store
 from ..search import hybrid_search
 from ..uncertainty import (
     IMPACT_PATTERN,
@@ -138,6 +139,18 @@ _MAX_SEARCH_SOURCE_CHARS_PER_NODE = 12_000
 
 # _sanitize_name cuts names sent to clients to this length.
 _SANITIZED_NAME_MAX = 256
+
+#: The detail level that answers with one ``<path>:<line>  <name>`` text row
+#: per hit. Its own value, so "minimal" keeps the dict rows callers rely on.
+DETAIL_TERSE = "terse"
+
+# Hard ceilings for terse rows. A row is one short line, about a fifth of a
+# minimal row, so a terse answer can list more hits and still cost less.
+_MAX_TERSE_QUERY_RESULTS = 200
+_MAX_SEARCH_RESULTS_TERSE = 100
+
+# A stored path that names a file from the top of a file system.
+_ABSOLUTE_PATH = re.compile(r"^(?:/|[A-Za-z]:/|//)")
 
 # ---------------------------------------------------------------------------
 # Tool 2: get_impact_radius
@@ -359,10 +372,8 @@ def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
     return _sanitize_name(qualified)
 
 
-def _rank_disambiguation_candidates(
-    candidates: list[GraphNode], target: str, root: Path,
-) -> list[dict[str, Any]]:
-    """Return deterministic, sanitized candidates ordered by match quality."""
+def _ranked_candidates(candidates: list[GraphNode], target: str) -> list[GraphNode]:
+    """Order the nodes *target* could mean, best match first, deterministically."""
     target_lower = target.lower()
 
     def score(node: GraphNode) -> tuple[int, str]:
@@ -376,13 +387,271 @@ def _rank_disambiguation_candidates(
             rank = 3
         return rank, node.qualified_name
 
+    return sorted(candidates, key=score)
+
+
+def _rank_disambiguation_candidates(
+    candidates: list[GraphNode], target: str, root: Path,
+) -> list[dict[str, Any]]:
+    """Return deterministic, sanitized candidates ordered by match quality."""
     return [
         {
             **node_to_dict(node),
             "qualified_name": _selectable_qualified_name(node, root),
         }
-        for node in sorted(candidates, key=score)
+        for node in _ranked_candidates(candidates, target)
     ]
+
+
+# ---------------------------------------------------------------------------
+# Terse rows: one ``<path>:<line>  <name>`` line per hit
+# ---------------------------------------------------------------------------
+
+
+def _graph_relative_path(path: str, root: Path) -> str:
+    """Return a stored path as a POSIX path from *root*.
+
+    A path outside the repository keeps its full spelling, since there is no
+    shorter one that still names it.
+    """
+    relative = repo_relative_path(path, root)
+    if relative is None:
+        # A graph may include an external file: retain its identity.
+        return path
+    stored_relative = repo_relative_path(path) is not None
+    if stored_relative and not (root / relative).exists():
+        # A cwd-relative graph path (``fixtures/repo/src/app.py`` for root
+        # ``.../fixtures/repo``) starts with the root's trailing parts.
+        # Only a path the graph stored relative gets this: an absolute
+        # one under the root is exact already, and a file deleted since
+        # the build must not lose a directory that shares the root's name
+        # (``django/x.py`` in a checkout called ``django``).
+        parts = relative.split("/")
+        for k in range(min(len(root.parts), len(parts) - 1), 0, -1):
+            if tuple(parts[:k]) == root.parts[-k:]:
+                return "/".join(parts[k:])
+    return relative
+
+
+def _terse_text(text: str, max_len: int | None = _SANITIZED_NAME_MAX) -> str:
+    """Make *text* safe for a terse row, which must stay one line.
+
+    ``_sanitize_name`` keeps tabs and newlines, which are harmless inside a
+    JSON string but would split a row in two, so they are written as the
+    same visible escapes it uses for the characters that draw nothing. The
+    cap comes after the escapes, so it counts them, and like
+    ``_sanitize_name`` it never cuts an escape in two.
+    """
+    shown = _sanitize_name(text, max_len=None)
+    if "\n" in shown or "\t" in shown:
+        shown = shown.replace("\n", "\\u{000A}").replace("\t", "\\u{0009}")
+    if max_len is None or len(shown) <= max_len:
+        return shown
+    cut = shown[:max_len]
+    escape = cut.rfind("\\u{")
+    if escape != -1 and "}" not in cut[escape:]:
+        cut = cut[:escape]
+    return cut
+
+
+#: ASCII control characters. A name loses them, but a path that lost one could
+#: name another real file (``auth\x01.py`` shown as ``auth.py``).
+_PATH_CONTROL_CHARS = re.compile("[\x00-\x1f]")
+
+
+def _terse_path(path: str | None, root: Path) -> str:
+    """A stored path for a terse row: POSIX, from the root, escaped, never cut."""
+    if not path:
+        return "?"
+    shown = _PATH_CONTROL_CHARS.sub(
+        lambda match: f"\\u{{{ord(match.group()):04X}}}",
+        _graph_relative_path(normalize_file_path(path), root),
+    )
+    return _terse_text(shown, max_len=None)
+
+
+def _looks_like_path(text: str) -> bool:
+    """Whether the part of a qualified name before ``::`` is a file path.
+
+    ``event::created``, ``std::vector`` and ``crate::util`` are names, not
+    paths: they hold no slash and do not start at a drive or the root.
+    """
+    return "/" in text or bool(_ABSOLUTE_PATH.match(normalize_file_path(text)))
+
+
+def _terse_name(qualified: str, file_path: str | None, root: Path) -> str:
+    """The qualified name without its file part, such as ``Widget.render``.
+
+    A file's own qualified name is its path, so it is shown from the root.
+    A name the graph holds with no file, such as an unresolved call to
+    ``len``, is shown as stored.
+    """
+    if file_path:
+        if qualified == file_path:
+            return _terse_path(qualified, root)
+        prefix = f"{file_path}::"
+        if qualified.startswith(prefix) and len(qualified) > len(prefix):
+            return _terse_text(qualified[len(prefix):])
+    path, separator, symbol = qualified.partition("::")
+    if separator and symbol and _looks_like_path(path):
+        return _terse_text(symbol)
+    if not separator and _ABSOLUTE_PATH.match(normalize_file_path(qualified)):
+        return _terse_path(qualified, root)
+    return _terse_text(qualified)
+
+
+def _terse_row(path: str | None, line: Any, name: str, root: Path) -> str:
+    """One terse row: ``<repo-relative path>:<line>  <name>``.
+
+    Line 0 means the graph holds no line for the hit.
+    """
+    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+        line = 0
+    return f"{_terse_path(path, root)}:{line}  {name}"
+
+
+#: Ends the name on a row that names no node, such as a call to ``len`` or an
+#: import of an outside module. Such a row shows where the name is used, and
+#: without the mark ``<path>::<name>`` from it could select a different symbol
+#: of the same name in that file.
+_TERSE_UNRESOLVED = " (unresolved)"
+
+
+def _terse_unresolved_row(path: str | None, line: Any, name: str, root: Path) -> str:
+    """The row for a name the graph holds no node for, at the line it is used."""
+    return _terse_row(path, line, f"{name}{_TERSE_UNRESOLVED}", root)
+
+
+def _terse_node_row(node: GraphNode, root: Path) -> str:
+    """A node's terse row: where it is defined, and its short qualified name."""
+    return _terse_row(
+        node.file_path, node.line_start,
+        _terse_name(node.qualified_name, node.file_path, root), root,
+    )
+
+
+def _terse_qualified(node: GraphNode, root: Path) -> str:
+    """``<path>::<name>`` from the root: short, and still selects *node*."""
+    name = _terse_name(node.qualified_name, node.file_path, root)
+    path = _terse_path(node.file_path, root)
+    return path if name == path else f"{path}::{name}"
+
+
+def _terse_hit_name(stored: _StoredNames, hit: dict[str, Any], root: Path) -> str:
+    """The short name of a node already turned into a dict.
+
+    The dict's qualified name may be cut for display, and the cut falls at
+    the end, which is the part a terse row shows, so the stored name is used.
+    """
+    qualified = stored.of(hit) or hit.get("name") or ""
+    return _terse_name(qualified, hit.get("file_path"), root)
+
+
+def _terse_hit_row(stored: _StoredNames, hit: dict[str, Any], root: Path) -> str:
+    """The terse row for a node already turned into a dict."""
+    return _terse_row(
+        hit.get("file_path"), hit.get("line_start"), _terse_hit_name(stored, hit, root), root,
+    )
+
+
+class _EdgeSpot(NamedTuple):
+    """The parts of an edge a terse row reads: where it is written, and its ends."""
+
+    file_path: str
+    line: int
+    source: str
+    target: str
+
+    @classmethod
+    def of(cls, edge: GraphEdge) -> _EdgeSpot:
+        return cls(edge.file_path, edge.line, edge.source_qualified, edge.target_qualified)
+
+
+#: query_graph patterns whose terse rows name the node an edge is written in:
+#: the caller, the node that refers, or the file that imports.
+_TERSE_WRITER_PATTERNS = frozenset({"callers_of", "references_to", "importers_of"})
+
+#: query_graph patterns whose terse rows name the node at the other end: the
+#: node called, or the file or module imported.
+_TERSE_REACHED_PATTERNS = frozenset({"callees_of", "imports_of"})
+
+
+def _terse_writer_row(node: GraphNode, file_path: str, line: int, root: Path) -> str:
+    """*node*'s row at the line of an edge it writes, such as a call.
+
+    The path is always the node's own file, so ``<path>::<name>`` from the
+    row selects it again. The line is the edge's when the edge is written in
+    that file, as it almost always is, and else where the node starts.
+    """
+    if not file_path or normalize_file_path(file_path) != normalize_file_path(node.file_path):
+        return _terse_node_row(node, root)
+    return _terse_row(
+        node.file_path, line, _terse_name(node.qualified_name, node.file_path, root), root,
+    )
+
+
+def _terse_query_row(
+    store: GraphStore,
+    stored: _StoredNames,
+    root: Path,
+    pattern: str,
+    row: dict[str, Any],
+    spot: _EdgeSpot | None,
+) -> str:
+    """The terse row for one ``query_graph`` result.
+
+    Every row is in the file of the node it names, so ``<path>::<name>`` from
+    it selects that node again. For callers_of, references_to and importers_of
+    the row names the node the call or import is written in, at that line.
+    For callees_of and imports_of it names the node called or imported, at
+    the line where that node starts. A name the graph holds no node for, such
+    as a call to ``len``, has no file of its own, so its row shows where it
+    is used and its name ends in ``(unresolved)``.
+    """
+    if spot is not None and pattern in _TERSE_WRITER_PATTERNS:
+        writer = store.get_node(spot.source)
+        if writer is not None:
+            return _terse_writer_row(writer, spot.file_path, spot.line, root)
+        return _terse_unresolved_row(
+            spot.file_path, spot.line, _terse_name(spot.source, spot.file_path, root), root,
+        )
+    if spot is not None and pattern in _TERSE_REACHED_PATTERNS:
+        reached = store.get_node(spot.target)
+        if reached is not None:
+            return _terse_node_row(reached, root)
+        return _terse_unresolved_row(
+            spot.file_path, spot.line, _terse_name(spot.target, None, root), root,
+        )
+    return _terse_hit_row(stored, row, root)
+
+
+def _terse_ambiguous(
+    target: str,
+    candidates: list[GraphNode],
+    candidate_count: int,
+    limit: int,
+    root: Path,
+    which: str = "target",
+    rank_by: str | None = None,
+) -> dict[str, Any]:
+    """The terse form of "this name means more than one node".
+
+    *rank_by* is the name as stored, when it differs from *target* as given.
+    """
+    rows = [
+        _terse_node_row(node, root)
+        for node in _ranked_candidates(candidates, rank_by or target)[:limit]
+    ]
+    return {
+        "status": "ambiguous",
+        "summary": (
+            f"'{_sanitize_name(target)}' matches {candidate_count} node(s). "
+            f"Re-run with <path>::<name> from a row as {which}."
+        ),
+        "candidates": rows,
+        "candidate_count": candidate_count,
+        "candidates_truncated": candidate_count > len(rows),
+    }
 
 
 def _compact_impact_response(
@@ -396,25 +665,6 @@ def _compact_impact_response(
         # the repository when it was given as an absolute path inside it.
         relative = repo_relative_path(path, root)
         return path if relative is None else relative
-
-    def graph_path(path: str) -> str:
-        relative = repo_relative_path(path, root)
-        if relative is None:
-            # A graph may include an external file: retain its identity.
-            return path
-        stored_relative = repo_relative_path(path) is not None
-        if stored_relative and not (root / relative).exists():
-            # A cwd-relative graph path (``fixtures/repo/src/app.py`` for root
-            # ``.../fixtures/repo``) starts with the root's trailing parts.
-            # Only a path the graph stored relative gets this: an absolute
-            # one under the root is exact already, and a file deleted since
-            # the build must not lose a directory that shares the root's name
-            # (``django/x.py`` in a checkout called ``django``).
-            parts = relative.split("/")
-            for k in range(min(len(root.parts), len(parts) - 1), 0, -1):
-                if tuple(parts[:k]) == root.parts[-k:]:
-                    return "/".join(parts[k:])
-        return relative
 
     # The graph already ranks nodes best-first. Keep each file's first
     # appearance, rather than using impacted_files' unordered set order.
@@ -445,7 +695,7 @@ def _compact_impact_response(
         "unmatched_files": [requested_path(path) for path in unmatched_shown],
         "unmatched_files_total": unmatched_total,
         "unmatched_files_truncated": unmatched_cut,
-        "impacted_files": [graph_path(path) for path in shown],
+        "impacted_files": [_graph_relative_path(path, root) for path in shown],
         "impacted_file_count": total,
         "impacted_files_omitted": total - len(shown),
         "total_impacted": result["total_impacted"],
@@ -673,6 +923,7 @@ def _unresolved_route_endpoint(
     candidates: list[GraphNode],
     count: int,
     minimal: bool,
+    terse: bool = False,
 ) -> dict[str, Any]:
     """Say which end of a route could not be pinned down, and why."""
     if not candidates:
@@ -685,6 +936,11 @@ def _unresolved_route_endpoint(
         if note:
             response["confidence"] = note
         return response
+    if terse:
+        return {
+            **_terse_ambiguous(name, candidates[:20], count, 20, root, which),
+            "endpoint": which,
+        }
     ranked = _rank_disambiguation_candidates(candidates[:20], name, root)
     if minimal:
         ranked = [
@@ -709,15 +965,21 @@ def _unresolved_route_endpoint(
 
 def _query_route(
     store: GraphStore, root: Path, target: str, to: str, minimal: bool,
+    terse: bool = False,
 ) -> dict[str, Any]:
-    """Answer ``path_to``: how *target* reaches *to*, and how sure that is."""
+    """Answer ``path_to``: how *target* reaches *to*, and how sure that is.
+
+    A terse answer has one row per hop: the node the hop leaves, at the line
+    where the hop is written, so the rows read from *target* down to the node
+    just before *to*.
+    """
     graph = _RouteGraph(store, root)
     ends: list[GraphNode] = []
     for name, which in ((target, "target"), (to, "to")):
         candidates, count = _route_endpoint_candidates(store, root, graph, name)
         if len(candidates) != 1:
             return _unresolved_route_endpoint(
-                store, root, name, which, candidates, count, minimal,
+                store, root, name, which, candidates, count, minimal, terse,
             )
         ends.append(candidates[0])
     start, finish = ends
@@ -743,6 +1005,10 @@ def _query_route(
         "results_omitted": 0,
         "results": [],
     }
+    if terse:
+        response["target"] = _terse_qualified(start, root)
+        response["to"] = _terse_qualified(finish, root)
+        del response["description"]
     if start.qualified_name == finish.qualified_name:
         response["summary"] = "target and to are the same node, so there are no hops."
         return response
@@ -768,6 +1034,15 @@ def _query_route(
         if note:
             response["confidence"] = note
         return response
+
+    def terse_hop(source: str, destination: str, certainty: int, edge: GraphEdge) -> str:
+        leaving = graph.node(source)
+        if leaving is None:
+            # A route walks only nodes the graph holds, so this is defensive.
+            return _terse_unresolved_row(
+                edge.file_path, edge.line, _terse_name(source, edge.file_path, root), root,
+            )
+        return _terse_writer_row(leaving, edge.file_path, edge.line, root)
 
     def hop_row(source: str, destination: str, certainty: int, edge: GraphEdge) -> dict[str, Any]:
         if minimal:
@@ -800,9 +1075,10 @@ def _query_route(
     weakest_name = _HOP_CERTAINTY[weakest[2]]
     response["result_count"] = len(route)
     response["results_omitted"] = max(0, len(route) - _MAX_ROUTE_HOPS)
-    response["results"] = [hop_row(*hop) for hop in route[:_MAX_ROUTE_HOPS]]
+    row_for = terse_hop if terse else hop_row
+    response["results"] = [row_for(*hop) for hop in route[:_MAX_ROUTE_HOPS]]
     response["certainty"] = weakest_name
-    response["weakest_hop"] = hop_row(*weakest)
+    response["weakest_hop"] = row_for(*weakest)
     response["summary"] = (
         f"'{label(start)}' reaches '{label(finish)}' in {len(route)} hop(s); "
         f"weakest hop: {weakest_name}."
@@ -1579,9 +1855,13 @@ def query_graph(
                  file_summary, path_to.
         target: The node name, qualified name, or file path to query about.
         repo_root: Repository root path. Auto-detected if omitted.
-        detail_level: "standard" (full output) or "minimal" (summary only).
+        detail_level: "standard" (full output), "minimal" (summary only) or
+            "terse" (one ``<path>:<line>  <name>`` text row per hit, the path
+            from the repository root and always the file of the node the row
+            names; for callers_of and references_to the line is the call site).
         max_results: Maximum results to return. Minimal mode additionally caps
-            visible results at five and reports the exact omitted count.
+            visible results at five, and terse mode at 200, and both report
+            the exact omitted count.
         resolution: For callers_of/callees_of/references_to, filter rows by how
             certain the edge's target attribution is. "all" (default) keeps
             both, "direct" keeps only calls bound to an indexed node, and
@@ -1632,19 +1912,34 @@ def query_graph(
             }
 
         minimal = detail_level == "minimal"
+        terse = detail_level == DETAIL_TERSE
         if pattern == "path_to":
             if not to:
                 return {
                     "status": "error",
                     "error": "path_to needs to: the node or file to reach.",
                 }
-            return _query_route(store, root, target, to, minimal)
-        response_limit = min(max_results, 5) if minimal else max_results
+            return _query_route(store, root, target, to, minimal, terse)
+        if minimal:
+            response_limit = min(max_results, 5)
+        elif terse:
+            response_limit = min(max_results, _MAX_TERSE_QUERY_RESULTS)
+        else:
+            response_limit = max_results
         if call_depth > 1:
             # Each hop can multiply the rows, and max_results alone would let
             # a deep walk on a hub fill the client's context.
             response_limit = min(response_limit, _MAX_CALL_DEPTH_RESULTS)
         results: list[dict[str, Any]] = []
+        # Terse mode only: the row for each kept result, made while its edge
+        # is at hand, since the result dicts hold display forms.
+        terse_rows: list[str] = []
+        # A callees_of or imports_of row names the node reached, at the line
+        # where it starts, so a node called or imported twice would give the
+        # same row twice. Terse mode keeps the first and counts rows, not
+        # call sites or imports, toward the cap.
+        dedupe_terse_rows = terse and pattern in _TERSE_REACHED_PATTERNS
+        seen_terse_rows: set[str] = set()
         edges_out: list[dict[str, Any]] = []
         total_results = 0
         # Results matched by a name or an unpinned call, not a traced edge.
@@ -1659,15 +1954,30 @@ def query_graph(
         # the lookup scans every inheritance edge.
         unbound_inheritance: list[GraphEdge] | None | NotLookedUp = NOT_LOOKED_UP
 
+        # Reads each file's nodes at most once for all the rows of this answer.
+        stored_names = _StoredNames(store)
+
+        def terse_row_for(result: dict[str, Any], edge: Any | None) -> str:
+            spot = _EdgeSpot.of(edge) if isinstance(edge, GraphEdge) else None
+            return _terse_query_row(store, stored_names, root, pattern, result, spot)
+
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
             nonlocal total_results, inferred_results
             total_results += 1
             if result.get("inferred_by"):
                 inferred_results += 1
+            row = ""
+            if dedupe_terse_rows:
+                row = terse_row_for(result, edge)
+                if row in seen_terse_rows:
+                    return
+                seen_terse_rows.add(row)
             if len(results) >= response_limit:
                 return
             results.append(result)
+            if terse:
+                terse_rows.append(row if dedupe_terse_rows else terse_row_for(result, edge))
             if edge is not None:
                 edges_out.append(edge_to_dict(edge))
 
@@ -1700,7 +2010,7 @@ def query_graph(
             and target in _BUILTIN_CALL_NAMES
             and "::" not in target
         ):
-            return {
+            skipped: dict[str, Any] = {
                 "status": "ok", "pattern": pattern, "target": target,
                 "description": _QUERY_PATTERNS[pattern],
                 "summary": (
@@ -1711,6 +2021,12 @@ def query_graph(
                 "results_omitted": 0,
                 "results": [], "edges": [],
             }
+            if terse:
+                del skipped["description"], skipped["edges"]
+                # Not a miss: nothing was searched, so the command can tell
+                # this apart from "nothing matched".
+                skipped["skipped"] = True
+            return skipped
 
         # Resolve target - try as-is, then as absolute path, then search.
         # file_summary targets are paths, so skip broad node search.
@@ -1788,6 +2104,13 @@ def query_graph(
                         candidates = candidates[:_MAX_BARE_TARGET_CANDIDATES]
                     else:
                         candidate_count = store.count_search_nodes(lookup)
+                    if terse:
+                        # A row per candidate: the agent picks one and sends
+                        # back <path>::<name>, which selects that node.
+                        return _terse_ambiguous(
+                            target, candidates, candidate_count, response_limit, root,
+                            rank_by=lookup,
+                        )
                     ranked = _rank_disambiguation_candidates(candidates, lookup, root)
                     if minimal:
                         # Names only, once: the agent needs one of these to
@@ -2193,9 +2516,19 @@ def query_graph(
             for row, edge in _interleave_call_sites(call_sites):
                 add_result(row, edge)
 
-        results_omitted = max(0, total_results - len(results))
+        # What result_count counts: rows in terse callees_of and imports_of,
+        # where repeats are dropped, and results everywhere else.
+        result_count = len(seen_terse_rows) if dedupe_terse_rows else total_results
+        results_omitted = max(0, result_count - len(results))
         # A resolved bare name leaves the stored qualified name in target.
         shown_target = _sanitize_name(target, max_len=None)
+        if terse:
+            # Terse paths are from the root, so the target is spelled the same
+            # way; <path>::<name> still selects the node when sent back.
+            shown_target = (
+                _terse_qualified(node, root) if node is not None
+                else _terse_name(target, None, root)
+            )
         if pattern in _CALL_SITE_PATTERNS:
             summary = (
                 f"Found {total_results} call site(s) across {distinct_nodes} "
@@ -2228,6 +2561,13 @@ def query_graph(
                     f"; stopped after {_MAX_CALL_DEPTH_NODES} nodes, "
                     "so further hops can be missing"
                 )
+        if result_count < total_results:
+            # Say what result_count counts, so "called twice" is not read as
+            # "listed twice".
+            summary += (
+                f" — {result_count} row(s) after dropping "
+                f"{total_results - result_count} repeat(s)"
+            )
         if results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
         if same_name_tests:
@@ -2235,7 +2575,9 @@ def query_graph(
         if pattern == "tests_for" and inferred_results:
             # Say it where it is read first: a guessed test link is not a
             # traced one, and an agent should not report it as coverage.
-            summary += f"; {inferred_results} of them guesses (see inferred_by)"
+            summary += f"; {inferred_results} of them guesses" + (
+                " (detail_level 'minimal' shows which)" if terse else " (see inferred_by)"
+            )
 
         # A zero here is the dangerous direction: agents read it as "none
         # exist" and either conclude wrongly or fall back to grepping the
@@ -2253,6 +2595,20 @@ def query_graph(
             )
         elif resolution == RESOLUTION_ALL:
             confidence = guessed_calls_confidence(resolution_split)
+
+        if terse:
+            terse_response: dict[str, Any] = {
+                "status": "ok",
+                "pattern": pattern,
+                "target": shown_target,
+                "summary": summary,
+                "result_count": result_count,
+                "results_omitted": results_omitted,
+                "results": terse_rows,
+            }
+            if confidence:
+                terse_response["confidence"] = confidence
+            return terse_response
 
         if detail_level == "minimal":
             result_fields: tuple[str, ...] = ("name", "kind", "file_path", "indirect")
@@ -2420,18 +2776,43 @@ def _neighbor_entry(node: GraphNode) -> dict[str, Any]:
     }
 
 
-def _stored_qualified_name(store: GraphStore, hit: dict[str, Any]) -> str | None:
-    """Return the name edges are keyed on; a hit's own may be cut for display."""
-    qname = hit.get("qualified_name")
-    if not qname or (len(qname) < _SANITIZED_NAME_MAX and "\\u{" not in qname):
-        return qname
-    for node in store.get_nodes_by_file(hit.get("file_path") or ""):
-        if (
-            node.line_start == hit.get("line_start")
-            and _sanitize_name(node.qualified_name) == qname
+class _StoredNames:
+    """The names edges are keyed on, for hits already turned into dicts.
+
+    A hit's own qualified name may be cut, escaped or stripped of control
+    characters for display. To find the stored one, each file's nodes are
+    read and escaped once, the first time a hit from that file needs it, so
+    an answer with many such hits from one big file reads that file once,
+    not once a hit.
+
+    A dropped character leaves no mark in the name, but the hit's path is
+    not escaped, so a path that escaping changes says the name may have
+    lost one too (``auth\\x01.py`` shown as ``auth.py``).
+    """
+
+    def __init__(self, store: GraphStore) -> None:
+        self._store = store
+        self._files: dict[str, dict[tuple[Any, str], str]] = {}
+
+    def of(self, hit: dict[str, Any]) -> str | None:
+        qname = hit.get("qualified_name")
+        file_path = hit.get("file_path") or ""
+        if not qname or (
+            len(qname) < _SANITIZED_NAME_MAX
+            and "\\u{" not in qname
+            and _sanitize_name(file_path, max_len=None) == file_path
         ):
-            return node.qualified_name
-    return qname
+            return qname
+        names = self._files.get(file_path)
+        if names is None:
+            names = {}
+            for node in self._store.get_nodes_by_file(file_path):
+                # If two nodes match a hit, the first one wins.
+                names.setdefault(
+                    (node.line_start, _sanitize_name(node.qualified_name)), node.qualified_name,
+                )
+            self._files[file_path] = names
+        return names.get((hit.get("line_start"), qname), qname)
 
 
 def _attach_neighbors(
@@ -2445,8 +2826,9 @@ def _attach_neighbors(
     plus what calls it and what it calls, so returning those here is what
     stops the caller opening the same files by hand.
     """
+    stored = _StoredNames(store)
     for hit in results[:_MAX_EXPANDED_HITS]:
-        qname = _stored_qualified_name(store, hit)
+        qname = stored.of(hit)
         if not qname:
             continue
         try:
@@ -2515,7 +2897,9 @@ def semantic_search_nodes(
         repo_root: Repository root path. Auto-detected if omitted.
         context_files: Optional list of file paths. Nodes in these files
             receive a relevance boost.
-        detail_level: "standard" (full output) or "minimal" (summary only).
+        detail_level: "standard" (full output), "minimal" (summary only) or
+            "terse" (one ``<path>:<line>  <name>`` text row per hit, the path
+            from the repository root).
         include_source: Attach the source of each hit, so the caller can
             answer from the response instead of opening the files itself.
             Off by default: it costs tokens, and a caller that only wants
@@ -2533,11 +2917,14 @@ def semantic_search_nodes(
         ``total_is_lower_bound`` says there may be more than were ranked.
     """
     _validate_positive_int(limit, "limit")
-    shown_limit = min(
-        limit,
-        _MAX_SEARCH_RESULTS_MINIMAL if detail_level == "minimal"
-        else _MAX_SEARCH_RESULTS_STANDARD,
-    )
+    terse = detail_level == DETAIL_TERSE
+    if detail_level == "minimal":
+        ceiling = _MAX_SEARCH_RESULTS_MINIMAL
+    elif terse:
+        ceiling = _MAX_SEARCH_RESULTS_TERSE
+    else:
+        ceiling = _MAX_SEARCH_RESULTS_STANDARD
+    shown_limit = min(limit, ceiling)
     window = shown_limit * _SEARCH_WINDOW_FACTOR
 
     store, root = _get_store(repo_root)
@@ -2561,7 +2948,7 @@ def semantic_search_nodes(
         search_mode = mode_out[0] if mode_out else "keyword"
 
         source_omitted = 0
-        if include_source and results and detail_level != "minimal":
+        if include_source and results and detail_level not in ("minimal", DETAIL_TERSE):
             per_node = min(
                 max(int(max_source_lines), 1),
                 _MAX_SEARCH_SOURCE_LINES_PER_NODE,
@@ -2600,6 +2987,26 @@ def semantic_search_nodes(
         confidence = (
             empty_search_confidence(store, root, query) if not results else None
         )
+
+        if terse:
+            # The same shape as a terse query_graph answer: ``total`` and
+            # ``truncated`` only repeat result_count and results_omitted.
+            # ``search_mode`` stays, since it says how the hits were found.
+            stored_names = _StoredNames(store)
+            terse_response: dict[str, Any] = {
+                "status": "ok",
+                "query": query,
+                "search_mode": search_mode,
+                "summary": summary,
+                "result_count": total,
+                "results_omitted": bounds["results_omitted"],
+                "results": [_terse_hit_row(stored_names, hit, root) for hit in results],
+            }
+            if lower_bound:
+                terse_response["total_is_lower_bound"] = True
+            if confidence:
+                terse_response["confidence"] = confidence
+            return terse_response
 
         if detail_level == "minimal":
             minimal_results = [
@@ -2654,11 +3061,14 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
         repo_root: Repository root path. Auto-detected if omitted.
 
     Returns:
-        Total nodes, edges, breakdown by kind, languages, and last update time.
+        Total nodes, edges, breakdown by kind, languages, last update time,
+        and ``parser``: which parser wrote the graph's rows, and a ``message``
+        when it is not this copy's.
     """
     store, root = _get_store(repo_root)
     try:
         stats = store.get_stats()
+        parser_check = check_store(store)
 
         summary_parts = [
             f"Graph statistics for {root.name}:",
@@ -2667,6 +3077,11 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
             f"  Total edges: {stats.total_edges}",
             f"  Languages: {', '.join(stats.languages) if stats.languages else 'none'}",
             f"  Last updated: {stats.last_updated or 'never'}",
+            "  Parser: " + (
+                parser_check.description
+                if parser_check.problem is None
+                else f"{parser_check.state} - {parser_check.message}"
+            ),
             "",
             "Nodes by kind:",
         ]
@@ -2713,6 +3128,7 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
             "files_count": stats.files_count,
             "last_updated": stats.last_updated,
             "embeddings_count": emb_count,
+            "parser": parser_check.to_json(),
         }
     finally:
         store.close()
