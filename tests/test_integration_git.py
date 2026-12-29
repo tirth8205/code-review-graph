@@ -40,6 +40,7 @@ from code_review_graph.incremental import (
 from code_review_graph.tools._common import graph_provenance
 from code_review_graph.tools.build import build_or_update_graph
 from code_review_graph.tools.context import get_minimal_context
+from code_review_graph.tools.review import detect_changes_func
 from code_review_graph.wiki import get_wiki_page
 
 
@@ -426,6 +427,45 @@ def test_parse_git_diff_ranges_real_git(git_repo: Path) -> None:
     for start, end in ranges["hello.py"]:
         assert start >= 1
         assert end >= start
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "diff.noprefix=true",
+        "diff.mnemonicPrefix=true",
+        "color.ui=always",
+        "color.diff=always",
+        "diff.interHunkContext=10",
+    ],
+)
+@pytest.mark.parametrize("base", ["HEAD~1", "HEAD"])
+def test_changed_lines_do_not_depend_on_the_users_git_config(
+    tmp_path: Path, setting: str, base: str,
+) -> None:
+    """Two edited functions are the only ones reported, whatever git is set to."""
+    repo = _init_repo(tmp_path)
+    source = "".join(
+        f"def {name}():\n    return 1\n\n\n" for name in ("first", "middle", "last")
+    )
+    app = repo / "app.py"
+    app.write_text(source, encoding="utf-8")
+    _git_ok(repo, "add", "app.py")
+    _git_ok(repo, "commit", "-m", "add app")
+    lines = source.splitlines(keepends=True)
+    lines[1] = lines[9] = "    return 2\n"
+    app.write_text("".join(lines), encoding="utf-8")
+    if base == "HEAD~1":
+        _git_ok(repo, "commit", "-am", "edit first and last")
+    build = build_or_update_graph(full_rebuild=True, repo_root=str(repo), postprocess="none")
+    assert build["status"] == "ok", build
+
+    # The global config: HOME is a temporary folder in every test.
+    _git_ok(repo, "config", "--global", *setting.split("="))
+
+    assert parse_git_diff_ranges(str(repo), base) == {"app.py": [(2, 2), (10, 10)]}
+    review = detect_changes_func(base=base, repo_root=str(repo))
+    assert {row["name"] for row in review["changed_functions"]} == {"first", "last"}
 
 
 def test_review_base_excludes_commits_unique_to_base_branch(tmp_path: Path) -> None:
