@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import tomllib
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterator
@@ -2008,8 +2009,45 @@ _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
-#: ``com.acme.Cart``: a Java type written with its package.
-_JAVA_PACKAGE_QUALIFIED_TYPE = re.compile(r"(?:[a-z_$][\w$]*\.)+[A-Z][\w$]*")
+#: The start of a dotted type name in an annotation, in any script.
+_TYPE_PATH_START = re.compile(r"[\"']?([^\W\d][\w.]*)")
+#: More of a dotted type name, after a combining mark.
+_TYPE_PATH_REST = re.compile(r"[\w.]*")
+
+
+def _type_path_end(text: str, end: int) -> int:
+    """Where a dotted name that has reached *end* in *text* really stops.
+
+    ``\\w`` stops at a combining mark, such as the accent of an ``é`` written as
+    ``e`` and an accent, or a Hindi vowel sign, so go on past each one.
+    """
+    while end < len(text) and unicodedata.category(text[end]).startswith("M"):
+        rest = _TYPE_PATH_REST.match(text, end + 1)
+        end = rest.end() if rest is not None else end + 1
+    return end
+
+
+#: A dotted Java name as written, such as ``com.acme.Cart``, in any script.
+_JAVA_DOTTED_NAME = re.compile(r"(?:[^\W\d]|\$)[\w$]*(?:\.(?:[^\W\d]|\$)[\w$]*)*")
+
+
+def _java_package_qualified_type(text: str) -> Optional[str]:
+    """``com.acme.Cart`` from ``com.acme.Cart<T>``: a Java type written with its package.
+
+    A package name starts with a lower-case letter, ``_`` or ``$``, and the type
+    with any other letter, so ``com.acme.Élan`` and ``com.acme.连接池`` keep their
+    package just as ``com.acme.Cart`` does.
+    """
+    match = _JAVA_DOTTED_NAME.match(text)
+    if match is None:
+        return None
+    parts = text[:_type_path_end(text, match.end())].split(".")
+    for index, part in enumerate(parts):
+        if not part:
+            return None
+        if not (part[0].islower() or part[0] in "_$"):
+            return ".".join(parts[: index + 1]) if index else None
+    return None
 
 # Annotations/decorators that mark test methods (JUnit, TestNG, etc.)
 _TEST_ANNOTATIONS = frozenset({
@@ -9627,15 +9665,15 @@ class CodeParser:
         if name_node is None or type_node is None:
             return
         name = name_node.text.decode("utf-8", errors="replace")
-        qualified = _JAVA_PACKAGE_QUALIFIED_TYPE.match(
+        qualified = _java_package_qualified_type(
             type_node.text.decode("utf-8", errors="replace").strip(),
         )
         if (
             name in result
             and qualified is not None
-            and qualified.group(0).rsplit(".", 1)[-1] == result[name]
+            and qualified.rsplit(".", 1)[-1] == result[name]
         ):
-            result[name] = qualified.group(0)
+            result[name] = qualified
 
     @classmethod
     def _base_type_name(cls, annotation: str) -> Optional[str]:
@@ -9647,17 +9685,18 @@ class CodeParser:
     def _base_type_path(cls, annotation: str) -> Optional[str]:
         """Like :meth:`_base_type_name`, with any dotted prefix kept.
 
-        ``Optional[asyncio.Task]`` gives ``asyncio.Task``. Keep Unicode letters
-        intact so that a type such as ``Café`` cannot resolve to ``Caf``.
+        ``Optional[asyncio.Task]`` gives ``asyncio.Task``. Letters in any script
+        are kept, with their combining marks, so ``Café`` never becomes ``Caf``.
         """
         current = annotation.strip()
         for _ in range(4):
-            match = re.search(r"[\"']?([^\W\d][\w.]*)", current)
+            match = _TYPE_PATH_START.search(current)
             if match is None:
                 return None
-            path = match.group(1)
+            end = _type_path_end(current, match.end(1))
+            path = current[match.start(1):end]
             outer = path.rsplit(".", 1)[-1]
-            remainder = current[match.end():].lstrip()
+            remainder = current[end:].lstrip()
             if remainder.startswith("[]"):
                 return None
             if outer in cls._TRANSPARENT_TYPE_WRAPPERS:
@@ -9704,7 +9743,7 @@ class CodeParser:
             # for the graph-wide scoped resolver (#612).
             return f"{type_name}::{method}" if type_name else None
 
-        if language == "java" and _JAVA_PACKAGE_QUALIFIED_TYPE.fullmatch(type_name):
+        if language == "java" and _java_package_qualified_type(type_name) == type_name:
             # A package-qualified type names its file; nothing else may stand in.
             package_file = self._resolve_module_to_file(type_name, file_path, language)
             if not package_file:
