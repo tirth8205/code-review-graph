@@ -4319,9 +4319,13 @@ class CodeParser:
             self._parsers[language] = parser
         return self._parsers[language]
 
-    def grammar_failed_to_load(self, path: Path) -> bool:
-        """Return whether this process could not load the grammar of *path*."""
-        language = self.detect_language(path)
+    def grammar_failed_to_load(self, path: Path, source: Optional[bytes] = None) -> bool:
+        """Return whether this process could not load the grammar of *path*.
+
+        Pass the bytes that were parsed, so a file with no suffix is judged by
+        the same shebang the parse saw.
+        """
+        language = self.detect_language(path, source)
         custom = self._custom_languages.get(language or "")
         grammar = custom.grammar if custom is not None else language
         with _PARSER_PROBE_LOCK:

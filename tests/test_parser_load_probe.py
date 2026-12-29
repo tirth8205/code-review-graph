@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from code_review_graph import incremental
 from code_review_graph import parser as parser_module
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
@@ -145,6 +149,75 @@ def test_update_keeps_files_whose_grammar_did_not_load(
     assert sorted(error["file"] for error in failed["errors"]) == names
     assert "before" in kept
     assert "after" in updated and "before" not in updated
+
+
+def test_pool_worker_reports_its_own_grammar_failure(tmp_path, monkeypatch):
+    """On spawn a worker probes for itself, so it says when the grammar failed."""
+    source = b"def before():\n    pass\n"
+    (tmp_path / "module.py").write_bytes(source)
+    monkeypatch.setattr(incremental, "_PARSE_WORKER_STATE", threading.local())
+    monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "python", False)
+
+    rel_path, nodes, edges, error, fhash = incremental._parse_single_file(
+        ("module.py", str(tmp_path)),
+    )
+
+    assert (rel_path, nodes, edges) == ("module.py", [], [])
+    assert error == incremental._GRAMMAR_NOT_LOADED
+    assert fhash == hashlib.sha256(source).hexdigest()
+
+
+@pytest.mark.parametrize("file_count", [1, 9], ids=["serial", "parallel"])
+def test_build_still_skips_a_language_whose_grammar_did_not_load(
+    tmp_path, monkeypatch, file_count
+):
+    """The probe warns once; a build reports no error per file."""
+    monkeypatch.setenv("CRG_PARSE_EXECUTOR", "thread")
+    for i in range(file_count):
+        (tmp_path / f"module_{i}.py").write_text("def f():\n    pass\n", encoding="utf-8")
+    monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "python", False)
+
+    with GraphStore(tmp_path / "graph.db") as store:
+        result = full_build(tmp_path, store)
+
+    assert result["errors"] == []
+    assert result["total_nodes"] == 0
+
+
+def test_update_does_not_retry_a_dependent_whose_grammar_did_not_load(
+    tmp_path, monkeypatch
+):
+    """Each retry would wait on the same probe again, up to the whole limit."""
+    (tmp_path / "lib.py").write_text("def helper():\n    pass\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "from lib import helper\n\n\ndef run():\n    helper()\n", encoding="utf-8",
+    )
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(tmp_path, store)
+        (tmp_path / "lib.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "python", False)
+        result = incremental_update(tmp_path, store, changed_files=["lib.py"])
+        pending = json.loads(store.get_metadata("dependents_reparse_pending") or "[]")
+
+    assert "app.py" in result["dependent_files"]
+    assert sorted(error["file"] for error in result["errors"]) == ["app.py", "lib.py"]
+    assert pending == []
+
+
+def test_watch_logs_a_grammar_failure_and_keeps_running(caplog):
+    grammar = {"file": "a.ts", "error": incremental._GRAMMAR_NOT_LOADED}
+
+    with caplog.at_level("WARNING"):
+        incremental._raise_watch_update_errors({"errors": [grammar]}, "incremental update")
+    assert "a.ts" in caplog.text and "rows were kept" in caplog.text
+
+    other = {"file": "b.py", "error": "boom"}
+    with pytest.raises(RuntimeError, match="b.py: boom") as raised:
+        incremental._raise_watch_update_errors(
+            {"errors": [grammar, other]}, "incremental update",
+        )
+    assert "a.ts" not in str(raised.value)
 
 
 def test_nonzero_probe_skips_only_the_failing_grammar(monkeypatch):
