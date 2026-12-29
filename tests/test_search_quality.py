@@ -392,6 +392,26 @@ class TestSearchBehaviour:
             assert hybrid_search(store, "auth test", limit=3)[0]["kind"] == "Test"
             assert hybrid_search(store, "auth", kind="Test", limit=1)[0]["kind"] == "Test"
 
+    @pytest.mark.parametrize("language", ["markdown", "rst"])
+    def test_search_past_both_doc_sections_and_tests(self, tmp_path, language):
+        with GraphStore(tmp_path / "graph.db") as graph:
+            for index in range(24):
+                for kind, lang in [("DocSection", language), ("Test", "python")]:
+                    path = f"auth/{kind}/auth_{index}.{lang}"
+                    graph.store_file_nodes_edges(path, [NodeInfo(
+                        kind=kind, name="auth", file_path=path, line_start=1,
+                        line_end=2, language=lang, is_test=kind == "Test",
+                    )], [])
+            source = "src/long_component_path/session.py"
+            graph.store_file_nodes_edges(source, [NodeInfo(
+                kind="Function", name="auth", file_path=source, line_start=1,
+                line_end=2, language="python",
+            )], [])
+            rebuild_fts_index(graph)
+            assert hybrid_search(graph, "auth", limit=1)[0]["file_path"] == source
+            for kind in ("Test", "DocSection"):
+                assert hybrid_search(graph, "auth", kind=kind, limit=1)[0]["kind"] == kind
+
     @pytest.mark.parametrize(
         ("query", "source", "test", "keys", "limit", "expected"),
         [

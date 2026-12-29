@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from .doc_links import DOC_LANGUAGES, DOC_SECTION_KIND
 from .graph import GraphStore, _sanitize_name, identifier_words
 from .migrations import (
     FTS_STATE_METADATA_KEY,
@@ -76,6 +77,11 @@ _TEST_INTENT_WORDS = frozenset({
 # path alone. Rank JSON files and paths below code unless the caller asks for
 # them: by kind, by a ``$`` path, or by naming a ``.json`` file.
 _JSON_RANK_PENALTY = 0.25
+
+# A Markdown or RST heading shares words with the code it describes: "Build
+# the graph" matches ``build_graph`` as well as the function does. Rank doc
+# sections below code unless the caller asks for them with kind="DocSection".
+_DOC_RANK_PENALTY = 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +761,7 @@ def _fts_window(
     limit: int = 50,
     kind: str | None = None,
     skip_json: bool = False,
+    skip_docs: bool = False,
     skip_tests: bool = False,
 ) -> tuple[list[tuple[int, float]], str]:
     """Run an FTS5 BM25 search against the nodes_fts table.
@@ -765,7 +772,8 @@ def _fts_window(
     rows of another kind neither use up *limit* nor count as an answer. Without
     *kind*, ``_UNSEARCHED_KIND`` rows are left out there for the same reason.
     With *skip_json*, JSON rows are left out, so an expression that matches
-    only JSON falls through as it did before JSON was indexed.
+    only JSON falls through as it did before JSON was indexed. *skip_docs*
+    does the same for Markdown and RST rows.
     With *skip_tests*, nodes marked as tests are left out.
 
     Returns the rows and the expression that matched. The BM25 score is
@@ -797,6 +805,8 @@ def _fts_window(
         filters = (_UNSEARCHED_KIND,)
     if skip_json:
         conditions.append("nodes.language IS NOT 'json'")
+    if skip_docs:
+        conditions.append("COALESCE(nodes.language, '') NOT IN ('markdown', 'rst')")
     if skip_tests:
         conditions.append(f"NOT {_TEST_NODE_SQL}")
     if len(conditions) > 1:
@@ -988,25 +998,34 @@ def _fts_search(
     skip_json: bool = False,
     *,
     expand_json: bool = False,
+    expand_docs: bool = False,
     expand_tests: bool = False,
 ) -> list[tuple[int, float]]:
-    """Keep demoted JSON and test hits alongside candidates they crowded out."""
+    """Keep JSON, documentation and test hits alongside candidates they crowded out."""
     expressions = build_fts_queries(query)
     rows, matched = _fts_window(conn, expressions, limit, kind, skip_json)
     if not rows or len(rows) < limit:
         return rows
 
     window = rows
-    if expand_json and _window_contains(conn, window, "nodes.language = 'json'"):
-        # The non-JSON lookup retains tests and can still widen from AND to OR.
-        window, matched = _fts_window(conn, expressions, limit, kind, skip_json=True)
+    # Search past all lower-ranked content together. Preserve the matched
+    # expression from this window when it is itself filled with tests.
+    if (
+        (expand_json and _window_contains(conn, window, "nodes.language = 'json'"))
+        or (expand_docs and _window_contains(conn, window, "nodes.language IN ('markdown', 'rst')"))
+    ):
+        window, matched = _fts_window(
+            conn, expressions, limit, kind, skip_json=skip_json or expand_json,
+            skip_docs=expand_docs,
+        )
 
     candidates = dict(rows)
     candidates.update(window)
     if expand_tests and len(window) == limit and _window_contains(conn, window, _TEST_NODE_SQL):
         # A partial source match must never displace a test matching all terms.
         sources, _ = _fts_window(
-            conn, [matched], limit, kind, skip_json=skip_json or expand_json, skip_tests=True,
+            conn, [matched], limit, kind, skip_json=skip_json or expand_json,
+            skip_docs=expand_docs, skip_tests=True,
         )
         candidates.update(sources)
     if len(candidates) == len(rows):
@@ -1073,7 +1092,8 @@ def hybrid_search(
     try:
         fts_results = _fts_search(
             conn, query, limit=fetch_limit, kind=kind,
-            expand_json=not json_intent, expand_tests=not test_intent,
+            expand_json=not json_intent, expand_docs=kind != DOC_SECTION_KIND,
+            expand_tests=not test_intent,
         )
     except Exception as e:
         logger.warning("FTS5 unavailable, will use fallback: %s", e)
@@ -1170,6 +1190,8 @@ def hybrid_search(
             boost *= 1.5
         if row["language"] == "json" and not json_intent:
             boost *= _JSON_RANK_PENALTY
+        if row["language"] in DOC_LANGUAGES and kind != DOC_SECTION_KIND:
+            boost *= _DOC_RANK_PENALTY
 
         if not test_intent:
             row_keys = row.keys()
