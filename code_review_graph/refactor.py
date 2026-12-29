@@ -28,6 +28,7 @@ from .constants import (
     INHERITED_ENDPOINT_KEY,
     INHERITED_THROUGH_KEY,
 )
+from .doc_links import DOC_CITE_KEY, is_doc_link, sections_citing
 from .flows import _has_framework_decorator, _has_override_decorator, _matches_entry_name
 from .graph import (
     GraphNode,
@@ -1737,6 +1738,7 @@ def rename_preview(
         "qualified_name": _sanitize_name(node.qualified_name),
         "edits": edits,
         "stats": stats,
+        "doc_sections": _rename_doc_sections(store, node),
         "created_at": time.time(),
     }
 
@@ -1759,6 +1761,23 @@ def rename_preview(
     return preview
 
 
+def _rename_doc_sections(store: GraphStore, node: GraphNode) -> list[dict[str, Any]]:
+    """The Markdown and RST sections that name *node*, for the preview.
+
+    They are not edits: ``apply_refactor`` leaves docs alone, so these are
+    the places to update by hand once the rename is done.
+    """
+    sections: list[dict[str, Any]] = []
+    for section in sections_citing(store, [node.qualified_name]):
+        sections.append({
+            "name": _sanitize_name(section.heading or section.qualified_name),
+            "file": section.file_path,
+            "line": section.line,
+            "cites": [_sanitize_name(cite) for cite in section.cites[:3]],
+        })
+    return sections
+
+
 def _rename_edits(
     store: GraphStore, node: GraphNode, new_name: str,
 ) -> Optional[list[dict[str, Any]]]:
@@ -1779,7 +1798,9 @@ def _rename_edits(
         site = {"CALLS": "call", "REFERENCES": "reference", "IMPORTS_FROM": "import"}.get(
             edge.kind
         )
-        if site:
+        # A doc that names the symbol is listed in ``doc_sections``, not
+        # edited: prose around the name may need more than a new name.
+        if site and not is_doc_link(edge.extra):
             note(edge.file_path, edge.line, site)
             resolved_files.add(edge.file_path)
 
@@ -2062,7 +2083,10 @@ def find_dead_code(
         f"CASE WHEN instr(e.extra, '\"{INHERITED_THROUGH_KEY}\"') AND json_valid(e.extra) "
         f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END "
         "FROM edges e LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
-        "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES')"
+        "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES') "
+        # A doc that names a symbol does not run it, so it keeps nothing alive.
+        "AND NOT (e.kind = 'REFERENCES' AND instr(e.extra, ?) > 0)",
+        (f'"{DOC_CITE_KEY}"',),
     ):
         edge_kind, source, target, file_path, language, claimed, through = row
         # The class hierarchy and import graph describe the code, not its use,
