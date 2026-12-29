@@ -4094,6 +4094,9 @@ def incremental_update(
     # Parsed here to see whether their importers are affected, and reused below.
     # A larger batch is left to the parse workers.
     few_changes = len(changed_files) < _SERIAL_PARSE_BELOW
+    # Jedi follows what a function returns into its body, so with it on, the
+    # importers of an edited Python file are always parsed again.
+    jedi_on = _enrichment_skip_reason(enrich) is None
     parsed_early: dict[str, tuple[list, list, str, float, int]] = {}
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
@@ -4120,6 +4123,7 @@ def incremental_update(
             # the edges they have stay right.
             if (
                 few_changes
+                and not (jedi_on and rel_path.endswith(".py"))
                 and full_path not in stale_files
                 and not _should_ignore(rel_path, ignore_patterns)
                 and _same_interface(

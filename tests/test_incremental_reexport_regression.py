@@ -758,3 +758,35 @@ def test_graph_without_interfaces_still_reparses_importers(built):
         (repo / 'fee.ts').write_text(BASE_FILES['fee.ts'].replace('n + 2', text))
         result = incremental_update(repo, store, changed_files=['fee.ts'])
         assert sorted(result['dependent_files']) == dependents
+
+
+def test_importers_of_a_python_file_are_parsed_again_when_jedi_is_on(tmp_path):
+    """Jedi reads what ``make`` returns from its body, so the edge in use.py moves."""
+    pytest.importorskip('jedi')
+    files = {
+        'pkg/__init__.py': '',
+        'pkg/svc.py': (
+            'class Auth:\n    def login(self):\n        return 1\n\n'
+            'class Token:\n    def login(self):\n        return 2\n\n'
+            'def make():\n    return Auth()\n'
+        ),
+        'pkg/use.py': (
+            'from pkg.svc import make\n\n'
+            'def run():\n    svc = make()\n    return svc.login()\n'
+        ),
+    }
+    repo = _repo(tmp_path / 'repo', files)
+    store = GraphStore(tmp_path / 'graph.db')
+    try:
+        assert not full_build(repo, store, enrich=True)['errors']
+        assert _callers(store, repo, 'pkg/svc.py', 'Auth.login')
+        _rename(repo, ['pkg/svc.py'], 'return Auth()', 'return Token()')
+        result = incremental_update(repo, store, changed_files=['pkg/svc.py'], enrich=True)
+        assert not result['errors']
+        assert 'pkg/use.py' in result['dependent_files']
+        assert not _callers(store, repo, 'pkg/svc.py', 'Auth.login')
+        assert _callers(store, repo, 'pkg/svc.py', 'Token.login') == {
+            f'{(repo / "pkg/use.py").as_posix()}::run',
+        }
+    finally:
+        store.close()
