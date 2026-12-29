@@ -586,6 +586,50 @@ def test_python_instance_of_a_subclass_reaches_the_inherited_method(tmp_path):
     assert typed["target"] == inherited["target"]
 
 
+def test_python_instance_keeps_the_method_its_class_overrides(tmp_path):
+    """``child.ping()`` runs ``Child.ping`` when both ``Child`` and its base
+    declare ``ping``; the base's ``ping`` is never the answer. See: #1281"""
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Child(Base):\n    def ping(self):\n        return 2\n\n\n"
+            "def run():\n    child = Child()\n    return child.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "tree.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/tree.py::Child.ping"
+    assert "inherited_through" not in row["extra"]
+
+
+def test_python_module_level_instance_reaches_the_inherited_method(tmp_path):
+    """A call outside any function has the file as its caller, which has no
+    language of its own; it still reaches the inherited method. See: #1281"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n    pass\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n"
+            "manager = PoolManager()\n"
+            "manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "use.py", "request")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert row["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+
+
 def test_python_instance_with_two_declaring_parents_does_not_bind(tmp_path):
     store = _build(tmp_path, {
         "tree.py": (

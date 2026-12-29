@@ -4700,9 +4700,13 @@ class GraphStore:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
+            # A call at module level has the file as its caller, which has no
+            # language in the lookup: ``manager.request()`` there is still
+            # Python.
             class_backed = None if go_own else self._class_backed_candidates(
-                edge_extra, bare_name, caller_class, caller_language, context_file,
-                inheritance,
+                edge_extra, bare_name, caller_class,
+                caller_language or ("python" if context_file.endswith(".py") else ""),
+                context_file, inheritance,
             )
             ambiguity_supported: list[str] = []
             if go_own:
