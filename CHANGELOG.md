@@ -191,8 +191,16 @@
   On a graph built before this release, the first update that sees a
   setting change re-parses all it reaches once (every JS and TS file for the
   root `package.json`); run `build` to skip that.
-- PHP calls on an unimported class now use the caller's namespace when
-  multiple classes share its name. Unrelated imports no longer get test coverage.
+- A PHP call on `new A()` or `app(A::class)` (also `resolve`, and
+  `(new A())->run()`) now goes only to a method of `A`: its own, or the one it
+  inherits. When the file does not import `A`, the `A` in the caller's
+  namespace is meant, even if another namespace also has an `A`. Before, the
+  call could go to the same-named method of another class the file imports,
+  such as `B::run`, and give a test of `A` to `B`. When no method of `A` is
+  found, the call is unresolved, and `callers_of` no longer lists it under
+  every method of that name. `new self()`, `new static()` and `new parent()`
+  look in the caller's own class or its parent. Run `build` to pick this up
+  (#1290).
 - A JS or TS file that only re-exports (`export { x } from "./x"`,
   `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
   `import` has. `importers_of` lists such a barrel. An update that changes
