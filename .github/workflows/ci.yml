@@ -296,11 +296,15 @@ jobs:
           tests/test_dbt_parser.py
           tests/test_flows.py
           tests/test_graph.py
+          tests/test_import_target_integrity.py
           tests/test_incremental.py
           tests/test_integration_v2.py
+          tests/test_js_module_resolution.py
           tests/test_migrations.py
           tests/test_multilang.py
           tests/test_postprocessing.py
+          tests/test_python_relative_imports.py
+          tests/test_python_star_imports.py
           tests/test_refactor.py
           tests/test_search.py
           tests/test_tools.py

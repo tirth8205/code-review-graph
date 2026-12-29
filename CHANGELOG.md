@@ -60,7 +60,7 @@
 
 ### Internal
 
-- Windows CI now runs the C# namespace, dbt and multi-language parser suites.
+- Windows CI now runs the C# namespace, dbt, multi-language and import tests.
   Their assertions use the graph's forward-slash paths on every platform.
 
 ## [2.4.0.1] - 2026-12-15
