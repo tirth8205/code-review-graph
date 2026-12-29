@@ -59,6 +59,8 @@ _MAX_CHANGED_FUNCTIONS = 100
 _MAX_DETECT_SOURCE_LINES = 600
 # Symbols a diff deleted, each with up to three users: ~180 tokens a row.
 _MAX_REMOVED_SYMBOLS = 25
+# Doc sections that name changed code; the analysis already holds at most 50.
+_MAX_DOC_SECTIONS = 25
 
 # The source budget above used to be spent first come first served over the
 # changed-file list, which is the order Git happened to emit. One
@@ -1247,6 +1249,7 @@ def detect_changes_func(
                 "changed_json_path_count": len(analysis.get("changed_json_paths", [])),
                 "test_gap_count": len(analysis.get("test_gaps", [])),
                 "removed_symbol_count": analysis.get("removed_symbols_total", 0),
+                "doc_section_count": analysis.get("doc_sections_total", 0),
                 "review_priorities": top_priorities,
                 # Minimal mode still has to say when the score it reports is
                 # missing the change-frequency term.
@@ -1284,10 +1287,16 @@ def detect_changes_func(
             # symbols, so its own total is the honest one.
             removed_total = analysis.get("removed_symbols_total", len(removed))
             removed_cut = removed_cut or removed_total > len(removed)
+            docs, _, docs_cut = _bounded(
+                analysis.get("doc_sections", []), max_results, _MAX_DOC_SECTIONS,
+            )
+            docs_total = analysis.get("doc_sections_total", len(docs))
+            docs_cut = docs_cut or docs_total > len(docs)
             any_cut = (
                 funcs_cut or gaps_cut or flows_cut or files_cut or yaml_paths_cut
                 or json_paths_cut
                 or removed_cut
+                or docs_cut
                 or bool(analysis.get("yaml_paths_truncated"))
                 or bool(analysis.get("json_paths_truncated"))
             )
@@ -1307,6 +1316,10 @@ def detect_changes_func(
                         f", {len(removed)} of {removed_total} removed symbol(s)"
                         if removed_total else ""
                     )
+                    + (
+                        f", {len(docs)} of {docs_total} doc section(s)"
+                        if docs_total else ""
+                    )
                     + " shown"
                 )
             result = {
@@ -1325,6 +1338,8 @@ def detect_changes_func(
                 "test_gaps_total": gaps_total,
                 "removed_symbols": removed,
                 "removed_symbols_total": removed_total,
+                "doc_sections": docs,
+                "doc_sections_total": docs_total,
                 "affected_flows": _project(flows, _DETECT_FLOW_FIELDS),
                 "affected_flows_total": flows_total,
                 "truncated": any_cut,
