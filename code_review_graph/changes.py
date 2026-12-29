@@ -521,6 +521,11 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     Handles the ``@@ -old,count +new,count @@`` hunk header format. The
     result is a plain mapping of new-side ranges that also carries the old
     side of every pure-deletion hunk; see :class:`DiffRanges`.
+
+    In Git output a new file starts only at its ``diff --git`` line, so an
+    edited line that reads like a ``---`` or ``+++`` header stays with its
+    file. A plain unified diff has no such line, so its header pair alone
+    starts the next file.
     """
     ranges: dict[str, list[tuple[int, int]]] = {}
     deletions: dict[str, FileDeletions] = {}
