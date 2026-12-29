@@ -10784,12 +10784,13 @@ class CodeParser:
         """
         annotation = self._python_single_type(annotation)
         if not annotation:
+            # No annotation, or ``A | B``, which names no one class.
             return ("unknown", "")
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
         if type_name in _PY_OPAQUE_RETURN_NAMES:
-            # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
+            # ``Any``, ``object`` and ``Self`` name no one class: no evidence,
             # so a constructor elsewhere still types the name.
             return "unknown", ""
         type_path = self._base_type_path(annotation) or type_name
@@ -11307,13 +11308,22 @@ class CodeParser:
 
     @staticmethod
     def _python_single_type(annotation: str) -> str:
-        """Keep the sole non-None member of a Python union, or no type."""
+        """Keep the sole non-None member of a Python union, or no type.
+
+        The text is read inside brackets, so a union split over lines in a
+        parameter list still parses. ``Union`` and ``Optional`` count under
+        any module name (``typing.Union``, ``t.Optional``).
+        """
         if "|" not in annotation and "Union" not in annotation:
             return annotation
         if len(annotation) > 4096:
             return ""
+
+        def parse(text: str) -> ast.expr:
+            return ast.parse(f"(\n{text.strip()}\n)", mode="eval").body
+
         try:
-            pending = [ast.parse(annotation.strip(), mode="eval").body]
+            pending = [parse(annotation)]
             members: set[str] = set()
             while pending:
                 node = pending.pop()
@@ -11321,13 +11331,13 @@ class CodeParser:
                     if node.value is None:
                         continue
                     if isinstance(node.value, str):
-                        pending.append(ast.parse(node.value.strip(), mode="eval").body)
+                        pending.append(parse(node.value))
                         continue
                 if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
                     pending.extend((node.left, node.right))
                     continue
                 if isinstance(node, ast.Subscript):
-                    wrapper = ast.unparse(node.value).removeprefix("typing.")
+                    wrapper = ast.unparse(node.value).rsplit(".", 1)[-1]
                     if wrapper in ("Union", "Optional"):
                         part = node.slice
                         pending.extend(part.elts if isinstance(part, ast.Tuple) else [part])

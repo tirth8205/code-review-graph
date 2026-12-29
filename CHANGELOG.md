@@ -125,8 +125,6 @@
   `install` again from Python 3.11 or newer to rewrite them.
 - `detect-changes` and the affected-flows tool answer much faster when many
   flows run through the changed files.
-- Python parameters and return values now agree on optional types such as
-  `None | Pool`. A union of distinct classes no longer picks the first one.
 - Large SQL files, such as schema dumps, migrations and Oracle packages, parse
   faster: line numbers no longer reread the file from the start for each
   statement.
@@ -136,6 +134,11 @@
 
 ### Fixed
 
+- Python calls on a value typed `None | Pool`, `Union[Pool, None]` or
+  `t.Union[Pool, None]` now link to `Pool`, for a parameter, a local, a field
+  or a return value alike. A union of two classes, such as `Pool | Spare`, no
+  longer links to the first one. Run `build` once to fix a graph already
+  stored (#1303).
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now

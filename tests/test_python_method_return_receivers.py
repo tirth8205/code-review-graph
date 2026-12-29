@@ -548,6 +548,109 @@ def test_union_parameter_and_factory_agree(tmp_path, annotation, single):
     assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
 
 
+# Every place an annotation is read agrees on a union (#1303): a local, a
+# field, and the return of a method or of a def in another file.
+_UNION_EVERYWHERE = '''\
+import typing as t
+from typing import Optional, Union
+
+
+class Pool:
+    def urlopen(self):
+        pass
+
+
+class Spare:
+    def urlopen(self):
+        pass
+
+
+def load():
+    return None
+
+
+def factory() -> {annotation}:
+    return Pool()
+
+
+def local():
+    x: {annotation} = load()
+    if x is not None:
+        x.urlopen()
+
+
+class Holder:
+    def __init__(self):
+        self.conn: {annotation} = load()
+
+    def make(self) -> {annotation}:
+        return Pool()
+
+    def field(self):
+        if self.conn is not None:
+            self.conn.urlopen()
+
+    def method(self):
+        x = self.make()
+        if x is not None:
+            x.urlopen()
+'''
+
+_UNION_ELSEWHERE = '''\
+from models import Holder, factory
+
+
+def other_function():
+    x = factory()
+    if x is not None:
+        x.urlopen()
+
+
+def other_method(holder: Holder):
+    x = holder.make()
+    if x is not None:
+        x.urlopen()
+'''
+
+
+@pytest.mark.parametrize(("annotation", "single"), [
+    ("Optional[Pool]", True),
+    ("None | Pool", True),
+    ("Union[None, Pool]", True),
+    ("t.Union[Pool, None]", True),
+    ("'Pool | None'", True),
+    ("Pool | Spare", False),
+    ("Union[Pool, Spare]", False),
+    ("t.Optional[Pool | Spare]", False),
+])
+def test_union_locals_fields_and_other_files_agree(tmp_path, annotation, single):
+    (tmp_path / "models.py").write_text(
+        _UNION_EVERYWHERE.format(annotation=annotation), encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(_UNION_ELSEWHERE, encoding="utf-8")
+    _build(tmp_path)
+    expected = (
+        {"local", "field", "method", "other_function", "other_method"}
+        if single else set()
+    )
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == expected
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+
+
+def test_a_union_split_over_lines_is_still_read(tmp_path):
+    """A parameter list may break ``Pool | None`` over two lines."""
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n    def urlopen(self): pass\n\n"
+        "class Spare:\n    def urlopen(self): pass\n\n"
+        "def single(\n    x: Pool\n    | None,\n):\n    x.urlopen()\n\n"
+        "def either(\n    x: Pool\n    | Spare,\n):\n    x.urlopen()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == {"single"}
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+
+
 # ``-> asyncio.Task`` is not the ``Task`` this file defines; ``-> models.Pool``
 # is the ``Pool`` of the module ``models`` names, not a same-named decoy; and
 # ``-> Outer.Inner`` and ``-> Frame.Part`` are still the nested classes.
