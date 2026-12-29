@@ -52,7 +52,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -134,29 +134,32 @@ def _write_fixture_repo(root: Path) -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def graph_repo(tmp_path_factory) -> dict[str, Any]:
+def graph_repo(tmp_path_factory) -> Iterator[dict[str, Any]]:
     """Build the fixture graph exactly once for the whole module."""
     root = tmp_path_factory.mktemp("token-budget-repo")
     rel_paths = _write_fixture_repo(root)
 
     db_path = root / ".code-review-graph" / "graph.db"
     # Serial parsing keeps the build deterministic and avoids spawning a
-    # ProcessPoolExecutor inside the test session.
-    os.environ["CRG_SERIAL_PARSE"] = "1"
-    with GraphStore(db_path) as store:
-        full_build(root, store)
+    # ProcessPoolExecutor inside the test session. Set for this module only:
+    # left in os.environ, it made later tests in the same worker that need a
+    # parse pool parse serially instead, and fail.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("CRG_SERIAL_PARSE", "1")
+        with GraphStore(db_path) as store:
+            full_build(root, store)
 
-    # Populate communities and flows so the tools that read them have data.
-    asyncio.run(crg_main.run_postprocess_tool(repo_root=str(root)))
-    asyncio.run(crg_main.generate_wiki_tool(repo_root=str(root)))
+        # Populate communities and flows so the tools that read them have data.
+        asyncio.run(crg_main.run_postprocess_tool(repo_root=str(root)))
+        asyncio.run(crg_main.generate_wiki_tool(repo_root=str(root)))
 
-    return {
-        "root": str(root),
-        "files": rel_paths,
-        # The last module of the last package: imported by nothing, so a
-        # change there is an ordinary change rather than a repo-wide one.
-        "leaf_file": f"pkg{_PACKAGES - 1}/mod{_MODULES_PER_PACKAGE - 1}.py",
-    }
+        yield {
+            "root": str(root),
+            "files": rel_paths,
+            # The last module of the last package: imported by nothing, so a
+            # change there is an ordinary change rather than a repo-wide one.
+            "leaf_file": f"pkg{_PACKAGES - 1}/mod{_MODULES_PER_PACKAGE - 1}.py",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -241,8 +244,11 @@ ABSOLUTE_MAX_TOKENS = 50_000
 BUDGETS: dict[str, dict[str, Any]] = {
     "build_or_update_graph_tool": {
         "default": {"postprocess": "none"},
-        "worst": {"postprocess": "none"},
+        "worst": {"postprocess": "none", "detail_level": "standard"},
         "default_max": 1_500,
+        # A full build with every part of ``build_summary`` filled is
+        # measured on its own repository by
+        # ``test_a_full_build_summary_stays_in_the_build_budget``.
         "worst_max": 1_500,
     },
     "run_postprocess_tool": {
@@ -291,6 +297,34 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "default_max": 600,
         "worst_max": 2_000,
     },
+    # A radius from one symbol. The default is an ordinary function in the leaf
+    # module, the symbol-sized twin of the LEAF file above. The worst case is
+    # the fixture's most-called helper, five hops out: the same lists and
+    # ceilings as a file's radius bound it.
+    "get_impact_radius_tool:targets": {
+        "tool": "get_impact_radius_tool",
+        "default": {
+            "targets": [f"helper_{_PACKAGES - 1}_{_MODULES_PER_PACKAGE - 1}_6"],
+        },
+        "worst": {
+            "targets": "CALLEE_TARGETS", "max_depth": 5, "max_results": HUGE,
+        },
+        # Measured 624 and 22,935 under the len/4 fallback (769 and 29,483
+        # with tiktoken).
+        "default_max": 3_000,
+        "worst_max": 50_000,
+    },
+    # Names that match no symbol exactly come back as candidates, never as a
+    # radius. The worst case sends the most targets allowed, all unclear: the
+    # answer lists five of them, ten short candidate rows each.
+    "get_impact_radius_tool:unclear_targets": {
+        "tool": "get_impact_radius_tool",
+        "default": {"targets": ["helper_0_0"]},
+        "worst": {"targets": "UNCLEAR_TARGETS", "max_results": HUGE},
+        # Measured 498 and 1,955 under the len/4 fallback.
+        "default_max": 1_500,
+        "worst_max": 4_000,
+    },
     "query_graph_tool": {
         # A partial name, so this pins the cost of an ambiguous answer. The
         # full name ``helper_0_0_0`` now resolves to its one symbol.
@@ -324,6 +358,76 @@ BUDGETS: dict[str, dict[str, Any]] = {
         # Bounded only by max_results, like every other query.py pattern, so
         # the caller's own value is the ceiling.
         "worst_max": 40_000,
+    },
+    # The same widest call-site list, as one "<path>:<line>  <name>" row per
+    # call site. Measured 896 (len/4) and 1,707 (tiktoken) at the 100-result
+    # default, against 16,948 and 21,646 for the standard rows above, and
+    # 1,281 and 2,437 for all 146 call sites. The terse ceiling is 200 rows.
+    "query_graph_tool:terse": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "CALLEE_QN", "detail_level": "terse"},
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "detail_level": "terse",
+            "max_results": HUGE,
+        },
+        "default_max": 3_500,
+        "worst_max": 5_000,
+    },
+    # An ambiguous target lists its candidates as rows. Measured 241 and 407;
+    # the standard answer to the same call is 3,239 and 3,995.
+    "query_graph_tool:terse-ambiguous": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "helper_0_0", "detail_level": "terse"},
+        "worst": {
+            "pattern": "callers_of", "target": "helper_0_0", "detail_level": "terse",
+            "max_results": HUGE,
+        },
+        "default_max": 1_000,
+        "worst_max": 1_000,
+    },
+    "query_graph_tool:path_to-terse": {
+        "tool": "query_graph_tool",
+        "default": {
+            "pattern": "path_to", "target": "helper_0_0_5", "to": "helper_0_0_0",
+            "detail_level": "terse",
+        },
+        "worst": {
+            "pattern": "path_to", "target": "helper_0_0_5", "to": "helper_0_0_0",
+            "detail_level": "terse", "max_results": HUGE,
+        },
+        "default_max": 600,
+        "worst_max": 600,
+    },
+    # Callers of callers. Each hop can multiply the rows, so past the first hop
+    # the reply is held to query._MAX_CALL_DEPTH_RESULTS rows whatever
+    # max_results asks, and depth itself is cut to query._MAX_CALL_DEPTH.
+    "query_graph_tool:callers_of_depth": {
+        "tool": "query_graph_tool",
+        "default": {"pattern": "callers_of", "target": "CALLEE_QN", "depth": 3},
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN",
+            "depth": HUGE, "max_results": HUGE,
+        },
+        # Measured 16,965 and 16,980 under the len/4 fallback (21,672 and
+        # 21,694 with tiktoken): 100 rows either way, against 778 call sites
+        # five hops out. Without the row ceiling the worst case is several
+        # times this.
+        "default_max": 35_000,
+        "worst_max": 35_000,
+    },
+    "query_graph_tool:callers_of_depth_minimal": {
+        "tool": "query_graph_tool",
+        "default": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "depth": 3,
+            "detail_level": "minimal",
+        },
+        "worst": {
+            "pattern": "callers_of", "target": "CALLEE_QN", "depth": HUGE,
+            "max_results": HUGE, "detail_level": "minimal",
+        },
+        # Five rows; measured 332 and 347 under the len/4 fallback.
+        "default_max": 2_000,
+        "worst_max": 2_000,
     },
     # A route is one answer, so neither max_results nor the minimal cap cuts it.
     # What bounds it is _MAX_ROUTE_HOPS rows. This walks one helper chain across
@@ -360,6 +464,15 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "default_max": 8_000,
         # 100 rows, the ceiling in query.py.
         "worst_max": 30_000,
+    },
+    # One row per hit. Measured 228 and 403 at the default 20 hits, and 882
+    # and 1,683 at the 100-row ceiling, which is the standard one.
+    "semantic_search_nodes_tool:terse": {
+        "tool": "semantic_search_nodes_tool",
+        "default": {"query": "helper", "detail_level": "terse"},
+        "worst": {"query": "helper", "limit": HUGE, "detail_level": "terse"},
+        "default_max": 1_000,
+        "worst_max": 3_500,
     },
     "embed_graph_tool": {
         # sentence-transformers is not a test dependency, so this exercises
@@ -628,6 +741,16 @@ def _resolve_kwargs(kwargs: dict[str, Any], repo: dict[str, Any]) -> dict[str, A
             resolved[key] = _pick_row(repo, _COMMUNITY_SQL, 1)
         elif value == "CALLEE_QN":
             resolved[key] = _pick_row(repo, _CALLEE_SQL, 0)
+        elif value == "CALLEE_TARGETS":
+            resolved[key] = [_pick_row(repo, _CALLEE_SQL, 0)]
+        elif value == "UNCLEAR_TARGETS":
+            # Module prefixes such as ``helper_0_1``: no symbol has one as its
+            # whole name, so each comes back with its close matches.
+            resolved[key] = [
+                f"helper_{pkg}_{mod}"
+                for pkg in range(_PACKAGES)
+                for mod in range(_MODULES_PER_PACKAGE)
+            ][:query._MAX_IMPACT_TARGETS]
         elif value == "REFACTOR_ID":
             resolved[key] = repo["refactor_id"]
         elif value == "FLOOD_NAMES":
@@ -847,10 +970,19 @@ MAX_CEILINGS = {
     "query._MAX_IMPACT_FILES": (query._MAX_IMPACT_FILES, 200),
     "query._MAX_SEARCH_RESULTS_STANDARD": (query._MAX_SEARCH_RESULTS_STANDARD, 100),
     "query._MAX_SEARCH_RESULTS_MINIMAL": (query._MAX_SEARCH_RESULTS_MINIMAL, 5),
+    "query._MAX_SEARCH_RESULTS_TERSE": (query._MAX_SEARCH_RESULTS_TERSE, 100),
+    "query._MAX_TERSE_QUERY_RESULTS": (query._MAX_TERSE_QUERY_RESULTS, 200),
     "query._SEARCH_WINDOW_FACTOR": (query._SEARCH_WINDOW_FACTOR, 3),
     "query._MAX_LARGE_FUNCTIONS_STANDARD": (query._MAX_LARGE_FUNCTIONS_STANDARD, 100),
     "query._MAX_LARGE_FUNCTIONS_MINIMAL": (query._MAX_LARGE_FUNCTIONS_MINIMAL, 25),
     "query._MAX_TRAVERSAL_TOKEN_BUDGET": (query._MAX_TRAVERSAL_TOKEN_BUDGET, 10_000),
+    "query._MAX_IMPACT_TARGETS": (query._MAX_IMPACT_TARGETS, 50),
+    "query._MAX_UNRESOLVED_TARGETS_SHOWN": (query._MAX_UNRESOLVED_TARGETS_SHOWN, 5),
+    "query._MAX_TARGET_CANDIDATES_STANDARD": (query._MAX_TARGET_CANDIDATES_STANDARD, 10),
+    "query._MAX_TARGET_CANDIDATES_MINIMAL": (query._MAX_TARGET_CANDIDATES_MINIMAL, 5),
+    "query._MAX_CALL_DEPTH": (query._MAX_CALL_DEPTH, 5),
+    "query._MAX_CALL_DEPTH_NODES": (query._MAX_CALL_DEPTH_NODES, 1_000),
+    "query._MAX_CALL_DEPTH_RESULTS": (query._MAX_CALL_DEPTH_RESULTS, 100),
 }
 
 
@@ -1033,6 +1165,78 @@ def test_dfs_expands_a_node_reached_again_by_a_shorter_path(tmp_path):
     assert len(names) == len(set(names))
 
 
+def _summary_flood_repo(root: Path) -> list[str]:
+    """Every part of ``build_summary`` full, at its most costly.
+
+    Twelve kinds of file no parser reads (only three are named), nine Python
+    files (only five are named, and nine is few enough for the small-repository
+    note). Each Python path is over 256 characters and holds ``[``, so its row
+    carries both a ``file`` and an ``ignore_line``, each cut at 256: the
+    largest row the summary can hold. Returns the Python paths.
+    """
+    (root / ".code-review-graph").mkdir(parents=True, exist_ok=True)
+    rel_paths = []
+    for index in range(9):
+        folders = [f"gen-[{index}]"] + ["[x]-long-folder-name-" * 4] * 3
+        rel_path = "/".join(folders) + f"/module_with_a_long_name_{index:02d}.py"
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"def f{index}():\n    return {index}\n", encoding="utf-8")
+        rel_paths.append(rel_path)
+    for ext in (".groovy", ".hs", ".pyi", ".mm", ".fs", ".ml", ".erl", ".clj",
+                ".proto", ".cmake", ".nim", ".hx"):
+        (root / f"unparsed{ext}").write_text("x\n", encoding="utf-8")
+    return rel_paths
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths stop at 260 characters")
+def test_a_full_build_summary_stays_in_the_build_budget(tmp_path, monkeypatch):
+    """``build_summary`` at its fullest still fits the build tool's budget.
+
+    The lists it holds are capped (five files, three extensions) and so is
+    each path in them (256 characters), so its size does not grow with the
+    repository; ``minimal`` is smaller still.
+    """
+    from code_review_graph import build_summary
+
+    monkeypatch.setattr(build_summary, "SLOW_FILE_SECONDS", 0.0)
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    root = tmp_path / "token-budget-repo0"
+    rel_paths = _summary_flood_repo(root)
+    assert all(len(rel_path) > build_summary.MAX_LINE_CHARS for rel_path in rel_paths)
+    spec = BUDGETS["build_or_update_graph_tool"]
+
+    standard = _invoke(
+        crg_main.build_or_update_graph_tool,
+        repo_root=str(root), full_rebuild=True, postprocess="none",
+    )
+    minimal = _invoke(
+        crg_main.build_or_update_graph_tool,
+        repo_root=str(root), full_rebuild=True, postprocess="none", detail_level="minimal",
+    )
+
+    summary = standard["build_summary"]
+    assert len(summary["slow_files"]) == build_summary.MAX_LISTED_FILES
+    cap = build_summary.MAX_LINE_CHARS
+    for row in summary["slow_files"]:
+        # The line is cut between whole escapes, so it can stop a few short.
+        assert len(row["file"]) == cap and cap - 4 <= len(row["ignore_line"]) <= cap
+    assert len(summary["no_parser"]["by_extension"]) == build_summary.MAX_LISTED_EXTENSIONS
+    assert summary["no_parser"]["other"] == 9
+    assert summary["small_repo"]["files"] == 9
+    standard_tokens = count_tokens(standard, str(root))
+    minimal_tokens = count_tokens(minimal, str(root))
+    summary_tokens = count_tokens(summary, str(root))
+    assert standard_tokens <= spec["worst_max"], (
+        f"build_or_update_graph_tool returned {standard_tokens} tokens with a full "
+        f"build_summary, over its {spec['worst_max']} ceiling."
+    )
+    assert minimal_tokens < standard_tokens
+    # Five rows of two 256-character strings: about 800 tokens by len / 4 and
+    # 1,000 by tiktoken, which splits paths finer.
+    assert summary_tokens <= 1_100, f"build_summary alone costs {summary_tokens} tokens"
+
+
 class TestTruncationContract:
     """The contract PR #853 established, applied to the newly capped tools."""
 
@@ -1172,6 +1376,53 @@ class TestTruncationContract:
         assert set(minimal["results"][0]) <= {
             "name", "kind", "relative_path", "line_start", "line_count",
         }
+
+    @pytest.mark.parametrize("tool, kwargs", [
+        (
+            "query_graph_tool",
+            {"pattern": "callers_of", "target": "CALLEE_QN", "max_results": 5},
+        ),
+        ("semantic_search_nodes_tool", {"query": "helper", "limit": 5}),
+    ])
+    def test_terse_costs_less_than_minimal_for_the_same_hits(self, tool, kwargs, repo):
+        """Terse is the cheapest way to ask where things are.
+
+        Five hits each way, so the comparison is row for row: minimal caps at
+        five, and terse must undercut it there, not only by listing fewer.
+        """
+        costs = {}
+        for level in ("standard", "minimal", "terse"):
+            result = _call(tool, {"tool": tool}, {**kwargs, "detail_level": level}, repo)
+            assert len(result["results"]) == 5, (level, result)
+            costs[level] = count_tokens(result, repo["root"])
+        assert costs["terse"] < costs["minimal"] < costs["standard"], costs
+        assert costs["terse"] * 2 < costs["minimal"], costs
+
+    def test_terse_query_holds_its_own_ceiling(self, repo, monkeypatch):
+        # The fixture's widest answer is under 200 rows, so a lower ceiling
+        # proves the cap is applied, and the counts still cover everything.
+        monkeypatch.setattr(query, "_MAX_TERSE_QUERY_RESULTS", 7)
+        result = _call(
+            "query_graph_tool", {"tool": "query_graph_tool"},
+            {
+                "pattern": "callers_of", "target": "CALLEE_QN",
+                "detail_level": "terse", "max_results": HUGE,
+            },
+            repo,
+        )
+        assert len(result["results"]) == 7
+        assert result["results_omitted"] == result["result_count"] - 7 > 0
+
+    def test_terse_search_uses_its_ceiling(self, repo):
+        result = _invoke(
+            crg_main.semantic_search_nodes_tool,
+            repo_root=repo["root"], query="helper", limit=HUGE, detail_level="terse",
+        )
+        assert len(result["results"]) == query._MAX_SEARCH_RESULTS_TERSE
+        assert result["results_omitted"] == (
+            result["result_count"] - query._MAX_SEARCH_RESULTS_TERSE
+        ) > 0
+        assert all(isinstance(row, str) for row in result["results"])
 
     def test_traversal_stops_walking_when_the_budget_ends(self, repo, monkeypatch):
         walked: list[str] = []

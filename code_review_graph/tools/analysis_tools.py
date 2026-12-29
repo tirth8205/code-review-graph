@@ -78,7 +78,8 @@ def get_hub_nodes_func(
             "total": total,
             "truncated": truncated,
             "next_tool_suggestions": [
-                "get_impact_radius_tool -- check blast radius of a hub",
+                "get_impact_radius_tool targets=[<hub qualified_name>]"
+                " -- what breaks if a hub changes",
                 "query_graph_tool callers_of -- see what calls a hub",
                 "get_bridge_nodes_tool -- find architectural chokepoints",
             ],
@@ -129,7 +130,8 @@ def get_bridge_nodes_func(
             "truncated": truncated,
             "next_tool_suggestions": [
                 "get_hub_nodes_tool -- find most connected nodes",
-                "get_impact_radius_tool -- check blast radius",
+                "get_impact_radius_tool targets=[<bridge qualified_name>]"
+                " -- what breaks if a bridge changes",
                 "detect_changes_tool -- see if bridges are affected",
             ],
         }

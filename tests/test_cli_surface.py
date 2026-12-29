@@ -545,11 +545,12 @@ LONG_RUNNING: dict[str, list[str]] = {
 
 #: Covered by ``--help`` only. ``daemon start``/``restart`` fork a real
 #: background watcher and ``daemon stop`` reaches for a PID file, so running
-#: them for real is machine state this suite refuses to create. The three
-#: hook commands read one event from stdin and have their own tests.
+#: them for real is machine state this suite refuses to create. The hook
+#: commands read one event from stdin, or start a background update, and have
+#: their own tests.
 HELP_ONLY: tuple[str, ...] = (
     "daemon start", "daemon restart", "daemon stop",
-    "enrich", "hook-update", "hook-status",
+    "enrich", "hook-update", "hook-status", "hook-sync",
 )
 
 #: ``embed`` succeeds only where the optional embedding stack is installed and
@@ -1187,6 +1188,7 @@ NUMERIC_ENV_VARS: tuple[NumericVar, ...] = (
     NumericVar("CRG_IMPACT_DEPTH_DECAY", ("status",), "0.5"),
     NumericVar("CRG_IMPACT_SCORE_FLOOR", ("status",), "0.1"),
     NumericVar("CRG_PARSE_WORKERS", ("status",), "2"),
+    NumericVar("CRG_REPARSE_MAX_SECONDS", ("status",), "30"),
     NumericVar("CRG_MODULE_SCAN_DEPTH", ("status",), "2"),
     NumericVar("CRG_MODULE_SCAN_MAX_DIRS", ("status",), "100"),
     NumericVar("CRG_NESTED_IGNORE_TTL", ("status",), "60"),
