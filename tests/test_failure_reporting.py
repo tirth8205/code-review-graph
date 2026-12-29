@@ -778,13 +778,27 @@ def test_build_does_not_discard_a_sound_graph_when_something_else_fails(
 
 def test_build_starts_over_only_once(damaged_repo):
     root, _damage = damaged_repo
+    db = root / ".code-review-graph" / "graph.db"
     error = sqlite3.DatabaseError("database disk image is malformed")
     with patch("code_review_graph.tools.build.full_build", side_effect=error) as build:
-        with pytest.raises(sqlite3.DatabaseError):
+        # Damage again after starting over: say where, not "run build" again.
+        with pytest.raises(GraphStoreError, match="still damaged") as raised:
             build_or_update_graph(
                 full_rebuild=True, recover_corrupt=True, repo_root=str(root)
             )
     assert build.call_count == 2
+    assert str(db) in str(raised.value)
+    assert not isinstance(raised.value, CorruptGraphDatabaseError)
+
+
+def test_a_full_rebuild_without_recovery_keeps_a_damaged_graph(damaged_repo):
+    """The MCP build tool never passes ``recover_corrupt``, so it never deletes."""
+    root, damage = damaged_repo
+    db = damage("nodes_fts_config")
+    inode = db.stat().st_ino
+    with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):
+        build_or_update_graph(full_rebuild=True, repo_root=str(root))
+    assert db.stat().st_ino == inode
 
 
 def test_a_command_that_meets_damage_prints_one_line(tmp_path, capsys):

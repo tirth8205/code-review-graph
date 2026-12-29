@@ -22,7 +22,7 @@ from ..build_state import (
     read_build_state,
 )
 from ..constants import normalize_file_path
-from ..errors import CodeReviewGraphError
+from ..errors import CodeReviewGraphError, GraphStoreError
 from ..graph import corruption_error, discard_corrupt_database
 from ..incremental import (
     VERIFIED_FILE_COUNT_KEY,
@@ -656,7 +656,8 @@ def _run_replacing_damage(
     unusable graph) never sees it. Without this every later ``build`` stops
     at the same page. Only an explicit full rebuild (*may_discard*) deletes
     the file; anything else raises :class:`CorruptGraphDatabaseError`, which
-    says to run ``build``.
+    says to run ``build``. Damage again after starting over is not old damage,
+    so that error names the file and does not send the user back to ``build``.
     """
     try:
         return run()
@@ -672,7 +673,17 @@ def _run_replacing_damage(
         )
     # Once, and outside the handler: a second failure is not old damage.
     discard_corrupt_database(db_path)
-    return run()
+    try:
+        return run()
+    except sqlite3.DatabaseError as exc:
+        damage = corruption_error(db_path, exc)
+        if damage is None:
+            raise
+        raise GraphStoreError(
+            f"the graph database at {db_path} is still damaged after starting over "
+            f"({damage.reason}). Stop every process that uses it, delete the file, "
+            "and run `code-review-graph build` again."
+        ) from exc
 
 
 def _report_pending_passes(
