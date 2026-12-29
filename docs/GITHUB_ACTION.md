@@ -122,8 +122,8 @@ levels:
 - **Reached only through a caller**: up to 5 more gaps that no test names
   directly but a tested caller reaches along the call graph. They still count
   as gaps and are scored as untested.
-- **Token savings**: how many tokens the graph-backed report saved compared
-  with reading every changed file in full. This is the same
+- **Token savings** or **Token overhead** shows how many fewer or extra tokens
+  the report used compared with reading every changed file in full. This is the same
   `context_savings` estimate the CLI's Token Savings panel shows (a
   `chars / 4` approximation labelled `estimated: true`; see
   [REPRODUCING.md](REPRODUCING.md) for the calibration method).

@@ -102,15 +102,18 @@ plugins folder, under `$XDG_CONFIG_HOME` when it is set.
 `install` (with no `--platform`, or with `claude-code`, `codex` or `qoder`) also
 appends a `pre-commit` hook in the repository's hooks directory (found with
 `git rev-parse --git-path hooks`, so `core.hooksPath` setups work). The hook
-runs `update --quiet` and `detect-changes --brief` before each commit, so a
-commit shows only the risk summary. It skips linked worktrees, so an
+runs `hook-sync --max-wait 5` and `detect-changes --brief` before each
+commit, so a commit shows only the risk summary. The update runs in the
+background, and the commit waits 5 seconds at most for it. It skips linked worktrees, so an
 implicit update does not build a second graph for another branch; set
 `CRG_HOOK_WORKTREES=1` to run it there too. `--no-hooks` skips the hook.
 
 The same `install` also appends `post-checkout`, `post-merge` and
-`post-rewrite` hooks that run `update --quiet` after a branch switch, a merge or a
+`post-rewrite` hooks that run `hook-sync` after a branch switch, a merge or a
 rebase, including `git pull` in either mode, so the graph follows the checked
-out code between commits. `commit --amend` updates too, even with
+out code between commits. `hook-sync` updates the graph in the background, so
+Git returns at once: at low priority, flows included, and one update at a
+time. It writes what it did to `.code-review-graph/hook-sync.log`. `commit --amend` updates too, even with
 `--no-verify`. A file checkout does not trigger an update, and the checkout a rebase makes before replaying local commits is
 skipped in favour of a single update when the rebase finishes; a rebase with
 nothing left to replay updates at that checkout instead. They share the
@@ -233,7 +236,7 @@ Interactive D3.js force-directed graph. Past 2,000 nodes it starts collapsed (Fi
 ```bash
 pip install "code-review-graph[embeddings]"
 ```
-Then run `code-review-graph embed` or the `embed_graph_tool` MCP tool to compute vectors. `semantic_search_nodes_tool` uses vector similarity when matching embeddings exist and falls back to keyword/FTS search otherwise. Pass `include_source=True` to get each hit's source lines with it, so you need not open the files. Add `expand_neighbors=True` as well to also get the direct callers and callees of the top three hits. `max_source_lines` (1 to 60, default 60) caps each snippet. Source is not attached when `detail_level="minimal"`.
+Then run `code-review-graph embed` or the `embed_graph_tool` MCP tool to compute vectors. `semantic_search_nodes_tool` uses vector similarity when matching embeddings exist and falls back to keyword/FTS search otherwise. Pass `include_source=True` to get each hit's source lines with it, so you need not open the files. Add `expand_neighbors=True` as well to also get the direct callers and callees of the top three hits. `max_source_lines` (1 to 60, default 60) caps each snippet. Source is not attached when `detail_level` is `"minimal"` or `"terse"`.
 
 Providers: local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax, and Voyage AI. Local embeddings read `CRG_EMBEDDING_MODEL`, and MCP tools use only that model; `code-review-graph embed --model` can name another, as a Hugging Face ID or a folder written as `./path`. On torch older than 2.6 (Intel Macs stop at 2.2), a local model must keep all its weights in safetensors format. OpenAI-compatible providers read `CRG_OPENAI_BASE_URL`, `CRG_OPENAI_API_KEY` and `CRG_OPENAI_MODEL`; Voyage reads `VOYAGE_API_KEY` and optionally `CRG_VOYAGE_MODEL`. Cloud providers print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set. The full variable list is in [Environment variables](#environment-variables).
 
@@ -252,7 +255,7 @@ code-review-graph build \
 A refresh only updates a previously embedded graph. On a graph with no embeddings yet it embeds nothing: `build`, `update` (also when it finds no changes) and `postprocess` return `embeddings_refresh_skipped: true` with a warning, and `watch` logs that warning after each update and keeps running. Run `code-review-graph embed` once to create the index. A refresh refuses to migrate vectors to a different provider, model or endpoint, removes vectors for deleted nodes, and turns provider or transport failures into build warnings.
 
 ### 7. Detect changes with risk scoring
-Ask your MCP client: "Review my recent changes with risk scoring". This calls `detect_changes_tool`, which maps the diff to affected functions, YAML and JSON paths, flows, communities and test gaps. A function or class the diff deletes is listed in `removed_symbols` with the callers, importers and tests that still use it.
+Ask your MCP client: "Review my recent changes with risk scoring". This calls `detect_changes_tool`, which maps the diff to affected functions, YAML and JSON paths, flows, communities and test gaps. A function or class the diff deletes is listed in `removed_symbols` with the callers, importers and tests that still use it. Markdown and RST sections that name a changed or deleted symbol, and that the diff does not edit, are listed in `doc_sections`, so a doc that no longer holds is caught.
 
 From the shell:
 
@@ -301,7 +304,12 @@ missing paths or rebuild the graph before treating that result as complete.
 
 Review and impact responses include compact `context_savings` metadata (`estimated`, `saved_tokens`, `saved_percent`). The CLI shows the same figures as a boxed `Token Savings` panel on `detect-changes --brief` and `update --brief`, with a breakdown (Functions / Tests / Risk / Other) that sums to the graph response size. Add `--verify` to compare against OpenAI's `cl100k_base` tokenizer (needs `pip install tiktoken`). The figures are labelled estimated because they use a `chars / 4` approximation; the calibration in [REPRODUCING.md](REPRODUCING.md#calibration-table) puts the aggregate estimate within about 1% of real tokens. A small single-file change can use more context than the raw file, because the graph metadata has a fixed overhead. A change with no changed functions, such as a docs edit, gets one line instead of the panel, as there is nothing to measure.
 
-The panel shows how many tokens the graph saved compared with handing the changed files to an agent as they are:
+When a graph response costs more than the baseline, the panel shows the extra
+cost. Only these responses include `extra_tokens` and `extra_percent` in
+`context_savings`. Both `saved_tokens` and `saved_percent` stay at zero.
+Context history uses the baseline and returned counts to calculate net savings.
+
+The panel compares the graph response with the full text of the changed files.
 
 ```text
 ┌─────────────────────── Token Savings ────────────────────────┐
@@ -430,7 +438,7 @@ because it names the repo's log file. The full reference, with the `[daemon]` se
 
 ## Supported Languages
 
-The parser covers Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
+The parser covers Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) docs (each heading a `DocSection` node; see [Docs linked to code](#docs-linked-to-code)), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
 
 Extension-less scripts are detected by shebang for bash/sh/zsh/ksh/dash/ash, Python, Node, Ruby, Perl, Lua, Rscript, and PHP interpreters.
 
@@ -475,6 +483,29 @@ dead-code reports. Normal application callers and ordinary test evidence still c
 - **Confidence**: each `CALLS`, `REFERENCES` and `TESTED_BY` edge has a `confidence_tier`: `EXTRACTED` (1.0) when the source names a real node, `INFERRED` (0.8, or the resolver's own score) when a resolver chose it, `AMBIGUOUS` (0.4) when several nodes fit, and `UNRESOLVED` (0.2) when none does
 
 See [schema.md](schema.md) for details.
+
+### Docs linked to code
+
+Each heading in a Markdown or RST file becomes a `DocSection` node. A section links to a
+function, class or type only when it names it as inline code (`` `build_index()` ``, or in
+RST ``` ``GraphStore`` ``` or ``:func:`pkg.core.build_index` ``) and the name means exactly one
+symbol in the graph. Symbols in test files never count. A file path written the same way
+(`` `pkg/core.py` ``, or just `` `core.py` ``) links to the code file whose path it ends, when
+exactly one does. Plain words (unless written as a bare call such as `` `tokenize()` ``),
+common words such as `get` or `run`, names that fit more than one symbol, and names in code
+blocks link nothing. Release notes such as `CHANGELOG.md` cite nothing. Doc sections get no
+embeddings: search finds them by keyword.
+
+`detect-changes` and `detect_changes_tool` then list, under `doc_sections`, the sections that
+name a changed, renamed or deleted symbol, or a file the change deleted or moved. To find a
+name that is gone, the old version of each changed code file is read once, but only when some
+doc names code at all. A file that only gained lines gets a quick check, and is read in full
+only when the new lines change how the old ones parse (an opened comment, say). A rename
+preview from `refactor_tool` lists them too; applying the rename leaves docs alone, so update
+them by hand. A build checks every link; an update checks only the docs it stored and the
+sections that name a symbol or file it added or removed. Set `CRG_DOC_LINKS=0` to turn this
+off: the next update drops the doc sections and their links. A graph built by an older release
+gets doc sections for files it has not seen once you run `build` again.
 
 ## Ignore Patterns
 
@@ -563,6 +594,7 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_DATA_DIR` | Folder for graph databases and generated files. `install`'s record of the files it wrote stays in `.code-review-graph/` in the repository | - |
 | `CRG_HOME` | Folder for per-user state: the multi-repo registry (`registry.json`), the daemon's `watch.toml`, its pid and state files, and `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | Set to `1` to let the git hooks run in linked git worktrees | - |
+| `CRG_HOOK_TIMEOUT` | Stop a background update that a git hook started when it runs longer than this many seconds. The next update finishes the work | no limit |
 | `CRG_EMBEDDING_MODEL` | Model for local vector embeddings; MCP tools cannot choose another | `all-MiniLM-L6-v2` |
 | `CRG_ACCEPT_CLOUD_EMBEDDINGS` | Set to `1` to turn off the warning that cloud embeddings send text off the machine | - |
 | `CRG_ALLOW_REMOTE_CODE` | Allow Hugging Face models that need `trust_remote_code=True` | `0` |
@@ -571,7 +603,8 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_MAX_IMPACT_DEPTH` | Search depth for blast-radius analysis | `2` |
 | `CRG_MAX_BFS_DEPTH` | Most depth for graph traversal | `15` |
 | `CRG_MAX_CHANGED_FUNCS` | Most changed functions analysed in one change report | `500` |
-| `CRG_MAX_DELETION_FILES` | Most files whose old version is read in one change report, to name the functions and classes a diff deleted | `100` |
+| `CRG_DOC_LINKS` | Set to `0` to stop indexing Markdown and RST files and linking their sections to code. The next update drops them | on |
+| `CRG_MAX_DELETION_FILES` | Most files whose old version is read in one change report, to name the functions and classes a diff deleted, and again to find docs that name a symbol the diff renamed or removed | `100` |
 | `CRG_MAX_CHANGED_YAML_PATHS` | Most changed YAML paths analysed in one change report, and separately the same number of JSON paths | `200` |
 | `CRG_MAX_TRANSITIVE_FRONTIER` | Most callees followed per hop when `tests_for` and `detect-changes` look for tests. The first by name are kept, so one graph always gives one answer | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | Hops to walk up incoming `CALLS` when looking for a tested caller of an untested changed symbol. Reported as a note, never as coverage | `2` |
@@ -604,6 +637,7 @@ put them in the `env` of its entry in your tool's config.
 | `CRG_PARSE_WORKERS` | Most parse workers a build or update starts | the number of CPUs, at most `8` |
 | `CRG_PARSE_EXECUTOR` | `process` or `thread`: how parse workers run. The MCP server, and Windows with no terminal, use threads | `process` |
 | `CRG_SERIAL_PARSE` | Set to `1` to parse one file at a time (for debugging) | - |
+| `CRG_REPARSE_MAX_SECONDS` | When the parser has changed since the last full build, a plain `update` parses every file again by itself only if that should take at most this many seconds (the guess counts parsing, not post-processing); above it, `update` leaves it and `status` asks for `build`. `0` means never | `15` |
 | `CRG_ENABLE_ENRICHMENT` | Set to `1` to resolve Python method calls with Jedi on every build and update (needs the `enrichment` extra; about a second more per Python file). Same as `build --enrich` | off |
 | `CRG_DISABLE_ENRICHMENT` | Set to `1` to never run Jedi, even when asked to | - |
 

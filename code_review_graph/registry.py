@@ -14,6 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .constants import crg_home
+from .data_links import refuse_linked_database
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +247,7 @@ class ConnectionPool:
         Returns:
             An open SQLite connection.
         """
+        refuse_linked_database(Path(db_path))
         key = str(Path(db_path).resolve())
         with self._lock:
             if key in self._pool:
