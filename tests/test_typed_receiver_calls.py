@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.parser import CodeParser
 
 
@@ -267,3 +269,58 @@ def test_python_builtin_type_receiver_resolves_like_typing_type(tmp_path: Path) 
     target = f"{module.resolve().as_posix()}::Pool.create"
     assert _calls_from(edges, "::use_typing") == [target]
     assert _calls_from(edges, "::use_builtin") == [target]
+
+
+_DECOY_AND_POOL = (
+    "from typing import Optional, Type\n\n\n"
+    "class Decoy:\n"
+    "    @classmethod\n"
+    "    def create(cls):\n"
+    "        return cls()\n\n\n"
+    "class Pool:\n"
+    "    @classmethod\n"
+    "    def create(cls):\n"
+    "        return cls()\n\n\n"
+)
+
+
+@pytest.mark.parametrize("wrapper", ["type", "Type"])
+@pytest.mark.parametrize(
+    "use",
+    [
+        "def use(cls: {w}[Pool]):\n    return cls.create()\n",
+        "def use(cls: '{w}[Pool]'):\n    return cls.create()\n",
+        "def use(cls: {w}['Pool']):\n    return cls.create()\n",
+        "def use(cls: {w}[Pool] | None):\n"
+        "    if cls is not None:\n"
+        "        return cls.create()\n",
+        "def use(cls: Optional[{w}[Pool]]):\n"
+        "    if cls is not None:\n"
+        "        return cls.create()\n",
+        "def use():\n    cls: {w}[Pool] = Pool\n    return cls.create()\n",
+    ],
+    ids=["plain", "quoted", "inner-quoted", "or-none", "optional", "local"],
+)
+def test_python_type_wrapper_forms_pick_the_named_class(
+    tmp_path: Path, wrapper: str, use: str,
+) -> None:
+    """Issue #1302: ``type[X]`` types a receiver in every form ``Type[X]`` does."""
+    module = tmp_path / "m.py"
+    module.write_text(_DECOY_AND_POOL + use.format(w=wrapper), encoding="utf-8")
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    assert _calls_from(edges, "::use") == [f"{module.resolve().as_posix()}::Pool.create"]
+
+
+@pytest.mark.parametrize("wrapper", ["type", "Type"])
+def test_python_bare_type_wrapper_names_no_class(tmp_path: Path, wrapper: str) -> None:
+    module = tmp_path / "m.py"
+    module.write_text(
+        _DECOY_AND_POOL + f"def use(cls: {wrapper}):\n    return cls.create()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    assert _calls_from(edges, "::use") == ["create"]
