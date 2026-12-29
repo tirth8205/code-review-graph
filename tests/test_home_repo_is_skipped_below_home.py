@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph import hook_update, skills, uninstall
+from code_review_graph.incremental import collect_all_files
 
 _GIT_IDENTITY = {
     "GIT_AUTHOR_NAME": "CRG Test",
@@ -194,3 +195,13 @@ def test_the_2_4_0_1_session_hook_is_still_ours(tmp_path, monkeypatch):
         uninstall.run(repo=repo, keep_data=True)
         assert json.loads(settings.read_text(encoding="utf-8")) == {"model": "kept"}, command
 
+
+def test_build_below_home_lists_files_the_home_repo_does_not_track(home):
+    testing = home / "testing"
+    (testing / "untracked.py").write_text("def b():\n    pass\n", encoding="utf-8")
+    _git(home, "add", "testing/app.py")
+    _git(home, "commit", "-q", "-m", "dotfiles")
+
+    found = {Path(path).name for path in collect_all_files(testing)}
+
+    assert {"app.py", "untracked.py"} <= found
