@@ -1081,17 +1081,17 @@ class TestCSharpReceiverCallResolution:
         self, tmp_path,
     ):
         self._build(tmp_path)
-        service = str(tmp_path / "Service.cs")
+        service = (tmp_path / "Service.cs").as_posix()
         targets = self._call_targets_of(tmp_path, "Acme.App.Consumer.Run")
         assert f"{service}::Acme.Services.Service.StaticCall" in targets
         assert f"{service}::Acme.Services.Service.InstanceCall" in targets
         assert f"{service}::Acme.Services.Service.ConditionalCall" in targets
-        decoy = str(tmp_path / "Decoy.cs")
+        decoy = (tmp_path / "Decoy.cs").as_posix()
         assert not any(t.startswith(f"{decoy}::") for t in targets)
 
     def test_full_build_resolves_same_file_receiver_call(self, tmp_path):
         self._build(tmp_path)
-        single = str(tmp_path / "Single.cs")
+        single = (tmp_path / "Single.cs").as_posix()
         targets = self._call_targets_of(tmp_path, "Acme.Single.Runner.Go")
         assert f"{single}::Acme.Single.Widget.Spin" in targets
 
@@ -1099,7 +1099,7 @@ class TestCSharpReceiverCallResolution:
         from code_review_graph.tools.query import query_graph
 
         self._build(tmp_path)
-        service = str(tmp_path / "Service.cs")
+        service = (tmp_path / "Service.cs").as_posix()
         for method in ("StaticCall", "InstanceCall", "ConditionalCall"):
             result = query_graph(
                 "callers_of",
@@ -1129,7 +1129,7 @@ class TestCSharpReceiverCallResolution:
             n["name"] for n in result.get("impacted_nodes", [])
         }
         assert "Run" in impacted_names
-        assert str(tmp_path / "Consumer.cs") in set(
+        assert (tmp_path / "Consumer.cs").as_posix() in set(
             result.get("impacted_files", []),
         )
 
@@ -1154,7 +1154,7 @@ class TestCSharpReceiverCallResolution:
         from code_review_graph.tools.query import query_graph
 
         self._build(tmp_path)
-        service = str(tmp_path / "Service.cs")
+        service = (tmp_path / "Service.cs").as_posix()
         result = query_graph(
             "tests_for",
             f"{service}::Acme.Services.Service.StaticCall",
@@ -1254,9 +1254,9 @@ class TestCSharpNamespaceImpactAndCoverage:
         store, core, app, tests, unrelated = self._build(tmp_path)
         try:
             impact = store.get_impact_radius_sql([str(core)])
-            assert str(app) in impact["impacted_files"]
-            assert str(tests) in impact["impacted_files"]
-            assert str(unrelated) not in impact["impacted_files"]
+            assert app.as_posix() in impact["impacted_files"]
+            assert tests.as_posix() in impact["impacted_files"]
+            assert unrelated.as_posix() not in impact["impacted_files"]
             assert impact["total_impacted"] > 0
             # The namespace string itself must never surface as a node.
             impacted_qns = {n.qualified_name for n in impact["impacted_nodes"]}
@@ -1268,9 +1268,9 @@ class TestCSharpNamespaceImpactAndCoverage:
         store, core, app, tests, unrelated = self._build(tmp_path)
         try:
             impact = store._get_impact_radius_networkx([str(core)])
-            assert str(app) in impact["impacted_files"]
-            assert str(tests) in impact["impacted_files"]
-            assert str(unrelated) not in impact["impacted_files"]
+            assert app.as_posix() in impact["impacted_files"]
+            assert tests.as_posix() in impact["impacted_files"]
+            assert unrelated.as_posix() not in impact["impacted_files"]
             impacted_qns = {n.qualified_name for n in impact["impacted_nodes"]}
             assert "ACME.Core" not in impacted_qns
         finally:
@@ -1288,18 +1288,18 @@ class TestCSharpNamespaceImpactAndCoverage:
             )
             assert result.get("status") == "ok"
             importers = {r["file"] for r in result.get("results", [])}
-            assert str(app) in importers
+            assert app.as_posix() in importers
 
             impact = store.get_impact_radius([str(core)])
-            assert str(app) in impact["impacted_files"]
+            assert app.as_posix() in impact["impacted_files"]
         finally:
             store.close()
 
     def test_bare_tested_by_source_resolves_via_namespace_evidence(self, tmp_path):
         store, core, _app, tests, _unrelated = self._build(tmp_path)
         try:
-            method_qn = f"{core}::ACME.Core.TaskBoard.CountTasks"
-            test_qn = f"{tests}::ACME.Core.Tests.TaskBoardTests.CountTasks_ReturnsZero"
+            method_qn = f"{core.as_posix()}::ACME.Core.TaskBoard.CountTasks"
+            test_qn = f"{tests.as_posix()}::ACME.Core.Tests.TaskBoardTests.CountTasks_ReturnsZero"
             tested_by = [
                 e for e in store.get_edges_by_source(method_qn)
                 if e.kind == "TESTED_BY"
@@ -1315,14 +1315,14 @@ class TestCSharpNamespaceImpactAndCoverage:
         store.close()
         result = query_graph(
             "tests_for",
-            f"{core}::ACME.Core.TaskBoard.CountTasks",
+            f"{core.as_posix()}::ACME.Core.TaskBoard.CountTasks",
             repo_root=str(tmp_path),
         )
         assert result.get("status") == "ok"
         found = {
             r["qualified_name"]: r for r in result.get("results", [])
         }
-        test_qn = f"{tests}::ACME.Core.Tests.TaskBoardTests.CountTasks_ReturnsZero"
+        test_qn = f"{tests.as_posix()}::ACME.Core.Tests.TaskBoardTests.CountTasks_ReturnsZero"
         assert test_qn in found
         # Must come from the resolved TESTED_BY edge, not name matching.
         assert found[test_qn].get("inferred_by") != "naming_convention"
@@ -1797,7 +1797,7 @@ class TestRubyParsing:
         nodes, edges = self.parser.parse_file(mixed)
 
         identities = {self.parser._node_qualified(n) for n in nodes}
-        file_id = str(mixed)
+        file_id = mixed.as_posix()
 
         dangling = [
             e.source for e in edges
@@ -4562,9 +4562,9 @@ class TestPLSQLParsing:
         # name collided on the graph store's UNIQUE(qualified_name), so the
         # body gets a `$body` suffix.
         contains = [e for e in self.edges if e.kind == "CONTAINS"]
-        targets = {e.target for e in contains if e.source == str(self.fixture)}
-        assert f"{self.fixture}::payroll_pkg" in targets
-        assert f"{self.fixture}::payroll_pkg$body" in targets
+        targets = {e.target for e in contains if e.source == self.fixture.as_posix()}
+        assert f"{self.fixture.as_posix()}::payroll_pkg" in targets
+        assert f"{self.fixture.as_posix()}::payroll_pkg$body" in targets
 
     def test_package_body_contains_members(self):
         # Members are qualified with their parameter signature (always-on,
@@ -4573,7 +4573,7 @@ class TestPLSQLParsing:
         # sharing a bare name would collide on the graph store's
         # UNIQUE(qualified_name).
         contains = [e for e in self.edges if e.kind == "CONTAINS"]
-        body_qualified = f"{self.fixture}::payroll_pkg$body"
+        body_qualified = f"{self.fixture.as_posix()}::payroll_pkg$body"
         member_sources = {e.target.split("::")[-1] for e in contains if e.source == body_qualified}
         assert "payroll_pkg$body.calculate_bonus(p_emp_id IN NUMBER)" in member_sources
         assert "payroll_pkg$body.process_payroll(p_emp_id IN NUMBER)" in member_sources
@@ -6172,7 +6172,7 @@ class TestAnsiblePlaybookParsing:
         assert block_task.parent_name == "Configure web servers"
 
     def test_file_contains_plays(self):
-        file_path_str = str(_PLAYBOOK)
+        file_path_str = _PLAYBOOK.as_posix()
         file_contains = {e.target for e in self.edges
                          if e.kind == "CONTAINS" and e.source == file_path_str}
         assert any("Configure web servers" in t for t in file_contains)
@@ -6225,7 +6225,7 @@ class TestAnsibleTasksParsing:
         assert "env_vars.yml" in targets
 
     def test_file_contains_tasks(self):
-        file_path_str = str(_TASKS_FILE)
+        file_path_str = _TASKS_FILE.as_posix()
         sources = {e.source for e in self.edges if e.kind == "CONTAINS"}
         assert file_path_str in sources
 

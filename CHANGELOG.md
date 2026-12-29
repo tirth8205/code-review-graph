@@ -58,6 +58,11 @@
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
 
+### Internal
+
+- Windows CI now runs the C# namespace and multi-language parser suites.
+  Their assertions use the graph's forward-slash paths on every platform.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
