@@ -8678,6 +8678,7 @@ class CodeParser:
                 return callable_symbols.get(target) or entries
             return entries
 
+        subclasses = {e.source for e in edges if e.kind == "INHERITS"}
         resolved: list[EdgeInfo] = []
         for edge in edges:
             if (
@@ -8875,10 +8876,23 @@ class CodeParser:
             ):
                 entries = candidate_entries(edge.target, edge.kind)
                 candidates = [qualified for qualified, _ in entries]
-                if unqualified and scope and callable_symbols.get(edge.target):
-                    # Resolve as for this.run(). The graph pass follows INHERITS
-                    # if the enclosing type does not declare the method (#1376).
-                    candidates = [self._qualify(edge.target, file_path, scope)]
+                if unqualified and scope:
+                    methods = callable_symbols.get(edge.target, [])
+                    if any(parent == scope for _, parent in methods):
+                        candidates = [self._qualify(edge.target, file_path, scope)]
+                    elif methods and self._qualify(scope, file_path, None) in subclasses:
+                        # Resolve as for this.run(). The graph pass follows INHERITS
+                        # if the enclosing type does not declare the method (#1376).
+                        candidates = [self._qualify(edge.target, file_path, scope)]
+                    else:
+                        outer = scope.rsplit(".", 1)[0] if "." in scope else None
+                        while outer:
+                            if any(parent == outer for _, parent in methods):
+                                candidates = [
+                                    self._qualify(edge.target, file_path, outer),
+                                ]
+                                break
+                            outer = outer.rsplit(".", 1)[0] if "." in outer else None
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
                     preferred_scopes: list[Optional[str]] = []
@@ -18455,7 +18469,12 @@ class CodeParser:
             if enclosing_class and (
                 (language == "java" and child.type == "method_invocation"
                  and child.child_by_field_name("object") is None)
-                or (language == "swift" and child.children[0].type == "simple_identifier")
+                or (
+                    language == "swift"
+                    and child.type == "call_expression"
+                    and bool(child.children)
+                    and child.children[0].type == "simple_identifier"
+                )
             ):
                 call_extra["unqualified_method"] = True
             if language in ("javascript", "typescript", "tsx"):

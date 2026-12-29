@@ -313,11 +313,21 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
 def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
     store = _build(tmp_path, {
         "Use.java": (
+            "package p;\n"
+            "import static p.Util.ping;\n"
+            "class Util { static void ping() {} }\n"
+            "class Use { void run() { ping(); } }\n"
+            "class Decoy { void signal() {} }\n"
+            "class Outer {\n"
+            "    void signal() {}\n"
+            "    class Inner { void relay() { signal(); } }\n"
+            "}\n"
             "class Json { String write() { return \"json\"; } }\n"
             "class Sink {\n"
             "    String all() { return write(); }\n"
             "    String write() { return \"sink\"; }\n"
             "    String other(Json j) { return j.write(); }\n"
+            "    String expr() { return new Json().write(); }\n"
             "}\n"
             "class Tee extends Sink { String both() { return write(); } }\n"
         ),
@@ -326,6 +336,9 @@ def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
         for caller in ("Sink.all", "Tee.both"):
             assert _call_from(store, caller, "write")["target"].endswith("::Sink.write")
         assert _call_from(store, "Sink.other", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Sink.expr", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Use.run", "ping")["target"].endswith("::Util.ping")
+        assert _call_from(store, "Outer.Inner.relay", "signal")["target"].endswith("::Outer.signal")
     finally:
         store.close()
 
@@ -337,11 +350,20 @@ def test_swift_bare_call_uses_the_enclosing_type(tmp_path):
             "class Img {\n"
             "    func done() -> String { return save() }\n"
             "    func save() -> String { return \"img\" }\n"
+            "    func info() -> String { return label() }\n"
             "}\n"
+            "class Icon: Img {\n"
+            "    func render() -> String { return save() }\n"
+            "    func subInfo() -> String { return label() }\n"
+            "}\n"
+            "func label() -> String { return \"label\" }\n"
         ),
     })
     try:
         assert _call_from(store, "Img.done", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Icon.render", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Img.info", "label")["target"].endswith("::label")
+        assert _call_from(store, "Icon.subInfo", "label")["target"].endswith("::label")
     finally:
         store.close()
 
