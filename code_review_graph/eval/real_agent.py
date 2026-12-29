@@ -119,6 +119,20 @@ def _skipped_name(name: str) -> bool:
 
 
 FILE_TOOL_NAMES = ("list_files", "read_file", "search_text")
+#: Every crg MCP tool (a test keeps this in step with the server). An answer
+#: may name these and the file tools for free. Only these names: a free
+#: ``*_tool`` word would let ``wsgi_app_tool`` hide ``wsgi_app``.
+GRAPH_TOOL_NAMES = frozenset(
+    "apply_refactor_tool build_or_update_graph_tool cross_repo_search_tool detect_changes_tool "
+    "embed_graph_tool find_large_functions_tool generate_wiki_tool get_affected_flows_tool "
+    "get_architecture_overview_tool get_bridge_nodes_tool get_community_tool "
+    "get_docs_section_tool get_flow_tool get_hub_nodes_tool get_impact_radius_tool "
+    "get_knowledge_gaps_tool get_minimal_context_tool get_review_context_tool "
+    "get_suggested_questions_tool get_surprising_connections_tool get_wiki_page_tool "
+    "list_communities_tool list_flows_tool list_graph_stats_tool list_repos_tool "
+    "query_graph_tool refactor_tool run_postprocess_tool semantic_search_nodes_tool "
+    "traverse_graph_tool".split()
+)
 
 _SYSTEM_PROMPT = (
     "You are reviewing code in the {repo} repository, which is checked out on "
@@ -258,10 +272,24 @@ class RubricPoint:
     patterns: tuple[re.Pattern[str], ...]
 
     def matches(self, answer: str) -> bool:
-        folded = answer.replace("\\", "/").lower()
-        if any(text.lower() in folded for text in self.any_of):
+        folded = answer.replace("\\", "/")
+        lowered = folded.lower()
+        if any(
+            text in folded if _has_capital(text) else text.lower() in lowered
+            for text in self.any_of
+        ):
             return True
         return any(pattern.search(answer) for pattern in self.patterns)
+
+
+def _has_capital(text: str) -> bool:
+    """Whether *text*, escapes such as ``\\b`` aside, has a capital letter.
+
+    Rubric text with a capital must match with the same case: written as
+    ``eventemitter`` a name does not look like code, so it would not count as
+    a name, and an answer could list many names that way for free.
+    """
+    return any(c.isupper() for c in re.sub(r"\\.", "", text))
 
 
 @dataclass(frozen=True)
@@ -293,7 +321,8 @@ def _load_point(path: Path, qid: str, raw: Any) -> RubricPoint:
     patterns: list[re.Pattern[str]] = []
     for pattern in raw.get("patterns") or ():
         try:
-            patterns.append(re.compile(str(pattern), re.IGNORECASE))
+            flags = 0 if _has_capital(str(pattern)) else re.IGNORECASE
+            patterns.append(re.compile(str(pattern), flags))
         except re.error as exc:
             raise _rubric_error(path, where, f"bad pattern {pattern!r}: {exc}") from None
     if not any_of and not patterns:
@@ -370,9 +399,10 @@ def select_questions(
     return picked
 
 
-#: One name: a dotted identifier such as ``Client.get``. Any other character
-#: (a space, ``/``, ``|``, ``+``, a comma) ends it.
-_IDENTIFIER = re.compile(r"(?<!\w)[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+#: One name: a run of word characters, dotted parts joined, such as
+#: ``Client.get``. Any other character (a space, ``/``, ``|``, ``+``, a comma)
+#: ends it, and nothing glued on hides it: ``1get_x`` and ``éget_x`` are names.
+_IDENTIFIER = re.compile(r"(?<!\w)\w+(?:\.[^\W\d]\w*)*")
 #: Words joined by ``/`` or ``\``: a path, or a short list like ``Client.get/post``.
 _SLASHED = re.compile(r"[\w.-]+(?:[/\\][\w.-]+)+")
 _BACKTICKED = re.compile(r"`[^`\n]+`")
@@ -409,6 +439,41 @@ def _is_path(text: str) -> bool:
     return _is_file(name) and all(f in (".", "..") or "." not in f for f in folders)
 
 
+def _shaped_like_code(word: str) -> bool:
+    """Whether *word* has a dot, an underscore or a capital inside. Digits in
+    front do not count: ``10MB`` is not code, ``1get_x`` is."""
+    word = word.lstrip("0123456789")
+    return "." in word or "_" in word or _CAPITAL_INSIDE.search(word) is not None
+
+
+def _parts(word: str) -> set[str]:
+    """The parts of a dotted name that are names: not keywords or filler, and
+    not one letter or a number."""
+    return {
+        part for part in word.lower().split(".")
+        if len(part) > 1 and part not in _NOT_NAMES and any(c.isalpha() for c in part)
+    }
+
+
+def _file_names(path: str) -> set[str]:
+    """The names a file path or file name holds.
+
+    The path counts once, as does a plain file name such as ``app.py``. So
+    packing names into one does not hide them, each folder name that looks
+    like code counts too (``get_x`` in ``get_x/a.py``), and so does each part
+    of the file name past the first (``get`` in ``Client.get.py``).
+    """
+    path = path.replace("\\", "/")
+    *folders, name = path.split("/")
+    names = {path.lower()}
+    for folder in folders:
+        for match in _IDENTIFIER.finditer(folder):
+            if _shaped_like_code(match.group()):
+                names |= _parts(match.group())
+    stem = name.rpartition(".")[0].lstrip(".")
+    return names | _parts(stem.partition(".")[2])
+
+
 def code_names(text: str) -> set[str]:
     """The distinct code names in *text*, lower-cased.
 
@@ -418,9 +483,10 @@ def code_names(text: str) -> set[str]:
     words in backticks all hold ``get`` and ``post``. A word counts when it
     looks like code: it has a dot, an underscore or a capital inside, it is
     next to backticks or in them (outside brackets), it follows ``.`` or
-    ``def``, it comes before ``(``, or it is joined by ``/`` to a word that
-    counts. Every part of a dotted name counts, keywords and filler aside. A
-    file path or file name counts once.
+    ``def`` (``x.def`` too), it comes before ``(``, or it is joined by ``/``
+    to a word that counts. Every part of a dotted name counts, keywords and
+    filler aside. A file path or file name counts once, plus the names packed
+    into it (see :func:`_file_names`).
     """
     names: set[str] = set()
     paths: list[tuple[int, int]] = []
@@ -429,7 +495,7 @@ def code_names(text: str) -> set[str]:
         run = match.group().rstrip(".")
         span = (match.start(), match.start() + len(run))
         if _is_path(run):
-            names.add(run.replace("\\", "/").lower())
+            names |= _file_names(run)
             paths.append(span)
         else:
             slashed.append(span)
@@ -441,10 +507,14 @@ def code_names(text: str) -> set[str]:
     for match in _IDENTIFIER.finditer(text):
         start, end = match.span()
         word = match.group()
-        after_definer = last_word in _DEFINERS or (last_word == "class" and word[0].isupper())
+        # Only the last part of the word before matters: ``x.def get`` defines get.
+        before = last_word.rpartition(".")[2]
+        after_definer = before in _DEFINERS or (before == "class" and word[0].isupper())
         looks_like_code = (
-            "." in word or "_" in word or _CAPITAL_INSIDE.search(word) is not None
-            or text[start - 1:start] in (".", "`") or text[end:end + 1] in ("(", "`")
+            _shaped_like_code(word)
+            # After a dot, but not a number's: ``.post``, not ``5s`` in ``0.5s``.
+            or (text[start - 1:start] == "." and not word[0].isdigit())
+            or text[start - 1:start] == "`" or text[end:end + 1] in ("(", "`")
             # In backticks, but not inside brackets there: ``url`` in
             # ``Client.get(url)`` is an argument, not a name the answer gives.
             or any(
@@ -464,14 +534,8 @@ def code_names(text: str) -> set[str]:
                 code[i] = True
 
     for (_, _, word), counts in zip(words, code):
-        if not counts:
-            continue
-        if "." in word and _is_file(word):
-            names.add(word.lower())
-            continue
-        for part in word.lower().split("."):
-            if len(part) > 1 and part not in _NOT_NAMES and any(c.isalpha() for c in part):
-                names.add(part)
+        if counts:
+            names |= _file_names(word) if _is_file(word) else _parts(word)
     return names
 
 
@@ -519,7 +583,7 @@ def score_answer(
     names = {
         name for name in code_names(scored)
         if not _is_given(name, given)
-        and not name.endswith("_tool") and name not in FILE_TOOL_NAMES
+        and name not in GRAPH_TOOL_NAMES and name not in FILE_TOOL_NAMES
     }
     allowed = NAMES_PER_POINT * len(points) + NAMES_SLACK
     factor = min(1.0, allowed / len(names)) if names else 1.0

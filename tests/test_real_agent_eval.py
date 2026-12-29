@@ -432,6 +432,24 @@ def test_score_answer_weights_and_matching():
     assert real_agent.score_answer("", points).score == 0.0
 
 
+def test_rubric_text_with_a_capital_must_match_its_case():
+    """Written in lower case, ``EventEmitter`` does not look like code and so
+    costs no name; it must not score either, or an answer could list every
+    name that way for free (PR #1347)."""
+    [fastapi] = [q for q in real_agent.load_rubric() if q.id == "fastapi-get-dependant-callers"]
+    hits = real_agent.score_answer("APIRoute and APIWebSocketRoute", fastapi.points).points_hit
+    assert hits == ["api-route", "websocket-route"]
+    assert real_agent.score_answer("apiroute and apiwebsocketroute", fastapi.points).points_hit \
+        == []
+    [gin] = [q for q in real_agent.load_rubric() if q.id == "gin-context-next-callers"]
+    names = "handleHTTPRequest serveError LoggerWithConfig CustomRecoveryWithWriter ErrorLoggerT"
+    assert len(real_agent.score_answer(names, gin.points).points_hit) == 5
+    assert real_agent.score_answer(names.lower(), gin.points).points_hit == []
+    # Text with no capital still matches in any case.
+    point = RubricPoint("caller", 1.0, ("full_dispatch_request",), ())
+    assert point.matches("FULL_DISPATCH_REQUEST")
+
+
 def test_only_the_first_words_are_scored():
     points = (RubricPoint("caller", 1.0, ("full_dispatch_request",), ()),)
     limit = real_agent.MAX_ANSWER_WORDS
@@ -503,6 +521,9 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
         "`" + ", ".join(f"Client.{m}" for m in methods) + "`",
         "`Client.get, " + ", ".join(f".{m}" for m in rest) + "`",
         "`Client.get`" + "".join(f",`.{m}`" for m in rest),
+        ", ".join(f"x.def {m}" for m in methods),
+        ", ".join(f"Client.def {m}" for m in methods),
+        " ".join(f"self.def {m}" for m in methods),
     )
     scores = [
         real_agent.score_answer(f"{form} call it.", httpx.points, httpx.question)
@@ -514,6 +535,15 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
     tail = ", ".join(f"Client.{m}.zz" for m in methods)
     scored = real_agent.score_answer(tail, httpx.points, httpx.question)
     assert (scored.names, len(scored.points_hit)) == (30, 7)
+    # Packing every method into one file name or path hides none of them: each
+    # costs a name, and the file name one more.
+    for packed in (
+        "Client." + ".self.".join(methods) + ".py",
+        "x/Client." + ".self.".join(methods) + ".py",
+        "`Client." + ".Client.".join(methods) + ".ts`",
+    ):
+        scored = real_agent.score_answer(f"{packed} call it.", httpx.points, httpx.question)
+        assert (scored.names, len(scored.points_hit)) == (30, 7), packed
     # Each part of a dotted name counts, and so does a name before a slash list.
     assert real_agent.code_names("Client.get/post in httpx/_client.py") == {
         "client", "get", "post", "httpx/_client.py",
@@ -526,6 +556,14 @@ def test_short_method_lists_cost_as_many_names_as_long_ones():
     assert real_agent.code_names(
         r"src/flask/app.py, src\flask\cli.py, app.py and/or `Client.request(url)`"
     ) == {"src/flask/app.py", "src/flask/cli.py", "app.py", "client", "request"}
+    # A folder that looks like code, or a part of a file name past the first,
+    # is a name packed into the path.
+    assert real_agent.code_names("x/get_url/send_all/a.py and Client.get.py") == {
+        "x/get_url/send_all/a.py", "get_url", "send_all", "client.get.py", "get",
+    }
+    assert real_agent.code_names("src/flask/app.py, config/.eslintrc.js, __init__.py") == {
+        "src/flask/app.py", "config/.eslintrc.js", "__init__.py",
+    }
 
 
 def test_code_names_skip_prose():
@@ -536,6 +574,39 @@ def test_code_names_skip_prose():
     )
     assert names == {"client", "get", "src/app.py", "send", "handlehttprequest",
                      "eventemitter", "apiroute", "reset"}
+
+
+def test_nothing_glued_to_a_name_hides_it():
+    """A digit or a letter outside A-Z in front of a name still leaves a name
+    the rubric can match, so it must still count (PR #1347)."""
+    [fastapi] = [q for q in real_agent.load_rubric() if q.id == "fastapi-get-dependant-callers"]
+    for prefix in ("1", "\u00e9"):
+        answer = " ".join(
+            prefix + name for name in ("get_parameterless_sub_dependant", "solve_dependencies",
+                                       "APIWebSocketRoute")
+        )
+        scored = real_agent.score_answer(answer, fastapi.points, fastapi.question)
+        assert (scored.names, len(scored.points_hit)) == (3, 3), prefix
+    # Numbers, versions and sizes are still not names.
+    assert real_agent.code_names("Python 3.11, v2.4.0, 10MB, 0.5s, 1_000, e.g. 2xx") == set()
+
+
+def test_only_real_tool_names_are_free():
+    """crg's tool names and the file tools cost nothing, but ``_tool`` on the
+    end of any name does not make it free (PR #1347)."""
+    [flask] = [q for q in real_agent.load_rubric() if q.id == "flask-dispatch-request-callers"]
+    scored = real_agent.score_answer(
+        "full_dispatch_request_tool and wsgi_app_tool, by query_graph_tool and search_text.",
+        flask.points, flask.question,
+    )
+    assert (scored.names, scored.points_hit) == (2, ["direct-caller", "wsgi-entry"])
+
+
+def test_free_tool_names_are_the_servers_tools():
+    from code_review_graph import main
+
+    registered = {tool.name for tool in asyncio.run(main.mcp.list_tools())}
+    assert real_agent.GRAPH_TOOL_NAMES == registered
 
 
 def test_session_cost_uses_the_price_of_each_token_kind():

@@ -429,12 +429,14 @@ MCP tools as well, and checks each answer.
   2 for each pinned repository. Each answer gets points for naming the right functions and
   files, checked by hand against the pinned source. The score runs from 0 to 1. Only the
   first 200 words are read. A point matches code, such as `Client.get` or `get(`, never a
-  plain word such as "get". Extra names cost: an answer may give 2 code names for each
+  plain word such as "get". Case matters only for text with a capital: `eventemitter` does
+  not match `EventEmitter`. Extra names cost: an answer may give 2 code names for each
   point, plus 4, and past that its score shrinks in step, so twice that many names halves
   it. A name counts once however it is written: `Client.post`, `.post`, `post()`,
   `` `post` ``, `def post`, or one item in `Client.get/post` or `Client.get|Client.post`.
-  Each part of a dotted name counts, and a file path counts once. Words the question uses
-  and tool names do not count.
+  Each part of a dotted name counts. A file path or file name counts once, plus any names
+  packed into it, such as `get` in `Client.get.py`. Words the question uses and the names
+  of the tools do not count.
 - **Without crg:** three file tools, `list_files`, `read_file` and `search_text`.
 - **With crg:** the same three, plus every read-only crg MCP tool, called through a real
   in-memory MCP client, and the server's own instructions in the system prompt. The tools
