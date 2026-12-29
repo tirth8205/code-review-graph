@@ -210,6 +210,14 @@
   before this release get the edge when they are next parsed; run `build`
   to add it everywhere at once.
 
+### Fixed
+
+- The `impact_accuracy` co-change mode now starts from a changed file the
+  graph holds code for, not the first changed file by name. That file was
+  often a changelog or a docs page with no nodes, so the commit scored 0
+  whatever the graph knew. A commit with no such file is marked `no_seed`
+  and counted, never scored.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
