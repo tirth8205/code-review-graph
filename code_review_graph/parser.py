@@ -38,6 +38,7 @@ from .constants import (
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
+    home_folders,
     normalize_file_path,
     release_os_memory,
 )
@@ -21529,20 +21530,33 @@ class CodeParser:
             return {name for name in value if isinstance(name, str)}
         return None
 
+    @staticmethod
+    def _implicit_import_boundary(caller_dir: Path) -> Path:
+        """Find the nearest checkout without adopting an enclosing home folder.
+
+        A dotfiles checkout can encompass many unrelated projects. A loose
+        file can still import its neighbours if there is no nearer checkout.
+        Both the caller and home must be resolved before comparing them.
+        """
+        homes = home_folders()
+        for candidate in (caller_dir, *caller_dir.parents):
+            if candidate in homes:
+                break
+            if (candidate / ".git").exists() or (candidate / ".svn").exists():
+                return candidate
+        return caller_dir
+
     def _import_repo_boundary(self, file_path: str) -> Path:
         """Return the filesystem boundary for safe import lookup.
 
         Shared by every language whose resolver walks the filesystem: the
         configured repository root when there is one, else the nearest VCS
-        checkout at or above the caller.
+        checkout at or above the caller, stopping before the home directory.
         """
         caller_dir = Path(file_path).resolve().parent
         if self._repo_root is not None:
             return self._repo_root
-        for candidate in (caller_dir, *caller_dir.parents):
-            if (candidate / ".git").exists() or (candidate / ".svn").exists():
-                return candidate
-        return caller_dir
+        return self._implicit_import_boundary(caller_dir)
 
     @staticmethod
     def _path_is_within(path: Path, boundary: Path) -> bool:
@@ -22653,15 +22667,9 @@ class CodeParser:
                 # A submodule reached through a shim that installs a package
                 # is named by its file; see `_python_from_import_targets`.
                 return self._python_import_origin(module, file_path)
-            if module.startswith("."):
-                # Relative import. The leading dots ARE the resolution: one
-                # dot is the caller's own package, each further dot one
-                # package up. There is no walk to perform and nothing above
-                # the repository to search, so delegate to the level-aware,
-                # repository-bounded resolver rather than flattening the
-                # dots into a path (`.graph` -> `/graph.py`, which collapses
-                # to an absolute path at the filesystem root and never
-                # resolves).
+            if module.startswith(".") or self._repo_root is None:
+                # Relative imports need their package level. With no explicit
+                # root, absolute imports need the same bounded search too.
                 return self._resolve_python_module_in_repo(module, file_path)
             rel_path = module.replace(".", "/")
             # Package before module: with both ``pkg/m/__init__.py`` and
@@ -23784,16 +23792,7 @@ class CodeParser:
                 return self._repo_root
             return None
 
-        current = resolved_start
-        while True:
-            if (current / ".git").exists() or (current / ".svn").exists():
-                return current
-            if current == current.parent:
-                break
-            current = current.parent
-        # With no explicit or discoverable repository, never climb above the
-        # caller directory looking for unrelated Composer configuration.
-        return resolved_start
+        return self._implicit_import_boundary(resolved_start)
 
     def _find_php_composer_psr4(
         self,

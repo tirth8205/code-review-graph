@@ -54,6 +54,8 @@
   graph, so edits inside the body can be attributed to the procedure.
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
+- When parsing a file without a project root, a Git or SVN checkout in your
+  home folder no longer makes unrelated files there import targets (#1255).
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
