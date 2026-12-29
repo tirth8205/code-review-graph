@@ -43,6 +43,9 @@
 
 ### Fixed
 
+- A file that was deleted, or left out by an ignore rule, and then put back
+  unchanged is in the graph again after the next `update`, with the calls to
+  it. It used to stay out until it was edited or the graph was rebuilt (#1371).
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

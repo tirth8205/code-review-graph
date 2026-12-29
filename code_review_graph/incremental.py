@@ -366,6 +366,9 @@ _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
+# Files an update dropped that may come back unchanged, which no diff against
+# the last synced commit shows (#1371).
+_REMOVED_FILES_KEY = "removed_files"
 
 
 def _load_pending_paths(store: GraphStore, key: str) -> set[str]:
@@ -3072,6 +3075,56 @@ _MAX_DEPENDENT_HOPS = env_int("CRG_DEPENDENT_HOPS", 2)
 _MAX_DEPENDENT_FILES = 500
 
 
+def _removed_files_back(
+    repo_root: Path,
+    removed: set[str],
+    ignore_patterns: list[str],
+    parser: CodeParser,
+) -> list[str]:
+    """Return the *removed* files that a build would take again."""
+    return sorted(
+        rel_path for rel_path in removed
+        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        and not _outside_or_below_symlink(repo_root, rel_path)
+    )
+
+
+def _record_removed_files(
+    repo_root: Path,
+    store: GraphStore,
+    recorded: set[str],
+    to_remove: list[str],
+    still_listed: set[str] | None,
+) -> None:
+    """Record the files this update drops, so a later one can add them back.
+
+    Call it after parsing and before the removal. Only files the graph holds
+    are added, so one that ``forget`` dropped is not brought back. A recorded
+    file leaves the list once the graph holds it again, or when it is gone
+    from disk and not in *still_listed*, the changes since the last synced
+    commit: that commit no longer has it, so a diff will show its return.
+    ``None`` skips that second check.
+    """
+    held = {normalize_file_path(path) for path in store.get_all_files()}
+    dropped = {normalize_file_path(path) for path in to_remove} & held
+    keep = {
+        rel_path for rel_path in recorded
+        if normalize_file_path(repo_root / rel_path) not in held
+        and (
+            still_listed is None
+            or rel_path in still_listed
+            or (repo_root / rel_path).is_file()
+        )
+    }
+    for path in dropped:
+        try:
+            keep.add(Path(path).relative_to(repo_root).as_posix())
+        except ValueError:
+            continue
+    if keep != recorded:
+        store.set_metadata(_REMOVED_FILES_KEY, json.dumps(sorted(keep)))
+
+
 def _single_hop_dependents(store: GraphStore, file_path: str) -> set[str]:
     """Find files that directly depend on *file_path* (single hop).
 
@@ -3465,6 +3518,7 @@ def full_build(
     # A failed file holds no rows, so nothing of the old nested scope remains.
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
+    store.set_metadata(_REMOVED_FILES_KEY, "[]")
     store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
@@ -3682,6 +3736,11 @@ def incremental_update(
             repo_root,
             store,
         )
+    removed_before = _load_pending_paths(store, _REMOVED_FILES_KEY)
+    removed_back = (
+        _removed_files_back(repo_root, removed_before, ignore_patterns, parser)
+        if reconcile_stale else []
+    )
     if followed_dirs is None:
         followed_dirs = _load_followed_dirs(store) if follow else {}
     if not follow:
@@ -3698,6 +3757,7 @@ def incremental_update(
                 for p in [
                     *changed_files, *content_mismatches,
                     *sorted(pending_csharp), *sorted(pending_nested), *followed_new,
+                    *removed_back,
                 ]
             ]
         )
@@ -3967,6 +4027,10 @@ def incremental_update(
 
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
+    _record_removed_files(
+        repo_root, store, removed_before, to_remove,
+        still_listed=asked_about if authoritative_git_sync else None,
+    )
     if to_remove:
         remove_paths = expand_changed_file_paths(
             store, to_remove, repo_root=repo_root,
