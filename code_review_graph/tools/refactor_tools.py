@@ -34,6 +34,7 @@ _MAX_REFACTOR_RESULTS = 150
 _MINIMAL_DEAD_FIELDS = ("name", "kind", "relative_path", "line")
 _MINIMAL_SUGGESTION_FIELDS = ("type", "description", "symbols")
 _MINIMAL_EDIT_FIELDS = ("file", "line", "confidence")
+_MINIMAL_DOC_FIELDS = ("file", "line")
 
 
 def _project(rows: list[dict[str, Any]], fields: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -115,21 +116,33 @@ def refactor_func(
             edits, total, truncated = _bounded(
                 preview["edits"], max_results, _MAX_REFACTOR_RESULTS,
             )
+            # Docs that name the symbol: listed, never edited.
+            docs, docs_total, docs_cut = _bounded(
+                preview.get("doc_sections", []), max_results, _MAX_REFACTOR_RESULTS,
+            )
             if detail_level == "minimal":
                 edits = _project(edits, _MINIMAL_EDIT_FIELDS)
+                docs = _project(docs, _MINIMAL_DOC_FIELDS)
             result = {
                 "status": "ok",
                 "summary": (
                     f"Rename preview: {old_name} -> {new_name}, "
                     f"{total} edit(s)"
                     + _shown_of(len(edits), total) + ". "
-                    f"Use apply_refactor_tool(refactor_id="
+                    + (
+                        f"{docs_total} doc section(s) name it; apply leaves "
+                        "docs alone, so update them by hand. "
+                        if docs_total else ""
+                    )
+                    + f"Use apply_refactor_tool(refactor_id="
                     f"'{preview['refactor_id']}') to apply."
                 ),
                 **preview,
                 "edits": edits,
                 "total": total,
-                "truncated": truncated,
+                "doc_sections": docs,
+                "doc_sections_total": docs_total,
+                "truncated": truncated or docs_cut,
             }
             result["_hints"] = generate_hints(
                 "refactor_tool", result, get_session()

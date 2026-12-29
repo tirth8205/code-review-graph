@@ -8,7 +8,8 @@ causes at once:
   a `uvx` pin or `uv tool list` (it never starts `uvx`, so it never downloads
   anything);
 - the graph's schema, whether it is current with HEAD (a graph the pre-commit
-  hook updated counts as current), and whether the last build finished;
+  hook updated counts as current), whether the last build finished, and
+  whether this copy's parser built it;
 - the git and editor hooks, and the copy each one runs.
 
 It never runs a program the repository names. MCP configs and hook files live
@@ -26,6 +27,7 @@ code-review-graph doctor: /path/to/project
   fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.4.0, not 2.4.0.1 (the copy uv tool install put in place).
         Fix: Upgrade the copy the MCP entry runs: uv tool upgrade code-review-graph. Then restart your AI tool.
   ok    Graph: schema v15, 4 files, 8 nodes, built at HEAD (24e03a5).
+  ok    Parser: parser epoch 1, tree-sitter-language-pack 0.13.0, built by code-review-graph 2.4.0.1.
   ok    Hooks: git pre-commit, post-checkout, post-merge, post-rewrite; Claude Code PostToolUse, SessionStart.
 
 1 problem found.
@@ -350,7 +352,8 @@ The Claude Code config `install` writes uses two events: `PostToolUse` (runs
 Claude Code settings. `install --steering` adds a third, opt-in event,
 `PreToolUse`, that runs `code-review-graph enrich` before each search and read;
 `install --no-steering` removes it. `--help` does not list `hook-update`,
-`hook-status` or `enrich`, because only hooks call them, but they still run.
+`hook-status`, `hook-sync` or `enrich`, because only hooks call them, but they
+still run.
 
 Each hook runs the copy of code-review-graph that ran `install`, by the full
 path of its Python (or `uvx` when `install` ran from `uvx` or a `uv tool`
@@ -373,24 +376,61 @@ database, so it counts only as the graph of the repository it was built for.
 `install` writes a `pre-commit` hook to the directory reported by
 `git rev-parse --git-path hooks`: usually `.git/hooks`, but `core.hooksPath`
 (for example `.husky`) and submodules are covered too. It runs
-`update --quiet` and then `detect-changes --brief`, so a commit shows only the
-risk summary. An existing shell hook is appended to, not overwritten. A hook in
-another language, such as Python or Node, is left unchanged with a warning, so
-call the two commands below from it yourself. If husky or pre-commit manages
+`hook-sync --max-wait 5` and then `detect-changes --brief`, so a commit shows
+only the risk summary. `hook-sync` starts the graph update in the background
+(see below) and waits 5 seconds at most for it. A quick update is in the
+summary. A slow one goes on after the commit, and so does one that must wait
+for another update to finish. The summary then reads the graph as it is, and
+the hook says so. The hook never waits for another update of the graph. An
+existing shell hook is appended to, not overwritten. A hook in another
+language, such as Python or Node, is left unchanged with a warning, so call the
+two commands below from it yourself. If husky or pre-commit manages
 your hooks, you can add the two commands there instead:
 
 ```sh
-code-review-graph update --quiet
+code-review-graph hook-sync --max-wait 5
 code-review-graph detect-changes --brief
 ```
 
 `install` also appends `post-checkout`, `post-merge` and `post-rewrite` hooks
-that run `code-review-graph update --quiet` after a branch checkout, a merge,
+that run `code-review-graph hook-sync` after a branch checkout, a merge,
 a rebase and `commit --amend`. With a hook manager, add that command to the
 same three hooks, and run it from `post-checkout` only when its third argument
 is `1`. Do the same from an
 existing hook written in a language other than shell, which `install` leaves
 unchanged.
+
+`hook-sync` starts the update in the background and returns at once, so Git
+does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
+
+- runs on its own, so closing the terminal does not stop it;
+- runs at low priority (`nice` on Linux and macOS, below normal on Windows);
+- updates flows and communities too, as `update` does;
+- runs one at a time, on Windows too. Hooks that fire back to back start at
+  most one more update, which waits for the first; the rest are not needed and
+  stop at once;
+- waits for any other update of the graph to finish. On Windows the graph has
+  no such lock, so an edit hook, `watch` or an `update` you run can write at
+  the same time;
+- runs again when a commit lands or your files change while it runs, since an
+  edit hook skips while it writes;
+- stops after `CRG_HOOK_TIMEOUT` seconds when you set it. The next update
+  finishes the work;
+- writes one line per step to `hook-sync.log` in the graph's folder
+  (`.code-review-graph/` unless you moved it). The log moves to
+  `hook-sync.log.1` when it grows past 1 MB. Each warning and error takes one
+  line too;
+- does not run when `.code-review-graph` is a link, as a checkout could make
+  it write anywhere. To keep the graph elsewhere, use `--data-dir` or
+  `CRG_DATA_DIR`. A log or lock file that is a link is not used: the update
+  then writes no log, or runs without that lock.
+
+`code-review-graph doctor` warns when the last background update failed or was
+stopped. To run the same update and wait for it, run
+`code-review-graph hook-sync --foreground`. It exits with 75 when an update is
+already waiting to run, as that one will do the work. Hooks written by older
+releases ran `update --quiet` while Git waited; `doctor` says so, and running
+`install` again replaces them.
 
 The hook skips linked worktrees, so a commit there cannot silently build a
 second graph for another branch. It finds the git dir with
@@ -536,8 +576,23 @@ exit `75` (`EX_TEMPFAIL`).
   without matching strings.
 - Pass `--wait` to block until the in-flight write finishes and then run
   anyway. Use it for a command you are starting by hand; hooks should keep the
-  default, where skipping is free because the running write covers the same
-  work.
+  default, where skipping is free because of the note below.
+- A skipped `build`, `update` or watch write leaves a note in the data
+  directory: `pending-update.<pid>.<random>.json`. It names the changed files,
+  or asks for a rescan. Before the running write lets go of the lock, it runs
+  one more update for all the notes at once, so an edit saved during a write
+  still reaches the graph. `postprocess`, `embed` and `forget` run that update
+  once they finish. The message then says `left a note`.
+- After three extra passes the write starts one `update` in the background
+  for the rest. Only when an extra pass fails does `update` print `Warning:
+  some changes made during the run are left for the next update`. Run
+  `code-review-graph update` to add them now.
+- A note is deleted only after its update finished, so a write that is killed
+  leaves its notes, and the next update reads them. A note that cannot be read,
+  is older than an hour or is dated in the future is treated as a rescan. Past 100 notes, the next
+  one asks for a rescan and replaces them all. Deleting a note by hand is safe:
+  the next update still checks every file the graph holds and asks Git for new
+  ones.
 - Two different repositories never block each other, and a graph stored
   outside the working tree (`CRG_DATA_DIR`, `--data-dir`) keeps its lock with
   it.
@@ -550,6 +605,10 @@ exit `75` (`EX_TEMPFAIL`).
 - A filesystem that does not support `flock` is not reported as another writer.
   The run logs a warning and goes ahead without the lock, so overlapping runs
   are not skipped there.
+- A `write.lock` that is a link, or has a second name, is not opened, so a
+  repository cannot make a build empty another file. The run logs a warning
+  and puts a plain `write.lock` in its place, so the lock still works. The
+  file the link pointed to is left as it was.
 
 ## Large repositories
 
@@ -627,6 +686,44 @@ recorded as current, so one bad file does not hold the graph back. `build`
 prints `Errors: N` for the same case. Fix or ignore the file, then run `update`
 again.
 
+## `Parser: OUTDATED`, `Parser: UNKNOWN` or `Parser: NEWER`
+
+**Symptom.** `status` or `doctor` says the parser changed since the graph was
+built, that the graph does not record which parser built it, or that a newer
+copy built it.
+
+**Cause.** A full build records which parser built the graph: a parser epoch,
+the tree-sitter-language-pack version and the code-review-graph version. A
+release that changes what the parser stores raises the epoch, and a new
+tree-sitter-language-pack can change it too. Rows parsed before the change can
+then differ from rows parsed after it. A new code-review-graph version alone
+is never a cause.
+
+**Fix.**
+
+- `OUTDATED` and the message says the next update re-parses every file: run
+  `code-review-graph update`, or wait for the git hook to run it. It happens
+  once. Editor hooks run `update --skip-flows`, which leaves it, as flows and
+  communities must be rebuilt after it. `watch` leaves it too.
+- `OUTDATED` and the message names `build`: parsing every file again would take
+  longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
+  seconds, so a commit hook does not wait long), or `forget` dropped files
+  that a full build would bring back. Run `code-review-graph build` once. Set
+  the variable higher to let `update` do it.
+- `UNKNOWN`: an older release built the graph, or built or updated it
+  since. `update` keeps working and leaves it; run `code-review-graph build`
+  once to record the parser.
+- `NEWER`: another copy, newer than this one, built the graph. This copy does
+  not parse everything again, or the two copies would take turns doing so on
+  every update. Upgrade this copy (`doctor` shows which copies you have), or
+  run `build` to parse every file with this one.
+- `N file(s) hold rows another copy's parser wrote`: another copy, with
+  another parser, updated them. The next `update` by this copy parses them
+  again.
+- `N file(s) failed to parse with this parser and keep older rows`: fix or
+  ignore them. Each is parsed again when it changes, and leaves the list once
+  it parses.
+
 ## Empty or incomplete graph (poisoned `graph.db`)
 
 **Symptom.** `status` shows far fewer files than the repository has, or zero
@@ -697,6 +794,25 @@ Error: cannot open the graph database for writing at <path> (attempt to write a 
 **Fix.** Make `.code-review-graph/` writable by the user running the command,
 or set `CRG_DATA_DIR` to a directory that is.
 
+## The data folder is a link, or Git tracks files in it
+
+```
+Error: <repo>/.code-review-graph is a link, so code-review-graph will not use it. ...
+Error: Git tracks files in <repo>/.code-review-graph (.code-review-graph/write.lock), so they came with the checkout ...
+Error: <path>/graph.db is a link, so code-review-graph will not use it. ...
+Error: <repo>/.code-review-graph was replaced while code-review-graph was using it, ...
+```
+
+A link there would make code-review-graph write to the file it points at,
+which could be any file you own. A repository can bring such a link with it.
+The last line comes from `watch` when a checkout swaps the folder while it
+runs; it stops rather than write there.
+
+**Fix.** Delete the link, or remove the tracked files with `git rm` (only
+`languages.toml` belongs in Git there), and run the command again. To keep
+the graph somewhere else, set `CRG_DATA_DIR` or use `--data-dir`; that folder
+may be a link, but the files in it may not.
+
 ## `detect-changes` cannot read the diff
 
 `detect-changes` never reports a clean tree it could not look at. When git is
@@ -750,9 +866,10 @@ on first use. Nothing else is needed.
 
 - With hooks installed, `hook-update` updates the edited file's repository
   after each Edit/Write (see *How the hooks work* for which repositories it
-  touches), the pre-commit hook runs `update --quiet` before each commit, and
-  the post-checkout, post-merge and post-rewrite hooks run it after a branch
-  switch, a merge, a rebase and an amend (not in linked worktrees).
+  touches), and the git hooks update it in the background before each commit
+  and after a branch switch, a merge, a rebase and an amend (not in linked
+  worktrees). A background update can take a moment to finish; see
+  `.code-review-graph/hook-sync.log` for what it did.
 - `code-review-graph doctor` says whether the graph was built at HEAD, whether
   the last build finished, and which hooks are installed.
 - Run `code-review-graph update`, or ask the assistant to call
