@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .communities import get_communities
+from .data_links import is_link as _is_link
 from .errors import WikiPathError
 from .flows import get_flows
 from .graph import GraphStore, _sanitize_name
@@ -29,18 +30,6 @@ logger = logging.getLogger(__name__)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
-_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-
-
-def _is_link(path: Path) -> bool:
-    """Whether *path* itself (not a folder above it) is a symlink or junction."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    return getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG
 
 
 def wiki_dir_for(data_dir: str | Path) -> Path:
