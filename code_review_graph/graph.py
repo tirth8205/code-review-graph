@@ -642,6 +642,12 @@ _RESOLVER_BOUND_KEYS = (
 _SELF_RECEIVERS = frozenset({"this", "$this", "self"})
 #: Receivers that start the lookup at the caller's parent.
 _SUPER_RECEIVERS = frozenset({"super", "base"})
+#: How the PHP parser marks a receiver whose class it read: ``new A()`` or a
+#: container lookup such as ``app(A::class)``.
+_PHP_CLASS_RECEIVERS = frozenset({"constructed_receiver", "container_receiver"})
+#: ``new self()``, ``new static()`` and ``new parent()`` name the caller's own
+#: class or its parent, as ``$this`` and ``super`` do.
+_PHP_CALLER_SCOPES = {"self": "self", "static": "self", "parent": "super"}
 #: Languages whose parser records a receiver's declared type, so a receiver
 #: with none is truly unknown, and ``this`` is a keyword. PHP and JavaScript
 #: are left out: the parser reads no parameter types there, so ``$other`` in
@@ -841,6 +847,41 @@ def _claimed_owner(edge_extra: dict) -> Optional[str]:
         return None
     owner, dot, _ = claimed.rsplit("::", 1)[-1].rpartition(".")
     return owner if dot and owner else None
+
+
+def _php_receiver_scope(
+    edge_extra: dict, caller_language: str, context_file: str,
+) -> Optional[str]:
+    """The class a PHP ``new A()`` or ``app(A::class)`` receiver names, if any.
+
+    A call at the top of a file has the file as its caller, which has no
+    language in the lookup, so the file's own name says it is PHP.
+    """
+    if caller_language != "php" and not (
+        not caller_language and context_file.endswith(".php")
+    ):
+        return None
+    if edge_extra.get("receiver_resolution") not in _PHP_CLASS_RECEIVERS:
+        return None
+    scope = edge_extra.get("receiver_scope")
+    return scope if isinstance(scope, str) and scope.strip("\\") else None
+
+
+def _php_receiver_class(
+    scope: str, context_file: str, inheritance: InheritanceIndex,
+) -> Optional[str]:
+    """The one class node a PHP receiver scope names, else None.
+
+    The parser writes an imported name in full and drops a leading ``\\``, so
+    a scope with a namespace is tried as a full name first, then from the
+    caller's namespace.
+    """
+    name = scope.strip("\\")
+    if "\\" in name:
+        found = inheritance.resolve_type(f"\\{name}", context_file, "php")
+        if found is not None:
+            return found
+    return inheritance.resolve_type(name, context_file, "php")
 
 
 def _same_owner(parent_name: Optional[str], owner: str) -> bool:
@@ -3441,12 +3482,29 @@ class GraphStore:
         ``this.run()`` name the caller's own class the same way, and
         ``super.run()`` its parent. See: #984
 
+        PHP's ``new A()`` and ``app(A::class)`` name ``A`` the same way: an
+        import of another class with that method is no answer. See: #1290
+
         None when the receiver says nothing about a class, so the usual file
         and import evidence applies.
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
-        if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
+        php_scope = _php_receiver_scope(edge_extra, caller_language, context_file)
+        if php_scope is not None:
+            keyword = php_scope.strip("\\").casefold()
+            if keyword in _PHP_CALLER_SCOPES:
+                if not caller_class:
+                    return None
+                owner = caller_class
+                receiver = _PHP_CALLER_SCOPES[keyword]
+            else:
+                owner = _php_receiver_class(php_scope, context_file, inheritance)
+                if owner is None:
+                    # Outside the graph, or no class of that name where the
+                    # call is. Either way not a same-named method nearby.
+                    return [], None
+        elif edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
             receiver_type = edge_extra.get("receiver_type")
             owner = (
                 inheritance.resolve_type(receiver_type, context_file, caller_language)
@@ -4636,10 +4694,6 @@ class GraphStore:
                     )
 
             context_file = edge["file_path"]
-            if context_file.endswith(".php") and edge_extra.get("receiver_scope"):
-                # The scoped pass already tried the class named by new or
-                # the container. An import of another class cannot answer.
-                candidates = []
             caller = edge[caller_column]
             caller_language = language_lookup.get(caller, "")
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
@@ -4657,6 +4711,7 @@ class GraphStore:
                 inheritance,
             )
             ambiguity_supported: list[str] = []
+            class_settled = False
             if go_own:
                 supported = go_own
                 inherited_through = None
@@ -4665,6 +4720,11 @@ class GraphStore:
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
+                # PHP ``app(A::class)->run()`` with no ``A.run`` to be found:
+                # record that, or ``callers_of`` lists it under every ``run``.
+                class_settled = not supported and _php_receiver_scope(
+                    edge_extra, caller_language, context_file,
+                ) is not None
             else:
                 inherited_through = None
                 imported_files = import_targets.get(context_file, set())
@@ -4751,6 +4811,7 @@ class GraphStore:
                 and len(supported) < 2
                 and not ambiguity_supported
                 and not go_settled
+                and not class_settled
             ):
                 continue
             desired_extra = dict(edge_extra)
