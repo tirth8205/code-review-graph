@@ -1,4 +1,7 @@
-"""Implicit import searches stop below an enclosing home checkout (#1255)."""
+"""Implicit import searches stop below an enclosing home checkout.
+
+Issue #1255, PR #1390.
+"""
 
 import os
 from pathlib import Path
@@ -66,6 +69,17 @@ def test_composer_in_home_does_not_own_a_nested_loose_file(home):
     assert parser._resolve_module_to_file(r"Acme\Util", str(caller), "php") is None
     (caller.parent / "Local.php").touch()
     assert parser._resolve_module_to_file("Local", str(caller), "php")
+
+
+def test_python_loose_file_still_imports_its_neighbours(home):
+    (home / ".git").mkdir()
+    caller = home / "project" / "src" / "a.py"
+    caller.touch()
+    near = caller.parent / "near.py"
+    near.touch()
+    found = CodeParser()._resolve_module_to_file("near", str(caller), "python")
+    assert found is not None
+    assert Path(found).resolve() == near.resolve()
 
 
 def test_no_home_available_preserves_nearby_repository_lookup(home, monkeypatch):
