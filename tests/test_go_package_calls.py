@@ -245,13 +245,30 @@ def test_go_duplicate_and_incrementally_replaced_candidates(tmp_path):
     ] == ["TestCheck"]
 
 
-def test_same_file_go_function_loses_resolution_when_a_duplicate_appears(tmp_path):
+def test_same_file_go_function_wins_over_a_copy_in_another_file(tmp_path):
+    # Go builds a file with its own declarations, so the copy in other.go is
+    # either left out of that build or a compile error.
     _fixture(tmp_path, {
         "check.go": "package demo\nfunc Check() { Helper() }\nfunc Helper() {}\n",
         "other.go": "package demo\nfunc Helper() {}\n",
     })
     _build(tmp_path)
-    assert _call_targets(tmp_path, "Check") == ["Helper"]
+    assert _call_targets(tmp_path, "Check") == [_qualified(tmp_path, "check.go", "Helper")]
+
+
+def test_go_testdata_programs_keep_their_own_helpers(tmp_path):
+    _fixture(tmp_path, {
+        "testdata/a.go": "package main\nfunc main() { check() }\nfunc check() {}\n",
+        "testdata/b.go": "package main\nfunc main() { check() }\nfunc check() {}\n",
+    })
+    _build(tmp_path)
+
+    for name in ("a", "b"):
+        result = _query(tmp_path, "callees_of", _qualified(tmp_path, f"testdata/{name}.go", "main"))
+        assert [node["qualified_name"] for node in result["results"]] == [
+            _qualified(tmp_path, f"testdata/{name}.go", "check"),
+        ]
+        assert result["edges"][0]["confidence_tier"] == "EXTRACTED"
 
 
 def test_go_bare_calls_at_distinct_offsets_have_independent_evidence(tmp_path):
@@ -482,6 +499,80 @@ def test_go_ignored_file_does_not_create_a_package_binding(file, prefix, tmp_pat
     _build(tmp_path)
 
     assert _call_targets(tmp_path, "Run") == [_qualified(tmp_path, "helper.go", "Helper")]
+
+
+def test_go_ignored_file_keeps_calls_to_its_own_functions(tmp_path):
+    _fixture(tmp_path, {
+        "gen.go": "//go:build ignore\n\npackage main\nfunc main() { helper() }\n"
+        "func helper() {}\n",
+    })
+    _build(tmp_path)
+
+    result = _query(tmp_path, "callees_of", _qualified(tmp_path, "gen.go", "main"))
+    assert [node["qualified_name"] for node in result["results"]] == [
+        _qualified(tmp_path, "gen.go", "helper"),
+    ]
+
+
+def test_go_ignore_line_in_a_crlf_file_is_still_ignored(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": "package demo\nfunc Run() { Helper() }\n",
+        "helper.go": "package demo\nfunc Helper() {}\n",
+    })
+    (tmp_path / "gen.go").write_bytes(
+        b"//go:build ignore\r\n\r\npackage demo\r\nfunc Helper() {}\r\n",
+    )
+    _build(tmp_path)
+
+    assert _call_targets(tmp_path, "Run") == [_qualified(tmp_path, "helper.go", "Helper")]
+
+
+def test_go_bare_result_type_does_not_shadow_a_package_function(tmp_path):
+    _fixture(tmp_path, {
+        "run.go": 'package demo\nimport "example.com/demo/pkg"\n'
+        "func Run() *pkg.Helper { Helper(); return nil }\n",
+        "helper.go": "package demo\nfunc Helper() {}\n",
+        "pkg/pkg.go": "package pkg\ntype Helper struct{}\n",
+    })
+    _build(tmp_path)
+
+    assert _call_targets(tmp_path, "Run") == [_qualified(tmp_path, "helper.go", "Helper")]
+
+
+def test_go_platform_callers_survive_more_than_twenty_variants(tmp_path):
+    platforms = [
+        "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios",
+        "js", "linux", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows",
+        "zos", "386", "amd64", "arm", "arm64",
+    ]
+    files = {"run.go": "package demo\nfunc Run() { platformInit() }\n"}
+    files.update({
+        f"init_{platform}.go": "package demo\nfunc platformInit() {}\n"
+        for platform in platforms
+    })
+    _fixture(tmp_path, files)
+    _build(tmp_path)
+
+    for platform in platforms:
+        target = _qualified(tmp_path, f"init_{platform}.go", "platformInit")
+        callers = _query(tmp_path, "callers_of", target)["results"]
+        assert [row["name"] for row in callers] == ["Run"], platform
+
+
+def test_go_caller_routes_count_callers_not_call_sites(tmp_path):
+    _fixture(tmp_path, {
+        "helper.go": "package demo\nfunc helper() {}\n",
+        "run.go": "package demo\nfunc A() { helper(); helper() }\n"
+        "func B() { helper(); helper() }\nfunc C() { helper(); helper() }\n",
+        "run_test.go": 'package demo\nimport "testing"\nfunc TestA(t *testing.T) { A() }\n',
+    })
+    _build(tmp_path)
+
+    helper = _qualified(tmp_path, "helper.go", "helper")
+    with GraphStore(get_db_path(tmp_path)) as store:
+        # Six call sites, three callers: within a limit of three callers.
+        routes = store.get_caller_test_routes([helper], max_callers_per_node=3)
+    assert routes[helper]["via"] == _qualified(tmp_path, "run.go", "A")
 
 
 def test_go_ignore_in_a_compound_build_tag_keeps_the_variant(tmp_path):

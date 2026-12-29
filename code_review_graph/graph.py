@@ -3234,8 +3234,10 @@ class GraphStore:
             for start in range(0, len(keys), 450):
                 batch = keys[start:start + 450]
                 placeholders = ",".join("?" for _ in batch)
+                # Count callers, not call sites: two calls on one line are
+                # two edges, which must not make a node look like a hub.
                 for row in self._conn.execute(  # nosec B608
-                    "SELECT target_qualified, COUNT(*) AS n FROM edges "
+                    "SELECT target_qualified, COUNT(DISTINCT source_qualified) AS n FROM edges "
                     f"WHERE kind = 'CALLS' AND target_qualified IN ({placeholders}) "
                     "GROUP BY target_qualified",
                     batch,
@@ -4760,13 +4762,11 @@ class GraphStore:
                 )
                 if not supported and any(
                     path == context_file for _, path in candidates
-                ) and all(
-                    path == context_file or path in constrained_go_files
-                    for path, _ in declarations
                 ):
-                    # Build-specific alternatives may be mutually exclusive.
-                    # Keep an otherwise exact same-file binding instead of
-                    # treating an alternative source file as a proven duplicate.
+                    # Go builds a file with its own declarations, so a copy in
+                    # another file is either left out of that build or a
+                    # compile error. Platform files, testdata folders and
+                    # programs run one file at a time all hold such copies.
                     supported = [f"{context_file}::{bare_name}"]
                 inherited_through = None
                 ambiguity_supported = [qualified for qualified, _ in candidates] if (
@@ -4932,11 +4932,14 @@ class GraphStore:
                     desired_extra.pop(key, None)
                 # Sorted so the stored list does not depend on file order.
                 resolution_candidates = sorted(resolution_candidates)
+                # callers_of finds a Go platform variant's callers in this
+                # list, so keep every variant. They are files in one folder.
+                limit = len(resolution_candidates) if go_platform_alternatives else 20
                 desired_extra.update({
-                    f"{resolution}_targets": resolution_candidates[:20],
+                    f"{resolution}_targets": resolution_candidates[:limit],
                     f"{resolution}_target_count": len(resolution_candidates),
                     f"{resolution}_targets_truncated": (
-                        len(resolution_candidates) > 20
+                        len(resolution_candidates) > limit
                     ),
                 })
 

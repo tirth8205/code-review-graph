@@ -35,6 +35,7 @@ _BLOCKS = frozenset({
 _DECLARATIONS = frozenset({"const_spec", "type_alias", "type_spec", "var_spec"})
 _TYPE_DECLARATIONS = frozenset({"type_alias", "type_spec"})
 _FUNCTIONS = frozenset({"function_declaration", "method_declaration", "func_literal"})
+_PARAMETER_LISTS = frozenset({"parameter_list", "type_parameter_list"})
 _INIT_SCOPES = frozenset({
     "if_statement", "expression_switch_statement", "type_switch_statement", "for_statement",
 })
@@ -82,7 +83,8 @@ def _file_bindings(root: Node, path: Path) -> tuple[dict, set[str]]:
             if identifier is not None:
                 package = _text(identifier)
         elif child.type == "comment" and not package:
-            directive = child.text or b""
+            # A CRLF checkout leaves the carriage return in the comment text.
+            directive = (child.text or b"").rstrip(b"\r")
             if _BUILD_DIRECTIVE.match(directive):
                 constrained = True
                 if directive[2:].lstrip().startswith(b"go:build"):
@@ -159,7 +161,8 @@ def _visible_ranges(
             if body is not None:
                 for field in ("parameters", "result", "receiver", "type_parameters"):
                     parameters = node.child_by_field_name(field)
-                    if parameters is None:
+                    # A bare result type such as ``*pkg.Helper`` names no value.
+                    if parameters is None or parameters.type not in _PARAMETER_LISTS:
                         continue
                     for parameter in parameters.named_children:
                         bind(_names(parameter, "name"), body.start_byte, body.end_byte)
@@ -211,9 +214,11 @@ def _visible_ranges(
 def go_package_evidence(root: Node, path: Path) -> tuple[dict, set[int], dict[int, int]]:
     """Return file data, package call IDs and exact local type offsets by call ID."""
     file_extra, file_names = _file_bindings(root, path)
-    if not file_extra or root.has_error:
+    if not file_extra or root.has_error or file_extra.get("go_build_ignored"):
         # Recovered declarations still help other files. The lexical bindings
         # in an incomplete tree cannot safely override a caller's legacy path.
+        # Go never builds an ignored file with its package, so its calls keep
+        # the legacy same-file path too.
         return file_extra, set(), {}
 
     by_name, calls = _visible_ranges(root)
@@ -245,7 +250,7 @@ def go_package_evidence(root: Node, path: Path) -> tuple[dict, set[int], dict[in
             continue
         offset = call.start_byte
         if not shadows(name, offset):
-            if name not in file_names and not file_extra.get("go_build_ignored"):
+            if name not in file_names:
                 package_calls.add(call.id)
         elif name in type_names:
             # The innermost visible binding is the last one to begin.

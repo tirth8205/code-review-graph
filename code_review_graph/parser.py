@@ -4705,7 +4705,12 @@ class CodeParser:
         import_map, defined_names = self._collect_file_scope(
             tree.root_node, language, source, file_path_str,
         )
-        if language == "go" and file_extra and not tree.root_node.has_error:
+        if (
+            language == "go"
+            and file_extra
+            and not file_extra.get("go_build_ignored")
+            and not tree.root_node.has_error
+        ):
             import_map[_GO_PACKAGE_CALL_CONTEXT] = ""
             import_map.update(
                 (f"{_GO_PACKAGE_CALL_PREFIX}{node_id}", "") for node_id in go_call_ids
