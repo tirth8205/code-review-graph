@@ -29,8 +29,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any
 
+from .data_links import is_link as _is_link
 from .git_runner import enclosing_bare_git_dir, run_git
-from .locking import is_link as _is_link
 from .locking import open_data_file
 
 logger = logging.getLogger(__name__)

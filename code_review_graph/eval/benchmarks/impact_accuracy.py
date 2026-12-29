@@ -32,6 +32,7 @@ import logging
 import statistics
 from pathlib import Path
 
+from ...doc_links import DOC_LANGUAGES
 from ...git_runner import run_git
 from ...parser import normalize_file_path
 
@@ -111,11 +112,15 @@ def _pick_seed(store, changed_abs: set[str]) -> str | None:
     a YAML or JSON key or only its File node. ``None`` when the graph holds no
     node for any changed file: docs, lock files and files deleted before the
     pinned snapshot are all like that, and seeding with one of them predicts
-    nothing whatever the graph knows.
+    nothing whatever the graph knows. Markdown and RST files count as holding
+    no node: their sections are docs, not code.
     """
     fallback: str | None = None
     for path in sorted(changed_abs):
-        kinds = {node.kind for node in store.get_nodes_by_file(path)}
+        kinds = {
+            node.kind for node in store.get_nodes_by_file(path)
+            if node.language not in DOC_LANGUAGES
+        }
         if kinds & _CODE_KINDS:
             return path
         if kinds and fallback is None:

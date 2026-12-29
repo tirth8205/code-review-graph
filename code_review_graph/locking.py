@@ -169,23 +169,42 @@ def _flock(handle: Any, blocking: bool) -> bool:
 def _open_lock_file(path: Path) -> Any:
     """Open the lock file read-write, made if missing, never through a link.
 
-    crg only ever makes a plain file here, so a link came from somewhere
-    else, such as a clone. Opening it would cut the file it points at to
-    nothing. The link is removed instead (the file it points at is left as it
-    was) and a plain lock file made in its place, so the lock still works.
+    crg only ever makes a plain file with one name here, so a link, or a hard
+    link that gives another file this name, came from somewhere else, such as
+    a clone. Opening it would cut the file it points at to nothing. The name
+    is removed instead (the file it points at is left as it was) and a plain
+    lock file made in its place, so the lock still works.
     """
     flags = os.O_RDWR | os.O_CREAT
     try:
         fd = open_no_follow(path, flags)
     except DataFolderError:
-        logger.warning(
-            "Write lock %s is a link; replacing it with a plain file. The file "
-            "it points to is left alone.", path,
-        )
-        if is_link(path):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
-        fd = open_no_follow(path, flags)
+        return _remake_lock_file(path, flags, "is a link")
+    try:
+        second_name = os.fstat(fd).st_nlink > 1
+    except BaseException:
+        os.close(fd)
+        raise
+    if second_name:
+        os.close(fd)
+        return _remake_lock_file(path, flags, "has a second name")
+    try:
+        return os.fdopen(fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _remake_lock_file(path: Path, flags: int, why: str) -> Any:
+    """Put a plain lock file where a link or second name stood, and open it."""
+    logger.warning(
+        "Write lock %s %s; replacing it with a plain file. The file it points "
+        "to is left alone.", path, why,
+    )
+    with contextlib.suppress(FileNotFoundError):
+        if is_link(path) or os.lstat(path).st_nlink > 1:
+            os.unlink(path)
+    fd = open_plain_file(path, flags)
     try:
         return os.fdopen(fd, "r+", encoding="utf-8")
     except BaseException:

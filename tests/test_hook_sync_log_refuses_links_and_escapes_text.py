@@ -4,9 +4,10 @@ The default graph folder, ``.code-review-graph``, comes with the checkout. A
 repository could ship it, or ``hook-sync.log`` or a lock file in it, as a link,
 so that a hook writes to any file the user can write. ``write.lock``, the
 graph's write lock, would even be emptied. The update does not run when the
-folder is a link. A log or lock file that is a link, or has a second name (a
-hard link), is not used: the output then goes nowhere, and the update runs
-without that lock.
+folder is a link. A log or lock file of its own that is a link, or has a
+second name (a hard link), is not used: the output then goes nowhere, and the
+update runs without that lock. ``write.lock`` in such a state is replaced with
+a plain file, so the graph's write lock still works.
 
 Error text and warnings can hold a line break or a terminal escape. The update
 writes each character that does not print as ``\\u{...}``, so it cannot add a
@@ -26,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph import doctor, hook_update, locking
+from code_review_graph import data_links, doctor, hook_update, locking
 from code_review_graph.locking import WriteLock
 
 _LOG = hook_update.SYNC_LOG_NAME
@@ -56,8 +57,12 @@ def _hard_link(link: Path, target: Path) -> None:
 def _started_output(monkeypatch: pytest.MonkeyPatch, repo: Path) -> str:
     """Start the update with ``Popen`` faked; the name of the file its output went to."""
     calls: list[dict] = []
+    real_popen = subprocess.Popen
 
     def popen(argv, **kwargs):
+        if "hook-sync" not in argv:
+            # Not the update: git, which the data-folder check runs.
+            return real_popen(argv, **kwargs)
         calls.append(kwargs)
         return object()
 
@@ -127,7 +132,7 @@ def test_without_o_nofollow_a_link_is_still_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Windows has no ``O_NOFOLLOW``, so the link is looked for before the open."""
-    monkeypatch.setattr(locking, "_O_NOFOLLOW", 0)
+    monkeypatch.setattr(data_links, "_O_NOFOLLOW", 0)
     victim = tmp_path / "victim.txt"
     victim.write_bytes(_KEEP)
     _link(tmp_path / _LOG, victim)
@@ -190,7 +195,10 @@ def test_a_lock_file_that_is_a_link_is_not_followed(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="the write lock is POSIX only")
 @pytest.mark.parametrize("kind", ["link", "hard link"])
 def test_a_write_lock_that_is_a_link_is_not_followed(tmp_path: Path, kind: str) -> None:
-    """Taking the lock writes the PID, and letting it go empties the file."""
+    """Taking the lock writes the PID, and letting it go empties the file.
+
+    So the name is replaced with a plain lock file, and the lock still works.
+    """
     victim = tmp_path / "victim.txt"
     victim.write_bytes(_KEEP)
     data = tmp_path / "data"
@@ -201,11 +209,13 @@ def test_a_write_lock_that_is_a_link_is_not_followed(tmp_path: Path, kind: str) 
         _hard_link(data / locking.WRITE_LOCK_NAME, victim)
     lock = WriteLock(data / "graph.db")
 
-    assert lock.acquire(), "a lock that cannot be used must not stop the write"
-    assert not lock.held
+    assert lock.acquire()
+    assert lock.held
     lock.release()
 
     assert victim.read_bytes() == _KEEP
+    lock_file = data / locking.WRITE_LOCK_NAME
+    assert not lock_file.is_symlink() and lock_file.stat().st_nlink == 1
 
 
 def _graph_repo(tmp_path: Path) -> Path:

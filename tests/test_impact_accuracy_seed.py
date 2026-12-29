@@ -80,9 +80,11 @@ def test_old_seed_had_no_nodes_on_6_of_the_11_graded_commits():
     """The checked-in 2026-08-02 capture shows the fault this fixes.
 
     Its ``seed_file`` column holds the old pick, the first changed file by
-    name. On 6 of its 11 graded co-change rows that file is one the parser
-    has no language for, so the graph holds no node to seed from.
+    name. On 6 of its 11 graded co-change rows that file is a Markdown or RST
+    doc, or one the parser has no language for, so the graph holds no code to
+    seed from.
     """
+    from code_review_graph.doc_links import DOC_LANGUAGES
     from code_review_graph.parser import CodeParser
 
     parser = CodeParser()
@@ -96,7 +98,7 @@ def test_old_seed_had_no_nodes_on_6_of_the_11_graded_commits():
             ]
     no_node = sorted(
         row["seed_file"] for row in graded
-        if parser.detect_language(Path(row["seed_file"])) is None
+        if parser.detect_language(Path(row["seed_file"])) in (None, *DOC_LANGUAGES)
     )
     assert len(graded) == 11
     assert no_node == [
@@ -189,14 +191,21 @@ def test_single_file_commit_is_still_reported_as_single_file(tmp_path):
 @dataclass
 class _Node:
     kind: str
+    language: str = "python"
 
 
 class _Store:
-    def __init__(self, kinds_by_file: dict[str, list[str]]):
+    def __init__(
+        self,
+        kinds_by_file: dict[str, list[str]],
+        language_by_file: dict[str, str] | None = None,
+    ):
         self._kinds = kinds_by_file
+        self._languages = language_by_file or {}
 
     def get_nodes_by_file(self, path: str) -> list[_Node]:
-        return [_Node(kind) for kind in self._kinds.get(path, [])]
+        language = self._languages.get(path, "python")
+        return [_Node(kind, language) for kind in self._kinds.get(path, [])]
 
 
 @pytest.mark.parametrize(
@@ -216,3 +225,17 @@ class _Store:
 def test_pick_seed_order(kinds_by_file, expected):
     store = _Store(kinds_by_file)
     assert impact_accuracy._pick_seed(store, set(kinds_by_file)) == expected
+
+
+def test_pick_seed_passes_over_markdown_and_rst_docs():
+    """Doc files hold sections, not code, so they count as holding no node."""
+    kinds = {
+        "/r/CHANGES.rst": ["File", "DocSection"],
+        "/r/README.md": ["File", "DocSection"],
+        "/r/b.yml": ["YamlPath"],
+    }
+    languages = {"/r/CHANGES.rst": "rst", "/r/README.md": "markdown", "/r/b.yml": "yaml"}
+    store = _Store(kinds, languages)
+
+    assert impact_accuracy._pick_seed(store, set(kinds)) == "/r/b.yml"
+    assert impact_accuracy._pick_seed(store, set(kinds) - {"/r/b.yml"}) is None

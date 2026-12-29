@@ -127,7 +127,8 @@
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
-  logs a warning and runs without the lock.
+  logs a warning and puts a plain lock file in its place, so the lock still
+  works.
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
@@ -215,8 +216,8 @@
 - The `impact_accuracy` co-change mode now starts from a changed file the
   graph holds code for, not the first changed file by name. That file was
   often a changelog or a docs page with no nodes, so the commit scored 0
-  whatever the graph knew. A commit with no such file is marked `no_seed`
-  and counted, never scored.
+  whatever the graph knew. Markdown and RST docs never count as the seed.
+  A commit with no such file is marked `no_seed` and counted, never scored.
 
 ## [2.4.0.1] - 2026-12-15
 

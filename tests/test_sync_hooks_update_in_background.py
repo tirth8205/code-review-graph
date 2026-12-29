@@ -302,8 +302,12 @@ def _fake_popen(
     monkeypatch: pytest.MonkeyPatch, refuse=None, process: _FakeProcess | None = None
 ) -> list[tuple[list[str], dict]]:
     calls: list[tuple[list[str], dict]] = []
+    real_popen = subprocess.Popen
 
     def popen(argv, **kwargs):
+        if "hook-sync" not in argv:
+            # Not the update: git, which the data-folder check runs.
+            return real_popen(argv, **kwargs)
         calls.append((argv, kwargs))
         if refuse is not None and refuse(kwargs):
             raise PermissionError(5, "Access is denied")

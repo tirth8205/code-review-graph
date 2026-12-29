@@ -136,7 +136,8 @@ All modules live in `code_review_graph/`.
 `<data dir>/write.lock` before they write. A second run reports `status: contended` and
 exits `75` instead of doing the same work again; `--wait` waits for the first to finish.
 `watch` takes the lock for each write and lets go between them. Two repositories never
-block each other. A link at `write.lock` is replaced with a plain file, never followed.
+block each other. A link at `write.lock`, or a second name for another file there, is
+replaced with a plain file, never followed.
 
 The running write may have read a file before the edit that started the second run, so a
 `build`, `update` or watch batch that stands down leaves a note (`pending_updates.py`):

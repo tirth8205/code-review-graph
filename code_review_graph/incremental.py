@@ -3558,7 +3558,8 @@ def full_build(
             under paths inside the repository. When *None*, falls back to the
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
-    started = time.perf_counter()
+    # Not ``started``: the serial parse loop below uses that name per file.
+    build_started = time.perf_counter()
     repo_root = _canonical_repo_root(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     no_parser: Counter[str] = Counter()
@@ -3706,7 +3707,7 @@ def full_build(
     # failed list. A failed file with no rows has nothing out of date.
     parser_epoch.record_full_parse(
         store,
-        seconds=time.perf_counter() - started,
+        seconds=time.perf_counter() - build_started,
         failed=[
             error["file"] for error in errors
             if store.get_nodes_by_file(str(repo_root / error["file"]))

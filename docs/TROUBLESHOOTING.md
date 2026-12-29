@@ -607,8 +607,8 @@ exit `75` (`EX_TEMPFAIL`).
   are not skipped there.
 - A `write.lock` that is a link, or has a second name, is not opened, so a
   repository cannot make a build empty another file. The run logs a warning
-  and goes ahead without the lock. Delete that `write.lock` to get the lock
-  back.
+  and puts a plain `write.lock` in its place, so the lock still works. The
+  file the link pointed to is left as it was.
 
 ## Large repositories
 
