@@ -9192,7 +9192,10 @@ class CodeParser:
                             # not. Keep it, so the resolver can tell ``pet``'s
                             # ``getName`` from any other ``getName``. A type
                             # parameter (``T``) or Java's ``var`` names no class.
-                            base_type = self._base_type_name(type_name)
+                            base_type = (
+                                type_name if language in ("typescript", "tsx")
+                                else self._base_type_name(type_name)
+                            )
                             if (
                                 base_type
                                 and base_type != "var"
@@ -9413,11 +9416,35 @@ class CodeParser:
                     (child for child in node.children if child.type == "identifier"),
                     None,
                 )
-            self._store_typed_binding(
-                result,
-                name_node,
-                node.child_by_field_name("type"),
-            )
+            declared = node.child_by_field_name("type")
+            self._store_typed_binding(result, name_node, declared)
+            if language == "javascript" or result or name_node is None:
+                return result
+            if name_node.type not in ("identifier", "property_identifier"):
+                return result
+
+            # Collections are not their element types. Retain the outer type so
+            # e.g. xs.map() cannot fall back to an unrelated imported method.
+            name = name_node.text.decode("utf-8", errors="replace")
+            if declared and declared.named_children:
+                annotation = declared.named_children[-1]
+                if annotation.type == "array_type":
+                    result[name] = "Array"
+                elif annotation.type == "generic_type":
+                    outer = annotation.child_by_field_name("name")
+                    if outer and outer.type == "type_identifier":
+                        result[name] = outer.text.decode("utf-8", errors="replace")
+            elif node.type == "variable_declarator":
+                kind = node.parent.child_by_field_name("kind")
+                value = node.child_by_field_name("value")
+                if kind is None or kind.type != "const" or value is None:
+                    return result
+                if value.type == "array":
+                    result[name] = "Array"
+                elif value.type == "new_expression":
+                    ctor = value.child_by_field_name("constructor")
+                    if ctor and ctor.type == "identifier":
+                        result[name] = ctor.text.decode("utf-8", errors="replace")
 
         elif language == "csharp" and node.type == "variable_declaration":
             type_node = node.child_by_field_name("type")
