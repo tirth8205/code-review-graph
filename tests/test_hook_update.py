@@ -43,7 +43,7 @@ def test_update_uses_payload_repo_and_ignores_invalid_payload(monkeypatch, tmp_p
     monkeypatch.setattr(
         hook_update,
         "_update_repo",
-        lambda root: calls.append(root),
+        lambda root, *_edited: calls.append(root),
     )
     monkeypatch.chdir(repo_a)
     monkeypatch.setattr(hook_update.sys, "stdin", io.StringIO(json.dumps({"cwd": str(nested)})))

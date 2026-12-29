@@ -76,13 +76,13 @@ defined?") it works well and CRG will not beat it by much.
 The gap is multi-hop structural questions, where each hop costs another round
 of grep, read and reasoning:
 
-- Impact radius: "what could break if I change this file?" needs callers,
-  dependents and their tests. One `get_impact_radius_tool` call returns all
-  three.
-- Callers of callers: `traverse_graph_tool`, or repeated
-  `query_graph_tool(pattern="callers_of")`, instead of grepping each
-  intermediate name. Grep matches text, so overloaded or re-exported names give
-  false hits the agent has to read to rule out.
+- Impact radius: "what could break if I change this file or this function?"
+  needs callers, dependents and their tests. One `get_impact_radius_tool` call
+  returns all three, from files or, with `targets`, from symbols.
+- Callers of callers: `query_graph_tool(pattern="callers_of", depth=2)`, or
+  `traverse_graph_tool`, instead of grepping each intermediate name. Grep
+  matches text, so overloaded or re-exported names give false hits the agent
+  has to read to rule out.
 - Tests for: `query_graph_tool(pattern="tests_for")` maps code to tests through
   parsed edges and naming conventions; `detect_changes_tool` adds transitive
   coverage. A row found by name, or by a PHP call the graph could not pin to one

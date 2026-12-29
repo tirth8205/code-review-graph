@@ -90,6 +90,10 @@ def test_status_json_is_the_only_stdout_and_includes_current_sha(capsys):
 
     output = capsys.readouterr().out
     payload = json.loads(output)
+    # The graph holds no parser record, as one an older release built would
+    # not; tests/test_parser_epoch.py pins the whole object.
+    parser = payload.pop("parser")
+    assert (parser["state"], parser["action"]) == ("unknown", "build")
     assert payload == {
         "nodes": 3,
         "edges": 4,
@@ -373,7 +377,9 @@ def test_enrich_command_reads_stdin_and_respects_external_data_dir(
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["hookSpecificOutput"]["additionalContext"] == "graph context"
-    enrich_search.assert_called_once_with("target_name", str(repo))
+    enrich_search.assert_called_once_with(
+        "target_name", str(repo), data_dir.resolve() / "graph.db",
+    )
 
 
 @pytest.mark.parametrize("stdin", ["", "{not-json"])
