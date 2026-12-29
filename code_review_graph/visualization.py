@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from .constants import CPP_BASE_SCOPE_KEY
+from .data_links import write_no_follow
 from .graph import (
     GraphEdge,
     GraphNode,
@@ -111,7 +112,7 @@ def _write_d3_asset(directory: Path) -> Path | None:
         )
         return None
     try:
-        dest.write_bytes(data)
+        write_no_follow(dest, data)
     except OSError as exc:
         logger.warning("Could not write %s (%s); page will use the CDN fallback.", dest, exc)
         return None
@@ -913,9 +914,7 @@ def _write_sidecar(
     if not sidecar:
         return ("", data_json)
     name = sidecar_filename(output_path)
-    (output_path.parent / name).write_text(
-        f"{_SIDECAR_GLOBAL} = {data_json};\n", encoding="utf-8"
-    )
+    write_no_follow(output_path.parent / name, f"{_SIDECAR_GLOBAL} = {data_json};\n")
     return (f'<script src="{name}"></script>', _SIDECAR_READ)
 
 
@@ -1062,7 +1061,7 @@ def generate_html(
     sidecar_tag, payload = _write_sidecar(output_path, data_json, sidecar)
     html = html.replace("__SIDECAR_SCRIPT__", sidecar_tag)
     html = html.replace("__GRAPH_DATA__", payload)
-    output_path.write_text(html, encoding="utf-8")
+    write_no_follow(output_path, html)
     # Ship the vendored D3 build alongside the HTML so the same-origin script
     # reference resolves both under `visualize --serve` and file:// opens.
     _write_d3_asset(output_path.parent)
