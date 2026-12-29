@@ -125,3 +125,90 @@ class TestIfNotExistsEndToEnd:
             b"CREATE TABLE IF NOT EXISTS warehouse.public.facts (id INT);\n"
         )
         assert [e.target for e in imports] == ["facts"]
+
+
+class _CountingText(str):
+    """A string that adds up the characters its slices copy and ``count`` scans."""
+
+    read = 0
+
+    def __getitem__(self, key):
+        part = super().__getitem__(key)
+        self.read += len(part)
+        return part
+
+    def count(self, sub, start=0, end=None):
+        end = len(self) if end is None else end
+        self.read += end - start
+        return super().count(sub, start, end)
+
+
+class _CountingSource(bytes):
+    """Source bytes that decode to a ``_CountingText``."""
+
+    def decode(self, *args, **kwargs):
+        self.text = _CountingText(super().decode(*args, **kwargs))
+        return self.text
+
+
+class TestLineNumbersInLargeFiles:
+    def test_schema_dump_is_not_reread_for_every_statement(self):
+        count = 300
+        source = _CountingSource("".join(
+            f"CREATE TABLE t{i} (\n  id INT\n);\n"
+            f"CREATE PROCEDURE p{i} AS SELECT 1;\n"
+            for i in range(count)
+        ).encode())
+
+        nodes, edges = CodeParser().parse_bytes(Path("schema.sql"), source)
+
+        lines = {e.target: e.line for e in edges if e.kind == "IMPORTS_FROM"}
+        assert lines == {f"t{i}": 4 * i + 1 for i in range(count)}
+        procedures = {
+            n.name: n.line_start for n in nodes if n.extra.get("sql_kind") == "procedure"
+        }
+        assert procedures == {f"p{i}": 4 * i + 4 for i in range(count)}
+        assert source.text.read < 10 * len(source)
+
+    def test_package_file_is_not_reread_for_every_member(self, monkeypatch):
+        count = 100
+        cleaned = []
+        strip = CodeParser._strip_plsql_noise
+
+        def counting_strip(text):
+            cleaned.append(_CountingText(strip(text)))
+            return cleaned[-1]
+
+        monkeypatch.setattr(CodeParser, "_strip_plsql_noise", staticmethod(counting_strip))
+        members = "".join(
+            f"  PROCEDURE m{i}(a VARCHAR2) IS\n  BEGIN\n    call_{i}(a);\n  END m{i};\n"
+            for i in range(count)
+        )
+        routines = "".join(
+            f"CREATE FUNCTION f{i} RETURN NUMBER IS\nBEGIN\n  RETURN g{i}(1);\nEND f{i};\n"
+            for i in range(count)
+        )
+        source = f"CREATE PACKAGE BODY pkg AS\n{members}END pkg;\n{routines}".encode()
+
+        nodes, edges = CodeParser().parse_bytes(Path("pkg.pkb"), source)
+
+        spans = {n.name: (n.line_start, n.line_end) for n in nodes if n.kind == "Function"}
+        calls = {e.target: e.line for e in edges if e.kind == "CALLS"}
+        first = 4 * count + 3
+        for i in range(count):
+            assert spans[f"m{i}"] == (4 * i + 2, 4 * i + 5)
+            assert spans[f"f{i}"] == (first + 4 * i, first + 4 * i + 3)
+            assert calls[f"call_{i}"] == 4 * i + 4
+            assert calls[f"g{i}"] == first + 4 * i + 2
+        [text] = cleaned
+        assert text.read < 10 * len(text)
+
+    def test_crlf_unicode_and_a_body_left_open_at_the_end_of_the_file(self):
+        # The body has no END, so its span runs to the offset len(text).
+        source = "-- é\r\nCREATE PROCEDURE p IS v VARCHAR2(9) := 'é\n';\nBEGIN\n  a(1);\n"
+
+        nodes, edges = CodeParser().parse_bytes(Path("p.prc"), source.encode())
+
+        [procedure] = [n for n in nodes if n.name == "p"]
+        assert (procedure.line_start, procedure.line_end) == (2, 6)
+        assert [e.line for e in edges if e.kind == "CALLS"] == [5]

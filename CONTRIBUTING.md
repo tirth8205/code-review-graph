@@ -33,6 +33,11 @@ and call dispatch name against its bundled Tree-sitter grammar. When updating a 
 or adding dispatch entries, use the grammar's actual named node types. This contract
 checks configured dispatch names; language fixtures still verify extraction behaviour.
 
+If your parser change makes the same source store different nodes or edges (a new kind,
+a respelled qualified name, other line spans), add one to `PARSER_EPOCH` in
+`code_review_graph/parser_epoch.py` in the same pull request. The next `update` on every
+existing graph then parses each file again once, so old and new rows do not mix.
+
 ## Linting and Type Checking
 
 ```bash
@@ -191,8 +196,8 @@ a GitHub release, and the `publish` workflow uploads to PyPI. When
 `SUPPORTED_SCHEMA_VERSION` in the VS Code extension changes, publish the extension in the
 same release and add its row to the Versions table in `code-review-graph-vscode/README.md`:
 the `publish` workflow does not ship it, and an older extension cannot read the new graph.
-Nothing is ever released from `staging` or `testing`. The full steps are in
-[docs/RELEASING.md](docs/RELEASING.md).
+Nothing is ever released from `staging` or `testing`. The full steps, and the
+rhythm for patch releases, are in [docs/RELEASING.md](docs/RELEASING.md).
 
 **Archived branches.** Old branches are not deleted outright. A branch that carried work
 not on `main` is kept as a tag under `archive/<branch-name>` (list them with
