@@ -206,6 +206,10 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- Calls on typed receivers now keep letters from any script in the class
+  name, with their accents and vowel signs. A parameter typed `Café` used to
+  reach methods on `Caf`. A Java parameter typed `com.acme.other.Élan` now
+  reaches that package's `Élan`, not the one beside the caller.
 
 ### Security
 
@@ -225,11 +229,6 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
-
-### Fixed
-
-- Calls on typed receivers now keep Unicode letters in the class name. A
-  parameter annotated as `Café` could previously point to methods on `Caf`.
 
 ## [2.4.0.1] - 2026-12-15
 
