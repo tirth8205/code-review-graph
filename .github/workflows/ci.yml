@@ -293,6 +293,7 @@ jobs:
           tests/test_communities.py
           tests/test_context_history.py
           tests/test_csharp_namespaces.py
+          tests/test_dbt_parser.py
           tests/test_flows.py
           tests/test_graph.py
           tests/test_incremental.py
