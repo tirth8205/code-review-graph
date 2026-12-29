@@ -74,6 +74,13 @@ _RECEIVER_SCOPE_LANGUAGES = ("php",)
 # Node kinds that can be a scoped-call target (methods live under a class).
 _METHOD_KINDS = ("Function", "Test", "Method")
 
+# What the bare-name pass writes on a call it could not bind. Once this pass
+# binds the call, they are stale.
+_UNBOUND_KEYS = (
+    "ambiguous_targets", "ambiguous_target_count", "ambiguous_targets_truncated",
+    "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
+)
+
 # PHP scope receivers (case-insensitive) that mean the enclosing class.
 _PHP_SELF_SCOPES = {"self", "static"}
 
@@ -487,6 +494,8 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if new_target is None:
                 continue
 
+        for stale in _UNBOUND_KEYS:
+            extra.pop(stale, None)
         extra["scoped_resolved"] = True
         extra["scoped_via"] = via
         serialized_extra = json.dumps(extra)

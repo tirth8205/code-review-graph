@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.postprocessing import run_post_processing
 from code_review_graph.tools.query import query_graph
 
@@ -136,3 +136,35 @@ def test_no_method_of_the_named_class_is_recorded_as_unresolved(tmp_path: Path) 
     assert _callers(tmp_path, "app/Support/Other.php::Other.helper") == set()
     assert _callers(tmp_path, "app/Support/Base.php::Base.helper") == set()
 
+
+def test_adding_the_named_class_later_binds_the_call(tmp_path: Path) -> None:
+    # Only the new file is parsed again; the call site is not.
+    _build(tmp_path, {
+        "app/Support/Other.php": _OTHER,
+        "app/Models/Child.php": _child("return app(Missing::class)->helper();").replace(
+            "class Child extends Base", "class Child",
+        ),
+    })
+    (tmp_path / "app/Models/Missing.php").write_text(
+        "<?php\n"
+        "namespace App\\Models;\n"
+        "\n"
+        "class Missing\n"
+        "{\n"
+        "    public function helper(): int\n"
+        "    {\n"
+        "        return 3;\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    store = GraphStore(tmp_path / ".code-review-graph" / "graph.db")
+    try:
+        incremental_update(tmp_path, store, changed_files=["app/Models/Missing.php"])
+    finally:
+        store.close()
+
+    target, extra = _call_extra(tmp_path, "app/Models/Child.php::Child.run")
+    assert target == f"{tmp_path.as_posix()}/app/Models/Missing.php::Missing.helper"
+    assert "unresolved_targets" not in extra
+    assert _callers(tmp_path, "app/Support/Other.php::Other.helper") == set()
