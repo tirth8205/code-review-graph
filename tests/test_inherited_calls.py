@@ -694,3 +694,162 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
 
     assert row["target"] == f"{root}/base.py::Base.make"
     assert "Util" not in dead
+
+
+# -- super calls (#1369) -------------------------------------------------------
+
+
+def test_java_super_call_resolves_to_parent_method_not_self(tmp_path):
+    store = _build(tmp_path, {
+        "u/Base.java": (
+            "package u;\n\n"
+            "class Base {\n"
+            "    String setup() { return \"Base\"; }\n"
+            "    <T> T identity(T value) { return value; }\n"
+            "}\n"
+        ),
+        "u/Use.java": (
+            "package u;\n\n"
+            "class Child extends Base {\n"
+            "    String setup() { return super.setup() + \"+Child\"; }\n"
+            "    <T> T identity(T value) { return super.<T>identity(value); }\n"
+            "}\n\n"
+            "public class Use {\n"
+            "    public static void main(String[] args) {\n"
+            "        System.out.println(new Child().setup());\n"
+            "    }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        setup_row = _call_from(store, "Child.setup", "setup")
+        id_row = _call_from(store, "Child.identity", "identity")
+        callers = query_graph("callers_of", f"{root}/u/Base.java::Base.setup", str(root))
+    finally:
+        store.close()
+
+    assert setup_row["target"] == f"{root}/u/Base.java::Base.setup"
+    assert setup_row["tier"] == "INFERRED"
+    assert setup_row["extra"].get("receiver") == "super"
+    assert id_row["target"] == f"{root}/u/Base.java::Base.identity"
+    assert id_row["tier"] == "INFERRED"
+    assert {r["name"] for r in callers["results"]} == {"setup"}
+
+
+def test_java_super_call_with_external_parent_stays_unresolved(tmp_path):
+    """``Excluder.clone()`` calling ``super.clone()`` (``java.lang.Object``)
+    must not self-loop or bind to an unrelated class in the same file."""
+    store = _build(tmp_path, {
+        "src/Excluder.java": (
+            "public final class Excluder implements Cloneable {\n"
+            "    @Override\n"
+            "    protected Excluder clone() {\n"
+            "        return (Excluder) super.clone();\n"
+            "    }\n"
+            "}\n"
+            "class Unrelated {\n"
+            "    protected Unrelated clone() { return this; }\n"
+            "}\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "Excluder.clone", "clone")
+    finally:
+        store.close()
+
+    assert row["target"] == "clone"
+    assert row["tier"] == "UNRESOLVED"
+
+
+def test_ts_and_tsx_super_calls_resolve_to_parent_not_self(tmp_path):
+    store = _build(tmp_path, {
+        "parent.ts": (
+            "export class Parent {\n"
+            "  open() { return 'Parent'; }\n"
+            "}\n"
+        ),
+        "main.ts": (
+            "import { Parent } from './parent';\n\n"
+            "class Page extends Parent {\n"
+            "  open() { return super.open() + '+Page'; }\n"
+            "}\n"
+            "class Standalone extends Error {\n"
+            "  toString() { return super.toString(); }\n"
+            "}\n"
+            "console.log(new Page().open(), new Standalone().toString());\n"
+        ),
+        "base_view.tsx": (
+            "export class BaseView {\n"
+            "  label() { return 'BaseView'; }\n"
+            "}\n"
+        ),
+        "child_view.tsx": (
+            "import { BaseView } from './base_view';\n\n"
+            "export class ChildView extends BaseView {\n"
+            "  label() { return super.label() + '+ChildView'; }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        ts_row = _call_from(store, "Page.open", "open")
+        ext_row = _call_from(store, "Standalone.toString", "toString")
+        tsx_row = _call_from(store, "ChildView.label", "label")
+        callers = query_graph("callers_of", f"{root}/parent.ts::Parent.open", str(root))
+    finally:
+        store.close()
+
+    assert ts_row["target"] == f"{root}/parent.ts::Parent.open"
+    assert ts_row["tier"] == "INFERRED"
+    assert ext_row["target"] == "toString"
+    assert ext_row["tier"] == "UNRESOLVED"
+    assert tsx_row["target"] == f"{root}/base_view.tsx::BaseView.label"
+    assert tsx_row["tier"] == "INFERRED"
+    assert {r["name"] for r in callers["results"]} == {"open"}
+
+
+def test_python_super_calls_resolve_to_parent_and_stay_safe(tmp_path):
+    store = _build(tmp_path, {
+        "main.py": (
+            "class Root:\n"
+            "    def __init__(self):\n"
+            "        self.ready = True\n\n"
+            "    def load(self):\n"
+            "        return 'Root'\n\n\n"
+            "class Leaf(Root):\n"
+            "    def __init__(self):\n"
+            "        super().__init__()\n\n"
+            "    def load(self):\n"
+            "        return super().load() + '+Leaf'\n\n"
+            "    def explicit(self):\n"
+            "        return super(Leaf, self).load()\n\n\n"
+            "class ExternalChild(Exception):\n"
+            "    def load(self):\n"
+            "        return super().load()\n\n\n"
+            "class Twig(Root):\n"
+            "    def start(self):\n"
+            "        return self.load()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        load_row = _call_from(store, "Leaf.load", "load")
+        init_row = _call_from(store, "Leaf.__init__", "__init__")
+        explicit_row = _call_from(store, "Leaf.explicit", "load")
+        external_row = _call_from(store, "ExternalChild.load", "load")
+        twig_row = _call_from(store, "Twig.start", "load")
+        callers = query_graph("callers_of", f"{root}/main.py::Root.load", str(root))
+    finally:
+        store.close()
+
+    assert load_row["target"] == f"{root}/main.py::Root.load"
+    assert load_row["tier"] == "INFERRED"
+    assert init_row["target"] == f"{root}/main.py::Root.__init__"
+    assert init_row["tier"] == "INFERRED"
+    assert explicit_row["target"] == f"{root}/main.py::Root.load"
+    assert explicit_row["tier"] == "INFERRED"
+    assert external_row["target"] == "load"
+    assert external_row["tier"] == "UNRESOLVED"
+    assert twig_row["target"] == f"{root}/main.py::Root.load"
+    assert {"load", "explicit", "start"}.issubset({r["name"] for r in callers["results"]})

@@ -10144,9 +10144,11 @@ class CodeParser:
                         ))
             if node_type == "call":
                 receiver, method = self._get_member_call_receiver_method(
-                    node, "python",
+                    node, "python", current_class,
                 )
-                if receiver and method:
+                if receiver == "super":
+                    pass
+                elif receiver and method:
                     evidence[(node.start_point[0] + 1, receiver)] = env.get(
                         receiver, ("unknown", ""),
                     )
@@ -11457,6 +11459,7 @@ class CodeParser:
             if (
                 edge.kind != "CALLS"
                 or "::" in edge.target
+                or receiver == "super"
                 or (not receiver and not edge.extra.get("receiver_form"))
             ):
                 annotated.append(edge)
@@ -18360,7 +18363,7 @@ class CodeParser:
                 or language in ("cpp", "go", "rust")
             ):
                 receiver, method_name = self._get_member_call_receiver_method(
-                    child, language,
+                    child, language, enclosing_class,
                 )
                 if method_name:
                     call_name = method_name
@@ -18619,6 +18622,7 @@ class CodeParser:
         self,
         node,
         language: str,
+        enclosing_class: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[str]]:
         """Return a simple receiver name and method for a member call.
 
@@ -18754,11 +18758,37 @@ class CodeParser:
             return None, None
 
         method = property_node.text.decode("utf-8", errors="replace")
-        if object_node.type in ("identifier", "simple_identifier", "self", "this"):
+        if object_node.type in (
+            "identifier", "simple_identifier", "self", "this", "super",
+        ):
             return (
                 object_node.text.decode("utf-8", errors="replace"),
                 method,
             )
+
+        if language == "python" and object_node.type == "call":
+            super_fn = object_node.child_by_field_name("function")
+            if (
+                super_fn is not None
+                and super_fn.type == "identifier"
+                and super_fn.text == b"super"
+            ):
+                args_node = object_node.child_by_field_name("arguments")
+                named_args = (
+                    list(args_node.named_children)
+                    if args_node is not None
+                    else []
+                )
+                if not named_args:
+                    return "super", method
+                if (
+                    len(named_args) == 2
+                    and enclosing_class
+                    and named_args[0].type == "identifier"
+                    and named_args[0].text.decode("utf-8", errors="replace")
+                    == enclosing_class.rsplit(".", 1)[-1]
+                ):
+                    return "super", method
 
         if object_node.type in ("attribute", "member_expression"):
             root = object_node.child_by_field_name("object")
@@ -19948,10 +19978,15 @@ class CodeParser:
             field = children[0].child_by_field_name("field")
             if owner is not None and owner.type == "this" and field is not None:
                 receiver_name = field.text.decode("utf-8", errors="replace")
-        elif method_name and children[0].type == "this" and children[1].type == ".":
-            # ``this.ping()``: the object's own class, or the ancestor that
-            # declares ``ping``.
-            receiver_name = "this"
+        elif (
+            method_name
+            and len(children) > 1
+            and children[0].type in ("this", "super")
+            and children[1].type == "."
+        ):
+            # ``this.ping()`` targets the object's own class or an ancestor;
+            # ``super.ping()`` starts the lookup at the parent.
+            receiver_name = children[0].type
 
         return method_name, receiver_name
 

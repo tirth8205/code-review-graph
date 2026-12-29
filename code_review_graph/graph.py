@@ -3428,7 +3428,12 @@ class GraphStore:
         inherited = inheritance.inherited_method(owner, bare_name)
         if inherited is not None:
             return [inherited], owner
-        if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
+        if receiver in _SUPER_RECEIVERS:
+            # A ``super``/``base`` call whose parent is outside the graph
+            # (e.g., ``java.lang.Object``) must stay unresolved rather than
+            # falling back to the override itself or an unrelated class.
+            return [], None
+        if receiver in _SELF_RECEIVERS:
             # A trait, or a parent the graph cannot name, may hold it; leave
             # the call to the usual evidence, as before.
             return None
