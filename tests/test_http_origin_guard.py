@@ -249,3 +249,52 @@ class TestDuplicateHeadersAndLatin1Ports:
         )
         assert status == 403
         assert not reached
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            # The loopback copy first, so a guard where the first copy wins fails.
+            [
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+                (b"origin", BASE_URL.encode("latin-1")),
+                (b"origin", b"https://evil.example"),
+            ],
+            [
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+                (b"host", b"evil.example"),
+            ],
+            # Names differ only in case.
+            [
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+                (b"Origin", BASE_URL.encode("latin-1")),
+                (b"ORIGIN", b"https://evil.example"),
+            ],
+            # No Host at all.
+            [(b"origin", BASE_URL.encode("latin-1"))],
+        ],
+        ids=["origin-loopback-first", "host-loopback-first", "origin-mixed-case", "no-host"],
+    )
+    def test_any_order_or_missing_host_is_refused(
+        self, headers: list[tuple[bytes, bytes]]
+    ) -> None:
+        status, reached = self._run_guard(headers)
+        assert status == 403
+        assert not reached
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            [(b"host", f"{HOST}:{PORT}".encode("latin-1"))],
+            [
+                (b"host", f"{HOST}:{PORT}".encode("latin-1")),
+                (b"origin", BASE_URL.encode("latin-1")),
+            ],
+        ],
+        ids=["host-only", "host-and-origin"],
+    )
+    def test_one_loopback_host_and_origin_still_pass(
+        self, headers: list[tuple[bytes, bytes]]
+    ) -> None:
+        status, reached = self._run_guard(headers)
+        assert status == 200
+        assert reached
