@@ -33,6 +33,11 @@ _INTENT_TOOLS: dict[str, set[str]] = {
 
 # ---- workflow adjacency: for each tool, which tools are useful next ----
 
+# Where a step only needs to know where things are, the suggestion names the
+# terse form: one "<path>:<line>  <name>" row per hit costs far less than the
+# full records, and <path>::<name> from a row selects that node again.
+_TERSE_ROWS = "detail_level='terse' gives one path:line row each"
+
 _WORKFLOW: dict[str, list[dict[str, str]]] = {
     "list_flows_tool": [
         {
@@ -142,7 +147,7 @@ _WORKFLOW: dict[str, list[dict[str, str]]] = {
     "refactor_tool": [
         {
             "tool": "query_graph_tool",
-            "suggestion": "Verify call sites before applying a rename",
+            "suggestion": f"Verify call sites before applying a rename; {_TERSE_ROWS}",
         },
         {
             "tool": "detect_changes_tool",
@@ -156,7 +161,7 @@ _WORKFLOW: dict[str, list[dict[str, str]]] = {
     "semantic_search_nodes_tool": [
         {
             "tool": "query_graph_tool",
-            "suggestion": "Inspect callers/callees of a search result",
+            "suggestion": f"Inspect callers/callees of a search result; {_TERSE_ROWS}",
         },
         {
             "tool": "get_flow_tool",

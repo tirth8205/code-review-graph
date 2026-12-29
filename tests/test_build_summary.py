@@ -414,7 +414,7 @@ def test_a_few_files_with_many_symbols_get_no_note(tmp_path):
 
 
 def test_an_empty_repo_gets_no_small_note(tmp_path):
-    _write(tmp_path, "README.md", "# nothing to parse\n")
+    _write(tmp_path, "notes.txt", "nothing to parse\n")
     assert "build_summary" not in _build(tmp_path)
 
 
@@ -461,8 +461,10 @@ def test_update_counts_only_the_changed_files(tmp_path):
         full_build(tmp_path, store)
         _write(tmp_path, "New.groovy", "class New {}\n")
         _write(tmp_path, "m00.py", _py("changed"))
+        # A doc has a parser but is not a source file, so it is not counted.
+        _write(tmp_path, "README.md", "# Title\n")
         result = incremental_update(
-            tmp_path, store, changed_files=["New.groovy", "m00.py"],
+            tmp_path, store, changed_files=["New.groovy", "m00.py", "README.md"],
         )
 
     section = result["build_summary"]["no_parser"]
@@ -477,8 +479,8 @@ def test_an_update_that_parses_nothing_stays_quiet(tmp_path):
     _modules(tmp_path, 3)
     with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
         full_build(tmp_path, store)
-        _write(tmp_path, "notes.md", "# notes\n")
-        result = incremental_update(tmp_path, store, changed_files=["notes.md"])
+        _write(tmp_path, "notes.txt", "notes\n")
+        result = incremental_update(tmp_path, store, changed_files=["notes.txt"])
 
     assert "build_summary" not in result
 

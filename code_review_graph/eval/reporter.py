@@ -155,6 +155,8 @@ def generate_full_report(results_dir: str | Path) -> str:
         "build_performance",
         "multi_hop_retrieval",
         "incremental_fidelity",
+        # Only present after an opt-in ``eval --real-agent`` run.
+        "real_agent",
     ]
 
     for btype in benchmark_types:
