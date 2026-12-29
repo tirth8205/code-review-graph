@@ -4740,6 +4740,16 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if edge_extra.get("shadowed_bare_call") == "definition":
+                    # A nested function or class hides the imported name, so
+                    # only a definition in the caller's own file fits (#1355).
+                    own_file = {
+                        qualified
+                        for qualified, candidate_file in candidates
+                        if candidate_file == context_file
+                    }
+                    supported = [q for q in supported if q in own_file]
+                    ambiguity_supported = []
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1
