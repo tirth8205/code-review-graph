@@ -20,7 +20,7 @@ def test_amend_without_pre_commit_updates_once(tmp_path, monkeypatch):
     (clone / "probe.txt").write_text("late\n")
     git(clone, "add", "probe.txt")
     git(clone, "commit", "--amend", "--no-verify", "-m", "reworded")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_rebase_still_updates_once(tmp_path, monkeypatch):
@@ -28,7 +28,7 @@ def test_rebase_still_updates_once(tmp_path, monkeypatch):
     commit_file(upstream, "upstream.txt")
     commit_file(clone, "probe.txt")
     git(clone, "pull", "--rebase")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def _v2_4_0_block(monkeypatch) -> str:
@@ -51,7 +51,7 @@ def test_reinstall_upgrades_the_rebase_only_block(tmp_path, monkeypatch):
     )
     commit_file(clone, "probe.txt")
     git(clone, "commit", "--amend", "--no-verify", "-m", "reworded")
-    assert calls(log) == [f"update --quiet --repo {clone} probe=present"]
+    assert calls(log) == [f"hook-sync --repo {clone} probe=present"]
 
 
 def test_uninstall_removes_the_rebase_only_block(tmp_path, monkeypatch):
