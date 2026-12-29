@@ -853,3 +853,120 @@ def test_python_super_calls_resolve_to_parent_and_stay_safe(tmp_path):
     assert external_row["tier"] == "UNRESOLVED"
     assert twig_row["target"] == f"{root}/main.py::Root.load"
     assert {"load", "explicit", "start"}.issubset({r["name"] for r in callers["results"]})
+
+
+def test_a_super_call_with_no_parent_method_is_no_call_to_a_same_named_one(tmp_path):
+    """``super.clone()`` on ``Object`` calls no method the graph holds, so
+    ``callers_of`` must not offer a same-named one in its place (#1373)."""
+    store = _build(tmp_path, {
+        "src/Excluder.java": (
+            "public final class Excluder implements Cloneable {\n"
+            "    protected Excluder clone() {\n"
+            "        return (Excluder) super.clone();\n"
+            "    }\n"
+            "}\n"
+            "class Unrelated {\n"
+            "    protected Unrelated clone() { return this; }\n"
+            "}\n"
+        ),
+        "main.ts": (
+            "class Standalone extends Error {\n"
+            "  toString() { return super.toString(); }\n"
+            "}\n"
+            "class Other {\n"
+            "  toString() { return 'other'; }\n"
+            "}\n"
+        ),
+        "main.py": (
+            "class Root:\n"
+            "    def load(self):\n"
+            "        return 'Root'\n\n\n"
+            "class ExternalChild(Exception):\n"
+            "    def load(self):\n"
+            "        return super().load()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = [
+            _call_from(store, "Excluder.clone", "clone"),
+            _call_from(store, "Standalone.toString", "toString"),
+            _call_from(store, "ExternalChild.load", "load"),
+        ]
+        callers = {
+            target: query_graph("callers_of", f"{root}/{target}", str(root))
+            for target in (
+                "src/Excluder.java::Unrelated.clone",
+                "main.ts::Other.toString",
+                "main.py::Root.load",
+            )
+        }
+    finally:
+        store.close()
+
+    for row in rows:
+        assert row["tier"] == "UNRESOLVED"
+        assert row["extra"].get("unresolved_targets") == []
+    for target, result in callers.items():
+        assert result["results"] == [], target
+
+
+def test_a_receiver_named_base_outside_csharp_is_not_a_parent_call(tmp_path):
+    """Only C# spells the parent ``base``. In TypeScript it is a plain name,
+    here a namespace import, and its call keeps the import (#1373)."""
+    store = _build(tmp_path, {
+        "base.ts": "export function run() { return 1; }\n",
+        "app.ts": (
+            "import * as base from './base';\n\n"
+            "class Parent {\n"
+            "  other() { return 0; }\n"
+            "}\n\n"
+            "export class App extends Parent {\n"
+            "  go() { return base.run(); }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "App.go", "run")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/base.ts::run"
+
+
+def test_a_super_call_follows_the_parent_through_an_update(tmp_path):
+    """The parent gains the method, then loses it, and only its file is
+    parsed each time. The child's ``super`` call moves with it (#1373)."""
+    root = (tmp_path / "repo").resolve()
+    files = {
+        "parent.ts": "export class Parent {\n}\n",
+        "child.ts": (
+            "import { Parent } from './parent';\n\n"
+            "export class Child extends Parent {\n"
+            "  open() { return super.open(); }\n"
+            "}\n"
+        ),
+    }
+    store = _build(root, files)
+    try:
+        before = _call_from(store, "Child.open", "open")
+
+        _write(root, {"parent.ts": "export class Parent {\n  open() { return 1; }\n}\n"})
+        _parse_into(store, root, "parent.ts")
+        run_post_processing(store)
+        gained = _call_from(store, "Child.open", "open")
+
+        _write(root, files)
+        _parse_into(store, root, "parent.ts")
+        run_post_processing(store)
+        lost = _call_from(store, "Child.open", "open")
+    finally:
+        store.close()
+
+    assert before["target"] == "open"
+    assert before["extra"].get("unresolved_targets") == []
+    assert gained["target"] == f"{root}/parent.ts::Parent.open"
+    assert "unresolved_targets" not in gained["extra"]
+    assert lost["target"] == "open"
+    assert lost["extra"].get("unresolved_targets") == []

@@ -10224,6 +10224,8 @@ class CodeParser:
                     node, "python", current_class,
                 )
                 if receiver == "super":
+                    # ``super().load()`` names no local: the resolver starts
+                    # the lookup at the class's parent.
                     pass
                 elif receiver and method:
                     evidence[(node.start_point[0] + 1, receiver)] = env.get(
