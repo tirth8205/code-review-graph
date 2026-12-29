@@ -458,6 +458,69 @@ def test_a_typed_receiver_whose_class_lacks_the_method_does_not_loop_back(tmp_pa
     assert row["tier"] == "UNRESOLVED"
 
 
+def test_java_expression_calls_do_not_bind_to_the_first_method_in_the_file(tmp_path):
+    store = _build(tmp_path, {
+        "Use.java": (
+            "class Other { void write() {} void trim() {} }\n"
+            "class Sink { void write() {} }\n"
+            "class Use {\n"
+            "    Sink make() { return new Sink(); }\n"
+            "    void fresh() { new Sink().write(); }\n"
+            "    void cast(Object x) { ((Sink) x).write(); }\n"
+            "    void result() { make().write(); }\n"
+            '    void text() { " value ".trim(); }\n'
+            "    void plain(Sink sink) { sink.write(); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        sink = f"{tmp_path.resolve()}/Use.java::Sink.write"
+        assert _call_from(store, "Use.fresh", "write")["target"] == sink
+        assert _call_from(store, "Use.plain", "write")["target"] == sink
+        assert _call_from(store, "Use.cast", "write")["target"] == "write"
+        assert _call_from(store, "Use.result", "write")["target"] == "write"
+        assert _call_from(store, "Use.text", "trim")["target"] == "trim"
+    finally:
+        store.close()
+
+
+def test_typescript_expression_calls_keep_constructor_evidence_only(tmp_path):
+    store = _build(tmp_path, {
+        "main.ts": (
+            "class Doc { save() {} slice(start: number) {} }\n"
+            "class Img { save() {} }\n"
+            "const all = [new Img()];\n"
+            "function fresh() { new Img().save(); }\n"
+            "function cast(x: unknown) { (x as Img).save(); }\n"
+            "function first() { all[0].save(); }\n"
+            "function list() { [1, 2].slice(1); }\n"
+            "function typed(i: Img) { i.save(); }\n"
+        ),
+    })
+    try:
+        image = f"{tmp_path.resolve()}/main.ts::Img.save"
+        assert _call_from(store, "::fresh", "save")["target"] == image
+        assert _call_from(store, "::typed", "save")["target"] == image
+        assert _call_from(store, "::cast", "save")["target"] == "save"
+        assert _call_from(store, "::first", "save")["target"] == "save"
+        assert _call_from(store, "::list", "slice")["target"] == "slice"
+    finally:
+        store.close()
+
+
+def test_javascript_external_constructor_cannot_claim_a_local_method(tmp_path):
+    store = _build(tmp_path, {
+        "main.js": (
+            "class Cache { set(key, value) {} }\n"
+            "function build() { return new Map().set('key', 1); }\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "::build", "set")["target"] == "set"
+    finally:
+        store.close()
+
+
 def test_an_untyped_receiver_does_not_land_on_the_callers_own_method(tmp_path):
     store = _build(tmp_path, {
         "widget.ts": (

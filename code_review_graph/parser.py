@@ -18383,15 +18383,8 @@ class CodeParser:
                     # In PHP, ``$this->service->run()`` inside a test named
                     # ``run`` was bound to that test itself (#850).
                     call_extra["receiver_form"] = "expression"
-                elif (
-                    method_name
-                    and language == "java"
-                    and self._java_expression_receiver(child)
-                    and self._is_test_path(file_path)
-                ):
-                    # The same, for a Java test, where a wrong match is a false
-                    # claim of coverage. Production calls keep their old path.
-                    call_extra["receiver_form"] = "expression"
+                elif method_name and language in ("java", "javascript", "typescript", "tsx"):
+                    call_extra.update(self._expression_receiver_extra(child, language))
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
@@ -18478,6 +18471,15 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
+            elif call_extra.get("receiver_form") == "expression" and "receiver_type" in call_extra:
+                resolved = self._resolve_typed_method_target(
+                    call_extra["receiver_type"], call_name, file_path, language,
+                    import_map or {}, defined_names or set(),
+                )
+                call_extra["receiver_resolution"] = (
+                    "typed_receiver" if resolved else "typed_receiver_unresolved"
+                )
+                target = resolved or call_name
             elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
             else:
@@ -19964,22 +19966,28 @@ class CodeParser:
         owner = receiver.child_by_field_name("object")
         return owner is not None and owner.type == "this"
 
-    @classmethod
-    def _java_expression_receiver(cls, node) -> bool:
-        """Whether a Java call is made on an expression with no name or type.
+    @staticmethod
+    def _expression_receiver_extra(node, language: str) -> dict:
+        """Keep unnamed Java and JS/TS receivers out of bare-name lookup (#1370).
 
-        ``items.stream().count()`` and ``"x".length()`` say nothing about which
-        class answers them. ``new Cart().total()`` and ``this.x()`` do.
+        A direct construction supplies a class. A literal, chained call or
+        subscript alone says nothing about which class owns the method.
         """
-        if node.type != "method_invocation":
-            return False
-        receiver = node.child_by_field_name("object")
-        return (
-            receiver is not None
-            and receiver.type
-            not in ("identifier", "this", "super", "object_creation_expression")
-            and not cls._java_this_field_call(node)
-        )
+        callee = node if language == "java" else node.child_by_field_name("function")
+        if callee is None or callee.type not in ("method_invocation", "member_expression"):
+            return {}
+        obj = callee.child_by_field_name("object")
+        if obj is None or obj.type in ("identifier", "this", "super"):
+            return {}
+        if obj.type in ("object_creation_expression", "new_expression"):
+            field = "type" if language == "java" else "constructor"
+            name = obj.child_by_field_name(field)
+            if name is not None and name.type in ("identifier", "type_identifier"):
+                return {
+                    "receiver_form": "expression",
+                    "receiver_type": name.text.decode("utf-8", errors="replace"),
+                }
+        return {"receiver_form": "expression", "receiver_binding": "unknown"}
 
     def _extract_jsx_component_call(
         self,

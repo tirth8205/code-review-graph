@@ -102,7 +102,9 @@ def test_calls_inside_and_after_a_construction_are_kept(tmp_path):
         "export function f() { return new Mailer(opts()).send(); }\n"
     ))
     assert sorted(calls) == [
-        ("use.ts::f", "lib.ts::Mailer"), ("use.ts::f", "send"), ("use.ts::f", "use.ts::opts"),
+        ("use.ts::f", "lib.ts::Mailer"),
+        ("use.ts::f", "lib.ts::Mailer.send"),
+        ("use.ts::f", "use.ts::opts"),
     ]
 
 

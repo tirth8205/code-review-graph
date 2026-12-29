@@ -43,6 +43,10 @@
 
 ### Fixed
 
+- In Java, JavaScript and TypeScript, `new Sink().write()` finds `Sink.write`
+  even if another class in that file also has a `write` method. Calls on
+  literals, casts and call results no longer pick an unrelated method just
+  because its name matches (#1370).
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
