@@ -372,7 +372,6 @@ def test_java_ancestor_that_cannot_take_the_arguments_is_passed_over(tmp_path):
 
 
 @pytest.mark.parametrize("params, call", [
-    ("String... parts", ""),
     ("String... parts", '"a", "b", "c"'),
     ("java.util.Map<String, Integer> counts", "null"),
     ("@Named(\"a, b\") String value", '"x"'),
@@ -827,3 +826,158 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
 
     assert row["target"] == f"{root}/base.py::Base.make"
     assert "Util" not in dead
+
+
+@pytest.mark.parametrize("base_methods, doc_methods", [
+    (
+        "public String text() { return null; }",
+        "public String text(String a) { return null; } "
+        "public String text(String a, String b) { return null; }",
+    ),
+    (
+        "public String text() { return null; }",
+        "public String text(String... parts) { return null; }",
+    ),
+    (
+        "public String text(String a) { return null; } "
+        "public String text() { return null; }",
+        "public String text(String a, String b) { return null; }",
+    ),
+], ids=["colliding-subclass", "fixed-before-varargs", "colliding-ancestor"])
+def test_java_review_overload_resolution(tmp_path, base_methods, doc_methods):
+    store = _build(tmp_path, {
+        "src/Base.java": f"public class Base {{ {base_methods} }}",
+        "src/Doc.java": f"public class Doc extends Base {{ {doc_methods} }}",
+        "src/Use.java": "public class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        rows = [row for row in _calls(store) if row["source"].endswith("Use.use")]
+        assert len(rows) == 1, rows
+        call = rows[0]
+        node = store.get_node(call["target"])
+        assert node is not None, call
+        assert node.file_path == str(tmp_path.resolve() / "src/Base.java"), call
+        assert node.params == "()", call
+        assert "ambiguous_targets" not in call["extra"]
+        assert call["extra"]["inherited_endpoint"].endswith("Doc.java::Doc.text")
+    finally:
+        store.close()
+
+
+def test_java_review_same_file_collision_reaches_ancestor(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": "class Base { String text() { return null; } }",
+        "src/Doc.java": (
+            "class Doc extends Base {\n"
+            " String text(String a) { return null; }\n"
+            " String text(String a, String b) { return null; }\n"
+            "}\n"
+            "class Use { static String use(Doc d) { return d.text(); } }\n"
+        ),
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["target"] == f"{tmp_path.resolve()}/src/Base.java::Base.text", call
+        assert "collision_endpoint" not in call["extra"]
+    finally:
+        store.close()
+
+
+def test_java_review_ancestor_ambiguity_keeps_only_compatible_overloads(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": (
+            "class Base {\n"
+            " String text() { return null; }\n"
+            " String text(String a) { return null; }\n"
+            " String text(int a) { return null; }\n"
+            "}\n"
+        ),
+        "src/Doc.java": "class Doc extends Base { String text(String a, String b) { return a; } }",
+        "src/Use.java": 'class Use { static String use(Doc d) { return d.text("x"); } }',
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["tier"] == "AMBIGUOUS", call
+        candidates = [store.get_node(name) for name in call["extra"]["ambiguous_targets"]]
+        assert {node.params for node in candidates if node} == {"(String a)", "(int a)"}
+    finally:
+        store.close()
+
+
+def test_java_review_fixed_ancestor_added_and_removed_without_reparsing_caller(tmp_path):
+    root = tmp_path.resolve()
+    base = "class Base { String text() { return null; } }"
+    empty = "class Base {}"
+    store = _build(root, {
+        "src/Base.java": base,
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String... parts) { return null; } }"
+        ),
+        "src/Use.java": "class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        def check(file_name, owner):
+            call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+            assert call["target"] == f"{root}/src/{file_name}.java::{owner}.text", call
+            assert call["tier"] == ("INFERRED" if owner == "Base" else "EXTRACTED"), call
+
+        check("Base", "Base")
+        _write(root, {"src/Base.java": empty})
+        _parse_into(store, root, "src/Base.java")
+        run_post_processing(store)
+        check("Doc", "Doc")
+        _write(root, {"src/Base.java": base})
+        _parse_into(store, root, "src/Base.java")
+        run_post_processing(store)
+        check("Base", "Base")
+    finally:
+        store.close()
+
+
+def test_java_review_equal_arity_varargs_can_receive_array(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": "class Base { String text() { return null; } }",
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String... parts) { return null; } }"
+        ),
+        "src/Use.java": (
+            "class Use { static String use(Doc d, String[] words) { return d.text(words); } }"
+        ),
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["target"] == f"{tmp_path.resolve()}/src/Doc.java::Doc.text", call
+    finally:
+        store.close()
+
+
+def test_java_review_colliding_ancestor_identity_tracks_changed_parameters(tmp_path):
+    root = tmp_path.resolve()
+    two = (
+        "class Base {\n"
+        " String text(String a) { return null; }\n"
+        " String text() { return null; }\n"
+        "}\n"
+    )
+    one = "class Base { String text() { return null; } }"
+    store = _build(root, {
+        "src/Base.java": two,
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String a, String b) { return a; } }"
+        ),
+        "src/Use.java": "class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        for base in (two, one, two):
+            _write(root, {"src/Base.java": base})
+            _parse_into(store, root, "src/Base.java")
+            run_post_processing(store)
+            call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+            node = store.get_node(call["target"])
+            assert node and node.params == "()" and node.file_path == str(root / "src/Base.java")
+            assert call["tier"] == "INFERRED", call
+            snapshot = _snapshot(store)
+            store.refresh_target_resolution()
+            assert _snapshot(store) == snapshot
+    finally:
+        store.close()

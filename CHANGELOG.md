@@ -231,8 +231,11 @@
 - Java: a call that only an inherited overload fits, such as `d.text()` when
   `Doc` declares `text(String)` and its superclass `text()`, now links to the
   ancestor's method and no longer to `Doc.text`. The number of arguments is
-  compared, not their types. A superclass in the default package is found by
-  its folder. Rebuild the graph to update stored calls (#1356).
+  compared, not their types. Fixed-arity candidates precede definitely
+  expanded varargs; overloads of the same name retain their compatible
+  identities. A superclass in the default package is found by its folder.
+  Existing graphs reparse once on update when small enough, otherwise
+  rebuild the graph to update stored calls (#1356).
 
 ## [2.4.0.1] - 2026-12-15
 

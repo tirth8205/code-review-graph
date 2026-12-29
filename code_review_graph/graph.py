@@ -57,7 +57,7 @@ from .constants import (
 from .data_links import refuse_linked_database
 from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
 from .errors import GraphStoreError, is_lock_error
-from .inheritance import InheritanceIndex, java_params_accept
+from .inheritance import InheritanceIndex, java_params_rank
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -1850,6 +1850,21 @@ class GraphStore:
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
             candidates = current(base)
+            all_candidates = candidates
+            arguments = _argument_count(extra)
+            if arguments is not None and len(candidates) > 1:
+                definitions = [conn.execute(
+                    "SELECT language, params FROM nodes WHERE qualified_name = ?",
+                    (candidate,),
+                ).fetchone() for candidate in candidates]
+                if all(node is not None and node["language"] == "java" for node in definitions):
+                    ranks = [
+                        java_params_rank(node["params"], arguments)
+                        for node in definitions if node is not None
+                    ]
+                    best = min((rank for rank in ranks if rank), default=0)
+                    if best:
+                        candidates = [name for name, rank in zip(candidates, ranks) if rank == best]
             endpoint = row[column]
             if len(candidates) > 1:
                 new_endpoint = _plain_collision_name(base)
@@ -1861,11 +1876,22 @@ class GraphStore:
                 new_endpoint = candidates[0]
                 new_extra = _bound_collision_extra(extra)
                 score, tier, resolution = 1.0, "EXTRACTED", "direct"
+                if INHERITED_ENDPOINT_KEY in extra:
+                    score, tier = _SCORE_INFERRED, TIER_INFERRED
+                if len(all_candidates) > 1:
+                    # Recheck the original overload family on the next update,
+                    # even if the one compatible identity is a suffixed node.
+                    new_extra[_COLLISION_ENDPOINT_KEY] = base
+                    score, tier = _SCORE_INFERRED, TIER_INFERRED
             else:
                 # Every definition went; what is left is an ordinary bare name.
                 new_endpoint = _plain_collision_name(base)
                 new_extra = _bound_collision_extra(extra)
                 score, tier, resolution = 1.0, "EXTRACTED", "unresolved"
+            if candidates and arguments is not None and INHERITED_ENDPOINT_KEY in extra:
+                # A vanished overload identity can have been claimed by the
+                # unbound pass just before this family found a replacement.
+                new_extra.pop(CLAIMED_ENDPOINT_KEY, None)
             if new_endpoint == endpoint and new_extra == extra:
                 return
             updates.append((
@@ -3484,6 +3510,17 @@ class GraphStore:
         else:
             return None
 
+        if arguments is not None and inheritance.is_java_class(owner):
+            matching = inheritance.java_call_candidates(
+                owner, bare_name, arguments, include_self=receiver not in _SUPER_RECEIVERS,
+            )
+            if matching:
+                through = owner if matching[0].rpartition(".")[0] != owner else None
+                return matching, through
+            if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
+                return None
+            return [], None
+
         if receiver not in _SUPER_RECEIVERS:
             own = inheritance.method_of(owner, bare_name, arguments)
             if own is not None:
@@ -3831,25 +3868,31 @@ class GraphStore:
             ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
         ):
             for row in conn.execute(
-                f"SELECT e.id, e.{column} AS endpoint, e.extra, n.params "  # noqa: S608
-                f"FROM edges e JOIN nodes n ON n.qualified_name = e.{column} "
-                "WHERE e.kind = ? AND n.language = 'java' AND n.parent_name IS NOT NULL "
-                "AND e.extra LIKE ? AND e.extra NOT LIKE ? AND e.extra NOT LIKE ?",
+                f"SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e "  # noqa: S608
+                f"WHERE e.kind = ? AND e.extra LIKE ? AND e.extra NOT LIKE ? "
+                f"AND e.extra NOT LIKE ? AND (e.{column} LIKE '%::%' OR e.extra LIKE ?)",
                 (
                     kind,
                     f'%"{ARGUMENT_COUNT_KEY}"%',
                     f'%"{CLAIMED_ENDPOINT_KEY}"%',
                     f'%"{INHERITED_ENDPOINT_KEY}"%',
+                    f'%"{_COLLISION_ENDPOINT_KEY}"%',
                 ),
             ).fetchall():
                 extra = _load_edge_extra(row["extra"])
-                count = _argument_count(extra)
-                if count is None or java_params_accept(row["params"], count):
+                if _argument_count(extra) is None or any(
+                    key in extra for key in _RESOLVER_BOUND_KEYS
+                ):
                     continue
-                if any(key in extra for key in _RESOLVER_BOUND_KEYS):
+                collision = extra.get(_COLLISION_ENDPOINT_KEY)
+                written = collision if isinstance(collision, str) else row["endpoint"]
+                if not _is_path_qualified(written):
                     continue
-                owner, _, method = row["endpoint"].rpartition(".")
-                work.append((column, row, extra, row["endpoint"], owner, method))
+                written = self._collision_base(written)
+                owner, dot, method = written.rpartition(".")
+                if dot:
+                    work.append((column, row, extra, written, owner, method))
+            seen_edges = {item[1]["id"] for item in work}
             # Only a fixed column name reaches the SQL text.
             for row in conn.execute(
                 f"SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e "  # noqa: S608
@@ -3862,6 +3905,8 @@ class GraphStore:
                     f'%"{INHERITED_ENDPOINT_KEY}"%',
                 ),
             ).fetchall():
+                if row["id"] in seen_edges:
+                    continue
                 extra = _load_edge_extra(row["extra"])
                 managed = extra.get(INHERITED_ENDPOINT_KEY)
                 claimed = extra.get(CLAIMED_ENDPOINT_KEY)
@@ -3909,13 +3954,28 @@ class GraphStore:
         for column, row, extra, written, owner, method in work:
             target: Optional[str] = None
             arguments = _argument_count(extra)
-            if (
+            if arguments is not None and inheritance.is_java_class(owner):
+                candidates = inheritance.java_call_candidates(owner, method, arguments)
+                if candidates and candidates[0].rpartition(".")[0] != owner:
+                    target = self._collision_base(candidates[0])
+            elif (
                 inheritance.is_class(owner)
                 and inheritance.method_of(owner, method, arguments) is None
             ):
                 target = inheritance.inherited_method(owner, method, arguments)
             if target is not None:
-                desired = dict(extra)
+                if (
+                    extra.get(_COLLISION_ENDPOINT_KEY) == target
+                    and extra.get(INHERITED_ENDPOINT_KEY) == written
+                    and CLAIMED_ENDPOINT_KEY not in extra
+                ):
+                    # This ancestor overload family is already tracked; the
+                    # collision pass below refreshes its compatible identities.
+                    continue
+                desired = (
+                    _bound_collision_extra(extra)
+                    if _COLLISION_ENDPOINT_KEY in extra else dict(extra)
+                )
                 desired[INHERITED_ENDPOINT_KEY] = written
                 desired.pop(CLAIMED_ENDPOINT_KEY, None)
                 if row["endpoint"] != target or desired != extra:
@@ -3925,7 +3985,10 @@ class GraphStore:
             elif INHERITED_ENDPOINT_KEY in extra:
                 # The move no longer holds: put back what a fresh parse writes.
                 # The settle pass then treats it as it treats any other edge.
-                restored = dict(extra)
+                restored = (
+                    _bound_collision_extra(extra)
+                    if _COLLISION_ENDPOINT_KEY in extra else dict(extra)
+                )
                 del restored[INHERITED_ENDPOINT_KEY]
                 reverts.setdefault(column, []).append((
                     written,

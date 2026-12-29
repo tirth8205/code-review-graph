@@ -79,15 +79,15 @@ def _strip_type(raw: str) -> str:
     return text.strip()
 
 
-def java_params_accept(params: Optional[str], count: int) -> bool:
-    """Can a Java method with parameter list *params* take *count* arguments?
+def java_params_rank(params: Optional[str], count: int) -> int:
+    """Return 1 for possible fixed arity, 2 for expanded varargs, 0 for mismatch.
 
-    True when *params* does not read as a parameter list: only a clear mismatch
-    may move a call.
+    Equal arity varargs may receive an array directly. Unknown parameter lists
+    are conservative candidates: the graph does not resolve argument types.
     """
     text = _JAVA_LITERAL_OR_COMMENT.sub(" ", params or "").strip()
     if not (text.startswith("(") and text.endswith(")")):
-        return True
+        return 1
     declared: list[str] = [""]
     depth = 0
     for char in text[1:-1]:
@@ -100,14 +100,16 @@ def java_params_accept(params: Optional[str], count: int) -> bool:
             depth -= 1
         declared[-1] += char
     if depth != 0:
-        return True
+        return 1
     # ``Doc this`` names the receiver, not an argument.
     declared = [
         one for one in declared if one.strip() and not _JAVA_RECEIVER_PARAMETER.search(one)
     ]
-    if declared and "..." in declared[-1]:
-        return count >= len(declared) - 1
-    return count == len(declared)
+    if count == len(declared):
+        return 1
+    if declared and "..." in declared[-1] and count >= len(declared) - 1:
+        return 2
+    return 0
 
 
 class InheritanceIndex:
@@ -180,7 +182,7 @@ class InheritanceIndex:
         # the last dot.
         self._methods: dict[tuple[str, str], str] = {}
         # The parameter lists of every Java method of that name in that class.
-        self._java_params: dict[tuple[str, str], list[Optional[str]]] = {}
+        self._java_params: dict[tuple[str, str], list[tuple[str, Optional[str]]]] = {}
         for row in conn.execute(
             "SELECT qualified_name, name, language, params FROM nodes "
             "WHERE kind IN ('Function', 'Test') AND parent_name IS NOT NULL"
@@ -190,7 +192,9 @@ class InheritanceIndex:
                 key = (owner, row["name"])
                 self._methods.setdefault(key, row["qualified_name"])
                 if row["language"] == "java":
-                    self._java_params.setdefault(key, []).append(row["params"])
+                    self._java_params.setdefault(key, []).append(
+                        (row["qualified_name"], row["params"]),
+                    )
 
         self._raw_parents: dict[str, list[tuple[str, dict]]] = {}
         for row in conn.execute(
@@ -228,9 +232,59 @@ class InheritanceIndex:
         if found is None or arguments is None:
             return found
         overloads = self._java_params.get((class_name, method))
-        if overloads and not any(java_params_accept(p, arguments) for p in overloads):
-            return None
+        if overloads:
+            return next(iter(self._java_methods_at(class_name, method, arguments)[1]), None)
         return found
+
+    def _java_methods_at(
+        self, class_name: str, method: str, arguments: int,
+    ) -> tuple[int, list[str]]:
+        ranked = [
+            (java_params_rank(params, arguments), identity)
+            for identity, params in self._java_params.get((class_name, method), ())
+        ]
+        best = min((rank for rank, _ in ranked if rank), default=0)
+        return best, [identity for rank, identity in ranked if rank == best and best]
+
+    def is_java_class(self, class_name: str) -> bool:
+        return class_name in self._classes and self._classes[class_name][2] == "java"
+
+    def java_call_candidates(
+        self, class_name: str, method: str, arguments: int, *, include_self: bool = True,
+    ) -> list[str]:
+        """Arity-compatible identities in the nearest class for the best phase.
+
+        Fixed arity is tried before expanded varargs (JLS 15.12.2). Types and
+        Java's most-specific rule are not modeled; same-phase candidates in
+        the nearest class remain ambiguous. A branching chain still uses the
+        existing conservative inheritance lookup.
+        """
+        current = class_name
+        seen = {current}
+        expanded: list[str] = []
+        for depth in range(_MAX_DEPTH):
+            if depth or include_self:
+                rank, candidates = self._java_methods_at(current, method, arguments)
+                if rank == 1:
+                    return candidates
+                if rank == 2 and not expanded:
+                    expanded = candidates
+            parents, unknown = self._parents_of(current)
+            if len(parents) > 1:
+                inherited = self._only_declaration(current, method, arguments)
+                if inherited is not None:
+                    owner = inherited.rpartition(".")[0]
+                    rank, candidates = self._java_methods_at(owner, method, arguments)
+                    if rank == 1 or not expanded:
+                        return candidates
+                break
+            if not parents or parents[0] in seen or (
+                unknown and self._classes[current][2] not in _SINGLE_SUPERCLASS
+            ):
+                break
+            current = parents[0]
+            seen.add(current)
+        return expanded
 
     def resolve_type(
         self, raw: str, context_file: str, language: str,
