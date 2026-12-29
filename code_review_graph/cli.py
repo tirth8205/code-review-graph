@@ -1009,6 +1009,28 @@ _GRAPH_TOOL_COMMANDS = {
     "refactor",
 }
 
+#: ``query`` and ``search`` answer with hits. With ``--detail-level terse``
+#: their exit code says whether there were any, so a script can branch on it
+#: without reading the output. The other levels keep exit 0 once the query ran.
+_HIT_COMMANDS = frozenset({"query", "search"})
+
+#: Exit code for a terse ``query`` when the target name means more than one node.
+EXIT_AMBIGUOUS = 3
+
+#: Exit code for a terse ``query`` or ``search`` when nothing matched.
+EXIT_NOT_FOUND = 4
+
+_QUERY_DETAIL_LEVELS = ("standard", "minimal", "terse")
+_QUERY_DETAIL_HELP = (
+    "standard (default): full JSON; minimal: smaller JSON; terse: one "
+    "'<path>:<line>  <name>' line per hit, the path from the repository root"
+)
+_HIT_EXIT_CODES_HELP = (
+    "Exit codes with --detail-level terse: 0 hits; 1 error; 2 bad usage; 3 the "
+    "query target means more than one symbol; 4 nothing matched. Other levels "
+    "exit 0 once the query ran, as before."
+)
+
 
 _PATH_REPO_COMMANDS = frozenset({
     "context-history",
@@ -1158,17 +1180,76 @@ def _handle_context_history(args) -> None:
         print(f"\nRecording is off. Set {ch.HISTORY_ENV}=1 to add new calls.")
 
 
+def _answer_exit_code(result: dict) -> int:
+    """The exit code for a terse ``query`` or ``search`` answer.
+
+    0 for hits, 3 for a target that means more than one node, 4 when
+    nothing matched, and 1 for an answer that is an error.
+    """
+    status = result.get("status")
+    if status == "ambiguous":
+        return EXIT_AMBIGUOUS
+    if status == "not_found":
+        return EXIT_NOT_FOUND
+    if status == "error":
+        return 1
+    if result.get("skipped") is True:
+        # callers_of on a common builtin such as ``map`` searched nothing, so
+        # it must not say nothing matched; the note on stderr says why.
+        return 0
+    if result.get("search_incomplete") is True:
+        # path_to stopped at its visit limit, so a route may still exist: that
+        # is not "nothing matched". The note on stderr says so.
+        return 0
+    if result.get("pattern") == "path_to" and result.get("target") == result.get("to"):
+        # A node reaches itself in no hops: an answer, not a miss.
+        return 0
+    count = result.get("result_count")
+    if status == "ok" and isinstance(count, int) and not isinstance(count, bool) and count == 0:
+        return EXIT_NOT_FOUND
+    return 0
+
+
+def _print_terse_answer(result: dict) -> None:
+    """Print a terse answer: one row per line on stdout, notes on stderr.
+
+    stdout holds only rows, so it can be read line by line. For an ambiguous
+    target the rows are the nodes it could mean.
+    """
+    status = result.get("status")
+    if status == "error":
+        message = result.get("error") or result.get("summary") or "the query failed"
+        print(f"Error: {message}", file=sys.stderr)
+        return
+    for key in ("summary", "confidence"):
+        note = result.get(key)
+        if isinstance(note, str) and note:
+            print(note, file=sys.stderr)
+    sys.stderr.flush()
+    rows = result.get("candidates" if status == "ambiguous" else "results") or []
+    for row in rows:
+        if isinstance(row, str):
+            print(row)
+
+
 def _run_graph_tool_command(args, repo_root: Path) -> None:
-    """Run one graph-tool CLI wrapper and emit exactly one JSON value."""
+    """Run one graph-tool CLI wrapper and emit its answer.
+
+    Every command prints exactly one JSON value, except ``query`` and
+    ``search`` with ``--detail-level terse``, which print one row per line
+    and exit with :func:`_answer_exit_code`.
+    """
     from . import tools
 
     root = str(repo_root)
+    detail = getattr(args, "detail_level", None) if args.command in _HIT_COMMANDS else None
     if args.command == "query":
         result = tools.query_graph(
             pattern=args.pattern,
             target=args.target,
             repo_root=root,
             **({"to": args.to} if args.to else {}),
+            **({"detail_level": detail} if detail else {}),
             **({"depth": args.depth} if args.depth is not None else {}),
         )
     elif args.command == "impact":
@@ -1188,6 +1269,7 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             kind=args.kind,
             limit=args.limit,
             repo_root=root,
+            **({"detail_level": detail} if detail else {}),
         )
     elif args.command == "flows":
         result = tools.list_flows(
@@ -1238,7 +1320,15 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             file_pattern=args.path,
             repo_root=root,
         )
-    print(json.dumps(result, indent=2, default=str))
+    if detail != "terse":
+        # The JSON levels keep their exit code: 0 once the query ran.
+        print(json.dumps(result, indent=2, default=str))
+        return
+    _print_terse_answer(result)
+    code = _answer_exit_code(result)
+    if code:
+        sys.stdout.flush()
+        raise SystemExit(code)
 
 
 #: Exit code for "another writer holds the lock; nothing was done".
@@ -2534,7 +2624,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Graph tool wrappers
-    query_cmd = sub.add_parser("query", help="Query graph relationships")
+    query_cmd = sub.add_parser(
+        "query", help="Query graph relationships", epilog=_HIT_EXIT_CODES_HELP,
+    )
     from .constants import QUERY_PATTERNS
 
     query_cmd.add_argument(
@@ -2546,6 +2638,10 @@ def build_parser() -> argparse.ArgumentParser:
     query_cmd.add_argument("target", help="Node name, qualified name, or file path")
     query_cmd.add_argument(
         "--to", default=None, help="For path_to: the node or file to reach",
+    )
+    query_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
     )
     query_cmd.add_argument(
         "--depth", type=_positive_int, default=None,
@@ -2580,7 +2676,9 @@ def build_parser() -> argparse.ArgumentParser:
     impact_cmd.add_argument("--base", default="HEAD~1")
     impact_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
-    search_cmd = sub.add_parser("search", help="Search graph entities")
+    search_cmd = sub.add_parser(
+        "search", help="Search graph entities", epilog=_HIT_EXIT_CODES_HELP,
+    )
     search_cmd.add_argument("query", help="Search string")
     search_cmd.add_argument(
         "--kind",
@@ -2591,6 +2689,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     search_cmd.add_argument("--limit", type=_positive_int, default=20)
+    search_cmd.add_argument(
+        "--detail-level", choices=_QUERY_DETAIL_LEVELS, default=None,
+        help=_QUERY_DETAIL_HELP,
+    )
     search_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
 
     flows_cmd = sub.add_parser("flows", help="List stored execution flows")

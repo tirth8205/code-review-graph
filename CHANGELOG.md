@@ -4,6 +4,26 @@
 
 ### Added
 
+- A short answer form, `detail_level="terse"`, for `query_graph_tool` and
+  `semantic_search_nodes_tool`, and `--detail-level terse` for the `query` and
+  `search` commands. Each hit is one row, `<path>:<line>  <name>`: the file's
+  path from the repository root, the line, and the name without its file
+  part, such as `pkg/core.py:9  entry`. The path is always the file of the
+  node the row names, so `<path>::<name>` from a row (or the path alone, for
+  a file's row) can be sent back as a target. A name with no node, such as
+  a call to `len`, shows where it is used and ends in `(unresolved)`, so it
+  is never taken for a symbol of the same name in that file. For
+  `callers_of` and `references_to` the line is the call site. For
+  `callees_of` and `imports_of` the row is where the node called or imported
+  starts, so a node called or imported more than once is one row, and the
+  summary says how many repeats were dropped. An ambiguous
+  target lists its candidates the same way. A control character in a path is
+  shown as a `\u{...}` escape, not dropped, so a row never names another file.
+  The command prints only the rows
+  on stdout and its notes on stderr. With `--detail-level terse`, `query` exits 3 when the
+  target means more than one symbol, `query` and `search` exit 4 when nothing
+  matched, and an error answer exits 1. `minimal` and `standard` answers, and
+  their exit codes, do not change.
 - `build` and `update` end with a short summary, and
   `build_or_update_graph_tool` returns it as `build_summary`. It says how many
   source files no parser reads, with the top extensions; names up to five
