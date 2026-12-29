@@ -134,6 +134,11 @@
 
 ### Fixed
 
+- In Python, JavaScript and TypeScript, a call on a parameter or local
+  variable that has the same name as an imported or file-level function no
+  longer links to that function (#1355). The call stays unresolved. When a
+  nested function or class of that name hides it, the call links to the
+  nested one. Files take this up when they next change, or on a full build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
