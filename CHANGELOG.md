@@ -146,9 +146,10 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
-- In TypeScript and TSX, calls like `xs.map()` on a typed array or a
-  `const` array literal no longer point to an unrelated imported class.
-  Rebuild existing graphs to pick up the receiver types (#1378).
+- In TypeScript and TSX, calls like `m.get()` on a `Map`, `xs.map()` on an
+  array, or a call on a `const` made with `new`, no longer point to a
+  same-named method of an unrelated imported class (#1378). The parser epoch
+  is now 2, so the next `update` parses every file again once.
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
 - A rename preview that finds nothing now says whether the graph is empty, out

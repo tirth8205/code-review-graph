@@ -833,3 +833,29 @@ def test_collection_calls_do_not_belong_to_an_imported_class(tmp_path, ext):
         }
     finally:
         store.close()
+
+
+def test_collection_field_and_inherited_new_in_typescript(tmp_path):
+    """A ``Map`` field is not the imported class, and ``new Sub()`` finds the
+    method ``Sub`` inherits. Added in PR #1380."""
+    store = _build(tmp_path, {
+        "base.ts": "export class Base { get(k: string) {} }\n",
+        "sub.ts": "import { Base } from './base';\nexport class Sub extends Base {}\n",
+        "main.ts": (
+            "import { Base } from './base';\n"
+            "import { Sub } from './sub';\n"
+            "class Holder {\n"
+            "  private seen: Map<string, Base> = new Map();\n"
+            "  look() { this.seen.get('x'); }\n"
+            "}\n"
+            "function made() { const s = new Sub(); s.get('x'); }\n"
+        ),
+    })
+    try:
+        calls = {
+            row["source"].split("::")[-1]: row["target"].split("::")[-1]
+            for row in _edges(store) if row["extra"].get("receiver")
+        }
+        assert calls == {"Holder.look": "get", "made": "Base.get"}
+    finally:
+        store.close()
