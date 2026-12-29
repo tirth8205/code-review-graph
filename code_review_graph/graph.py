@@ -3863,35 +3863,50 @@ class GraphStore:
         pass settled earlier. Returns the number of edges changed. See: #984
         """
         conn = self._conn
+        # Most settled edges name a class with no parent. Read this first so
+        # we need not decode their extras, nor build the inheritance index.
+        with_parents = {
+            row[0] for row in conn.execute(
+                "SELECT DISTINCT source_qualified FROM edges WHERE kind = 'INHERITS'"
+            )
+        }
         work: list[tuple[str, sqlite3.Row, dict, str, str, str]] = []
         for kind, column in (
             ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
         ):
-            for row in conn.execute(
-                f"SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e "  # noqa: S608
-                f"WHERE e.kind = ? AND e.extra LIKE ? AND e.extra NOT LIKE ? "
-                f"AND e.extra NOT LIKE ? AND (e.{column} LIKE '%::%' OR e.extra LIKE ?)",
-                (
-                    kind,
-                    f'%"{ARGUMENT_COUNT_KEY}"%',
-                    f'%"{CLAIMED_ENDPOINT_KEY}"%',
-                    f'%"{INHERITED_ENDPOINT_KEY}"%',
-                    f'%"{_COLLISION_ENDPOINT_KEY}"%',
-                ),
-            ).fetchall():
-                extra = _load_edge_extra(row["extra"])
-                if _argument_count(extra) is None or any(
-                    key in extra for key in _RESOLVER_BOUND_KEYS
-                ):
-                    continue
-                collision = extra.get(_COLLISION_ENDPOINT_KEY)
-                written = collision if isinstance(collision, str) else row["endpoint"]
-                if not _is_path_qualified(written):
-                    continue
-                written = self._collision_base(written)
-                owner, dot, method = written.rpartition(".")
-                if dot:
-                    work.append((column, row, extra, written, owner, method))
+            if with_parents:
+                for row in conn.execute(
+                    f"SELECT e.id, e.{column} AS endpoint, e.extra FROM edges e "  # noqa: S608
+                    f"WHERE e.kind = ? AND e.extra LIKE ? AND e.extra NOT LIKE ? "
+                    f"AND e.extra NOT LIKE ? AND (e.{column} LIKE '%::%' OR e.extra LIKE ?)",
+                    (
+                        kind,
+                        f'%"{ARGUMENT_COUNT_KEY}"%',
+                        f'%"{CLAIMED_ENDPOINT_KEY}"%',
+                        f'%"{INHERITED_ENDPOINT_KEY}"%',
+                        f'%"{_COLLISION_ENDPOINT_KEY}"%',
+                    ),
+                ).fetchall():
+                    # A collision can hide the original qualified owner in
+                    # extra; otherwise the endpoint already tells us its class.
+                    if (
+                        f'"{_COLLISION_ENDPOINT_KEY}"' not in row["extra"]
+                        and row["endpoint"].rpartition(".")[0] not in with_parents
+                    ):
+                        continue
+                    extra = _load_edge_extra(row["extra"])
+                    if _argument_count(extra) is None or any(
+                        key in extra for key in _RESOLVER_BOUND_KEYS
+                    ):
+                        continue
+                    collision = extra.get(_COLLISION_ENDPOINT_KEY)
+                    written = collision if isinstance(collision, str) else row["endpoint"]
+                    if not _is_path_qualified(written):
+                        continue
+                    written = self._collision_base(written)
+                    owner, dot, method = written.rpartition(".")
+                    if dot and owner in with_parents:
+                        work.append((column, row, extra, written, owner, method))
             seen_edges = {item[1]["id"] for item in work}
             # Only a fixed column name reaches the SQL text.
             for row in conn.execute(
@@ -3933,13 +3948,6 @@ class GraphStore:
         if not work:
             return 0
 
-        # Most settled edges name a class with no parent; then there is nothing
-        # to walk, and the full index need not be read.
-        with_parents = {
-            row[0] for row in conn.execute(
-                "SELECT DISTINCT source_qualified FROM edges WHERE kind = 'INHERITS'"
-            )
-        }
         work = [
             item for item in work
             if item[4] in with_parents or INHERITED_ENDPOINT_KEY in item[2]

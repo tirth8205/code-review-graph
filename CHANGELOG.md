@@ -134,6 +134,11 @@
 
 ### Fixed
 
+- Java: a call that only an inherited method can take, such as `d.text()`
+  when `Doc` has `text(String)` and its superclass has `text()`, now links to
+  the superclass method, not to `Doc.text`. Only the number of arguments is
+  compared, not their types. The next update parses an older graph again,
+  or asks for a rebuild if the graph is large (#1356).
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
@@ -225,17 +230,6 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
-
-### Fixed
-
-- Java: a call that only an inherited overload fits, such as `d.text()` when
-  `Doc` declares `text(String)` and its superclass `text()`, now links to the
-  ancestor's method and no longer to `Doc.text`. The number of arguments is
-  compared, not their types. Fixed-arity candidates precede definitely
-  expanded varargs; overloads of the same name retain their compatible
-  identities. A superclass in the default package is found by its folder.
-  Existing graphs reparse once on update when small enough, otherwise
-  rebuild the graph to update stored calls (#1356).
 
 ## [2.4.0.1] - 2026-12-15
 

@@ -180,6 +180,9 @@ wrote `<path>::Leaf.handle` and only `Alpha` declares `handle`, the target becom
 checks the move again. When the bare-name resolver binds a call this way, `extra.inherited_through`
 names the class the call went through. Both are `INFERRED`.
 
+`extra.argument_count` records how many arguments a Java call with a receiver passes; it is
+left out when one stored edge represents two calls with different argument counts.
+
 | Kind | Source -> target | Notes |
 |---|---|---|
 | CALLS | caller -> called function | Target may be a bare name until a resolver qualifies it; `target_resolution` records which. Spring AOP advice gets a call to each method its pointcut matches, with `extra.pointcut_kind` and `extra.advice_kind` (`aop_resolver.py`). `new X()` in C#, JavaScript and TypeScript, and a PHP class taken from the Laravel container (`app(X::class)` and the like), is a call to the class `X` |

@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from code_review_graph import graph as graph_module
 from code_review_graph.graph import GraphStore
+from code_review_graph.inheritance import java_params_rank
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
@@ -369,6 +371,28 @@ def test_java_ancestor_that_cannot_take_the_arguments_is_passed_over(tmp_path):
         store.close()
 
     assert row["target"] == f"{root}/src/Root.java::Root.text"
+
+
+@pytest.mark.parametrize("params", [
+    "(java.util.Map<String, Integer> counts)",
+    '(@Named("a, b") String value)',
+    '(@Named("), x") String value)',
+    "(final int[] values /* one, two */)",
+    "(Doc this, String value)",
+], ids=["generic", "annotation-comma", "annotation-bracket", "comment", "receiver"])
+def test_java_params_rank_counts_only_declared_parameters(params):
+    assert java_params_rank(params, 0) == 0
+    assert java_params_rank(params, 1) == 1
+    assert java_params_rank(params, 2) == 0
+
+
+def test_java_params_rank_distinguishes_fixed_from_expanded_varargs():
+    assert java_params_rank("(String... parts)", 0) == 2
+    assert java_params_rank("(String... parts)", 1) == 1
+    assert java_params_rank("(String... parts)", 3) == 2
+    assert java_params_rank("(int count, String... parts)", 0) == 0
+    assert java_params_rank("(int count, String... parts)", 1) == 2
+    assert java_params_rank("(int count, String... parts)", 2) == 1
 
 
 @pytest.mark.parametrize("params, call", [
@@ -844,7 +868,7 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
         "public String text(String a, String b) { return null; }",
     ),
 ], ids=["colliding-subclass", "fixed-before-varargs", "colliding-ancestor"])
-def test_java_review_overload_resolution(tmp_path, base_methods, doc_methods):
+def test_java_compatible_ancestor_overload_wins(tmp_path, base_methods, doc_methods):
     store = _build(tmp_path, {
         "src/Base.java": f"public class Base {{ {base_methods} }}",
         "src/Doc.java": f"public class Doc extends Base {{ {doc_methods} }}",
@@ -864,7 +888,7 @@ def test_java_review_overload_resolution(tmp_path, base_methods, doc_methods):
         store.close()
 
 
-def test_java_review_same_file_collision_reaches_ancestor(tmp_path):
+def test_java_same_file_collision_reaches_ancestor(tmp_path):
     store = _build(tmp_path, {
         "src/Base.java": "class Base { String text() { return null; } }",
         "src/Doc.java": (
@@ -883,7 +907,7 @@ def test_java_review_same_file_collision_reaches_ancestor(tmp_path):
         store.close()
 
 
-def test_java_review_ancestor_ambiguity_keeps_only_compatible_overloads(tmp_path):
+def test_java_ancestor_ambiguity_keeps_only_compatible_overloads(tmp_path):
     store = _build(tmp_path, {
         "src/Base.java": (
             "class Base {\n"
@@ -904,7 +928,7 @@ def test_java_review_ancestor_ambiguity_keeps_only_compatible_overloads(tmp_path
         store.close()
 
 
-def test_java_review_fixed_ancestor_added_and_removed_without_reparsing_caller(tmp_path):
+def test_java_fixed_ancestor_added_and_removed_without_reparsing_caller(tmp_path):
     root = tmp_path.resolve()
     base = "class Base { String text() { return null; } }"
     empty = "class Base {}"
@@ -934,7 +958,7 @@ def test_java_review_fixed_ancestor_added_and_removed_without_reparsing_caller(t
         store.close()
 
 
-def test_java_review_equal_arity_varargs_can_receive_array(tmp_path):
+def test_java_equal_arity_varargs_can_receive_array(tmp_path):
     store = _build(tmp_path, {
         "src/Base.java": "class Base { String text() { return null; } }",
         "src/Doc.java": (
@@ -951,7 +975,7 @@ def test_java_review_equal_arity_varargs_can_receive_array(tmp_path):
         store.close()
 
 
-def test_java_review_colliding_ancestor_identity_tracks_changed_parameters(tmp_path):
+def test_java_colliding_ancestor_identity_tracks_changed_parameters(tmp_path):
     root = tmp_path.resolve()
     two = (
         "class Base {\n"
@@ -979,5 +1003,48 @@ def test_java_review_colliding_ancestor_identity_tracks_changed_parameters(tmp_p
             snapshot = _snapshot(store)
             store.refresh_target_resolution()
             assert _snapshot(store) == snapshot
+    finally:
+        store.close()
+
+
+
+@pytest.mark.parametrize("with_parent", [False, True], ids=["no-parents", "one-subclass"])
+def test_java_inheritance_pass_skips_decoding_unrelated_calls(tmp_path, monkeypatch, with_parent):
+    root = tmp_path.resolve()
+    files = {
+        "src/Plain.java": (
+            "class Plain { void target() {} void run() {\n"
+            + " this.target();\n" * 100
+            + "} }\n"
+        ),
+    }
+    if with_parent:
+        files.update({
+            "src/Base.java": "class Base { void text() {} }",
+            "src/Doc.java": (
+                "class Doc extends Base { void text(String s) {} "
+                "void run() { this.text(); } }"
+            ),
+        })
+    store = _build(root, files)
+    try:
+        unrelated = [
+            row for row in _calls(store)
+            if row["source"].endswith("Plain.run")
+        ]
+        assert len(unrelated) == 100
+        assert all(row["extra"].get("argument_count") == 0 for row in unrelated)
+        before = _snapshot(store)
+        decode = graph_module._load_edge_extra
+        decoded = []
+
+        def record(raw):
+            decoded.append(raw)
+            return decode(raw)
+
+        monkeypatch.setattr(graph_module, "_load_edge_extra", record)
+        assert store._resolve_inherited_endpoints() == 0
+        assert len(decoded) == (1 if with_parent else 0)
+        assert _snapshot(store) == before
     finally:
         store.close()
