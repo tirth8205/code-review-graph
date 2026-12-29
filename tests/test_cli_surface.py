@@ -545,11 +545,12 @@ LONG_RUNNING: dict[str, list[str]] = {
 
 #: Covered by ``--help`` only. ``daemon start``/``restart`` fork a real
 #: background watcher and ``daemon stop`` reaches for a PID file, so running
-#: them for real is machine state this suite refuses to create. The three
-#: hook commands read one event from stdin and have their own tests.
+#: them for real is machine state this suite refuses to create. The hook
+#: commands read one event from stdin, or start a background update, and have
+#: their own tests.
 HELP_ONLY: tuple[str, ...] = (
     "daemon start", "daemon restart", "daemon stop",
-    "enrich", "hook-update", "hook-status",
+    "enrich", "hook-update", "hook-status", "hook-sync",
 )
 
 #: ``embed`` succeeds only where the optional embedding stack is installed and

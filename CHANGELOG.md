@@ -27,6 +27,27 @@
 
 ### Changed
 
+- The git hooks now update the graph in the background, so a commit, branch
+  switch, merge, pull or rebase no longer waits for it. They run the new
+  hook-only command `hook-sync`, which starts the update on its own at low
+  priority (`nice` on Linux and macOS, below normal on Windows), writes what
+  it did to `hook-sync.log` in the graph's folder, and stops after
+  `CRG_HOOK_TIMEOUT` seconds when you set it. Each update covers flows and
+  communities too, as `update` does. The `post-checkout`, `post-merge` and
+  `post-rewrite` hooks return at once. The `pre-commit` hook waits 5 seconds
+  at most before it shows the risk summary: a quick update is in the summary,
+  and a slow one goes on after the commit, and the hook says so. Hooks that
+  fire back to back run one update, with at most one more waiting, on Windows
+  too. An update runs again when HEAD or your files change while it runs, so
+  an edit that the edit hook skipped meanwhile is not lost. On Linux and
+  macOS it also waits for any other update of the graph rather than skip;
+  Windows has no such lock, so there an edit hook or `watch` can still write
+  at the same time.
+  The update does not run when `.code-review-graph` is a link, and it does
+  not use a log or lock file that is a link.
+  Run `install` again to switch hooks from older releases; `install`,
+  `uninstall` and `doctor` still know those, and `doctor` now warns when the
+  last background update failed or was stopped.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
@@ -43,6 +64,10 @@
 
 ### Fixed
 
+- A `write.lock` that is a link, or has a second name, is no longer opened.
+  Taking the graph's write lock used to empty the file the link pointed to,
+  and a repository can ship that file in `.code-review-graph`. The command now
+  logs a warning and runs without the lock.
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

@@ -350,7 +350,8 @@ The Claude Code config `install` writes uses two events: `PostToolUse` (runs
 Claude Code settings. `install --steering` adds a third, opt-in event,
 `PreToolUse`, that runs `code-review-graph enrich` before each search and read;
 `install --no-steering` removes it. `--help` does not list `hook-update`,
-`hook-status` or `enrich`, because only hooks call them, but they still run.
+`hook-status`, `hook-sync` or `enrich`, because only hooks call them, but they
+still run.
 
 Each hook runs the copy of code-review-graph that ran `install`, by the full
 path of its Python (or `uvx` when `install` ran from `uvx` or a `uv tool`
@@ -373,24 +374,61 @@ database, so it counts only as the graph of the repository it was built for.
 `install` writes a `pre-commit` hook to the directory reported by
 `git rev-parse --git-path hooks`: usually `.git/hooks`, but `core.hooksPath`
 (for example `.husky`) and submodules are covered too. It runs
-`update --quiet` and then `detect-changes --brief`, so a commit shows only the
-risk summary. An existing shell hook is appended to, not overwritten. A hook in
-another language, such as Python or Node, is left unchanged with a warning, so
-call the two commands below from it yourself. If husky or pre-commit manages
+`hook-sync --max-wait 5` and then `detect-changes --brief`, so a commit shows
+only the risk summary. `hook-sync` starts the graph update in the background
+(see below) and waits 5 seconds at most for it. A quick update is in the
+summary. A slow one goes on after the commit, and so does one that must wait
+for another update to finish. The summary then reads the graph as it is, and
+the hook says so. The hook never waits for another update of the graph. An
+existing shell hook is appended to, not overwritten. A hook in another
+language, such as Python or Node, is left unchanged with a warning, so call the
+two commands below from it yourself. If husky or pre-commit manages
 your hooks, you can add the two commands there instead:
 
 ```sh
-code-review-graph update --quiet
+code-review-graph hook-sync --max-wait 5
 code-review-graph detect-changes --brief
 ```
 
 `install` also appends `post-checkout`, `post-merge` and `post-rewrite` hooks
-that run `code-review-graph update --quiet` after a branch checkout, a merge,
+that run `code-review-graph hook-sync` after a branch checkout, a merge,
 a rebase and `commit --amend`. With a hook manager, add that command to the
 same three hooks, and run it from `post-checkout` only when its third argument
 is `1`. Do the same from an
 existing hook written in a language other than shell, which `install` leaves
 unchanged.
+
+`hook-sync` starts the update in the background and returns at once, so Git
+does not wait for it (the pre-commit hook waits 5 seconds at most). The update:
+
+- runs on its own, so closing the terminal does not stop it;
+- runs at low priority (`nice` on Linux and macOS, below normal on Windows);
+- updates flows and communities too, as `update` does;
+- runs one at a time, on Windows too. Hooks that fire back to back start at
+  most one more update, which waits for the first; the rest are not needed and
+  stop at once;
+- waits for any other update of the graph to finish. On Windows the graph has
+  no such lock, so an edit hook, `watch` or an `update` you run can write at
+  the same time;
+- runs again when a commit lands or your files change while it runs, since an
+  edit hook skips while it writes;
+- stops after `CRG_HOOK_TIMEOUT` seconds when you set it. The next update
+  finishes the work;
+- writes one line per step to `hook-sync.log` in the graph's folder
+  (`.code-review-graph/` unless you moved it). The log moves to
+  `hook-sync.log.1` when it grows past 1 MB. Each warning and error takes one
+  line too;
+- does not run when `.code-review-graph` is a link, as a checkout could make
+  it write anywhere. To keep the graph elsewhere, use `--data-dir` or
+  `CRG_DATA_DIR`. A log or lock file that is a link is not used: the update
+  then writes no log, or runs without that lock.
+
+`code-review-graph doctor` warns when the last background update failed or was
+stopped. To run the same update and wait for it, run
+`code-review-graph hook-sync --foreground`. It exits with 75 when an update is
+already waiting to run, as that one will do the work. Hooks written by older
+releases ran `update --quiet` while Git waited; `doctor` says so, and running
+`install` again replaces them.
 
 The hook skips linked worktrees, so a commit there cannot silently build a
 second graph for another branch. It finds the git dir with
@@ -565,6 +603,10 @@ exit `75` (`EX_TEMPFAIL`).
 - A filesystem that does not support `flock` is not reported as another writer.
   The run logs a warning and goes ahead without the lock, so overlapping runs
   are not skipped there.
+- A `write.lock` that is a link, or has a second name, is not opened, so a
+  repository cannot make a build empty another file. The run logs a warning
+  and goes ahead without the lock. Delete that `write.lock` to get the lock
+  back.
 
 ## Large repositories
 
@@ -783,9 +825,10 @@ on first use. Nothing else is needed.
 
 - With hooks installed, `hook-update` updates the edited file's repository
   after each Edit/Write (see *How the hooks work* for which repositories it
-  touches), the pre-commit hook runs `update --quiet` before each commit, and
-  the post-checkout, post-merge and post-rewrite hooks run it after a branch
-  switch, a merge, a rebase and an amend (not in linked worktrees).
+  touches), and the git hooks update it in the background before each commit
+  and after a branch switch, a merge, a rebase and an amend (not in linked
+  worktrees). A background update can take a moment to finish; see
+  `.code-review-graph/hook-sync.log` for what it did.
 - `code-review-graph doctor` says whether the graph was built at HEAD, whether
   the last build finished, and which hooks are installed.
 - Run `code-review-graph update`, or ask the assistant to call

@@ -45,10 +45,11 @@ Properties this relies on, all of them deliberate:
   description, so a probe from a second descriptor cannot silently drop a lock
   this process already holds.
 * **Never through a link.** The data folder can come with a clone, so a link
-  at the lock file's name is replaced with a plain file, not followed. A
-  watcher keeps one lock for days, and a checkout can swap its data folder
-  for a link meanwhile, so the lock notes the folder it first saw and
-  refuses to open through any other.
+  at the lock file's name, or a hard link that gives another file that name,
+  is replaced with a plain file, not followed: the holder's PID would empty
+  the file it points to. A watcher keeps one lock for days, and a checkout can
+  swap its data folder for a link meanwhile, so the lock notes the folder it
+  first saw and refuses to open through any other.
 """
 
 from __future__ import annotations
@@ -116,6 +117,35 @@ def _folder_identity(folder: Path) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+
+def open_plain_file(path: Path, flags: int) -> int:
+    """Open ``path`` only when it is a plain file with one name, never through a link.
+
+    :func:`~code_review_graph.data_links.open_no_follow` refuses a link. A
+    hard link is a second name for another file, so it is refused too.
+
+    Returns a file descriptor. Raises ``OSError`` when it refuses.
+    """
+    fd = open_no_follow(path, flags, 0o644)
+    try:
+        if os.fstat(fd).st_nlink > 1:
+            raise OSError(errno.EPERM, "not a plain file with one name", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_data_file(path: Path, flags: int) -> int:
+    """:func:`open_plain_file`, and refuse a file whose folder is a link too.
+
+    For the files only the Git hooks' background update writes: its log and its
+    own locks.
+    """
+    if is_link(path.parent):
+        raise OSError(errno.ELOOP, "the folder is a link", str(path))
+    return open_plain_file(path, flags)
 
 
 def _flock_supported() -> bool:
