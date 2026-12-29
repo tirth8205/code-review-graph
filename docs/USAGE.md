@@ -450,7 +450,8 @@ Elixir builds link `alias`, `import`, `require` and `use` to a file when exactly
 one indexed module has that name. Calls like `Money.round(amount)` and
 `amount |> Money.round()` follow aliases to a public function with a matching
 argument count. ExUnit `test` blocks in modules using `ExUnit.Case` count as
-tests. A dynamic receiver, an external module or a duplicate module name can
+tests, as do those in a `_test.exs` file whose module uses a case template such
+as `MyApp.DataCase`. A dynamic receiver, an external module or a duplicate module name can
 leave a call unresolved. A bare call through `import` gets a file dependency
 only. Run `update` once to reparse Elixir files in an older graph.
 

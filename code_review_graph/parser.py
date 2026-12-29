@@ -13871,7 +13871,12 @@ class CodeParser:
             for sub in node.children:
                 if sub.type == "arguments":
                     for mod in self._elixir_directive(sub, aliases, ident):
-                        if ident == "use" and mod == "ExUnit.Case" and enclosing_class:
+                        # In a _test.exs file, a case template such as
+                        # MyApp.DataCase stands for ExUnit.Case.
+                        if ident == "use" and enclosing_class and (
+                            mod == "ExUnit.Case"
+                            or (file_path.endswith("_test.exs") and mod.endswith("Case"))
+                        ):
                             aliases["__exunit__"] = enclosing_class
                         edges.append(EdgeInfo(
                             kind="IMPORTS_FROM",

@@ -1,4 +1,4 @@
-"""Elixir module dependencies through the build and update paths (#1322)."""
+"""Elixir module dependencies through the build and update paths (#1322, PR #1385)."""
 
 import sqlite3
 from pathlib import Path
@@ -187,6 +187,26 @@ end
     cases = [n for n in store.get_nodes_by_file(suite) if n.kind == "Test"]
     assert {n.name for n in cases} == {"test invoice rounds", "test cart rounds"}
     assert all(_calls(store, n.qualified_name) == {f"{money}::Shop.Money.round"} for n in cases)
+
+
+def test_case_templates_in_test_files_count_as_suites(tmp_path, store):
+    # Phoenix suites use a case template such as MyApp.DataCase, not ExUnit.Case.
+    money = _write(tmp_path, "lib/money.ex", MONEY)
+    suite = _write(tmp_path, "test/money_test.exs", """defmodule MoneyTest do
+  use MyApp.DataCase, async: true
+  test "rounds", do: Shop.Money.round(1)
+end
+""")
+    helper = _write(tmp_path, "test/support/helper.ex", """defmodule Helper do
+  use MyApp.DataCase
+  test "not a suite", do: Shop.Money.round(1)
+end
+""")
+    _build(tmp_path, store)
+    cases = [n for n in store.get_nodes_by_file(suite) if n.kind == "Test"]
+    assert [n.name for n in cases] == ["test rounds"]
+    assert _calls(store, cases[0].qualified_name) == {f"{money}::Shop.Money.round"}
+    assert not [n for n in store.get_nodes_by_file(helper) if n.kind == "Test"]
 
 
 def test_nested_module_defaults_and_clauses(tmp_path, store):
