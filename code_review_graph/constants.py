@@ -363,6 +363,12 @@ def python_cli_args() -> tuple[str, ...]:
 #: the read path expands it; see ``expand_import_scope`` in graph.py.
 IMPORT_SCOPE_KEY = "import_scope"
 
+#: ``edges.extra`` key on a JS or TS ``IMPORTS_FROM`` edge written for a
+#: re-export (``export { x } from "./x"``, ``export * from "./x"``). After an
+#: ordinary edit an update re-parses such a barrel but not the files that
+#: import it; after an import setting change it follows on to them.
+IMPORT_REEXPORT_KEY = "reexport"
+
 #: ``edges.extra`` key holding the qualified name an edge endpoint was written
 #: with, once that name turned out to match no node. The endpoint itself goes
 #: back to the plain name the source wrote. See
@@ -465,6 +471,17 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: Python ``from . import sibling``: the edge to the package is only the route to
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
+
+#: Most symbols one impact call may start from (``targets``). Each costs a few
+#: indexed lookups, and a longer list is a diff, which ``changed_files`` takes.
+MAX_IMPACT_TARGETS = 50
+
+#: Most hops ``callers_of`` and ``callees_of`` walk when given ``depth``. Each
+#: hop can multiply the answer; a larger depth is cut to this and said so.
+MAX_CALL_DEPTH = 5
+
+#: The ``query_graph`` patterns that take ``depth``.
+DEPTH_PATTERNS = ("callers_of", "callees_of")
 
 #: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
 #: ``query`` command both take these, so a new one reaches both.
