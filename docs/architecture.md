@@ -64,12 +64,17 @@ All modules live in `code_review_graph/`.
 | `graph.py` | `GraphStore`: SQLite storage, queries, impact radius |
 | `migrations.py` | Versioned schema migrations, currently v15 (see `schema.md`) |
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
-| `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
+| `js_config_scope.py` | Which JS and TS files an update re-parses when a `tsconfig.json`, `jsconfig.json`, `package.json` or `pnpm-workspace.yaml` changes |
+| `locking.py`, `pending_updates.py`, `build_state.py` | The per-repository write lock, the notes a skipped update leaves, and how much of a build finished |
+| `build_summary.py` | The short summary `build` and `update` end with: source files no parser reads, slow or large files with the ignore line for each, a small-repository note |
+| `data_links.py` | Refuses a default data folder that is a link or that Git tracks files in, and opens the files crg writes there without following a link |
+| `parser_epoch.py` | Which parser built the graph (`PARSER_EPOCH`, the tree-sitter-language-pack and code-review-graph versions), and whether `update` parses every file again or asks for `build` |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
 | `inheritance.py` | Which class a name means, and which ancestor declares an inherited method |
 | `helm.py` | Links Helm chart templates that read `.Values` to their chart's `values.yaml` |
+| `doc_links.py` | Markdown and RST headings as `DocSection` nodes, and the pass after each build and update that links them to the code symbols and files they name |
 | `flows.py` | Execution flow detection and criticality scoring |
 | `communities.py` | Leiden community detection (igraph) with a file-based fallback |
 | `search.py` | Hybrid search: FTS5 BM25 plus vector similarity |
@@ -106,7 +111,9 @@ All modules live in `code_review_graph/`.
    in one transaction, storing the hash for change detection.
 5. Metadata is written: `last_updated`, `last_build_type`, and the git or SVN head.
 6. Post-build resolvers qualify cross-file targets (Jedi, in `jedi_resolver.py`, runs only
-   with `--enrich` or `CRG_ENABLE_ENRICHMENT=1`), then `run_post_processing()` computes
+   with `--enrich` or `CRG_ENABLE_ENRICHMENT=1`). The doc link pass (`doc_links.py`) runs
+   after them, since any of them can add or move a symbol a doc names. Then
+   `run_post_processing()` computes
    signatures, rebuilds the FTS index, traces flows and detects communities, unless skipped.
    It refreshes embeddings only when both a provider and a model are given
    (`--embedding-provider` and `--embedding-model`, or `embedding_provider` and
@@ -129,7 +136,23 @@ All modules live in `code_review_graph/`.
 `<data dir>/write.lock` before they write. A second run reports `status: contended` and
 exits `75` instead of doing the same work again; `--wait` waits for the first to finish.
 `watch` takes the lock for each write and lets go between them. Two repositories never
-block each other.
+block each other. A link at `write.lock`, or a second name for another file there, is
+replaced with a plain file, never followed.
+
+The running write may have read a file before the edit that started the second run, so a
+`build`, `update` or watch batch that stands down leaves a note (`pending_updates.py`):
+`<data dir>/pending-update.<pid>.<random>.json`, naming the changed files or asking for a
+rescan. Before the lock holder lets go, it runs one more incremental pass for all the notes
+at once, up to three times, and it looks again just after letting go. Notes still waiting go
+to one `update` it starts in the background. A pass over named files keeps the commit the
+graph was built at, so a commit that lands meanwhile is still found by the next update. A
+named file the graph does not hold yet makes the pass a rescan, so Git's ignore rules and the
+install manifest still apply; so does a name with a backslash, which graph paths read as a folder
+break. If the graph has no stored commit, or Git cannot diff from it,
+the watcher's pass reads just the named files Git would take; if Git cannot say, the notes
+stay. A note is deleted only after its pass, so one left by a killed process is read by the
+next update.
+`postprocess`, `embed` and `forget` run that update once they let go.
 
 ### Review context (`tools/review.py: get_review_context()`)
 1. Changed files come from a git diff or an explicit list.
@@ -150,7 +173,9 @@ The MCP entry points are `get_review_context_tool`, `get_impact_radius_tool` and
 best-score relaxation run inside SQLite. Setting `CRG_BFS_ENGINE=networkx` selects the older
 Python-side traversal instead.
 
-1. Seed with every node in the changed files.
+1. Seed with every node in the changed files, plus any symbols given as `targets`
+   (`seed_qualified_names`). A symbol seeds itself and the members it holds; one that is
+   everything in its file seeds that file instead.
 2. For each depth step (default 2, `CRG_MAX_IMPACT_DEPTH`), propagate along edges in the
    direction set per edge kind in `constants.IMPACT_EDGE_DIRECTIONS`: dependency-shaped
    edges such as `CALLS` and `IMPORTS_FROM` flow from target to source (callers and
@@ -173,6 +198,17 @@ migration history are in [schema.md](schema.md).
 Nodes are identified by qualified name: the file path for File nodes, `path::name` for
 top-level symbols and `path::Class.method` for members.
 
+Each full build also records which parser wrote the rows, in `metadata`:
+`PARSER_EPOCH` from `parser_epoch.py`, the tree-sitter-language-pack version and the
+code-review-graph version. A parser change that alters what unchanged source stores
+bumps the epoch by hand. When the epoch or the grammars differ, a plain `update` (one
+that rebuilds flows and communities) parses every file again once, or, when the last
+full build says that would take more than `CRG_REPARSE_MAX_SECONDS`, leaves it for
+`build`. A new code-review-graph version alone changes nothing. A graph with no record
+(built, or built or updated since, by an older release) is reported as unknown and left
+as it is until `build`. `update` never warns about any of this, as hooks run it;
+`status` and `doctor` report it.
+
 ## Parsing
 
 The parser walks the Tree-sitter tree directly rather than using tree-sitter query files,
@@ -186,8 +222,8 @@ node type tables (`_CLASS_TYPES`, `_FUNCTION_TYPES` and similar in `parser.py`) 
 Languages that have a bundled Tree-sitter grammar but no built-in parser can be added
 through `.code-review-graph/languages.toml` (`docs/CUSTOM_LANGUAGES.md`). Some formats have a parser of their own. For notebooks, Vue,
 Svelte and Blade files, HTML pages, XSLT, JSON and SQL it still uses a Tree-sitter grammar;
-Liquid, Robot Framework, ReScript, VB.NET, generic YAML, Ansible and Spring configuration are
-read without one.
+Liquid, Robot Framework, ReScript, VB.NET, generic YAML, Ansible, Spring configuration,
+Markdown and RST are read without one.
 
 ### C# namespace identity and binding
 
@@ -276,11 +312,12 @@ an unbound call, for:
 Rebinding, and the raw restore before a target file is deleted, treat these edges like
 calls. They do not touch `TESTED_BY` mirrors or flows, which only follow `CALLS`.
 
-`CSHARP_IDENTITY_VERSION = "7"` upgrades the old namespace-free format, the
+`CSHARP_IDENTITY_VERSION = "8"` upgrades the old namespace-free format, the
 nested-type-only format proposed in #937, and graphs lacking per-call lexical
 context, static/callable evidence, generic arity, attribute-marked tests such as
-xUnit `[Fact]`, `new T()` calls, or signature type references. Incremental updates
-reparse existing C# files despite matching hashes.
+xUnit `[Fact]`, `new T()` calls, the `?.` calls and `///` summaries that
+tree-sitter-c-sharp 0.25 gives in a new shape (#1354), or signature type references.
+Incremental updates reparse existing C# files despite matching hashes.
 The attempted version is recorded together with
 failed file paths; subsequent updates retry those files alone and preserve their
 last stored data until parsing succeeds. This avoids extending #944's repeated

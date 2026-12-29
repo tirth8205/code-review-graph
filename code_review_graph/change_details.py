@@ -19,7 +19,8 @@ Sections:
     callers and callees sit in.
 ``coupling``
     Links (one per source, target and edge kind) from or to a changed symbol
-    that cross a community or a language boundary. Test code is left out.
+    that cross a community or a language boundary. Test code and doc links
+    are left out.
 ``impact``
     The impact radius of the changed files, and the direct callers of the top
     symbols.
@@ -42,6 +43,7 @@ from typing import Any
 from . import communities
 from .changes import risk_signals
 from .constants import MAX_IMPACT_DEPTH
+from .doc_links import is_doc_link
 from .graph import GraphEdge, GraphNode, GraphStore, _sanitize_name
 
 #: Section names, in the order they are built and rendered. The Action's
@@ -276,14 +278,19 @@ def _is_test(node: GraphNode) -> bool:
     return bool(node.is_test) or node.kind == "Test"
 
 
+def _is_coupling(edge: GraphEdge) -> bool:
+    # A doc naming a symbol is not code that depends on it.
+    return edge.kind not in _NOT_COUPLING and not is_doc_link(edge.extra)
+
+
 def _coupling(store: GraphStore, changed: list[GraphNode]) -> dict[str, Any]:
     edges: dict[int, GraphEdge] = {}
     for node in changed:
         for edge in store.get_edges_by_source(node.qualified_name):
-            if edge.kind not in _NOT_COUPLING:
+            if _is_coupling(edge):
                 edges[edge.id] = edge
         for edge in store.get_edges_by_target(node.qualified_name):
-            if edge.kind not in _NOT_COUPLING:
+            if _is_coupling(edge):
                 edges[edge.id] = edge
     endpoints = {e.source_qualified for e in edges.values()} | {
         e.target_qualified for e in edges.values()

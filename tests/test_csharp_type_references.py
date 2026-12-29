@@ -755,14 +755,14 @@ def test_an_older_graph_gains_the_references_on_the_next_update(tmp_path):
         ]
         store._conn.execute("DELETE FROM edges WHERE kind = 'REFERENCES'")
         store._conn.commit()
-        store.set_metadata("csharp_identity_version", "6")
+        store.set_metadata("csharp_identity_version", "7")
 
         result = incremental_update(tmp_path, store, changed_files=[])
 
         assert result.get("identity_rebuild")
         assert _references(store, tmp_path) == built
         assert store.get_metadata("csharp_identity_version") == CSHARP_IDENTITY_VERSION
-        assert int(CSHARP_IDENTITY_VERSION) > 6
+        assert int(CSHARP_IDENTITY_VERSION) > 7
 
         # Once only: the next update has nothing to read.
         again = incremental_update(tmp_path, store, changed_files=[])

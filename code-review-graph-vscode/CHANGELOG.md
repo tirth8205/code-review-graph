@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Blast radius no longer follows the links from Markdown and RST sections to
+  the code they name, and never lists a doc section as impacted. A doc that
+  names code does not depend on it, so neither the doc nor other code it names
+  is impacted when that code changes. This matches the Python backend.
+
 ## 0.4.0 - 2026-11-10
 
 ### Changed

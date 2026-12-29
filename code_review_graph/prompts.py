@@ -109,8 +109,9 @@ def debug_issue_prompt(description: str = "") -> list[Message]:
         "4. If the issue involves execution flow: call "
         "`get_flow_tool(name=<relevant flow>)` for the single most "
         "relevant flow.\n"
-        "5. Only call `get_review_context_tool` or `get_impact_radius_tool` "
-        "if you need to trace the blast radius of a specific change."
+        "5. Only call `get_review_context_tool`, or "
+        "`get_impact_radius_tool(targets=[<qualified_name>])`, if you need "
+        "to see what breaks when a specific symbol changes."
     )
 
 
