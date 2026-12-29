@@ -38,6 +38,14 @@ _TSCONFIG_NAMES = ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"]
 # here must be listed here too.
 RESOLUTION_OPTIONS = ("baseUrl", "paths", "verbatimModuleSyntax", "importsNotUsedAsValues")
 
+# Most ``extends`` links followed from one config. tsc sets no limit, but real
+# chains are a few links long; a longer one is cut here, well before Python's
+# recursion limit.
+MAX_EXTENDS_DEPTH = 64
+
+# One config's relative ``extends``: the paths tsc tries, and the one it opens.
+_ExtendsStep = tuple[tuple[str, ...], Optional[str]]
+
 
 class TsconfigResolver:
     """Resolves TypeScript path aliases (e.g., @/ -> src/) using tsconfig.json."""
@@ -114,12 +122,32 @@ class TsconfigResolver:
             return None, ()
         return config.get("_tsconfig_dir"), tuple(config.get("_consulted", ()))
 
-    def files_read_by(self, config_path: Path) -> tuple[str, ...]:
+    def files_read_by(
+        self, config_path: Path, steps: Optional[dict[str, _ExtendsStep]] = None,
+    ) -> tuple[str, ...]:
         """*config_path* and every ``extends`` target it tries, found or not.
 
-        Spelled as :meth:`config_files_for` spells them.
+        Spelled as :meth:`config_files_for` spells them, in the same order.
+        Pass one *steps* dict for many configs: each file is then read once,
+        however many chains pass through it.
         """
-        return tuple(self._parse_tsconfig(config_path)["_consulted"])
+        steps = {} if steps is None else steps
+        consulted: dict[str, None] = {}
+        seen: set[str] = set()
+        current: Optional[str] = os.path.abspath(config_path)
+        depth = 0
+        while current is not None and current not in seen:
+            seen.add(current)
+            consulted[current] = None
+            if depth >= MAX_EXTENDS_DEPTH:
+                break
+            step = steps.get(current)
+            if step is None:
+                step = steps[current] = self._extends_step(Path(current))
+            tried, current = step
+            consulted.update(dict.fromkeys(tried))
+            depth += 1
+        return tuple(consulted)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -157,6 +185,32 @@ class TsconfigResolver:
                 return None
             current = parent
 
+    def _extends_step(self, tsconfig_path: Path) -> _ExtendsStep:
+        data = self._read_config(tsconfig_path)
+        extends = data.get("extends") if data is not None else None
+        if not (extends and isinstance(extends, str) and extends.startswith(".")):
+            return (), None
+        tried, parent_path = _extends_target(tsconfig_path, extends)
+        return tried, (str(parent_path) if parent_path is not None else None)
+
+    def _read_config(self, tsconfig_path: Path) -> Optional[dict]:
+        """One config file as a dict (JSONC allowed), or None."""
+        try:
+            raw = tsconfig_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            logger.debug("TsconfigResolver: cannot read %s", tsconfig_path)
+            return None
+        stripped = self._strip_jsonc_comments(raw)
+        try:
+            data = json.loads(stripped)
+        except (json.JSONDecodeError, RecursionError):
+            logger.debug("TsconfigResolver: invalid JSON in %s", tsconfig_path)
+            return None
+        if not isinstance(data, dict):
+            logger.debug("TsconfigResolver: %s is not a JSON object", tsconfig_path)
+            return None
+        return data
+
     def _parse_tsconfig(self, tsconfig_path: Path) -> dict:
         """Parse a tsconfig.json file (supports JSONC comments)."""
         seen: set[str] = set()
@@ -167,6 +221,7 @@ class TsconfigResolver:
 
     def _resolve_extends(
         self, tsconfig_path: Path, seen: set[str], consulted: Optional[list[str]] = None,
+        depth: int = 0,
     ) -> dict:
         """Recursively resolve the tsconfig extends chain.
 
@@ -188,41 +243,25 @@ class TsconfigResolver:
             logger.debug("TsconfigResolver: cycle detected at %s", canonical)
             return {}
         seen = seen | {canonical}
-
-        try:
-            raw = tsconfig_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            logger.debug("TsconfigResolver: cannot read %s", tsconfig_path)
+        if depth >= MAX_EXTENDS_DEPTH:
+            logger.debug("TsconfigResolver: extends chain cut at %s", canonical)
             return {}
 
-        stripped = self._strip_jsonc_comments(raw)
-        try:
-            data = json.loads(stripped)
-        except (json.JSONDecodeError, RecursionError):
-            logger.debug("TsconfigResolver: invalid JSON in %s", tsconfig_path)
-            return {}
-        if not isinstance(data, dict):
-            logger.debug("TsconfigResolver: %s is not a JSON object", tsconfig_path)
+        data = self._read_config(tsconfig_path)
+        if data is None:
             return {}
 
         result: dict = {}
 
         extends: Optional[str] = data.get("extends")
         if extends and isinstance(extends, str) and extends.startswith("."):
-            parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
-            # Both spellings tsc may open are noted, found or not: creating
-            # the other one can change which file this config extends.
-            tried = [str(parent_path)]
-            if not str(parent_path).endswith(".json"):
-                tried.append(f"{parent_path}.json")
+            tried, parent_path = _extends_target(tsconfig_path, extends)
             if consulted is not None:
                 consulted.extend(path for path in tried if path not in consulted)
-            # Like tsc: the path as written first, then with ".json" appended,
-            # so a dotted stem such as "../tsconfig.base" is found too.
-            if not parent_path.is_file() and not str(parent_path).endswith(".json"):
-                parent_path = Path(f"{parent_path}.json")
-            if parent_path.is_file():
-                parent_config = self._resolve_extends(parent_path, seen, consulted)
+            if parent_path is not None:
+                parent_config = self._resolve_extends(
+                    parent_path, seen, consulted, depth + 1,
+                )
                 parent_opts = parent_config.get("compilerOptions", {})
                 result.setdefault("compilerOptions", {}).update(parent_opts)
                 for anchor in ("_base_url_dir", "_paths_dir"):
@@ -336,6 +375,23 @@ class TsconfigResolver:
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
+
+
+def _extends_target(tsconfig_path: Path, extends: str) -> tuple[tuple[str, ...], Optional[Path]]:
+    """The paths tsc tries for a relative ``extends``, and the one it opens.
+
+    Both spellings are listed, found or not: creating the other one can
+    change which file the config extends. Like tsc, the path as written is
+    tried first, then with ".json" appended, so a dotted stem such as
+    ``"../tsconfig.base"`` is found too.
+    """
+    parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
+    tried = [str(parent_path)]
+    if not str(parent_path).endswith(".json"):
+        tried.append(f"{parent_path}.json")
+        if not parent_path.is_file():
+            parent_path = Path(f"{parent_path}.json")
+    return tuple(tried), (parent_path if parent_path.is_file() else None)
 
 
 def _match_pattern(pattern: str, import_str: str) -> Optional[str]:

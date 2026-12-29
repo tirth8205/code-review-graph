@@ -74,8 +74,24 @@ IMPORT_LANGUAGES = ("javascript", "typescript", "tsx", "vue", "svelte", "html")
 # ``GraphStore.get_direct_dependent_files``.
 _EDGE_KINDS = ("IMPORTS_FROM", "CALLS", "INHERITS", "IMPLEMENTS")
 
-# ``npm_alias_resolver`` ignores a larger manifest.
+# A setting file larger than this is not read: its size and change times stand
+# for it, so any edit to it counts as a change. ``npm_alias_resolver`` ignores
+# a larger manifest too.
 _MANIFEST_MAX_BYTES = 1_048_576
+
+# Most dependency names one manifest edit looks up one by one. Past this, all
+# files under its folder are parsed again, which costs less than the lookups.
+_MAX_CHANGED_NAMES = 64
+
+# What a setting file that cannot be read as its kind may raise: a crafted
+# YAML file raises KeyError or AttributeError from inside the loader.
+_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RuntimeError,
+)
+if _yaml is not None:
+    _PARSE_ERRORS += (_yaml.YAMLError,)
+_READ_ERRORS: tuple[type[BaseException], ...] = (OSError, *_PARSE_ERRORS)
+_SCOPE_ERRORS: tuple[type[BaseException], ...] = (*_READ_ERRORS, sqlite3.Error)
 
 _GONE: dict[str, Any] = {}
 
@@ -177,18 +193,12 @@ def _manifest_parts(raw: bytes) -> dict[str, Any]:
     ``deps`` is kept as written (name to shape) rather than as a digest, so
     adding a dependency re-parses only the files that import that name.
     """
-    if len(raw) > _MANIFEST_MAX_BYTES:
-        whole = hashlib.sha256(raw).hexdigest()[:16]
-        return {"local": whole, "deps": None, "entry": whole, "version": whole, "name": None}
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
-        return {
-            "local": "invalid", "deps": None, "entry": "invalid", "version": "invalid",
-            "name": None,
-        }
+        return _whole_file("package", "invalid")
     deps: dict[str, dict[str, Optional[str]]] = {}
     odd_sections: list[str] = []
     for section in _DEPENDENCY_FIELDS:
@@ -242,38 +252,67 @@ def _alias_target(shape: Any) -> Optional[str]:
 
 
 def _workspace_parts(raw: bytes) -> dict[str, Any]:
-    # A large file is hashed whole: any edit to it counts as a change.
-    if _yaml is None or len(raw) > _MANIFEST_MAX_BYTES:
-        return {"ws": hashlib.sha256(raw).hexdigest()[:16]}
+    if _yaml is None:
+        return _whole_file("workspace", hashlib.sha256(raw).hexdigest()[:16])
     try:
-        data = _yaml.safe_load(raw.decode("utf-8-sig"))
+        text = raw.decode("utf-8-sig")
+        # A file with YAML aliases is hashed whole: an alias repeats what it
+        # names, so a small file can load as one taking any time and memory
+        # (merge keys double at each step). Any edit to it counts as a change.
+        if any(
+            isinstance(event, _yaml.AliasEvent)
+            for event in _yaml.parse(text, Loader=_yaml.SafeLoader)
+        ):
+            return _whole_file("workspace", hashlib.sha256(raw).hexdigest()[:16])
+        data = _yaml.safe_load(text)
     except (ValueError, RecursionError, _yaml.YAMLError):
-        return {"ws": "invalid"}
+        return _whole_file("workspace", "invalid")
     packages = data.get("packages") if isinstance(data, dict) else None
-    # Only the text items, as WorkspaceResolver reads them. YAML aliases keep
-    # nested lists shared; writing them out in full could take any time and
-    # memory a small file asks for.
+    # Only the text items, as WorkspaceResolver reads them.
     if isinstance(packages, list):
         return {"ws": _digest([item for item in packages if isinstance(item, str)])}
     return {"ws": _digest(None)}
 
 
+def _whole_file(kind: str, stamp: str) -> dict[str, Any]:
+    """The shape of a setting read as one value: too large, odd, or broken."""
+    if kind == "package":
+        return {"local": stamp, "deps": None, "entry": stamp, "version": stamp, "name": None}
+    if kind == "workspace":
+        return {"ws": stamp}
+    return {"ts": stamp}
+
+
 def fingerprint(path: Path, kind: str) -> dict[str, Any]:
     """The parts of a setting file the resolvers read, each as a short digest.
 
-    An empty dict when the file is gone.
+    An empty dict when the file is gone. A file over 1 MiB is not read: its
+    size and change times stand for it. A file that cannot be read as its
+    kind gets its invalid shape, so one bad file never stops the rest.
     """
     try:
         if not path.is_file():
             return dict(_GONE)
-        raw = path.read_bytes()
+        with path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            raw = b""
+            if stat.st_size <= _MANIFEST_MAX_BYTES:
+                raw = handle.read(_MANIFEST_MAX_BYTES + 1)
     except OSError:
         return {"unreadable": True}
-    if kind == "package":
-        return _manifest_parts(raw)
-    if kind == "workspace":
-        return _workspace_parts(raw)
-    return _tsconfig_parts(raw)
+    if stat.st_size > _MANIFEST_MAX_BYTES or len(raw) > _MANIFEST_MAX_BYTES:
+        return _whole_file(
+            kind, f"size {stat.st_size} times {stat.st_mtime_ns} {stat.st_ctime_ns}",
+        )
+    try:
+        if kind == "package":
+            return _manifest_parts(raw)
+        if kind == "workspace":
+            return _workspace_parts(raw)
+        return _tsconfig_parts(raw)
+    except _PARSE_ERRORS as exc:
+        logger.warning("Cannot read import setting %s: %s", path, exc)
+        return _whole_file(kind, "invalid")
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +375,7 @@ def read_settings(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[s
                 if shape:
                     record[key] = shape
         _refresh_extends_targets(record, repo_root)
-    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+    except _READ_ERRORS as exc:
         logger.warning("Could not read every import setting: %s", exc)
     return record
 
@@ -348,12 +387,13 @@ def _refresh_extends_targets(record: dict[str, dict[str, Any]], repo_root: Path)
     with no setting name that no chain reads any more is dropped.
     """
     resolver = TsconfigResolver()
+    # One read per config, however many chains pass through it.
+    steps: dict[str, tuple[tuple[str, ...], Optional[str]]] = {}
     targets: set[str] = set()
     for config in [path for path in record if setting_kind(path) == "tsconfig"]:
         try:
-            read = resolver.files_read_by(repo_root / config)
-        except (OSError, ValueError, RuntimeError) as exc:
-            # RuntimeError covers RecursionError: a chain of very many extends.
+            read = resolver.files_read_by(repo_root / config, steps)
+        except _READ_ERRORS as exc:
             logger.warning("Cannot read the extends chain of %s: %s", config, exc)
             continue
         for path in read:
@@ -419,6 +459,9 @@ class _Graph:
         self._store = store
         self._repo_root = repo_root
         self._files: Optional[dict[str, str]] = None
+        self._under: dict[str, set[str]] = {}
+        self._into: dict[str, set[str]] = {}
+        self._of_name: dict[str, set[str]] = {}
 
     def import_files(self) -> dict[str, str]:
         """Stored file path -> comparison key, for files that resolve imports."""
@@ -434,10 +477,20 @@ class _Graph:
 
     def files_under(self, directory: Path) -> set[str]:
         dir_key = _key(directory)
-        return {path for path, key in self.import_files().items() if _under(key, dir_key)}
+        if dir_key not in self._under:
+            self._under[dir_key] = {
+                path for path, key in self.import_files().items() if _under(key, dir_key)
+            }
+        return self._under[dir_key]
 
     def importers_into(self, directory: Path) -> set[str]:
         """Files with an edge to a file, or a symbol in a file, under *directory*."""
+        spelling = os.fspath(directory)
+        if spelling not in self._into:
+            self._into[spelling] = self._importers_into(directory)
+        return self._into[spelling]
+
+    def _importers_into(self, directory: Path) -> set[str]:
         found: set[str] = set()
         spelled = {normalize_file_path(directory), os.fspath(directory)}
         try:
@@ -459,12 +512,14 @@ class _Graph:
 
     def importers_of_name(self, name: str) -> set[str]:
         """Files with an unresolved import of package *name* or a subpath of it."""
-        rows = self._store._conn.execute(
-            "SELECT DISTINCT file_path FROM edges WHERE kind = 'IMPORTS_FROM' "
-            "AND (target_qualified = ? OR (target_qualified >= ? AND target_qualified < ?))",
-            (name, name + "/", name + "0"),
-        )
-        return {row[0] for row in rows} & self.import_files().keys()
+        if name not in self._of_name:
+            rows = self._store._conn.execute(
+                "SELECT DISTINCT file_path FROM edges WHERE kind = 'IMPORTS_FROM' "
+                "AND (target_qualified = ? OR (target_qualified >= ? AND target_qualified < ?))",
+                (name, name + "/", name + "0"),
+            )
+            self._of_name[name] = {row[0] for row in rows} & self.import_files().keys()
+        return self._of_name[name]
 
     def manifest_paths(self) -> set[str]:
         # Stored paths are absolute, so every manifest has a folder before it.
@@ -634,19 +689,23 @@ class _Scope:
         found: set[str] = set()
         into: Optional[set[str]] = None
         for declaring_dir, manifest in self.manifests():
-            for section in _DEPENDENCY_FIELDS:
-                deps = manifest.get(section)
-                if not isinstance(deps, dict):
-                    continue
-                for alias, spec in deps.items():
-                    if _alias_target(_dependency_shape(spec)) not in names:
-                        continue
-                    if into is None:
-                        into = set()
-                        for directory in package_dirs:
-                            into |= self.graph.importers_into(directory)
-                    below = self.graph.files_under(declaring_dir)
-                    found |= below & (self.graph.importers_of_name(alias) | into)
+            aliases = {
+                alias
+                for section in _DEPENDENCY_FIELDS
+                if isinstance(deps := manifest.get(section), dict)
+                for alias, spec in deps.items()
+                if _alias_target(_dependency_shape(spec)) in names
+            }
+            if not aliases:
+                continue
+            if into is None:
+                into = set()
+                for directory in package_dirs:
+                    into |= self.graph.importers_into(directory)
+            below = self.graph.files_under(declaring_dir)
+            found |= below & into
+            for alias in aliases:
+                found |= below & self.graph.importers_of_name(alias)
         return found
 
     def is_workspace_member(self, folder: Path) -> bool:
@@ -660,7 +719,7 @@ class _Scope:
         while True:
             try:
                 patterns = _workspace_patterns(current)
-            except (OSError, ValueError, TypeError, RuntimeError):
+            except _READ_ERRORS:
                 return True
             if patterns:
                 try:
@@ -716,16 +775,19 @@ class _Scope:
         """Files under *folder* that import a dependency whose declaration changed."""
         changed = _changed_dependencies(old, new)
         if changed is None:
-            return self.graph.files_under(folder)
+            return set(self.graph.files_under(folder))
         if not changed:
             return set()
         below = self.graph.files_under(folder)
+        if len(changed) > _MAX_CHANGED_NAMES:
+            return set(below)
         found: set[str] = set()
+        targets: set[str] = set()
         for name in changed:
             found |= below & self.graph.importers_of_name(name)
             # Where the name led before or leads now: a member of that name,
             # or the package an alias of that name (here or above) points at.
-            targets = {name} | self.alias_targets(name)
+            targets |= {name} | self.alias_targets(name)
             for deps in (old, new):
                 if isinstance(deps, dict):
                     for section in deps.values():
@@ -733,8 +795,9 @@ class _Scope:
                             target = _alias_target(section.get(name))
                             if target is not None:
                                 targets.add(target)
-            for directory in self.package_dirs(targets):
-                found |= below & self.graph.importers_into(directory)
+        # Each folder once, however many changed names lead to it.
+        for directory in self.package_dirs(targets):
+            found |= below & self.graph.importers_into(directory)
         return found
 
 
@@ -755,7 +818,7 @@ def affected_files(
     """
     try:
         return _affected_files(store, repo_root, changed_paths)
-    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+    except _SCOPE_ERRORS as exc:
         logger.warning("Could not work out which imports a setting change moves: %s", exc)
         return ConfigScope()
 

@@ -27,7 +27,7 @@ from code_review_graph import incremental, js_config_scope
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
-from code_review_graph.tsconfig_resolver import TsconfigResolver
+from code_review_graph.tsconfig_resolver import MAX_EXTENDS_DEPTH, TsconfigResolver
 
 UPDATE_MODES = ("git", "watch")
 
@@ -1312,22 +1312,43 @@ def test_may_steer_imports(path, steers):
     assert js_config_scope.may_steer_imports(path) is steers
 
 
-def test_workspace_aliases_are_not_written_out(tmp_path):
+@pytest.mark.parametrize("text", [
     # Each level holds the one before ten times: a 300-byte file whose lists,
-    # written out, would hold a million items. Only the text items count.
-    lines = ['a0: &a0 ["x"]']
-    for level in range(1, 7):
-        lines.append(f"a{level}: &a{level} [" + ", ".join([f"*a{level - 1}"] * 10) + "]")
-    _write(tmp_path, "bomb/pnpm-workspace.yaml", "\n".join([*lines, "packages: [*a6]"]) + "\n")
-    _write(tmp_path, "plain/pnpm-workspace.yaml", "packages: []\n")
+    # written out, would hold a million items.
+    "\n".join([
+        'a0: &a0 ["x"]',
+        *(
+            f"a{level}: &a{level} [" + ", ".join([f"*a{level - 1}"] * 10) + "]"
+            for level in range(1, 7)
+        ),
+        "packages: [*a6]",
+    ]) + "\n",
+    # One long text item named a thousand times: a 12 KB file whose list,
+    # written out, would hold 10 MB.
+    "a: &a " + "x" * 10_000 + "\npackages: [" + ", ".join(["*a"] * 1000) + "]\n",
+    # Merge keys that double at each step: loading it takes minutes.
+    "\n".join([
+        "m0: &m0 {a: 1}",
+        *(f"m{k}: &m{k} {{<<: [*m{k - 1}, *m{k - 1}], k{k}: 1}}" for k in range(1, 40)),
+        "packages: ['a']",
+    ]) + "\n",
+])
+def test_workspace_aliases_are_not_written_out(tmp_path, monkeypatch, text):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a file with aliases must not be loaded")
 
-    bomb = js_config_scope.fingerprint(tmp_path / "bomb/pnpm-workspace.yaml", "workspace")
-    plain = js_config_scope.fingerprint(tmp_path / "plain/pnpm-workspace.yaml", "workspace")
+    monkeypatch.setattr(js_config_scope._yaml, "safe_load", refuse)
+    path = tmp_path / "pnpm-workspace.yaml"
+    path.write_text(text, encoding="utf-8")
 
-    assert bomb == plain
+    first = js_config_scope.fingerprint(path, "workspace")
+    path.write_text(text + "# edit\n", encoding="utf-8")
+
+    # Hashed whole, so any edit counts as a change.
+    assert first != js_config_scope.fingerprint(path, "workspace")
 
 
-def test_large_workspace_file_is_hashed_not_parsed(tmp_path, monkeypatch):
+def test_large_workspace_file_is_not_parsed(tmp_path, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise AssertionError("a large file must not be parsed")
 
@@ -1336,14 +1357,14 @@ def test_large_workspace_file_is_hashed_not_parsed(tmp_path, monkeypatch):
     path.write_text("packages: ['a/*']\n" + "#" * js_config_scope._MANIFEST_MAX_BYTES)
 
     first = js_config_scope.fingerprint(path, "workspace")
-    path.write_text("packages: ['b/*']\n" + "#" * js_config_scope._MANIFEST_MAX_BYTES)
+    path.write_text("packages: ['bb/*']\n" + "#" * js_config_scope._MANIFEST_MAX_BYTES)
 
     assert first != js_config_scope.fingerprint(path, "workspace")
 
 
 def test_very_long_extends_chain_does_not_fail_a_build(tmp_path, parsed, caplog):
-    # More links than Python's call depth allows: the chain is not followed,
-    # a warning says so, and the build still stores every file.
+    # More links than Python's call depth allows: the chain is cut at
+    # MAX_EXTENDS_DEPTH, with no warning, and the build stores every file.
     files: dict[str, str | dict] = {"tsconfig.json": {"extends": "./configs/c1.json"}}
     for index in range(1, 1200):
         files[f"configs/c{index}.json"] = {"extends": f"./c{index + 1}.json"}
@@ -1354,11 +1375,38 @@ def test_very_long_extends_chain_does_not_fail_a_build(tmp_path, parsed, caplog)
     with caplog.at_level("WARNING", logger="code_review_graph.js_config_scope"):
         store = _build(repo, parsed)
     try:
-        assert "Cannot read the extends chain of tsconfig.json" in caplog.text
-        assert "tsconfig.json" in js_config_scope.load_record(store)
+        assert "extends chain" not in caplog.text
+        record = js_config_scope.load_record(store)
+        assert "tsconfig.json" in record
+        assert len(record) == MAX_EXTENDS_DEPTH + 1
         assert _imports(store, repo, "src/b.ts") == {"src/a.ts"}
     finally:
         store.close()
+
+
+def test_configs_along_one_extends_chain_are_read_once(tmp_path, monkeypatch):
+    # Forty tsconfig files, each extending the next. Each chain used to be
+    # walked from the start: 40 + 39 + ... + 1 reads.
+    files: dict[str, str | dict] = {}
+    for index in range(40):
+        files[f"tsconfig.c{index:02d}.json"] = (
+            {"extends": f"./tsconfig.c{index + 1:02d}.json"} if index < 39 else {}
+        )
+    repo = _repo(tmp_path, files)
+    reads: list[str] = []
+    real_strip = TsconfigResolver._strip_jsonc_comments
+
+    def counting_strip(self, text):
+        reads.append(text)
+        return real_strip(self, text)
+
+    monkeypatch.setattr(TsconfigResolver, "_strip_jsonc_comments", counting_strip)
+
+    record = js_config_scope.read_settings(repo, list(files))
+
+    assert len(record) == 40
+    # Once for each file's own shape, and once more for the chains.
+    assert len(reads) <= 2 * len(files)
 
 
 def test_read_settings_never_fails(tmp_path, monkeypatch, caplog):
@@ -1417,5 +1465,125 @@ def test_setting_saved_during_a_full_build_is_followed(tmp_path, parsed, mode, m
         assert "src/app/main.ts" in parsed.sources
         assert _imports(store, repo, "src/app/main.ts") == {"src/other/util.ts"}
         _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("name", "kind"), [
+    ("tsconfig.json", "tsconfig"),
+    ("package.json", "package"),
+    ("pnpm-workspace.yaml", "workspace"),
+])
+def test_large_setting_file_is_not_read(tmp_path, monkeypatch, name, kind):
+    # Every update checks every recorded setting, so a large one must stay cheap.
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a large setting file must not be parsed")
+
+    for parts in ("_tsconfig_parts", "_manifest_parts", "_workspace_parts"):
+        monkeypatch.setattr(js_config_scope, parts, refuse)
+    monkeypatch.setattr(js_config_scope, "_MANIFEST_MAX_BYTES", 64)
+    path = tmp_path / name
+    path.write_text("{}" + " " * 100, encoding="utf-8")
+
+    first = js_config_scope.fingerprint(path, kind)
+    path.write_text("{}" + " " * 200, encoding="utf-8")
+
+    assert first != js_config_scope.fingerprint(path, kind)
+
+
+class _CountingConnection:
+    """Counts the SQL statements that contain *marker*."""
+
+    def __init__(self, conn: sqlite3.Connection, marker: str) -> None:
+        self._conn = conn
+        self._marker = marker
+        self.count = 0
+
+    def execute(self, sql: str, *args):
+        if self._marker in sql:
+            self.count += 1
+        return self._conn.execute(sql, *args)
+
+
+def test_one_folder_is_queried_once_however_many_names_lead_to_it(
+    tmp_path, parsed, monkeypatch,
+):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        aliases = {f"shared-{index}": "npm:@acme/shared@^1.0.0" for index in range(20)}
+        _write(repo, "apps/docs/package.json", {"name": "@acme/docs", "dependencies": aliases})
+        counting = _CountingConnection(store._conn, "target_qualified < ? AND kind IN")
+        monkeypatch.setattr(store, "_conn", counting)
+
+        js_config_scope.affected_files(store, repo, ["apps/docs/package.json"])
+
+        # The shared folder, in at most four spellings; once, not once per name.
+        assert 0 < counting.count <= 4
+    finally:
+        monkeypatch.undo()
+        store.close()
+
+
+def test_many_changed_names_reparse_the_folder_without_a_lookup_each(
+    tmp_path, parsed, monkeypatch,
+):
+    repo = _workspace_repo(tmp_path)
+    store = _build(repo, parsed)
+    try:
+        many = js_config_scope._MAX_CHANGED_NAMES + 1
+        names = {f"dep-{index}": "^1.0.0" for index in range(many)}
+        _write(repo, "apps/docs/package.json", {"name": "@acme/docs", "dependencies": names})
+        counting = _CountingConnection(store._conn, "kind = 'IMPORTS_FROM' AND")
+        monkeypatch.setattr(store, "_conn", counting)
+
+        scope = js_config_scope.affected_files(store, repo, ["apps/docs/package.json"])
+
+        assert counting.count == 0
+        assert scope.files == {"apps/docs/src/page.ts"}
+    finally:
+        monkeypatch.undo()
+        store.close()
+
+
+@pytest.mark.parametrize("bad", [
+    "packages: !!bool maybe\n",  # KeyError inside the loader
+    "packages: !!timestamp soon\n",  # AttributeError inside the loader
+])
+def test_odd_workspace_yaml_is_invalid_and_the_rest_is_read(tmp_path, caplog, bad):
+    _write(tmp_path, "pnpm-workspace.yaml", bad)
+    _write(tmp_path, "package.json", {"name": "root"})
+    _write(tmp_path, "tsconfig.json", {"compilerOptions": {"baseUrl": "."}})
+
+    with caplog.at_level("WARNING", logger="code_review_graph.js_config_scope"):
+        record = js_config_scope.read_settings(
+            tmp_path, ["pnpm-workspace.yaml", "package.json", "tsconfig.json"],
+        )
+
+    assert record["pnpm-workspace.yaml"] == {"ws": "invalid"}
+    assert record["package.json"]["name"] == "root"
+    assert record["tsconfig.json"]["ts"] != "invalid"
+
+
+@pytest.mark.parametrize("mode", UPDATE_MODES)
+def test_odd_workspace_yaml_does_not_stop_an_update(tmp_path, parsed, mode):
+    repo = _repo(tmp_path, {
+        "package.json": {"name": "root", "private": True},
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+        "packages/a/package.json": {"name": "@acme/a"},
+        "packages/a/src/index.ts": UTIL,
+    })
+    store = _build(repo, parsed)
+    try:
+        _write(repo, "pnpm-workspace.yaml", "packages: !!bool maybe\n")
+        _write(repo, "packages/a/src/index.ts", OTHER_UTIL)
+        if mode == "git":
+            _git(repo, "commit", "-qam", "odd")
+
+        _update(repo, store, mode, ["pnpm-workspace.yaml", "packages/a/src/index.ts"])
+
+        record = js_config_scope.load_record(store)
+        assert record["pnpm-workspace.yaml"] == {"ws": "invalid"}
+        assert "packages/a/src/index.ts" in parsed.sources
     finally:
         store.close()

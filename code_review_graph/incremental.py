@@ -3072,13 +3072,18 @@ _MAX_DEPENDENT_HOPS = env_int("CRG_DEPENDENT_HOPS", 2)
 _MAX_DEPENDENT_FILES = 500
 
 
-def _single_hop_dependents(store: GraphStore, file_path: str) -> set[str]:
+def _single_hop_dependents(
+    store: GraphStore, file_path: str, *, through_reexports: bool = True,
+) -> set[str]:
     """Find files that directly depend on *file_path* (single hop).
 
     A file depends on *file_path* when it imports it, or when one of its
-    edges calls, imports, inherits or implements a node defined in it.
+    edges calls, imports, inherits or implements a node defined in it. With
+    *through_reexports* false, a file that only re-exports it is left out.
     """
-    return store.get_direct_dependent_files(file_path)
+    return store.get_direct_dependent_files(
+        file_path, through_reexports=through_reexports,
+    )
 
 
 # These languages are parsed by bounded fallbacks or config readers, so no
@@ -3160,39 +3165,51 @@ def find_dependents(
 ) -> DependentList:
     """Find files that import from or depend on the given file.
 
-    Performs up to *max_hops* iterations of expansion (default 2).
-    Stops early if the total exceeds 500 files.
+    Performs up to *max_hops* iterations of expansion (default 2). A file
+    that only re-exports one already found (``export * from "./x"``) is
+    found too, but the files that import it are not: a body edit behind a
+    popular barrel would otherwise re-parse every importer of the barrel.
+    Their calls already point at the defining file, so they are first-step
+    dependents of it anyway. A setting change does follow the barrel on
+    (:func:`_importers_of_reached_files`).
+
+    Stops once more than 500 files are found. Nearer hops are kept first, in
+    path order, so a second-step file never pushes out a direct caller.
 
     Returns a :class:`DependentList` — a regular ``list[str]`` that also
     carries a ``.truncated`` flag.  When ``truncated is True`` the
     returned list is capped at ``_MAX_DEPENDENT_FILES`` and the full
     set of dependents was not explored.  See issue #261.
     """
-    all_dependents: set[str] = set()
+    kept: list[str] = []
     visited: set[str] = {file_path}
     frontier: set[str] = {file_path}
-    for _hop in range(max_hops):
-        next_frontier: set[str] = set()
+    for hop in range(max_hops):
+        onward_needed = hop + 1 < max_hops
+        reached: set[str] = set()
+        onward: set[str] = set()
         for fp in frontier:
-            deps = _single_hop_dependents(store, fp)
-            new_deps = deps - visited
-            all_dependents.update(new_deps)
-            next_frontier.update(new_deps)
-        visited.update(next_frontier)
-        frontier = next_frontier
-        if not frontier:
-            break
-        if len(all_dependents) > _MAX_DEPENDENT_FILES:
+            deps = _single_hop_dependents(store, fp) - visited
+            reached |= deps
+            if onward_needed and deps:
+                onward |= deps & _single_hop_dependents(
+                    store, fp, through_reexports=False,
+                )
+        visited |= reached
+        fresh = sorted(reached)
+        room = max(_MAX_DEPENDENT_FILES - len(kept), 0)
+        kept.extend(fresh[:room])
+        if len(fresh) > room:
             logger.warning(
                 "Dependent expansion capped at %d files for %s",
-                len(all_dependents),
+                len(kept) + len(fresh) - room,
                 file_path,
             )
-            return DependentList(
-                list(all_dependents)[:_MAX_DEPENDENT_FILES],
-                truncated=True,
-            )
-    return DependentList(list(all_dependents))
+            return DependentList(kept, truncated=True)
+        frontier = onward
+        if not frontier:
+            break
+    return DependentList(kept)
 
 
 def _importers_of_reached_files(

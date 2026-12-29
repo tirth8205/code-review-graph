@@ -40,6 +40,7 @@ from .constants import (
     IMPACT_EDGE_DIRECTIONS,
     IMPACT_EDGE_WEIGHTS,
     IMPACT_SCORE_FLOOR,
+    IMPORT_REEXPORT_KEY,
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
@@ -2459,24 +2460,41 @@ class GraphStore:
         params = short + full + full + namespaces + namespaces
         return self._conn.execute(sql, params).fetchone() is not None
 
-    def get_direct_dependent_files(self, file_path: str) -> set[str]:
+    def get_direct_dependent_files(
+        self, file_path: str, *, through_reexports: bool = True,
+    ) -> set[str]:
         """Files that import *file_path* or point an edge at a node in it.
 
         One indexed query instead of one lookup per node in the file. The
         node edges counted are CALLS, IMPORTS_FROM, INHERITS and IMPLEMENTS;
-        *file_path* itself is never its own dependent.
+        *file_path* itself is never its own dependent. With
+        *through_reexports* false, a file that only re-exports *file_path*
+        (see ``IMPORT_REEXPORT_KEY``) is left out.
         """
         norm_fp = normalize_file_path(file_path)
+        # The file's own File node is named by its path, so the second
+        # query sees import edges as well and needs the same filter.
+        skip_reexports = (
+            "" if through_reexports else
+            " AND NOT (COALESCE(e.extra, '') LIKE ? AND json_valid(e.extra) "
+            "AND json_extract(e.extra, ?) IS NOT NULL)"
+        )
+        reexport_params: tuple[str, ...] = (
+            () if through_reexports
+            else (f'%"{IMPORT_REEXPORT_KEY}"%', f"$.{IMPORT_REEXPORT_KEY}")
+        )
         rows = self._conn.execute(
-            "SELECT file_path FROM edges INDEXED BY idx_edges_target_kind "
-            "WHERE target_qualified IN (?, ?) AND kind = 'IMPORTS_FROM' "
-            "UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified IN (?, ?) AND e.kind = 'IMPORTS_FROM'"
+            + skip_reexports +
+            " UNION "
             "SELECT e.file_path FROM nodes n "
             "JOIN edges e INDEXED BY idx_edges_target_kind "
             "ON e.target_qualified = n.qualified_name "
             "WHERE n.file_path = ? "
-            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')",
-            (file_path, norm_fp, norm_fp),
+            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')"
+            + skip_reexports,
+            (file_path, norm_fp, *reexport_params, norm_fp, *reexport_params),
         ).fetchall()
         dependents = {row[0] for row in rows}
         dependents.discard(file_path)
