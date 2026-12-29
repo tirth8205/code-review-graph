@@ -66,6 +66,7 @@ All modules live in `code_review_graph/`.
 | `incremental.py` | File collection and ignore rules, git/SVN change detection, full and incremental builds, post-build resolvers |
 | `locking.py`, `build_state.py` | The per-repository write lock, and how much of a build finished |
 | `build_summary.py` | The short summary `build` and `update` end with: source files no parser reads, slow or large files with the ignore line for each, a small-repository note |
+| `data_links.py` | Refuses a default data folder that is a link or that Git tracks files in, and opens the files crg writes there without following a link |
 | `git_runner.py` | Runs every git command with the repository's own fsmonitor, external diff, textconv, signature check, hooks and partial-clone fetches turned off |
 | `postprocessing.py` | `run_post_processing()`: endpoint resolution, signatures, FTS sync, flows, communities, opt-in embedding refresh |
 | `python_resolver.py`, `jedi_resolver.py`, `tsconfig_resolver.py`, `workspace_resolver.py`, `npm_alias_resolver.py`, `spring_resolver.py`, `aop_resolver.py`, `event_resolver.py`, `temporal_resolver.py`, `csharp_resolver.py`, `rescript_resolver.py`, `hcl_resolver.py`, `scoped_resolver.py` | Post-build cross-file resolution |
@@ -130,7 +131,7 @@ All modules live in `code_review_graph/`.
 `<data dir>/write.lock` before they write. A second run reports `status: contended` and
 exits `75` instead of doing the same work again; `--wait` waits for the first to finish.
 `watch` takes the lock for each write and lets go between them. Two repositories never
-block each other.
+block each other. A link at `write.lock` is replaced with a plain file, never followed.
 
 ### Review context (`tools/review.py: get_review_context()`)
 1. Changed files come from a git diff or an explicit list.

@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 
 from . import __version__ as _crg_version
 from .constants import release_os_memory
+from .data_links import refuse_linked_database
 from .errors import EmbeddingModelError
 from .graph import GraphNode, GraphStore, node_to_dict
 
@@ -1360,6 +1361,7 @@ class EmbeddingStore:
         provider: str | None = None,
         model: str | None = None,
     ) -> None:
+        refuse_linked_database(Path(db_path))
         self.provider = get_provider(provider, model=model)
         self.available = self.provider is not None
         self.db_path = Path(db_path)

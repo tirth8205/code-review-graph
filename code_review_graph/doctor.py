@@ -614,10 +614,16 @@ def _holds_commits_since(root: Path, db_path: Path, built: str) -> bool:
 
 def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
     from .build_state import BUILD_STATE_KEY, INCOMPLETE_BUILD_STATES
+    from .data_links import refuse_linked_database
+    from .errors import DataFolderError
     from .incremental import get_db_path
     from .migrations import LATEST_VERSION, get_schema_version
 
-    db_path = get_db_path(root, read_only=True)
+    try:
+        db_path = get_db_path(root, read_only=True)
+        refuse_linked_database(db_path)
+    except DataFolderError as exc:
+        return {"path": None, "exists": False}, [Finding(FAIL, str(exc))]
     info: dict[str, Any] = {
         "path": str(db_path),
         "exists": db_path.is_file(),

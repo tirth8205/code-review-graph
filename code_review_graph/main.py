@@ -29,6 +29,7 @@ from . import __version__
 from . import incremental as _incremental
 from .build_summary import shape_build_summary
 from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
+from .errors import DataFolderError
 
 # The graph store and incremental module load with the server anyway (the
 # watch thread needs both), so only the tool and prompt modules are deferred.
@@ -1833,13 +1834,18 @@ def main(
         if auto_watch and root is not None:
             from .postprocessing import run_post_processing
 
-            watch_store = GraphStore(get_db_path(root))
-            watch_thread = start_watch_thread(
-                root, watch_store, daemon=True,
-                on_files_updated=run_post_processing, stop_event=watch_stop,
-            )
-            if watch_thread is None:
-                logger.warning("Auto-watch was requested but could not be started")
+            try:
+                watch_store = GraphStore(get_db_path(root))
+            except DataFolderError as exc:
+                # Serve anyway: each tool call reports the same line.
+                logger.warning("Auto-watch was not started: %s", exc)
+            else:
+                watch_thread = start_watch_thread(
+                    root, watch_store, daemon=True,
+                    on_files_updated=run_post_processing, stop_event=watch_stop,
+                )
+                if watch_thread is None:
+                    logger.warning("Auto-watch was requested but could not be started")
 
         if sys.platform == "win32":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
