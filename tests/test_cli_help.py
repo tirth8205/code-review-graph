@@ -15,7 +15,7 @@ import pytest
 
 from code_review_graph import cli
 
-HOOK_ONLY = {"enrich", "hook-update", "hook-status"}
+HOOK_ONLY = {"enrich", "hook-update", "hook-status", "hook-sync"}
 
 
 def _commands() -> dict[str, argparse.ArgumentParser]:
