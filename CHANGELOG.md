@@ -206,6 +206,12 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- A call to the parent's method through `super` links to the parent's method
+  (#1369). In Java and TypeScript, `super.run()` used to link a method to
+  itself, and in Python `super().run()` linked to nothing. When the parent is
+  outside the graph, such as Java's `Object`, the call stays unresolved and is
+  never taken for a method of the same name. Run `build` to fix a graph you
+  already have.
 
 ### Security
 
