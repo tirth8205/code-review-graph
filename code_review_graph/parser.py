@@ -7340,10 +7340,25 @@ class CodeParser:
     # keeps this from matching "RECREATE PROCEDURE ..." as if it were
     # "CREATE PROCEDURE ...". It also serves other dialects, and MySQL allows
     # a name to start with a digit, so this is wider than `_PLSQL_IDENT`.
+    _SQL_PROC_HEADER = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+", re.I)
     _SQL_PROC_RE = re.compile(
-        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(\w[\w$#]*(?:\.\w[\w$#]*)*)",
-        re.IGNORECASE,
+        _SQL_PROC_HEADER.pattern + r"(\w[\w$#]*(?:\.\w[\w$#]*)*)", re.I,
     )
+    _SQL_NAME_PART = re.compile(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|\w[\w$#]*')
+    _SQL_NAME_DOT = re.compile(r"\s*\.\s*")
+
+    @classmethod
+    def _sql_declaration_name(cls, text: str, start: int = 0) -> tuple[str, int]:
+        """Read one qualified name, keeping dots inside the final identifier."""
+        while part := cls._SQL_NAME_PART.match(text, start):
+            dot = cls._SQL_NAME_DOT.match(text, part.end())
+            if not dot:
+                name = part.group()
+                if name[0] in ('"', "`"):
+                    name = name[1:-1].replace(name[0] * 2, name[0])
+                return name, part.end()
+            start = dot.end()
+        return "", start
 
     # Named DDL statements supported by tree-sitter-sql.
     _SQL_DDL_NODE_TYPES = frozenset({
@@ -7710,16 +7725,17 @@ class CodeParser:
     @staticmethod
     def _sql_dollar_statement_ends(
         root: Any, source: bytes,
-    ) -> dict[tuple[int, int], tuple[int, int]]:
+    ) -> dict[int, tuple[int, int]]:
         """Map CREATE positions to the last statement line and body end relative to CREATE.
 
         The SQL grammar exposes the tokens even when CREATE PROCEDURE is
         recovered as an ERROR. Ignore the body up to the same delimiter:
         semicolons and CREATE tokens inside it do not end the outer statement.
         """
-        ends: dict[tuple[int, int], tuple[int, int]] = {}
+        ends: dict[int, tuple[int, int]] = {}
         stack = [root]
-        start: tuple[int, int] | None = None
+        start: int | None = None
+        byte_cursor = char_cursor = 0
         create_byte = 0
         close_offset = 0
         body_line = 0
@@ -7738,12 +7754,14 @@ class CodeParser:
                 if start is not None and body_line:
                     last_line = node.end_point[0] + 1 if node.type == ";" else body_line
                     ends[start] = (last_line, close_offset)
-                # Index Point tuples directly. Attribute access can crash tree-sitter 0.26.
-                start = (
-                    (node.start_point[0], node.start_point[1])
-                    if node.type == "keyword_create" else None
-                )
                 create_byte = node.start_byte
+                start = None
+                if node.type == "keyword_create":
+                    # Translate byte offsets once, even on a one-line UTF-8 dump.
+                    chunk = source[byte_cursor:create_byte]
+                    char_cursor += len(chunk.decode("utf-8", errors="replace"))
+                    byte_cursor = create_byte
+                    start = char_cursor
                 body_line = as_end = 0
             elif node.type == "keyword_as":
                 as_end = node.end_byte
@@ -7776,6 +7794,10 @@ class CodeParser:
         - Functions (CREATE FUNCTION) → Function nodes with extra["sql_kind"]="function"
         - Procedures (CREATE PROCEDURE, regex fallback) → Function nodes with
           extra["sql_kind"]="procedure"
+
+        For tables, views, functions and dollar-quoted PostgreSQL procedures,
+        the graph uses the final identifier, preserving dots and escaped
+        quotes within it. Schema qualifiers are omitted.
 
         The following are Oracle-only and only extracted when
         ``_is_plsql_dialect`` confirms the file is PL/SQL (via an Oracle
@@ -7839,13 +7861,13 @@ class CodeParser:
 
         # --- tree-sitter pass ---
         parser = self._get_parser("sql")
-        dollar_statement_ends: dict[tuple[int, int], tuple[int, int]] = {}
+        dollar_statement_ends: dict[int, tuple[int, int]] = {}
         if parser:
             tree = parser.parse(source)
             self._walk_sql_tree(
                 tree.root_node, source, file_path_str, nodes, edges,
             )
-            if b"$" in source and self._SQL_PROC_RE.search(text):
+            if b"$" in source and self._SQL_PROC_HEADER.search(text):
                 dollar_statement_ends = self._sql_dollar_statement_ends(tree.root_node, source)
 
         # Whether the PL/SQL-specific passes below (body-span computation
@@ -7888,22 +7910,38 @@ class CodeParser:
         # --- regex fallback for CREATE PROCEDURE ---
         # Use dollar-quoted statement spans when the grammar exposes them.
         # Other body spans and CALLS extraction still require Oracle evidence.
-        for m in self._SQL_PROC_RE.finditer(clean_text):
-            raw_name = m.group(1)
-            name = raw_name.split(".")[-1]  # strip schema prefix
-            line = line_at(m.start())
+        dollar_starts = list(dollar_statement_ends)
+        for header in self._SQL_PROC_HEADER.finditer(clean_text):
+            start = header.start()
+            dollar_end = dollar_statement_ends.get(start)
+            if dollar_end is not None:
+                # Only accept quoted names at a CREATE token whose dollar
+                # body the grammar found, never inside a comment or string.
+                name, end = self._sql_declaration_name(text, header.end())
+                if not name:
+                    continue
+            else:
+                earlier = bisect_left(dollar_starts, start) - 1
+                if earlier >= 0:
+                    outer = dollar_starts[earlier]
+                    if start < outer + dollar_statement_ends[outer][1]:
+                        continue  # dynamic SQL inside a dollar-quoted body
+                # Keep the other dialects' fallback, but never accept a
+                # schema prefix alone when the following name is quoted.
+                proc = self._SQL_PROC_RE.match(clean_text, start)
+                if not proc or self._SQL_NAME_DOT.match(clean_text, proc.end()):
+                    continue
+                name, end = proc.group(1).split(".")[-1], proc.end()
+            line = line_at(start)
             qualified = f"{file_path_str}::{name}"
-            line_start = clean_text.rfind("\n", 0, m.start()) + 1
-            column = len(text[line_start:m.start()].encode("utf-8"))
-            dollar_end = dollar_statement_ends.get((line - 1, column))
             line_end = line
             body_end = None
             if dollar_end is not None:
                 line_end, close_offset = dollar_end
                 if is_plsql:
-                    body_end = m.start() + close_offset
+                    body_end = start + close_offset
             elif is_plsql:
-                body_end = self._plsql_block_end(clean_text, m.end(), name)
+                body_end = self._plsql_block_end(clean_text, end, name)
                 line_end = line_at(body_end)
             nodes.append(NodeInfo(
                 kind="Function",
@@ -7923,8 +7961,7 @@ class CodeParser:
             ))
             if body_end is not None:
                 self._extract_plsql_calls(
-                    clean_text, m.end(), body_end, qualified, file_path_str, edges,
-                    line_at(m.end()),
+                    clean_text, end, body_end, qualified, file_path_str, edges, line_at(end),
                 )
 
         # --- regex fallback for Oracle-style CREATE FUNCTION ---
@@ -8432,6 +8469,22 @@ class CodeParser:
         for child in node.children:
             self._walk_sql_tree(child, source, file_path_str, nodes, edges)
 
+    def _sql_ddl_name(self, ref, source: bytes) -> str:
+        """Read the grammar's name field, including a split doubled quote."""
+        end = ref.end_byte
+        # A doubled quote can split the reference between an identifier
+        # and an immediately adjacent ERROR node in tree-sitter-sql.
+        if source[end - 1:end + 1] == b'""':
+            sibling = ref.next_sibling
+            if sibling and sibling.type == "ERROR" and sibling.start_byte == end:
+                raw = source[ref.start_byte:sibling.end_byte].decode("utf-8", errors="replace")
+                return self._sql_declaration_name(raw)[0]
+        leaf = ref.child_by_field_name("name") or ref
+        raw = source[leaf.start_byte:leaf.end_byte].decode("utf-8", errors="replace")
+        if raw.startswith(('"', "`")):
+            return self._sql_declaration_name(raw)[0]
+        return raw.rsplit(".", 1)[-1].strip('`"')
+
     def _extract_sql_ddl(
         self,
         node,
@@ -8449,18 +8502,13 @@ class CodeParser:
         name: Optional[str] = None
         for child in node.children:
             if child.type in ("identifier", "object_reference", "dotted_name"):
-                raw = source[child.start_byte: child.end_byte].decode("utf-8", errors="replace")
-                # Strip schema prefix (schema.name → name)
-                name = raw.strip("`\"").split(".")[-1]
+                name = self._sql_ddl_name(child, source)
                 break
             # Some grammars nest: relation > object_reference > identifier
             if child.type == "relation":
                 for gc in child.children:
                     if gc.type in ("object_reference", "identifier"):
-                        raw = source[gc.start_byte: gc.end_byte].decode(
-                            "utf-8", errors="replace",
-                        )
-                        name = raw.strip("`\"").split(".")[-1]
+                        name = self._sql_ddl_name(gc, source)
                         break
                 if name:
                     break
