@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .constants import read_only_requested
+from .data_links import open_no_follow
 
 logger = logging.getLogger(__name__)
 
@@ -120,9 +121,9 @@ def record_call(call: CallInfo, *, baseline: int, returned: int, saved: int) -> 
         with _locked(path.with_name(LOCK_FILE)):
             _roll_over_if_full(path)
             # One write on an O_APPEND descriptor, so lines from the MCP
-            # server, the CLI and the daemon do not interleave.
-            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-            fd = os.open(path, flags, 0o600)
+            # server, the CLI and the daemon do not interleave. Never through
+            # a link, which would add the line to the file it points at.
+            fd = open_no_follow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
@@ -139,7 +140,7 @@ def _locked(lock_path: Path) -> Iterator[None]:
     each other as well as other processes. Windows locks the first byte of
     the lock file, including when the file is empty.
     """
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = open_no_follow(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform == "win32":
             import msvcrt
