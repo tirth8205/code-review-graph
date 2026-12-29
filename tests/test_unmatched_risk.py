@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from code_review_graph import cli
+from code_review_graph.changes import map_changes_to_nodes
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, get_db_path, incremental_update
 from code_review_graph.parser import EdgeInfo, NodeInfo
@@ -287,6 +288,21 @@ def test_suffix_matches_whole_path_components(graph):
     assert store.get_files_matching('') == []
     assert store.get_files_matching('src\\app.py') == [app]
     assert set(store.get_files_matching('app.py')) == {app, 'app.py', 'other_src/app.py'}
+
+
+def test_absolute_path_still_matches_a_longer_stored_path(graph):
+    # On macOS /tmp leads to /private/tmp, so a diff key joined to an
+    # unresolved root is a strict suffix of the path the graph stores.
+    store, root = graph
+    stored = (root / 'private' / 'repo' / 'src' / 'app.py').as_posix()
+    store.upsert_node(NodeInfo('File', stored, stored, 1, 3, 'python'))
+    store.upsert_node(NodeInfo('Function', 'run', stored, 1, 3, 'python'))
+    store.commit()
+
+    assert store.get_files_matching('/repo/src/app.py') == [stored]
+    assert store.get_files_matching('/epo/src/app.py') == []
+    changed = map_changes_to_nodes(store, {'/repo/src/app.py': [(2, 2)]})
+    assert [node.name for node in changed if node.kind == 'Function'] == ['run']
 
 
 # ---------------------------------------------------------------------------

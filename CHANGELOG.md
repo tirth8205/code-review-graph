@@ -97,9 +97,6 @@
 
 ### Changed
 
-- Review requests match whole path components, so asking about `core.py`
-  no longer picks up `score.py`. An empty name is now reported as
-  unmatched instead of marking every file as changed.
 - The git hooks now update the graph in the background, so a commit, branch
   switch, merge, pull or rebase no longer waits for it. They run the new
   hook-only command `hook-sync`, which starts the update on its own at low
@@ -137,6 +134,9 @@
 
 ### Fixed
 
+- A path given to a review matches only whole parts of a stored path, so
+  `core.py` no longer picks up `score.py`. An empty path is listed as
+  unmatched instead of counting every file as changed.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
