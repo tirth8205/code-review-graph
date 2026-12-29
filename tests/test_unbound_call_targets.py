@@ -123,6 +123,88 @@ def test_a_settled_target_is_not_bound_to_a_same_named_method_instead(tmp_path):
     assert not any(target.endswith("One.hashCode") for target in targets)
 
 
+def test_ruby_receiver_selects_the_module_or_stays_unresolved(tmp_path):
+    """A constant, self and an unknown value must not all call Alpha.load (#1377)."""
+    with _build(tmp_path, {"main.rb": """\
+require "json"
+module Alpha
+  def self.load(text); "Alpha"; end
+end
+module Beta
+  def self.load(text); "Beta"; end
+  def self.again; self.load("[]"); JSON.load("[]"); end
+end
+def beta; Beta.load("[1]"); end
+def after_import; load "setup.rb"; Beta.load("[]"); end
+def json; JSON.load("[1]").inspect; end
+def read(input); input.load; end
+"""}) as store:
+        calls = {
+            (row["source"].split("::")[-1], row["target"].split("::")[-1]): row["tier"]
+            for row in _edges(store)
+            if row["target"].endswith("load")
+        }
+
+    assert calls == {
+        ("beta", "Beta.load"): "EXTRACTED",
+        ("after_import", "Beta.load"): "EXTRACTED",
+        ("Beta.again", "Beta.load"): "EXTRACTED",
+        ("Beta.again", "load"): "UNRESOLVED",
+        ("json", "load"): "UNRESOLVED",
+        ("read", "load"): "UNRESOLVED",
+    }
+    assert query_graph("callers_of", "Alpha.load", str(tmp_path))["results"] == []
+    callers = query_graph("callers_of", "Beta.load", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {"beta", "again", "after_import"}
+
+
+def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):
+    """The parameter is an Img. An array cannot call the only local append (#1377)."""
+    with _build(tmp_path, {"main.swift": """\
+import Foundation
+class Queue {
+    func append(_ x: Int) {}
+    func save() {}
+    func resume() {}
+}
+class Img {
+    func save() {}
+    func again() { self.save() }
+}
+func typed(_ i: Img) { i.save() }; func other(_ i: Queue) { i.save() }
+func optional(with i: Img?) { i?.save() }
+func foreign(_ i: Other.Img) { i.save() }
+func local() { let i = Img(); i.save() }
+func direct() { Img().save() }
+func array(_ xs: Queue) {
+    var xs = [1]
+    xs.append(2)
+}
+func external(_ task: URLSessionTask) { task.resume() }
+struct Job { let task: URLSessionTask }
+func chained(_ job: Job) { job.task.resume() }
+"""}) as store:
+        calls = {
+            row["source"].split("::")[-1]: row for row in _edges(store)
+            if row["target"].endswith(("save", "append", "resume"))
+        }
+
+    for caller in ("typed", "optional", "Img.again", "local", "direct"):
+        assert calls[caller]["target"].endswith("main.swift::Img.save")
+    assert calls["other"]["target"].endswith("main.swift::Queue.save")
+    for caller, method in (
+        ("array", "append"), ("external", "resume"), ("chained", "resume"), ("foreign", "save"),
+    ):
+        assert calls[caller]["target"] == method
+        assert calls[caller]["tier"] == "UNRESOLVED"
+    assert query_graph("callers_of", "Queue.append", str(tmp_path))["results"] == []
+    assert query_graph("callers_of", "Queue.resume", str(tmp_path))["results"] == []
+    callers = query_graph("callers_of", "Img.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {
+        "typed", "optional", "again", "local", "direct",
+    }
+
+
 CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 

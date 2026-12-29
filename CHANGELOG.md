@@ -57,6 +57,10 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- Ruby and Swift calls such as `Beta.load` and `i.save()` on an `Img` now
+  point to the matching method. Calls on unknown receivers stay unresolved
+  instead of pointing to the first method with that name in the file.
+  Run `code-review-graph build` to refresh an existing graph (#1377).
 
 ## [2.4.0.1] - 2026-12-15
 
