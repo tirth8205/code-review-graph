@@ -32,6 +32,7 @@ from code_review_graph.incremental import (
     full_build,
     get_all_tracked_files,
     get_changed_files,
+    get_db_path,
     get_staged_and_unstaged,
     incremental_update,
     resolve_incremental_base,
@@ -1165,7 +1166,9 @@ def test_update_repairs_existing_empty_graph(
     tmp_path: Path,
 ) -> None:
     repo = _init_repo(tmp_path)
-    graph_path = repo / ".code-review-graph" / "graph.db"
+    # Made the way crg makes it, so its inner .gitignore keeps the graph out
+    # of the commit below; crg refuses a data folder Git tracks.
+    graph_path = get_db_path(repo)
     with GraphStore(graph_path):
         pass
     _commit_file(repo, "beta")
