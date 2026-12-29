@@ -118,8 +118,6 @@
   Run `install` again to switch hooks from older releases; `install`,
   `uninstall` and `doctor` still know those, and `doctor` now warns when the
   last background update failed or was stopped.
-- Go calls through embedded types such as `sync.Mutex` no longer list unrelated
-  repository methods as callees when the embedded type is outside the graph.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
@@ -208,6 +206,14 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- A Go call on a struct that embeds a standard-library type, such as
+  `s.Lock()` on a `struct { sync.Mutex }`, no longer links to an unrelated
+  repository method of the same name; it stays unresolved. A method that
+  comes from a repository type one level deeper, or through an alias, is
+  still found. A call on a method's own receiver now finds the receiver
+  type's methods in every file of its package. Files parsed before this
+  release are marked when they are next parsed; run `build` to mark them all
+  at once.
 
 ### Security
 

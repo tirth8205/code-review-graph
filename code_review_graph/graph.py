@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -683,6 +683,22 @@ _GO_MAX_EMBED_DEPTH = 8
 _GO_CLOSED_KINDS = frozenset({"struct", "other"})
 
 
+class _GoEmbedLevel(NamedTuple):
+    """The types one depth of Go embedding adds, and what the graph cannot see.
+
+    ``types`` are the graph's own. ``hidden`` is an embedding the graph
+    cannot name: an alias, or a package it cannot place, whose methods may be
+    the repository's. ``standard`` is one from the standard library
+    (``sync.Mutex``), whose methods are not. One that is an interface
+    (``io.Reader``) may hold a repository value, but nothing says which, so
+    a call it may answer stays unresolved. See: #1292
+    """
+
+    types: set[tuple[str, str]]
+    hidden: bool
+    standard: bool
+
+
 class _GoTypes:
     """The Go types the graph declares, and the types each one embeds.
 
@@ -715,22 +731,22 @@ class _GoTypes:
         classes = {
             qualified for found in self._types.values() for qualified, _ in found
         }
-        # class node -> (target, package directory stamped on it) of each of
-        # its INHERITS edges
-        self._embeds: dict[str, list[tuple[str, Optional[str]]]] = {}
+        # class node -> (target, package directory stamped on it, whether it
+        # is from the standard library) of each of its INHERITS edges
+        self._embeds: dict[str, list[tuple[str, Optional[str], bool]]] = {}
         for row in conn.execute(
             "SELECT source_qualified, target_qualified, extra FROM edges "
             "WHERE kind = 'INHERITS'"
         ):
             if row["source_qualified"] in classes:
-                package_dir = _load_collision_extra(row["extra"]).get("go_package_dir")
+                extra = _load_collision_extra(row["extra"])
+                package_dir = extra.get("go_package_dir")
                 self._embeds.setdefault(row["source_qualified"], []).append((
                     row["target_qualified"],
                     package_dir if isinstance(package_dir, str) else None,
+                    extra.get("go_standard_library") is True,
                 ))
-        self._levels: dict[
-            tuple[str, str], list[tuple[set[tuple[str, str]], bool]]
-        ] = {}
+        self._levels: dict[tuple[str, str], list[_GoEmbedLevel]] = {}
 
     def declares(self, type_name: str, package_dir: str) -> bool:
         """Does the graph hold a defined type *type_name* in *package_dir*?"""
@@ -770,34 +786,41 @@ class _GoTypes:
 
     def promoted_from(
         self, type_name: str, package_dir: str,
-    ) -> list[tuple[set[tuple[str, str]], bool]]:
+    ) -> list[_GoEmbedLevel]:
         """The types whose methods a value of this type also has, by depth.
 
         Go takes a promoted method from the shallowest embedding that has
         it, so the first level that answers a call is the answer. Each level
-        also says whether it holds an embedding the graph cannot name.
-        Known interfaces stay in the level so callers can distinguish them.
+        also says whether it holds an embedding the graph cannot name (an
+        alias, or a package it cannot place), and whether it holds one from
+        the standard library. See :class:`_GoEmbedLevel`.
         """
         key = (type_name, package_dir)
         if key not in self._levels:
-            levels: list[tuple[set[tuple[str, str]], bool]] = []
+            levels: list[_GoEmbedLevel] = []
             seen = {key}
             frontier = [key]
             for _ in range(_GO_MAX_EMBED_DEPTH):
                 level: set[tuple[str, str]] = set()
                 hidden = False
+                standard = False
                 for current in frontier:
                     for qualified, class_file in self._types.get(current, ()):
-                        for target, target_dir in self._embeds.get(qualified, ()):
+                        for target, target_dir, is_standard in self._embeds.get(
+                            qualified, (),
+                        ):
                             embedded = self._embedded(target, target_dir, class_file)
                             if embedded is None:
-                                hidden = True
+                                if is_standard:
+                                    standard = True
+                                else:
+                                    hidden = True
                             elif embedded not in seen:
                                 seen.add(embedded)
                                 level.add(embedded)
-                if not level and not hidden:
+                if not level and not hidden and not standard:
                     break
-                levels.append((level, hidden))
+                levels.append(_GoEmbedLevel(level, hidden, standard))
                 frontier = sorted(level)
             self._levels[key] = levels
         return self._levels[key]
@@ -3570,30 +3593,34 @@ class GraphStore:
         # may be a type with the interface's own name (``gh.Config`` holding
         # a ``config.Config``).
         hidden = not index.is_closed(receiver) or through_alias({package_dir})
-        for level, missing in index.promoted_from(type_name, package_dir):
+        # An embedding from the standard library, such as ``sync.Mutex``.
+        standard = False
+        for level in index.promoted_from(type_name, package_dir):
             # ``type Context struct { *web.Context }`` has ``web.Context``'s
             # methods.
-            promoted = methods_of(level)
+            promoted = methods_of(level.types)
             if promoted:
-                if hidden:
+                if hidden or standard:
                     # A shallower embedding the graph cannot see into, such
-                    # as an interface, may have the method first.
+                    # as an interface or ``sync.Mutex``, may have the method
+                    # first.
                     return [], methods, False
                 return promoted, candidates, False
             hidden = (
-                hidden or any(not index.is_closed(key) for key in level)
-                or through_alias({directory for _, directory in level})
+                hidden or level.hidden
+                or any(not index.is_closed(key) for key in level.types)
+                or through_alias({directory for _, directory in level.types})
             )
-            if missing and not hidden:
-                # An unknown embedding such as sync.Mutex gives no evidence
-                # for an unrelated Lock in this file or an imported package.
-                return [], [], bool(candidates)
+            standard = standard or level.standard
         if hidden:
-            # A known interface or a method declared through an alias.
+            # The method may come from an interface, from an alias, or from a
+            # package the graph cannot place.
             return [], methods, False
-        # A struct the graph holds in full, with every type it embeds, and
-        # none has the method: ``opts.Remotes()`` calls a func-typed field.
-        # No method of another type can answer.
+        # A struct the graph holds in full, with every type it embeds that is
+        # not from the standard library, and none has the method:
+        # ``opts.Remotes()`` calls a func-typed field, and ``s.Lock()`` on a
+        # ``struct { sync.Mutex }`` calls ``sync.Mutex.Lock``. No method of
+        # another type can answer. See: #1292
         return [], [], bool(candidates)
 
     @staticmethod
@@ -4646,6 +4673,16 @@ class GraphStore:
             go_own: list[str] = []
             go_settled = False
             go_receiver = self._go_receiver_type(edge_extra, go_result_type)
+            if (
+                go_receiver is None
+                and caller_language == "go"
+                and edge_extra.get("go_method_receiver")
+            ):
+                # ``s.Lock()`` in ``func (s *Store) Save()``: ``s`` is a
+                # ``Store``, which Go declares in the method's own package.
+                owner = parent_lookup.get(caller)
+                if isinstance(owner, str) and owner:
+                    go_receiver = (owner, _directory_of(context_file))
             if go_receiver is not None:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,

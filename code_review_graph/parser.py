@@ -25429,8 +25429,10 @@ class CodeParser:
 
         ``struct { web.Context }`` embeds the ``Context`` of the package this
         file imports as ``web``, not a ``Context`` of whatever other package
-        it imports. An embedding from outside the repository (``sync.Mutex``)
-        gets no stamp. See: #1262
+        it imports. An embedding from outside the repository gets no package
+        stamp. One from the standard library (``sync.Mutex``) is marked
+        ``go_standard_library``: its methods are not the repository's. See:
+        #1262, #1292
         """
         embedded = [
             edge for edge in edges
@@ -25448,6 +25450,11 @@ class CodeParser:
                 edge.extra = {
                     **edge.extra, "go_package_dir": normalize_file_path(resolved),
                 }
+            elif path and "." not in path.split("/", 1)[0]:
+                # No dot in the first part is the standard library. A module
+                # with a dot may still be this repository's, such as a
+                # go.work neighbour, so it gets no mark.
+                edge.extra = {**edge.extra, "go_standard_library": True}
 
     @classmethod
     def _get_go_single_result(cls, node) -> Optional[str]:
