@@ -3,7 +3,7 @@
 ``line_start`` is the first line of the grammar's definition node. Python,
 Rust, TypeScript, Dart and C++ keep decorators, attributes and template headers
 outside that node, so a review of a diff that dropped ``@login_required`` or
-moved a route said that no function changed.
+moved a route said that no function changed. Added in PR #1339.
 """
 
 from __future__ import annotations
@@ -27,12 +27,17 @@ def changed(tmp_path: Path):
     def _git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
 
-    def _changed(name: str, old: str, new: str) -> set[str]:
+    def _changed(
+        name: str, old: str, new: str, *, removed: tuple[str, ...] = (),
+        indent_heuristic: bool = True,
+    ) -> set[str]:
         assert old != new
         path = tmp_path / name
         _git("init", "-q")
         _git("config", "user.email", "test@example.com")
         _git("config", "user.name", "Test")
+        if not indent_heuristic:
+            _git("config", "diff.indentHeuristic", "false")
         path.write_text(old, encoding="utf-8")
         _git("add", name)
         _git("commit", "-q", "-m", "base")
@@ -41,7 +46,7 @@ def changed(tmp_path: Path):
         stores.append(store)
         full_build(tmp_path, store)
         result = analyze_changes(store, [name], repo_root=str(tmp_path), base="HEAD")
-        assert result["removed_symbols"] == []
+        assert [r["name"] for r in result["removed_symbols"]] == list(removed)
         return {f["name"] for f in result["changed_functions"]}
 
     yield _changed
@@ -132,3 +137,51 @@ def test_line_start_stays_on_the_definition():
     nodes, _ = CodeParser().parse_bytes(Path("/repo/views.py"), VIEWS.encode())
     users = next(node for node in nodes if node.name == "users")
     assert (users.line_start, users.extra["lines_above"]) == (13, 3)
+
+
+COMPACT = """\
+@cached
+def a():
+    pass
+@cached
+def b():
+    pass
+@cached
+def c():
+    pass
+"""
+SPACED = COMPACT.replace("    pass\n@", "    pass\n\n\n@")
+
+
+@pytest.mark.parametrize("layout", ["compact", "spaced"])
+@pytest.mark.parametrize("indent_heuristic", [True, False], ids=["heuristic", "no-heuristic"])
+def test_a_slid_hunk_leaves_the_next_decorated_function_alone(
+    changed, layout, indent_heuristic,
+):
+    # Git slides a hunk that adds or removes all of b down by one line, onto
+    # the ``@cached`` that starts c, unless the indent heuristic (on by
+    # default, and passed on purpose) picks a better place.
+    with_b = COMPACT if layout == "compact" else SPACED
+    gap = "" if layout == "compact" else "\n\n"
+    without_b = with_b.replace("@cached\ndef b():\n    pass\n" + gap, "")
+    assert changed(
+        "m.py", without_b, with_b, indent_heuristic=indent_heuristic,
+    ) == {"b"}
+
+
+@pytest.mark.parametrize("layout", ["compact", "spaced"])
+@pytest.mark.parametrize("indent_heuristic", [True, False], ids=["heuristic", "no-heuristic"])
+def test_removing_a_decorated_function_leaves_the_next_one_alone(
+    changed, layout, indent_heuristic,
+):
+    with_b = COMPACT if layout == "compact" else SPACED
+    gap = "" if layout == "compact" else "\n\n"
+    without_b = with_b.replace("@cached\ndef b():\n    pass\n" + gap, "")
+    assert changed(
+        "m.py", with_b, without_b, removed=("b",), indent_heuristic=indent_heuristic,
+    ) == set()
+
+
+def test_a_decorator_added_on_top_of_an_identical_one_counts(changed):
+    new = COMPACT.replace("@cached\ndef c", "@cached\n@cached\ndef c")
+    assert changed("m.py", COMPACT, new) == {"c"}
