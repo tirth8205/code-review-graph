@@ -75,8 +75,9 @@ _RECEIVER_SCOPE_LANGUAGES = ("php",)
 _METHOD_KINDS = ("Function", "Test", "Method")
 
 # What the bare-name pass writes on a call it could not bind. Once this pass
-# binds the call, they are stale.
+# binds the call, it owns it, as after a fresh parse, so they are stale.
 _UNBOUND_KEYS = (
+    "bare_call_target",
     "ambiguous_targets", "ambiguous_target_count", "ambiguous_targets_truncated",
     "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
 )

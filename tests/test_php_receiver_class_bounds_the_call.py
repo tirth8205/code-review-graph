@@ -137,18 +137,20 @@ def test_no_method_of_the_named_class_is_recorded_as_unresolved(tmp_path: Path) 
     assert _callers(tmp_path, "app/Support/Base.php::Base.helper") == set()
 
 
-def test_adding_the_named_class_later_binds_the_call(tmp_path: Path) -> None:
-    # Only the new file is parsed again; the call site is not.
+@pytest.mark.parametrize("namespace", ["namespace App\\Models;\n\n", ""])
+def test_adding_the_named_class_later_binds_the_call(tmp_path: Path, namespace: str) -> None:
+    # Only the new file is parsed again, not the call site. The update must
+    # end where a fresh build does, with and without a namespace.
+    child = _child("return app(Missing::class)->helper();").replace(
+        "class Child extends Base", "class Child",
+    )
     _build(tmp_path, {
         "app/Support/Other.php": _OTHER,
-        "app/Models/Child.php": _child("return app(Missing::class)->helper();").replace(
-            "class Child extends Base", "class Child",
-        ),
+        "app/Models/Child.php": child.replace("namespace App\\Models;\n\n", namespace),
     })
     (tmp_path / "app/Models/Missing.php").write_text(
         "<?php\n"
-        "namespace App\\Models;\n"
-        "\n"
+        f"{namespace}"
         "class Missing\n"
         "{\n"
         "    public function helper(): int\n"
@@ -161,6 +163,12 @@ def test_adding_the_named_class_later_binds_the_call(tmp_path: Path) -> None:
     store = GraphStore(tmp_path / ".code-review-graph" / "graph.db")
     try:
         incremental_update(tmp_path, store, changed_files=["app/Models/Missing.php"])
+        bound = store._conn.execute(
+            "SELECT COUNT(*) FROM edges WHERE kind = 'CALLS' AND target_qualified = ?",
+            (f"{tmp_path.as_posix()}/app/Models/Missing.php::Missing.helper",),
+        ).fetchone()[0]
+        assert bound == 1
+        run_post_processing(store)
     finally:
         store.close()
 
