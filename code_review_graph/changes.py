@@ -167,7 +167,8 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
 #: ``diff.mnemonicPrefix`` change the ``a/`` and ``b/`` before each path, and
 #: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
 #: ``diff.indentHeuristic=false`` lets git slide a hunk that only adds or only
-#: removes a decorated function down onto the next one's decorator.
+#: removes a decorated function down onto the next one's decorator, which then
+#: marks that untouched function too.
 _PLAIN_DIFF_OPTIONS = (
     "--unified=0",
     "--inter-hunk-context=0",
@@ -480,10 +481,6 @@ class DiffRanges(dict):
     ``additions_only`` holds the files whose every hunk removed no old line.
     New lines can still hide old code (an opened comment, say), so the doc
     lookup checks how the old lines parse before it skips such a file.
-
-    ``insertions`` holds, per file, the new-side ranges of the hunks that
-    removed no old line. Git may slide such a hunk, so
-    :func:`map_changes_to_nodes` reads it with care (see :func:`_reaches`).
     """
 
     def __init__(
@@ -491,12 +488,10 @@ class DiffRanges(dict):
         ranges: dict[str, list[tuple[int, int]]] | None = None,
         deletions: dict[str, FileDeletions] | None = None,
         additions_only: set[str] | None = None,
-        insertions: dict[str, set[tuple[int, int]]] | None = None,
     ) -> None:
         super().__init__(ranges or {})
         self.deletions: dict[str, FileDeletions] = deletions or {}
         self.additions_only: set[str] = additions_only or set()
-        self.insertions: dict[str, set[tuple[int, int]]] = insertions or {}
 
     def edit_ranges(self) -> dict[str, list[tuple[int, int]]]:
         """The ranges of hunks that added lines, pure deletions taken out."""
@@ -529,10 +524,6 @@ class DiffRanges(dict):
                 for k, v in self.deletions.items()
             },
             {normalize_file_path(root_path / k) for k in self.additions_only},
-            {
-                normalize_file_path(root_path / k): v
-                for k, v in self.insertions.items()
-            },
         )
 
 
@@ -549,7 +540,6 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     # here (``--unified=0``), so a hunk's old count is what it removed; with
     # context, as from SVN, it is 0 only for a new file.
     removes_lines: set[str] = set()
-    insertions: dict[str, set[tuple[int, int]]] = {}
     current_file: str | None = None
     old_file: str | None = None
 
@@ -595,11 +585,9 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
             )
         else:
             end = start + count - 1
-            if not old_count:
-                insertions.setdefault(current_file, set()).add((start, end))
         ranges.setdefault(current_file, []).append((start, end))
 
-    return DiffRanges(ranges, deletions, set(ranges) - removes_lines, insertions)
+    return DiffRanges(ranges, deletions, set(ranges) - removes_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -837,45 +825,23 @@ def _first_line(node: GraphNode | NodeInfo) -> int:
     return (node.line_start or 0) - node.extra.get("lines_above", 0)
 
 
-def _reaches(node: GraphNode | NodeInfo, start: int, end: int, slides: bool) -> bool:
-    """Does a hunk over lines *start* to *end* change *node*?
-
-    The decorator lines above ``line_start`` count. But git may slide a hunk
-    that only adds or only removes lines (*slides*) down over a copy of its
-    own first lines, such as the ``@cached`` that starts the next function.
-    So such a hunk that starts above the node and stops in its decorator
-    lines may belong to the code above, and is not counted.
-    """
-    first = _first_line(node)
-    if first > end or (node.line_end or 0) < start:
-        return False
-    return not (slides and start < first and end < (node.line_start or 0))
-
-
 def map_changes_to_nodes(
     store: GraphStore,
     changed_ranges: dict[str, list[tuple[int, int]]],
-    insertions: dict[str, set[tuple[int, int]]] | None = None,
 ) -> list[GraphNode]:
     """Find graph nodes whose line ranges overlap the changed lines.
 
     Args:
         store: The graph store.
         changed_ranges: Mapping of file paths to ``(start, end)`` tuples.
-        insertions: The ranges, per file, of hunks that removed no line
-            (:attr:`DiffRanges.insertions`). Defaults to those of
-            *changed_ranges* when it is a :class:`DiffRanges`.
 
     Returns:
         Deduplicated list of overlapping graph nodes.
     """
     seen: set[str] = set()
     result: list[GraphNode] = []
-    if insertions is None:
-        insertions = getattr(changed_ranges, "insertions", None) or {}
 
     for file_path, ranges in changed_ranges.items():
-        inserted = insertions.get(file_path, set())
         # Try the path as-is, then also try all nodes to match relative paths.
         nodes = store.get_nodes_by_file(file_path)
         if not nodes:
@@ -911,7 +877,7 @@ def map_changes_to_nodes(
                 continue
             # Check overlap with any changed range.
             for start, end in ranges:
-                if _reaches(node, start, end, (start, end) in inserted):
+                if _first_line(node) <= end and node.line_end >= start:
                     result.append(node)
                     seen.add(node.qualified_name)
                     break
@@ -1299,9 +1265,7 @@ def _review_pure_deletions(
                 and node.line_start is not None
                 and node.line_end is not None
                 and any(
-                    # line_start, not the decorators: a slid hole can
-                    # follow the next function's first decorator.
-                    node.line_start <= hunk.anchor < node.line_end
+                    _first_line(node) <= hunk.anchor < node.line_end
                     for hunk in held.hunks
                 )
             )
@@ -1312,7 +1276,8 @@ def _review_pure_deletions(
         for qualified_name, info in old_side.nodes:
             hit = [
                 hunk for hunk in held.hunks
-                if _reaches(info, hunk.old_start, hunk.old_end, True)
+                if _first_line(info) <= hunk.old_end
+                and info.line_end >= hunk.old_start
             ]
             if not hit:
                 continue
@@ -2170,9 +2135,7 @@ def analyze_changes(
         # lines it never touched (PR #1167 reported the case). Code symbols
         # are judged from the old side instead; other kinds, such as YAML
         # paths, keep the plain position rule.
-        changed_nodes = map_changes_to_nodes(
-            store, changed_ranges.edit_ranges(), changed_ranges.insertions,
-        )
+        changed_nodes = map_changes_to_nodes(store, changed_ranges.edit_ranges())
         seen_qns = {node.qualified_name for node in changed_nodes}
         deletion_review = _review_pure_deletions(
             store, deletions, repo_root, base, churn_counts,
