@@ -159,3 +159,22 @@ def test_an_older_graph_gains_the_calls_on_the_next_update(tmp_path):
         assert result.get("identity_rebuild")
         assert _targets(store, "App.Svc.Make", tmp_path) == ["Order.cs::App.Order"]
         assert store.get_metadata("csharp_identity_version") == CSHARP_IDENTITY_VERSION
+
+
+def test_update_does_not_bind_a_non_generic_call_to_a_generic_type(tmp_path):
+    from code_review_graph.graph import GraphStore
+    from code_review_graph.incremental import full_build, incremental_update
+
+    (tmp_path / "U.cs").write_text("namespace A; class U { void Go() { new Box(); } }")
+    box = tmp_path / "Box.cs"
+    box.write_text("namespace A; public class Box {} public class Box<T> {}")
+    with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+        full_build(tmp_path, store)
+        box.write_text("namespace A; public class Box<T> {}")
+        incremental_update(tmp_path, store, changed_files=["Box.cs"])
+        updated = _targets(store, "A.U.Go", tmp_path)
+        call = _calls(store, "A.U.Go")[0]
+        assert call["target_resolution"] == "unresolved"
+        assert call["confidence"] == 0.2
+        full_build(tmp_path, store)
+        assert updated == _targets(store, "A.U.Go", tmp_path) == ["Box::Box"]

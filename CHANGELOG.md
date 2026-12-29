@@ -43,6 +43,8 @@
 
 ### Fixed
 
+- After removing a non-generic C# type, `update` no longer links `new Box()`
+  to a remaining `Box<T>` declaration. The call stays unresolved as on a fresh build.
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

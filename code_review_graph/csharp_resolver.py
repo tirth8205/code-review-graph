@@ -365,6 +365,12 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if row["file_path"] not in files or not isinstance(raw, str):
                 continue
             candidates = targets(row, extra)
+            # A prior collision can outlive its matching declaration. Do not let
+            # settlement bind the raw call to a survivor of the wrong arity.
+            if not candidates and "collision_endpoint" in extra:
+                from .graph import _bound_collision_extra
+
+                extra = _bound_collision_extra(extra)
             target = candidates[0] if len(candidates) == 1 else raw
             for key in ("unresolved_targets", "scoped_resolved", "scoped_via"):
                 extra.pop(key, None)
