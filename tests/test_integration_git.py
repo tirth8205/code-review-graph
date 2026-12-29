@@ -539,6 +539,20 @@ def test_removed_function_is_found_in_a_renamed_file_of_a_subfolder(
     assert review["changed_functions"] == []
 
 
+@pytest.mark.parametrize("folder", [".", "svc"])
+def test_old_files_are_read_from_the_root_in_one_call(tmp_path: Path, folder: str) -> None:
+    """The old bytes of a file are found by its path from the graph's root."""
+    from code_review_graph.changes import _blobs_at
+
+    repo = _repo_with_a_service(tmp_path)
+    root = (repo / folder).resolve()
+    app = (repo / "svc/src/app.py").relative_to(root).as_posix()
+
+    blobs = _blobs_at(str(root), "HEAD", [app, "none.py"])
+
+    assert blobs == {app: (repo / "svc/src/app.py").read_bytes(), "none.py": None}
+
+
 def test_review_base_excludes_commits_unique_to_base_branch(tmp_path: Path) -> None:
     """A branch review should compare from the common ancestor, not base tip."""
     repo = _init_repo(tmp_path)

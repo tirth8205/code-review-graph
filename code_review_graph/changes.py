@@ -1398,16 +1398,18 @@ _DATABRICKS_HEADER = b"# Databricks notebook source"
 
 
 def _blobs_at(repo_root: str, base: str, paths: list[str]) -> dict[str, bytes | None] | None:
-    """The bytes of each repository-relative path at *base*, from one git call.
+    """The bytes of each path at *base*, from one git call.
 
-    A path that held no file at *base* maps to None. None for the whole
+    The paths are relative to the graph's root, which may be a subfolder of
+    the git repository: "./" makes git read them from there, not from the
+    top. A path that held no file at *base* maps to None. None for the whole
     answer means git could not be asked, so nothing is known.
     """
     asked = [path for path in paths if "\n" not in path and "\r" not in path]
     if not asked or not _is_safe_git_ref(base):
         return None
     request = b"".join(
-        base.encode("utf-8") + b":" + os.fsencode(path) + b"\n" for path in asked
+        base.encode("utf-8") + b":./" + os.fsencode(path) + b"\n" for path in asked
     )
     try:
         result = run_git(
