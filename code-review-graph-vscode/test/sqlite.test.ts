@@ -472,6 +472,51 @@ describe('SqliteReader', () => {
     assert.strictEqual(result.impactedNodes.length, 0);
   });
 
+  it('getImpactRadius() does not follow a doc section\'s links to code', () => {
+    const tmpPath = createTestDb();
+    const db = new Database(tmpPath);
+    const insertNode = db.prepare(`
+      INSERT INTO nodes (kind, name, qualified_name, file_path, line_start, line_end,
+        language, is_test, extra, updated_at)
+      VALUES (@kind, @name, @qualified_name, @file_path, 1, 5, @language, 0, '{}', @now)
+    `);
+    insertNode.run({
+      kind: 'DocSection', name: '#usage', qualified_name: 'README.md::#usage',
+      file_path: 'README.md', language: 'markdown', now: NOW,
+    });
+    // Code nothing else reaches.
+    insertNode.run({
+      kind: 'Function', name: 'charge', qualified_name: 'src/billing.py::charge',
+      file_path: 'src/billing.py', language: 'python', now: NOW,
+    });
+    const insertEdge = db.prepare(`
+      INSERT INTO edges (kind, source_qualified, target_qualified, file_path, line, extra,
+        updated_at)
+      VALUES ('REFERENCES', 'README.md::#usage', @target, 'README.md', 3, @extra, @now)
+    `);
+    // One section names logout and charge.
+    for (const [target, cite] of [
+      ['src/auth.py::logout', 'logout'], ['src/billing.py::charge', 'charge'],
+    ]) {
+      insertEdge.run({ target, extra: JSON.stringify({ doc_cite: cite }), now: NOW });
+    }
+    db.close();
+    const docReader = new SqliteReader(tmpPath);
+    try {
+      const result = docReader.getImpactRadius(['src/auth.py'], 2);
+      const names = result.impactedNodes.map((n) => n.name);
+      assert.ok(!names.includes('#usage'), 'the doc section is not impacted');
+      assert.ok(!names.includes('charge'), 'code the same doc names is not impacted');
+      assert.ok(!result.impactedFiles.includes('README.md'));
+      assert.ok(!result.impactedFiles.includes('src/billing.py'));
+      // Code edges are still followed.
+      assert.ok(names.includes('handle_login'));
+    } finally {
+      docReader.close();
+      cleanup(tmpPath);
+    }
+  });
+
   it('getImpactRadius() for non-existent file returns empty', () => {
     const result = reader.getImpactRadius(['nonexistent.py']);
     assert.strictEqual(result.changedNodes.length, 0);
