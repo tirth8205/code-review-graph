@@ -7,6 +7,7 @@ is easy to see once it is named:
   which then refuses a graph a newer copy wrote;
 * there is no graph yet, or it was built at another commit;
 * the last build did not finish;
+* the graph was parsed by another parser than this copy's;
 * hooks are missing, or cannot find the program they call;
 * the last update a git hook started in the background failed.
 
@@ -626,6 +627,7 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
     from .errors import DataFolderError
     from .incremental import get_db_path
     from .migrations import LATEST_VERSION, get_schema_version
+    from .parser_epoch import CHECK_KEYS
 
     try:
         db_path = get_db_path(root, read_only=True)
@@ -645,9 +647,13 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
         conn = sqlite3.connect(_read_only_uri(db_path), uri=True, timeout=2)
         try:
             schema = get_schema_version(conn)
+            keys = tuple(dict.fromkeys(
+                (BUILD_STATE_KEY, "git_head_sha", "last_updated", *CHECK_KEYS)
+            ))
             metadata = dict(conn.execute(
-                "SELECT key, value FROM metadata WHERE key IN (?, ?, ?)",
-                (BUILD_STATE_KEY, "git_head_sha", "last_updated"),
+                "SELECT key, value FROM metadata WHERE key IN "  # nosec B608
+                f"({', '.join('?' for _ in keys)})",
+                keys,
             ).fetchall())
             nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
             files = conn.execute(
@@ -718,7 +724,35 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
         findings.append(Finding(
             INFO, f"{summary}. Cannot tell which commit it was built at.",
         ))
+    info["parser"], parser_finding = _check_parser(metadata, files)
+    findings.append(parser_finding)
     return info, findings
+
+
+def _check_parser(metadata: dict[str, Any], files: int) -> tuple[dict[str, Any], Finding]:
+    """Whether this copy's parser wrote the graph's rows. Never a failure.
+
+    The graph still answers; at worst some rows are out of date, and the
+    message says which command puts that right.
+    """
+    from .parser_epoch import NEWER, check_parser_record
+
+    check = check_parser_record(metadata.get, lambda: files)
+    if check.problem is None:
+        return check.to_json(), Finding(OK, f"Parser: {check.description}.")
+    if check.fix_command:
+        fix = f"Run: {check.fix_command}"
+    elif check.state == NEWER:
+        fix = f"Upgrade this copy ({_UPGRADE_ANY}), or run: code-review-graph build"
+    else:
+        # Only files that failed to parse: no command puts them right.
+        fix = check.fix or ""
+    # The fix line names the command. For ``update`` the sentence says what
+    # it will do, since a plain update is not an obvious answer.
+    parts = [check.problem, check.note]
+    if check.fix_command == "code-review-graph update":
+        parts.append(check.fix)
+    return check.to_json(), Finding(WARN, " ".join(p for p in parts if p), fix)
 
 
 # ---------------------------------------------------------------------------

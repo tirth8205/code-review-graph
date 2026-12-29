@@ -1446,10 +1446,16 @@ def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> Non
             if result.get("build_type") == "full":
                 # No usable incremental base (fresh/legacy graph, or the
                 # last-synced commit was lost to a rewrite/shallow clone),
-                # so the update fell back to a full rebuild.
+                # so the update fell back to a full rebuild. Or the parser
+                # changed since the last full build, so every file was re-read.
                 parsed = result.get("files_parsed", 0)
+                why = (
+                    "the parser changed since the last full build"
+                    if result.get("recovery_reason") == "parser_changed"
+                    else "no usable incremental base"
+                )
                 print(
-                    f"Full rebuild (no usable incremental base): "
+                    f"Full rebuild ({why}): "
                     f"{parsed} files, {nodes} nodes, {edges} edges"
                     f" (postprocess={pp})"
                 )
@@ -3462,9 +3468,11 @@ def _dispatch() -> None:
 
         elif args.command == "status":
             from .build_state import BUILD_IN_PROGRESS, read_build_state
+            from .parser_epoch import check_store
             from .tools.build import build_was_interrupted
 
             stats = store.get_stats()
+            parser_check = check_store(store)
             interrupted = build_was_interrupted(store)
             files_missing = read_build_state(store) == BUILD_IN_PROGRESS
             stored_branch = store.get_metadata("git_branch")
@@ -3494,6 +3502,7 @@ def _dispatch() -> None:
                     "svn_branch": stored_svn_branch,
                     "svn_revision": stored_rev,
                     "build_incomplete": interrupted,
+                    "parser": parser_check.to_json(),
                 }))
             elif not args.quiet:
                 print(f"Nodes: {stats.total_nodes}")
@@ -3518,6 +3527,14 @@ def _dispatch() -> None:
                         "post-processing finished, so search and flows may be "
                         "missing. Run 'code-review-graph update' to repair it."
                     )
+                if parser_check.message:
+                    # Same shape as the build-state line above. A current
+                    # record has a message only for files still to re-parse.
+                    label = (
+                        "" if parser_check.state == "current"
+                        else f"{parser_check.state.upper()} - "
+                    )
+                    print(f"Parser: {label}{parser_check.message}")
                 if stored_branch:
                     print(f"Built on branch: {stored_branch}")
                 if stored_sha:

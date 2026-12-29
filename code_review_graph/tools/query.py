@@ -47,6 +47,7 @@ from ..incremental import (
     path_within_repo,
 )
 from ..parser import is_test_file, normalize_file_path, repo_relative_path
+from ..parser_epoch import check_store
 from ..search import hybrid_search
 from ..uncertainty import (
     IMPACT_PATTERN,
@@ -2656,11 +2657,14 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
         repo_root: Repository root path. Auto-detected if omitted.
 
     Returns:
-        Total nodes, edges, breakdown by kind, languages, and last update time.
+        Total nodes, edges, breakdown by kind, languages, last update time,
+        and ``parser``: which parser wrote the graph's rows, and a ``message``
+        when it is not this copy's.
     """
     store, root = _get_store(repo_root)
     try:
         stats = store.get_stats()
+        parser_check = check_store(store)
 
         summary_parts = [
             f"Graph statistics for {root.name}:",
@@ -2669,6 +2673,11 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
             f"  Total edges: {stats.total_edges}",
             f"  Languages: {', '.join(stats.languages) if stats.languages else 'none'}",
             f"  Last updated: {stats.last_updated or 'never'}",
+            "  Parser: " + (
+                parser_check.description
+                if parser_check.problem is None
+                else f"{parser_check.state} - {parser_check.message}"
+            ),
             "",
             "Nodes by kind:",
         ]
@@ -2715,6 +2724,7 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
             "files_count": stats.files_count,
             "last_updated": stats.last_updated,
             "embeddings_count": emb_count,
+            "parser": parser_check.to_json(),
         }
     finally:
         store.close()

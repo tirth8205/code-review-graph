@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .. import parser_epoch
 from ..build_state import (
     BUILD_COMPLETE,
     BUILD_IN_PROGRESS,
@@ -734,6 +735,20 @@ def _build_or_update_locked(
             )
             full_rebuild = True
 
+        # The parser changed since the last full build: re-parse every file
+        # once, when that is quick enough to do here. Otherwise the update
+        # runs as usual, and ``status`` and ``doctor`` ask for ``build``.
+        # Only at the full level: a full parse gives every node a new id, and
+        # a lighter level (``--skip-flows``, the editor hooks) would leave
+        # flows and communities pointing at nodes that are gone. The next
+        # plain update does it.
+        parser_reparse = postprocess == "full"
+        parser_before = parser_epoch.check_store(store)
+        if not full_rebuild and parser_reparse and parser_before.reparse_on_update:
+            logger.info("%s Re-parsing every file.", parser_before.problem)
+            full_rebuild = True
+            recovery_reason = "parser_changed"
+
         # An automatic (base is None) incremental update resolves its diff base
         # to the last-synced commit. When no usable anchor exists, fall back to
         # a full rebuild rather than a wrong HEAD~1 diff that could report the
@@ -784,7 +799,8 @@ def _build_or_update_locked(
             try:
                 result = incremental_update(
                     root, store, base=base_resolved, enrich=enrich,
-                    follow_symlinks=follow_symlinks,
+                    follow_symlinks=follow_symlinks, recurse_submodules=recurse_submodules,
+                    parser_reparse=parser_reparse,
                     changed_files=changed_files,
                     reconcile_stale=changed_files is None,
                     keep_anchor=changed_files is not None,
@@ -807,6 +823,12 @@ def _build_or_update_locked(
                     "postprocess_level": postprocess,
                 }
             failed = [str(item.get("file", "?")) for item in result["errors"]]
+            if result.get("parser_reparse"):
+                # ``incremental_update`` re-parsed every file itself, which
+                # only happens if the check above and its own disagree. Treat
+                # it as the full build it was, so derived data is redone whole.
+                full_rebuild = True
+                recovery_reason = "parser_changed"
             if result["files_updated"] == 0 and not failed and not (
                 postprocess == "full" and store.get_metadata("csharp_flows_dirty") == "1"
             ):
@@ -901,10 +923,12 @@ def _build_or_update_locked(
             build_result = {
                 **result,
                 "status": "partial" if failed else "ok",
-                "build_type": "incremental",
-                "base_resolved": base_resolved,
+                "build_type": "full" if full_rebuild else "incremental",
+                "base_resolved": None if full_rebuild else base_resolved,
                 "summary": summary,
             }
+            if recovery_reason is not None:
+                build_result["recovery_reason"] = recovery_reason
 
         # Every file that could be stored is stored, so what is still
         # outstanding is derived data alone. Recording that distinction here is
@@ -965,10 +989,25 @@ def _build_or_update_locked(
                 POSTPROCESS_PENDING if rows_changed else (previous_state or ""),
             )
         build_result["repaired_interrupted_build"] = interrupted
+        _report_parser_reparse(build_result)
         return build_result
     finally:
         if store is not None:
             store.close()
+
+
+def _report_parser_reparse(build_result: dict[str, Any]) -> None:
+    """Start the summary with why every file was parsed, when the parser changed.
+
+    Nothing else about the parser goes in a build result. Hooks build and
+    update all the time, so a warning here would repeat on every one of them;
+    ``status``, ``doctor`` and ``list_graph_stats_tool`` report it instead.
+    """
+    if build_result.get("recovery_reason") == "parser_changed":
+        build_result["summary"] = (
+            "The parser changed since the last full build, so every file was "
+            f"re-parsed. {build_result.get('summary', '')}"
+        ).strip()
 
 
 def _lock_or_skip(

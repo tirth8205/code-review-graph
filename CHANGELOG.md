@@ -24,6 +24,23 @@
   ends the walk, and at most 100 rows are shown. The server instructions and
   hints now send "what breaks if X changes" to `targets`.
 - A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
+- The graph now records which parser built it: a parser epoch, the
+  tree-sitter-language-pack version and the code-review-graph version, in the
+  metadata table (no schema change). When the epoch or the grammars change,
+  the next plain `update` parses every file again, once, and rebuilds flows
+  and communities. `update --skip-flows`, which editor hooks run, leaves it
+  to the next plain one. `update` leaves it to `build` when the last full
+  build says it would take more than 15 seconds (`CRG_REPARSE_MAX_SECONDS`),
+  so a commit hook does not wait long, or when `forget` dropped files that a
+  full build would bring back. A new code-review-graph version alone never
+  causes a re-parse. A file that another copy, with another parser, updated
+  is parsed again on the next `update`, unless `forget` dropped it. A file
+  that fails to parse keeps its rows and is parsed again when it changes. A
+  graph built before this, or built or updated since by an older release, has
+  no record: `update` leaves it as it is, and `status`, `doctor` and
+  `list_graph_stats_tool` ask for one `build`. `update` never warns about any
+  of this, so hooks stay quiet. `status --json`, `doctor --json` and
+  `list_graph_stats_tool` have a new `parser` object.
 
 ### Changed
 

@@ -8,7 +8,8 @@ causes at once:
   a `uvx` pin or `uv tool list` (it never starts `uvx`, so it never downloads
   anything);
 - the graph's schema, whether it is current with HEAD (a graph the pre-commit
-  hook updated counts as current), and whether the last build finished;
+  hook updated counts as current), whether the last build finished, and
+  whether this copy's parser built it;
 - the git and editor hooks, and the copy each one runs.
 
 It never runs a program the repository names. MCP configs and hook files live
@@ -26,6 +27,7 @@ code-review-graph doctor: /path/to/project
   fail  MCP entry in .mcp.json (Claude Code, CodeBuddy Code) runs 2.4.0, not 2.4.0.1 (the copy uv tool install put in place).
         Fix: Upgrade the copy the MCP entry runs: uv tool upgrade code-review-graph. Then restart your AI tool.
   ok    Graph: schema v15, 4 files, 8 nodes, built at HEAD (24e03a5).
+  ok    Parser: parser epoch 1, tree-sitter-language-pack 0.13.0, built by code-review-graph 2.4.0.1.
   ok    Hooks: git pre-commit, post-checkout, post-merge, post-rewrite; Claude Code PostToolUse, SessionStart.
 
 1 problem found.
@@ -682,6 +684,44 @@ the rows from its last successful parse, and the rest of the update is still
 recorded as current, so one bad file does not hold the graph back. `build`
 prints `Errors: N` for the same case. Fix or ignore the file, then run `update`
 again.
+
+## `Parser: OUTDATED`, `Parser: UNKNOWN` or `Parser: NEWER`
+
+**Symptom.** `status` or `doctor` says the parser changed since the graph was
+built, that the graph does not record which parser built it, or that a newer
+copy built it.
+
+**Cause.** A full build records which parser built the graph: a parser epoch,
+the tree-sitter-language-pack version and the code-review-graph version. A
+release that changes what the parser stores raises the epoch, and a new
+tree-sitter-language-pack can change it too. Rows parsed before the change can
+then differ from rows parsed after it. A new code-review-graph version alone
+is never a cause.
+
+**Fix.**
+
+- `OUTDATED` and the message says the next update re-parses every file: run
+  `code-review-graph update`, or wait for the git hook to run it. It happens
+  once. Editor hooks run `update --skip-flows`, which leaves it, as flows and
+  communities must be rebuilt after it. `watch` leaves it too.
+- `OUTDATED` and the message names `build`: parsing every file again would take
+  longer than `update` does by itself (`CRG_REPARSE_MAX_SECONDS`, default 15
+  seconds, so a commit hook does not wait long), or `forget` dropped files
+  that a full build would bring back. Run `code-review-graph build` once. Set
+  the variable higher to let `update` do it.
+- `UNKNOWN`: an older release built the graph, or built or updated it
+  since. `update` keeps working and leaves it; run `code-review-graph build`
+  once to record the parser.
+- `NEWER`: another copy, newer than this one, built the graph. This copy does
+  not parse everything again, or the two copies would take turns doing so on
+  every update. Upgrade this copy (`doctor` shows which copies you have), or
+  run `build` to parse every file with this one.
+- `N file(s) hold rows another copy's parser wrote`: another copy, with
+  another parser, updated them. The next `update` by this copy parses them
+  again.
+- `N file(s) failed to parse with this parser and keep older rows`: fix or
+  ignore them. Each is parsed again when it changes, and leaves the list once
+  it parses.
 
 ## Empty or incomplete graph (poisoned `graph.db`)
 

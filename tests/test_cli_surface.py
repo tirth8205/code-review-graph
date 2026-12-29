@@ -1188,6 +1188,7 @@ NUMERIC_ENV_VARS: tuple[NumericVar, ...] = (
     NumericVar("CRG_IMPACT_DEPTH_DECAY", ("status",), "0.5"),
     NumericVar("CRG_IMPACT_SCORE_FLOOR", ("status",), "0.1"),
     NumericVar("CRG_PARSE_WORKERS", ("status",), "2"),
+    NumericVar("CRG_REPARSE_MAX_SECONDS", ("status",), "30"),
     NumericVar("CRG_MODULE_SCAN_DEPTH", ("status",), "2"),
     NumericVar("CRG_MODULE_SCAN_MAX_DIRS", ("status",), "100"),
     NumericVar("CRG_NESTED_IGNORE_TTL", ("status",), "60"),

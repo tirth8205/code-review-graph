@@ -71,7 +71,7 @@ code-review-graph update --embedding-provider local --embedding-model all-MiniLM
 
 # Monitor and inspect
 code-review-graph status                       # Graph statistics (no graph: exit 1, no DB created)
-code-review-graph status --json                # One JSON object
+code-review-graph status --json                # One JSON object (its "parser" says which parser built the graph)
 code-review-graph context-history              # Per-day trend of the opt-in context savings log
 code-review-graph context-history --by tool --days 7  # Per tool, last 7 UTC days (--json for JSON)
 code-review-graph watch                        # Auto-update on file changes (needs an existing graph)
@@ -280,6 +280,43 @@ running write updates the graph again for it before it ends.
   ends with the exact line for `.code-review-graphignore`. The last line shows
   when the graph has fewer than 10 files and 200 nodes; after `update`, only
   when it parsed something.
+- A full build records which parser built the graph. When this copy's parser
+  epoch or tree-sitter-language-pack version differs, a plain `update` parses
+  every file again once and prints `Full rebuild (the parser changed since
+  the last full build)`. `--skip-flows`, `--skip-postprocess`, `watch`,
+  `serve --watch` and `crg-daemon` leave it to the next plain `update`, as
+  flows and communities must be rebuilt after it.
+  If the last full build says it would take more than
+  `CRG_REPARSE_MAX_SECONDS` (default 15), `update` updates as usual. A new
+  code-review-graph version alone changes nothing. A graph built by an older
+  release, or built or updated since by one, has no record: `update` leaves
+  it, and one `build` records it. `update` never warns about the parser, as
+  hooks run it. `status` prints a `Parser:` line whenever the record is not
+  this copy's, or files hold rows another parser wrote, and `status --json`
+  always has a `parser` object:
+
+  ```json
+  "parser": {
+    "state": "outdated",
+    "action": "update",
+    "changed": ["epoch"],
+    "recorded": {"epoch": 1, "grammar_version": "0.13.0", "crg_version": "2.4.0"},
+    "running": {"epoch": 2, "grammar_version": "0.13.0", "crg_version": "2.4.0.1"},
+    "pending_files": 0,
+    "failed_files": 0,
+    "estimated_reparse_seconds": 4.2,
+    "message": "The parser changed since the graph was built (...). The next 'code-review-graph update' re-parses every file once."
+  }
+  ```
+
+  `state` is `current`, `outdated`, `newer` (a newer copy built it; this copy
+  leaves it alone) or `unknown` (no record). `action` is what to run: `none`,
+  `update`, `build` or `upgrade`. `pending_files` counts files another copy,
+  with another parser, updated; an update by a copy with the recorded parser
+  parses them again. `failed_files` counts files the recorded parser could
+  not parse, which keep older rows; each is parsed again when it changes.
+  `update` never parses every file by itself when `forget` dropped files, as
+  a full build brings them back, and `forget` takes its files off both lists.
 - `detect-changes --brief` is read-only against the existing graph and takes
   about a second. `update --brief` re-parses changed files first, then prints
   the same summary and panel. Use `update --brief` after a rebase or a large
@@ -599,6 +636,12 @@ is nothing to say: `no_parser` (`files`, `of`, `share`, the top three
 extensions in `by_extension`, the rest in `other`), `slow_files` (up to five,
 each with `ignore_line`, `seconds` and `bytes`), `ignore_file`, and
 `small_repo`. With `detail_level="minimal"` it is one `text` string.
+When the parser changed since the last full build, an update with
+`postprocess: "full"` (the default) parses every file again and sets
+`build_type: "full"` and `recovery_reason: "parser_changed"`. At a lighter
+level, when that would be slow, or when the graph has no record, the update
+runs as usual and says nothing about it; `list_graph_stats_tool`
+reports it (see the CLI notes above).
 
 One write runs per repository at a time. When another write to the graph is
 running, this tool, `run_postprocess_tool` and `embed_graph_tool`
@@ -873,6 +916,8 @@ CLI's `embed --model` takes any model.
 ```
 repo_root: str | None
 ```
+The result has a `parser` object, the same as `status --json` has, and the
+`summary` has a `Parser:` line.
 
 #### `find_large_functions_tool`
 ```
