@@ -67,6 +67,13 @@ class CellInfo(NamedTuple):
     source: str
 
 
+class _DollarProcedure(NamedTuple):
+    name: str
+    arguments: int
+    body_end: int
+    line_end: int
+
+
 _SQL_TABLE_RE = re.compile(
     r"(?:FROM|JOIN|INTO|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW)"
     r"(?:\s+IF\s+NOT\s+EXISTS)?|INSERT\s+OVERWRITE)"
@@ -7344,6 +7351,13 @@ class CodeParser:
         r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(\w[\w$#]*(?:\.\w[\w$#]*)*)",
         re.IGNORECASE,
     )
+    # Only matched against the header up to the first argument-list parenthesis.
+    _PG_IDENT = r'(?:"(?:[^"]|"")+"|[A-Z_\x80-\U0010ffff][\w$\x80-\U0010ffff]*)'
+    _PG_PROC_HEADER = re.compile(
+        rf"CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(?:{_PG_IDENT}\s*\.\s*)*({_PG_IDENT})\s*",
+        re.IGNORECASE,
+    )
+    _PG_COMMENT_DELIMITER = re.compile(rb"/\*|\*/")
 
     # Named DDL statements supported by tree-sitter-sql.
     _SQL_DDL_NODE_TYPES = frozenset({
@@ -7707,62 +7721,94 @@ class CodeParser:
             i += 1
         return " ".join(text[sig_start:].split())
 
-    @staticmethod
+    @classmethod
     def _sql_dollar_statement_ends(
-        root: Any, source: bytes,
-    ) -> dict[tuple[int, int], tuple[int, int]]:
-        """Map CREATE positions to the last statement line and body end relative to CREATE.
+        cls, root: Any, source: bytes,
+    ) -> dict[int, _DollarProcedure]:
+        """Read dollar-quoted procedures in source order, keyed by CREATE offset.
 
-        The SQL grammar exposes the tokens even when CREATE PROCEDURE is
-        recovered as an ERROR. Ignore the body up to the same delimiter:
-        semicolons and CREATE tokens inside it do not end the outer statement.
+        The SQL grammar recovers CREATE PROCEDURE as an ERROR. It still identifies
+        comments and the argument list, even when their punctuation occurs inside
+        a quoted name. Only parse the header once the body has a closing delimiter.
         """
-        ends: dict[tuple[int, int], tuple[int, int]] = {}
+        procedures: dict[int, _DollarProcedure] = {}
         stack = [root]
-        start: tuple[int, int] | None = None
-        create_byte = 0
-        close_offset = 0
-        body_line = 0
-        body_end = 0
-        as_end = 0
+        header: list[bytes] = []
+        create_byte: int | None = None
+        pending: int | None = None
+        part_start = arguments = skip_until = as_end = 0
+        last_byte = last_char = 0
+
+        def char_offset(byte: int) -> int:
+            # Tree-sitter counts bytes, the other SQL passes count characters.
+            # Decode disjoint slices so a migration file is only traversed once.
+            nonlocal last_byte, last_char
+            last_char += len(source[last_byte:byte].decode("utf-8", errors="replace"))
+            last_byte = byte
+            return last_char
+
         while stack:
             node = stack.pop()
-            if node.end_byte <= body_end:
+            if node.end_byte <= skip_until:
                 continue
             if node.child_count:
                 stack.extend(reversed(node.children))
                 continue
-            if node.is_missing or node.start_byte < body_end:
+            if node.is_missing or node.start_byte < skip_until:
                 continue
             if node.type in ("keyword_create", ";"):
-                if start is not None and body_line:
-                    last_line = node.end_point[0] + 1 if node.type == ";" else body_line
-                    ends[start] = (last_line, close_offset)
-                # Index Point tuples directly. Attribute access can crash tree-sitter 0.26.
-                start = (
-                    (node.start_point[0], node.start_point[1])
-                    if node.type == "keyword_create" else None
-                )
-                create_byte = node.start_byte
-                body_line = as_end = 0
+                if pending is not None and node.type == ";":
+                    procedures[pending] = procedures[pending]._replace(
+                        line_end=node.end_point[0] + 1,
+                    )
+                pending = None
+                create_byte = node.start_byte if node.type == "keyword_create" else None
+                part_start = node.start_byte
+                header.clear()
+                arguments = as_end = 0
+            elif create_byte is None:
+                continue
+            elif node.type in ("comment", "marginalia"):
+                skip_until = node.end_byte
+                # The grammar stops at the first */, but PostgreSQL nests block comments.
+                if node.type == "marginalia" and b"/*" in node.text[2:]:
+                    depth = 0
+                    for token in cls._PG_COMMENT_DELIMITER.finditer(source, node.start_byte):
+                        depth += 1 if token[0] == b"/*" else -1
+                        if depth == 0:
+                            skip_until = token.end()
+                            break
+                if not arguments:
+                    header.append(source[part_start:node.start_byte])
+                    part_start = skip_until
+                elif as_end and not source[as_end:node.start_byte].strip():
+                    as_end = skip_until
+            elif not arguments and node.type == "(":
+                header.append(source[part_start:node.start_byte])
+                arguments = node.start_byte
             elif node.type == "keyword_as":
                 as_end = node.end_byte
             elif (
-                node.type == "dollar_quote" and start is not None and as_end
+                node.type == "dollar_quote" and as_end
                 and not source[as_end:node.start_byte].strip()
             ):
                 delimiter = source[node.start_byte:node.end_byte]
                 close = source.find(delimiter, node.end_byte)
-                if close != -1:
-                    body_end = close + len(delimiter)
-                    # Regex offsets count characters, while tree-sitter counts bytes.
-                    close_offset = len(source[create_byte:close].decode("utf-8", errors="replace"))
-                    body_line = node.end_point[0] + 1 + source.count(
-                        b"\n", node.end_byte, body_end,
+                if close == -1:
+                    continue
+                skip_until = close + len(delimiter)
+                match = cls._PG_PROC_HEADER.fullmatch(b" ".join(header).decode("utf-8", "replace"))
+                if arguments and match:
+                    name = match.group(1)
+                    if name.startswith('"'):
+                        name = name[1:-1].replace('""', '"')
+                    pending = char_offset(create_byte)
+                    procedures[pending] = _DollarProcedure(
+                        name, char_offset(arguments), char_offset(close),
+                        node.end_point[0] + 1 + source.count(b"\n", node.end_byte, skip_until),
                     )
-        if start is not None and body_line:
-            ends[start] = (body_line, close_offset)
-        return ends
+                create_byte = None
+        return procedures
 
     def _parse_sql(
         self, path: Path, source: bytes,
@@ -7775,7 +7821,8 @@ class CodeParser:
         - Views  (CREATE VIEW)  → Class nodes with extra["sql_kind"]="view"
         - Functions (CREATE FUNCTION) → Function nodes with extra["sql_kind"]="function"
         - Procedures (CREATE PROCEDURE, regex fallback) → Function nodes with
-          extra["sql_kind"]="procedure"
+          extra["sql_kind"]="procedure". For PostgreSQL dollar-quoted bodies,
+          retain the final identifier, including any dots inside its quotes.
 
         The following are Oracle-only and only extracted when
         ``_is_plsql_dialect`` confirms the file is PL/SQL (via an Oracle
@@ -7839,14 +7886,14 @@ class CodeParser:
 
         # --- tree-sitter pass ---
         parser = self._get_parser("sql")
-        dollar_statement_ends: dict[tuple[int, int], tuple[int, int]] = {}
+        dollar_procedures: dict[int, _DollarProcedure] = {}
         if parser:
             tree = parser.parse(source)
             self._walk_sql_tree(
                 tree.root_node, source, file_path_str, nodes, edges,
             )
-            if b"$" in source and self._SQL_PROC_RE.search(text):
-                dollar_statement_ends = self._sql_dollar_statement_ends(tree.root_node, source)
+            if b"$" in source and b"procedure" in source.lower():
+                dollar_procedures = self._sql_dollar_statement_ends(tree.root_node, source)
 
         # Whether the PL/SQL-specific passes below (body-span computation
         # and CALLS extraction) should run at all. Plain ANSI/T-SQL/MySQL
@@ -7864,7 +7911,17 @@ class CodeParser:
         clean_text = text
         is_plsql = self._is_plsql_dialect(path, text)
         if is_plsql:
-            clean_text = self._strip_plsql_noise(text)
+            # A PostgreSQL body can use %ROWTYPE. Hide its header before the
+            # Oracle pass mistakes "a/*b" for the start of a block comment.
+            if dollar_procedures:
+                parts: list[str] = []
+                offset = 0
+                for start, proc in dollar_procedures.items():
+                    parts.append(text[offset:start])
+                    parts.append(re.sub(".", " ", text[start:proc.arguments]))
+                    offset = proc.arguments
+                clean_text = "".join(parts) + text[offset:]
+            clean_text = self._strip_plsql_noise(clean_text)
             is_plsql = self._is_plsql_dialect(path, clean_text)
             if not is_plsql:
                 clean_text = text
@@ -7885,25 +7942,29 @@ class CodeParser:
             if n.kind == "Function" and n.extra.get("sql_kind") == "function"
         }
 
-        # --- regex fallback for CREATE PROCEDURE ---
-        # Use dollar-quoted statement spans when the grammar exposes them.
-        # Other body spans and CALLS extraction still require Oracle evidence.
-        for m in self._SQL_PROC_RE.finditer(clean_text):
-            raw_name = m.group(1)
-            name = raw_name.split(".")[-1]  # strip schema prefix
-            line = line_at(m.start())
+        # Keep the existing dialect fallback outside known dollar-quoted
+        # procedures. A CREATE in a body comment or string is not a declaration.
+        def procedure_headers() -> Iterator[tuple[int, int, str]]:
+            offset = 0
+            for start in (*dollar_procedures, len(clean_text)):
+                for match in self._SQL_PROC_RE.finditer(clean_text, offset, start):
+                    yield match.start(), match.end(), match.group(1).rsplit(".", 1)[-1]
+                if start in dollar_procedures:
+                    proc = dollar_procedures[start]
+                    yield start, proc.arguments, proc.name
+                    offset = proc.body_end
+
+        for start, arguments, name in procedure_headers():
+            line = line_at(start)
             qualified = f"{file_path_str}::{name}"
-            line_start = clean_text.rfind("\n", 0, m.start()) + 1
-            column = len(text[line_start:m.start()].encode("utf-8"))
-            dollar_end = dollar_statement_ends.get((line - 1, column))
             line_end = line
             body_end = None
-            if dollar_end is not None:
-                line_end, close_offset = dollar_end
+            if start in dollar_procedures:
+                line_end = dollar_procedures[start].line_end
                 if is_plsql:
-                    body_end = m.start() + close_offset
+                    body_end = dollar_procedures[start].body_end
             elif is_plsql:
-                body_end = self._plsql_block_end(clean_text, m.end(), name)
+                body_end = self._plsql_block_end(clean_text, arguments, name)
                 line_end = line_at(body_end)
             nodes.append(NodeInfo(
                 kind="Function",
@@ -7923,8 +7984,8 @@ class CodeParser:
             ))
             if body_end is not None:
                 self._extract_plsql_calls(
-                    clean_text, m.end(), body_end, qualified, file_path_str, edges,
-                    line_at(m.end()),
+                    clean_text, arguments, body_end, qualified, file_path_str, edges,
+                    line_at(arguments),
                 )
 
         # --- regex fallback for Oracle-style CREATE FUNCTION ---

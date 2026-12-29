@@ -43,6 +43,9 @@
 
 ### Fixed
 
+- Changes to a PostgreSQL procedure with a dollar-quoted body now point to
+  the right name even in `app."run.batch"`. Comments and strings inside the
+  body that say `CREATE PROCEDURE` no longer add procedures to the graph.
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to

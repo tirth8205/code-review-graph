@@ -78,10 +78,81 @@ def test_dollar_quoted_procedure_covers_its_body(tag, language_after):
     )
 
 
-def test_change_inside_postgres_procedure_maps_to_its_symbol(tmp_path):
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        ('app."run.batch"', "run.batch"),
+        ('"My Schema"."say""Hi"', 'say"Hi'),
+        ('"Admin".refresh', "refresh"),
+        ('"app.refresh"', "app.refresh"),
+        ('db.public."order.jobs"', "order.jobs"),
+        ("refresh /* name */ ", "refresh"),
+        ("public./* note */refresh", "refresh"),
+        ("public/* note */.refresh", "refresh"),
+        ('"public" /* ( */ . /* ) */ "run (batch)"', "run (batch)"),
+    ],
+)
+def test_quoted_procedure_names_keep_the_last_identifier(declared, expected):
+    sql = (
+        f"CREATE OR REPLACE PROCEDURE {declared}() LANGUAGE plpgsql AS $proc$\n"
+        "BEGIN\n"
+        "  PERFORM 1;\n"
+        "END;\n"
+        "$proc$;\n"
+        "CREATE PROCEDURE next_proc() AS $$ SELECT 1; $$ LANGUAGE sql;\n"
+    )
+    nodes, edges = CodeParser().parse_bytes(Path("migration.sql"), sql.encode())
+    assert [(n.name, n.line_start, n.line_end) for n in nodes if n.kind == "Function"] == [
+        (expected, 1, 5), ("next_proc", 6, 6),
+    ]
+    assert [e.target for e in edges if e.kind == "CONTAINS"] == [
+        f"migration.sql::{expected}", "migration.sql::next_proc",
+    ]
+
+
+def test_identifiers_with_comment_markers_do_not_hide_calls_or_the_next_procedure():
+    sql = (
+        'CREATE PROCEDURE "a/*b"() AS $p$\n'
+        "DECLARE r users%ROWTYPE;\n"
+        "BEGIN PERFORM lookup(1); END;\n"
+        '$p$ LANGUAGE plpgsql; CREATE PROCEDURE "café--"() AS $$ SELECT 1; $$ LANGUAGE sql; '
+        'CREATE PROCEDURE x. -- a label\n"last.job"() AS $$ SELECT 2; $$ LANGUAGE sql;\n'
+    )
+    nodes, edges = CodeParser().parse_bytes(Path("migration.sql"), sql.encode())
+    assert [(n.name, n.line_start, n.line_end) for n in nodes if n.kind == "Function"] == [
+        ("a/*b", 1, 4), ("café--", 4, 4), ("last.job", 4, 5),
+    ]
+    assert [(e.source, e.target) for e in edges if e.kind == "CALLS"] == [
+        ("migration.sql::a/*b", "lookup"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "comment", ["", "/* before body */ ", "-- before body\n", "/* a /* b */ c */ "],
+)
+def test_procedure_text_in_a_dollar_body_is_not_another_declaration(comment):
+    sql = (
+        f"CREATE PROCEDURE refresh() AS {comment}$$\n"
+        "BEGIN\n"
+        "  -- CREATE PROCEDURE in_comment()\n"
+        "  PERFORM 'CREATE PROCEDURE in_text()';\n"
+        "END;\n"
+        "$$ LANGUAGE plpgsql;\n"
+    )
+    nodes, _ = CodeParser().parse_bytes(Path("migration.sql"), sql.encode())
+    assert [(n.name, n.line_end) for n in nodes if n.kind == "Function"] == [
+        ("refresh", sql.count("\n")),
+    ]
+
+
+@pytest.mark.parametrize(("declared", "expected"), [
+    ("refresh", "refresh"),
+    ('"jobs"."refresh daily"', "refresh daily"),
+])
+def test_change_inside_postgres_procedure_maps_to_its_symbol(tmp_path, declared, expected):
     migration = tmp_path / "migration.sql"
     migration.write_text(
-        "CREATE PROCEDURE refresh() AS $$\n"
+        f"CREATE PROCEDURE {declared}() AS $$\n"
         "BEGIN\n"
         "  PERFORM app.lookup(1);\n"
         "END;\n"
@@ -94,4 +165,4 @@ def test_change_inside_postgres_procedure_maps_to_its_symbol(tmp_path):
         path = migration.as_posix()
         analysis = analyze_changes(store, [path], {path: [(3, 3)]})
 
-    assert [symbol["name"] for symbol in analysis["changed_functions"]] == ["refresh"]
+    assert [symbol["name"] for symbol in analysis["changed_functions"]] == [expected]
