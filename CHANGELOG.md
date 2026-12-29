@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Internal
-
-- Correct the C# global generic-base fixture so it references its declared namespace.
 ### Added
 
 - A short answer form, `detail_level="terse"`, for `query_graph_tool` and
@@ -228,6 +225,11 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
+
+### Internal
+
+- The C# test case for `global::GenericBase<int>` now compiles: the class is
+  no longer declared inside a namespace, which `global::` does not look in.
 
 ## [2.4.0.1] - 2026-12-15
 

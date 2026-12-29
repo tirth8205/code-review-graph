@@ -449,14 +449,16 @@ def test_wrapper_with_no_inheritors_is_still_a_real_absence(tmp_path, files, tar
             "global::Plain",
         ),
         (
+            # No namespace: ``global::`` finds only types in the global
+            # namespace, so this file compiles and ``::`` stands right before
+            # the generic base.
             {"Types.cs": (
-                "namespace App;\n"
                 "public class GenericBase<T> { }\n"
-                "public class G : global::App.GenericBase<int> { }\n"
+                "public class G : global::GenericBase<int> { }\n"
             )},
             "GenericBase",
             "'GenericBase<...>'",
-            "global::App.GenericBase<int>",
+            "global::GenericBase<int>",
         ),
     ],
     ids=["php-backslash", "csharp-global-plain", "csharp-global-generic"],
