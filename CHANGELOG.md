@@ -206,6 +206,13 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- PHP: `App::make(X::class)` and `App::makeWith(X::class, ...)` count as a
+  Laravel container lookup only when `App` there is Laravel's facade:
+  `\App`, `use App;`, `use Illuminate\Support\Facades\App` (under any
+  name), or a plain `App` in a file with no namespace. A repo's own `App`
+  class, or another class imported as `App`, no longer pins the call on the
+  result to `X` (#1304). Run `build` to drop the old edges from a graph you
+  already have.
 
 ### Security
 
@@ -304,9 +311,6 @@ builds use far less memory. The graph schema stays at 15. Read the
   is still measured over the whole suite and must stay at 65% or more.
 
 ### Fixed
-
-- Resolve the PHP `App` facade in the current namespace before attributing service container
-  calls, so an unrelated namespaced `App` class no longer creates incorrect receiver edges.
 
 - Go: a method call whose receiver's type the parser does not know, such as
   `c.Close()` on a `*Client` from another file or `ts.Close()` on an
