@@ -189,7 +189,7 @@ def test_not_a_default_benchmark_and_no_workflow_runs_it():
     assert all(fn.__module__ != real_agent.__name__ for fn in BENCHMARK_REGISTRY.values())
     for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
         text = path.read_text(encoding="utf-8")
-        for word in ("--real-agent", "real_agent", real_agent.API_KEY_ENV):
+        for word in ("--real-agent", "real_agent", real_agent.KEY_ENV_VAR):
             assert word not in text, path.name
 
 

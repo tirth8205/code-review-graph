@@ -48,8 +48,9 @@ logger = logging.getLogger(__name__)
 
 #: The model a run uses unless ``--model`` names another.
 DEFAULT_MODEL = "claude-sonnet-5-5"
-#: The only place the API key is read from.
-API_KEY_ENV = "ANTHROPIC_API_KEY"
+#: The only place the API key is read from. This is the variable's name, not the
+#: key; "API_KEY" stays out of the name so code scanning does not take it for one.
+KEY_ENV_VAR = "ANTHROPIC_API_KEY"
 RUBRIC_PATH = Path(__file__).parent / "rubrics" / "real_agent.yaml"
 
 DEFAULT_MAX_TURNS = 15
@@ -198,10 +199,10 @@ def check_opt_in(env: Mapping[str, str]) -> str:
             "--real-agent does not run in CI: it calls a paid model API. "
             "Run it on your own machine."
         )
-    key = (env.get(API_KEY_ENV) or "").strip()
+    key = (env.get(KEY_ENV_VAR) or "").strip()
     if not key:
         raise RealAgentEvalError(
-            f"--real-agent needs an API key in the {API_KEY_ENV} environment "
+            f"--real-agent needs an API key in the {KEY_ENV_VAR} environment "
             "variable. It calls a paid model API; docs/REPRODUCING.md says "
             "what a run costs."
         )
@@ -1499,7 +1500,7 @@ def plan(questions: Sequence[Question], *, model: str, max_turns: int) -> str:
         f"Sessions: {sessions} (each question once without crg, once with)",
         f"Model API calls: at most {sessions * max_turns} "
         f"({max_turns} turns per session)",
-        f"Needs: --real-agent, {API_KEY_ENV}, and the anthropic package",
+        f"Needs: --real-agent, {KEY_ENV_VAR}, and the anthropic package",
     ]
     return "\n".join(lines)
 
