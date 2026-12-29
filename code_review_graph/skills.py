@@ -1935,7 +1935,24 @@ def _hook_chain(
 
 
 def _session_status_body(cli: str) -> str:
-    """Print the graph status in a Git checkout, and say so outside one."""
+    """Print the graph status in a Git checkout, and say so outside one.
+
+    ``status`` finds the project itself, so in a folder below a home folder
+    kept in Git it reports that folder's graph, not the home one (#1255).
+    """
+    return (
+        "if git rev-parse --git-dir >/dev/null 2>&1; then"
+        f" {cli} status || true;"
+        " else echo 'Not a git repo, skipping'; fi"
+    )
+
+
+def _v2401_session_status_body(cli: str) -> str:
+    """The body 2.4.0.1 wrote, kept so hooks that carry it are still ours.
+
+    It named the repository with ``git rev-parse --show-toplevel``, which in a
+    folder below a home folder kept in Git is the home folder (#1255).
+    """
     return (
         "if git rev-parse --git-dir >/dev/null 2>&1; then"
         f" {cli} status"
@@ -2032,7 +2049,7 @@ def generate_hooks_config(
     not embedded in hook commands. The edit hook passes the event JSON to
     ``hook-update``, which updates the repository that holds the edited file
     rather than the one the session started in (#311). The session hook
-    resolves its repository with ``git rev-parse --show-toplevel``.
+    runs ``status``, which finds the project as the CLI does (#1255).
 
     ``program`` is the copy the hooks run, by default the one running now (see
     :func:`_hook_program`). When it is gone, as on a collaborator's machine
@@ -2884,6 +2901,7 @@ _PINNED_PROJECT_HOOK_COMMAND_RES = tuple(
     for text in (
         _claude_update_hook_command(_PINNED_SENTINEL),
         _claude_session_hook_command(_PINNED_SENTINEL),
+        _claude_session_hook_command(_PINNED_SENTINEL, _v2401_session_status_body),
         _claude_session_hook_command(_PINNED_SENTINEL, _legacy_session_status_body),
     )
 )
