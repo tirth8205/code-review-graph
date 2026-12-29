@@ -711,6 +711,37 @@ def test_a_dotted_parameter_annotation_is_read_in_the_module_its_prefix_names(
     )
 
 
+def test_a_dotted_annotation_follows_a_package_re_export(tmp_path):
+    """``falcon.Request`` is the class ``falcon/__init__.py`` re-exports (#1296)."""
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "from .shapes import Task\n", encoding="utf-8",
+    )
+    (package / "shapes.py").write_text(_SHAPES, encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "__init__.py").write_text("", encoding="utf-8")
+    (other / "tasks.py").write_text(_SHAPES, encoding="utf-8")
+    (tmp_path / "use.py").write_text(
+        "import pkg\n\n\n"
+        "def stop(task: pkg.Task):\n"
+        "    return task.cancel()\n\n\n"
+        "class Runner:\n"
+        "    def spawn(self) -> pkg.Task:\n"
+        "        return None\n\n"
+        "    def use_spawn(self):\n"
+        "        task = self.spawn()\n"
+        "        return task.cancel()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert {"stop", "use_spawn"} <= _callers(
+        tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel"),
+    )
+    assert not _callers(tmp_path, _qn(tmp_path, "other/tasks.py", "Task.cancel"))
+
+
 # ---------------------------------------------------------------------------
 # (g) a tuple return annotation
 # ---------------------------------------------------------------------------

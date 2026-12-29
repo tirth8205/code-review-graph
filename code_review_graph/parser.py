@@ -10881,12 +10881,13 @@ class CodeParser:
             module_file = self._resolve_module_to_file(
                 type_path.rsplit(".", 1)[0], context.file_path, "python",
             )
-            if module_file and self._python_module_defines_class(
-                module_file, type_name,
-            ):
-                return "class", _python_qualified_class_identity(
-                    module_file, type_name,
-                )
+            definition = (
+                self._python_class_definition(module_file, type_name)
+                if module_file
+                else None
+            )
+            if definition is not None:
+                return "class", _python_qualified_class_identity(*definition)
             # Otherwise ``pkg.models.Pool`` is left to the name, as before,
             # unless this file has a ``Pool`` of its own, which it cannot mean.
             if type_name in context.class_names or type_name in context.imported_names:
@@ -10894,10 +10895,11 @@ class CodeParser:
             return "class", type_name
         if len(modules) != 1:
             return "unknown", ""
-        module_file = next(iter(modules))
-        if not self._python_module_defines_class(module_file, type_name):
+        definition = self._python_class_definition(next(iter(modules)), type_name)
+        if definition is None:
             return "unknown", ""
-        return "class", _python_qualified_class_identity(module_file, type_name)
+        # A package that re-exports the class names the file that defines it.
+        return "class", _python_qualified_class_identity(*definition)
 
     def _python_module_defines_class(self, module_file: str, class_name: str) -> bool:
         """Whether *module_file* defines one class named *class_name*.
@@ -10907,25 +10909,36 @@ class CodeParser:
         identity. A name the module only imports is followed to the module
         that defines it, a few steps at most.
         """
+        return self._python_class_definition(module_file, class_name) is not None
+
+    def _python_class_definition(
+        self, module_file: str, class_name: str,
+    ) -> Optional[tuple[str, str]]:
+        """The file and name of the class *class_name* is in *module_file*.
+
+        ``falcon/__init__.py`` that only re-exports ``Request`` gives
+        ``falcon/request.py``, where the class and its methods are. None when
+        the name is no one class, as for :meth:`_python_module_defines_class`.
+        """
         seen: set[tuple[str, str]] = set()
         current = (module_file, class_name)
         for _ in range(8):
             if current in seen:
-                return False
+                return None
             seen.add(current)
             identity = self._python_module_class_identities(current[0]).get(
                 current[1],
             )
             if identity is None:
-                return False
+                return None
             try:
                 own_file = normalize_file_path(Path(current[0]).resolve())
             except (OSError, RuntimeError, ValueError):
-                return False
+                return None
             if identity == (own_file, current[1]):
-                return True
+                return identity
             current = identity
-        return False
+        return None
 
     @staticmethod
     def _merge_python_evidence(
