@@ -436,8 +436,12 @@ class TestSearchBehaviour:
                 key = query.replace(" ", "_")
                 add("JsonPath", f"$.{key}_{i}", f"config/{key}_{i}.json")
             if test:
+                # Tests in a folder named after the query rank above the
+                # function, so with 40 keys the second window holds only
+                # tests and the function comes back only from the third.
+                folder = query.replace(" ", "_")
                 for i in range(40 if keys == 40 else 5):
-                    add("Test", f"{test}_{i}", f"tests/test_{i}.py")
+                    add("Test", f"{test}_{i}", f"tests/{folder}/test_{i}.py")
             if source:
                 add("Function", source, "src/production/component.py")
             rebuild_fts_index(graph)
