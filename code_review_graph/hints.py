@@ -51,7 +51,10 @@ _WORKFLOW: dict[str, list[dict[str, str]]] = {
     "get_flow_tool": [
         {
             "tool": "query_graph_tool",
-            "suggestion": "Inspect callers/callees of a step in this flow",
+            "suggestion": (
+                "Inspect callers/callees of a step in this flow "
+                "(depth=2 walks one hop further)"
+            ),
         },
         {
             "tool": "get_affected_flows_tool",
@@ -161,7 +164,10 @@ _WORKFLOW: dict[str, list[dict[str, str]]] = {
         },
         {
             "tool": "get_impact_radius_tool",
-            "suggestion": "Check the blast radius from matched nodes",
+            "suggestion": (
+                "See what breaks if a matched symbol changes: "
+                "pass its qualified_name in targets"
+            ),
         },
     ],
 }
