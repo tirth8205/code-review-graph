@@ -299,6 +299,43 @@ SERVE_ROOT_NOT_NAMED_ENV = "CRG_SERVE_ROOT_NOT_NAMED"
 CRG_HOME_ENV = "CRG_HOME"
 
 
+def home_folders() -> list[Path]:
+    """The home folders of the account running crg, resolved.
+
+    ``HOME`` (``USERPROFILE`` on Windows) comes first. Whatever started crg
+    can change it, so the account's own home counts too: the one in the
+    account database on POSIX, ``HOMEDRIVE`` plus ``HOMEPATH`` on Windows.
+    """
+    spellings: list[str] = []
+    try:
+        spellings.append(str(Path.home()))
+    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        pass
+    if os.name == "nt":
+        drive = os.environ.get("HOMEDRIVE", "")
+        rest = os.environ.get("HOMEPATH", "")
+        if drive and rest:
+            spellings.append(drive + rest)
+    else:
+        try:
+            import pwd
+
+            spellings.append(pwd.getpwuid(os.getuid()).pw_dir)
+        except (AttributeError, ImportError, KeyError, OSError):  # no entry for this user id
+            pass
+    homes: list[Path] = []
+    for spelling in spellings:
+        if not spelling:
+            continue
+        try:
+            home = Path(spelling).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if home not in homes:
+            homes.append(home)
+    return homes
+
+
 def crg_home() -> Path:
     """Return the per-user state directory for code-review-graph.
 
