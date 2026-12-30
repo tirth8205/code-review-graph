@@ -13607,28 +13607,52 @@ class CodeParser:
         return None
 
     @staticmethod
-    def _elixir_expand(module: str, aliases: dict[str, str]) -> str:
+    def _elixir_expand(
+        module: str, aliases: dict[str, str], enclosing_class: Optional[str],
+    ) -> str:
         """Only the first component is an alias. Elixir.Foo is absolute."""
         head, sep, tail = module.partition(".")
+        if head == "__MODULE__" and enclosing_class:
+            return enclosing_class + sep + tail
         if head == "Elixir" and sep:
             return tail
         return aliases.get(head, head) + sep + tail
 
     @staticmethod
-    def _elixir_directive(arguments, aliases: dict[str, str], kind: str) -> list[str]:
+    def _elixir_literal_module(node, enclosing_class: Optional[str]) -> Optional[str]:
+        """A literal alias or a path relative to the enclosing module."""
+        if node is None:
+            return None
+        if node.type == "alias":
+            return node.text.decode("utf-8", errors="replace")
+        if enclosing_class:
+            if node.type == "identifier" and node.text == b"__MODULE__":
+                return "__MODULE__"
+            if node.type == "dot":
+                left = node.child_by_field_name("left")
+                right = node.child_by_field_name("right")
+                if left and left.text == b"__MODULE__" and right and right.type == "alias":
+                    return "__MODULE__." + right.text.decode("utf-8", errors="replace")
+        return None
+
+    @staticmethod
+    def _elixir_directive(
+        arguments, aliases: dict[str, str], kind: str, enclosing_class: Optional[str],
+    ) -> list[str]:
         """Expand an alias group and apply any local name in source order."""
         children = arguments.named_children
         if not children:
             return []
         first = children[0]
-        if first.type == "alias":
-            names = [first.text.decode("utf-8", errors="replace")]
+        name = CodeParser._elixir_literal_module(first, enclosing_class)
+        if name:
+            names = [name]
         elif first.type == "dot":
             left = first.child_by_field_name("left")
             right = first.child_by_field_name("right")
-            if not left or left.type != "alias" or not right or right.type != "tuple":
+            prefix = CodeParser._elixir_literal_module(left, enclosing_class)
+            if not prefix or not right or right.type != "tuple":
                 return []
-            prefix = left.text.decode("utf-8", errors="replace")
             names = [
                 prefix + "." + part.text.decode("utf-8", errors="replace")
                 for part in right.named_children if part.type == "alias"
@@ -13644,7 +13668,7 @@ class CodeParser:
                 value = pair.child_by_field_name("value")
                 if key and key.text.strip() == b"as:" and value and value.type == "alias":
                     renamed = value.text.decode("utf-8", errors="replace")
-        modules = [CodeParser._elixir_expand(name, aliases) for name in names]
+        modules = [CodeParser._elixir_expand(name, aliases, enclosing_class) for name in names]
         if kind == "alias" or (kind == "require" and renamed):
             for module in modules:
                 aliases[renamed or module.rpartition(".")[2]] = module
@@ -13831,7 +13855,7 @@ class CodeParser:
                 parent_name=enclosing_class,
                 params=params,
                 is_test=is_test,
-                extra={"elixir_exports": arities} if ident == "def" else {},
+                extra={"elixir_exports": arities} if ident in ("def", "defmacro") else {},
             ))
             container = (
                 self._qualify(enclosing_class, file_path, None)
@@ -13870,7 +13894,7 @@ class CodeParser:
         if not dotted and ident in ("alias", "import", "require", "use"):
             for sub in node.children:
                 if sub.type == "arguments":
-                    for mod in self._elixir_directive(sub, aliases, ident):
+                    for mod in self._elixir_directive(sub, aliases, ident, enclosing_class):
                         # In a _test.exs file, a case template such as
                         # MyApp.DataCase stands for ExUnit.Case.
                         if ident == "use" and enclosing_class and (
@@ -13898,16 +13922,9 @@ class CodeParser:
         extra: dict = {}
         if dotted:
             left = node.children[0].child_by_field_name("left")
-            module = None
-            if left and left.type == "alias":
-                module = self._elixir_expand(left.text.decode("utf-8", errors="replace"), aliases)
-            elif (
-                left and left.type == "identifier" and left.text == b"__MODULE__"
-                and enclosing_class
-            ):
-                # ``__MODULE__.fun(x)`` calls a public function of this module.
-                module = enclosing_class
-            if module:
+            literal = self._elixir_literal_module(left, enclosing_class)
+            if literal:
+                module = self._elixir_expand(literal, aliases, enclosing_class)
                 target = f"{module}.{ident}"
                 parent = node.parent
                 op = parent.child_by_field_name("operator") if parent else None
@@ -13915,9 +13932,21 @@ class CodeParser:
                     op and op.text == b"|>" and parent.child_by_field_name("right") == node
                 )
                 block = any(c.type == "do_block" for c in node.children)
+                arity = len(self._elixir_arguments(node)) + piped + block
+                # Only &Mod.fun/N supplies an arity. Mod.fun() / N is division.
+                if op and op.text == b"/" and parent.child_by_field_name("left") == node:
+                    capture = parent.parent
+                    prefix = capture.child_by_field_name("operator") if capture else None
+                    count = parent.child_by_field_name("right")
+                    if (
+                        prefix and prefix.text == b"&" and count and count.type == "integer"
+                        and len(count.text) <= 3 and count.text.isdigit()
+                        and not any(c.type == "arguments" for c in node.children)
+                    ):
+                        arity = int(count.text)
                 extra = {
                     "elixir_module": module, "elixir_function": ident,
-                    "elixir_arity": len(self._elixir_arguments(node)) + piped + block,
+                    "elixir_arity": arity,
                     "source_offset": node.start_byte,
                 }
             else:

@@ -145,6 +145,7 @@
   pick this up in a graph you already have.
 - Elixir impact now follows module directives and calls such as `Money.round()`
   across files. ExUnit tests calling a public function appear in `tests_for`.
+  Dead-code checks recognize captures, public macros and `__MODULE__` aliases.
   Run `update` once to pick this up in an existing graph (#1322).
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,

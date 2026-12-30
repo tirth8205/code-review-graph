@@ -448,8 +448,11 @@ Languages not covered can be added through a `.code-review-graph/languages.toml`
 
 Elixir builds link `alias`, `import`, `require` and `use` to a file when exactly
 one indexed module has that name. Calls like `Money.round(amount)` and
-`amount |> Money.round()` follow aliases to a public function with a matching
-argument count. ExUnit `test` blocks in modules using `ExUnit.Case` count as
+`amount |> Money.round()` follow aliases to a public function or macro with a
+matching argument count. Captures such as `&Money.round/1` use the explicit
+arity. A leading `__MODULE__` in a call or alias expands to the enclosing module.
+Unresolved remote calls still count as bare-name evidence for dead-code checks.
+ExUnit `test` blocks in modules using `ExUnit.Case` count as
 tests, as do those in a `_test.exs` file whose module uses a case template such
 as `MyApp.DataCase`. A dynamic receiver, an external module or a duplicate module name can
 leave a call unresolved. A bare call through `import` gets a file dependency

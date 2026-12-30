@@ -380,7 +380,7 @@ _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 # Older graphs discarded the module in dotted Elixir calls. Reparse those
 # files once, using the same retry list as the nested scope upgrade.
 _ELIXIR_MODULE_KEY = "elixir_module_version"
-_ELIXIR_MODULE_VERSION = "1"
+_ELIXIR_MODULE_VERSION = "2"
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 

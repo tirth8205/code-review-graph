@@ -7,6 +7,7 @@ import pytest
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
+from code_review_graph.refactor import find_dead_code
 from code_review_graph.tools.query import get_impact_radius, query_graph
 
 
@@ -40,6 +41,77 @@ MONEY = """defmodule Shop.Money do
   def round(amount), do: Float.round(amount, 2)
 end
 """
+
+
+@pytest.mark.parametrize(("directive", "expression", "module", "definition", "name"), [
+    ("alias Shop.Money", "Enum.map(x, &Money.round/1)", "Shop.Money", "def round(x)", "round"),
+    ("require Shop.Money", "Shop.Money.twice(x)", "Shop.Money", "defmacro twice(x)", "twice"),
+    ("alias __MODULE__.User", "User.load(x)", "Shop.Accounts.User", "def load(x)", "load"),
+    ("", "__MODULE__.User.load(x)", "Shop.Accounts.User", "def load(x)", "load"),
+])
+def test_remote_use_keeps_function_out_of_dead_code(
+    tmp_path, store, directive, expression, module, definition, name,
+):
+    provider = _write(tmp_path, "provider.ex", f"""defmodule {module} do
+  {definition}, do: x
+  def unused(x), do: x
+end
+""")
+    caller = _write(tmp_path, "accounts.ex", f"""defmodule Shop.Accounts do
+  {directive}
+  def run(x), do: {expression}
+end
+""")
+    _build(tmp_path, store)
+    target = f"{provider}::{module}.{name}"
+    dead = {item["qualified_name"] for item in find_dead_code(store, kind="Function")}
+    assert f"{provider}::{module}.unused" in dead
+    assert target not in dead
+    assert target in _calls(store, f"{caller}::Shop.Accounts.run")
+
+
+def test_unbound_call_preserves_dead_code_evidence_without_inventing_caller(tmp_path, store):
+    provider = _write(tmp_path, "money.ex", MONEY.replace("Float.round(amount, 2)", "amount"))
+    caller = _write(tmp_path, "cart.ex", """defmodule Shop.Cart do
+  def total(), do: Shop.Money.round()
+end
+""")
+    _build(tmp_path, store)
+    assert _calls(store, f"{caller}::Shop.Cart.total") == {"Shop.Money.round"}
+    dead = {item["qualified_name"] for item in find_dead_code(store, kind="Function")}
+    assert f"{provider}::Shop.Money.round" not in dead
+
+
+def test_capture_does_not_keep_an_unrelated_function_alive(tmp_path, store):
+    # Avoid Float.round in the fixture, which is itself an unbound call to round.
+    source = MONEY.replace("Float.round(amount, 2)", "amount")
+    provider = _write(tmp_path, "money.ex", source)
+    other = _write(tmp_path, "other.ex", source.replace("Shop.Money", "Other"))
+    caller = _write(tmp_path, "cart.ex", """defmodule Shop.Cart do
+  alias Other
+  def mapper(), do: &Shop.Money.round/1
+end
+""")
+    _build(tmp_path, store)
+    assert _calls(store, f"{caller}::Shop.Cart.mapper") == {f"{provider}::Shop.Money.round"}
+    dead = {item["qualified_name"] for item in find_dead_code(store, kind="Function")}
+    assert f"{other}::Other.round" in dead
+
+
+def test_division_keeps_call_arity_and_private_macros_stay_unbound(tmp_path, store):
+    provider = _write(tmp_path, "money.ex", """defmodule Shop.Money do
+  def total(), do: 10
+  defmacrop hidden(x), do: x
+end
+""")
+    caller = _write(tmp_path, "cart.ex", """defmodule Shop.Cart do
+  def run(x), do: {Shop.Money.total() / 2, Shop.Money.hidden(x)}
+end
+""")
+    _build(tmp_path, store)
+    assert _calls(store, f"{caller}::Shop.Cart.run") == {
+        f"{provider}::Shop.Money.total", "Shop.Money.hidden",
+    }
 
 
 def test_impact_and_callers_across_modules(tmp_path, store):
@@ -238,7 +310,7 @@ def test_upgrade_reparses_only_elixir_and_retries_failure(tmp_path, store, monke
     provider = _write(tmp_path, "money.ex", MONEY)
     _write(tmp_path, "unrelated.py", "def other(): pass\n")
     _build(tmp_path, store)
-    store.set_metadata("elixir_module_version", "0")
+    store.set_metadata("elixir_module_version", "1")
     store._conn.execute("DELETE FROM edges WHERE kind = 'CALLS'")
     store.commit()
     parse = CodeParser.parse_bytes
