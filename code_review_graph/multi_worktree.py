@@ -124,6 +124,14 @@ def _root_named_in_environment() -> bool:
         return False
 
 
+def _same_folder(named: str, root: Path) -> bool:
+    """Whether *named* is the folder *root*, judged by file identity."""
+    try:
+        return os.path.samefile(Path(named).expanduser(), root)
+    except (OSError, ValueError):
+        return False
+
+
 class WorktreeAuthorizer:
     """Authorize the primary checkout and its currently linked worktrees."""
 
@@ -131,15 +139,19 @@ class WorktreeAuthorizer:
         # A root found from the working folder is not one the user named, so
         # the children may not serve it if it is the home folder (see
         # ``tools._common._validate_repo_root``).
-        self.root_named = bool(repo_root) or _root_named_in_environment()
         raw_root = repo_root or str(find_project_root())
         self.primary_root, self.primary_common = _canonical_git_identity(raw_root)
-        # ``--repo`` and ``CRG_REPO_ROOT`` both name the root, so neither is refused.
+        # ``--repo`` and ``CRG_REPO_ROOT`` name the root only when they name the
+        # Git root itself. A folder inside a home kept in Git leads Git up to
+        # the home, and naming that folder is not naming the home.
+        self.root_named = (
+            bool(repo_root) or _root_named_in_environment()
+        ) and _same_folder(raw_root, self.primary_root)
         home = _enclosing_home(Path(raw_root)) if not self.root_named else None
         if home is not None and home.is_relative_to(self.primary_root):
             raise MultiWorktreeError(
                 "No Git repository below the home directory. "
-                "Pass --repo to serve the home repository explicitly."
+                "Pass --repo with the home repository itself to serve it."
             )
 
     def authorize(self, raw_root: object) -> Path:

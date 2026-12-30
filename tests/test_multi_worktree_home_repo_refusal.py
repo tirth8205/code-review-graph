@@ -5,8 +5,10 @@ Follow-up to merge batch #1401, source PR #1264. Started below home with no
 climbs to it. The authorizer then stops with a clear error. These tests pin
 when it does that and when it must not:
 
-* ``CRG_REPO_ROOT`` names the root just as ``--repo`` does, so a subfolder of
-  the home repository is served, not refused with a message about ``--repo``.
+* ``--repo`` and ``CRG_REPO_ROOT`` name the root only when they name the Git
+  root itself. Naming a plain folder inside the home repository is not naming
+  the home, so it is refused too, and children are not told the root was named.
+* Naming the home repository itself serves it.
 * A real repository below home is still served.
 * A repository above home is refused just like one at home.
 """
@@ -46,17 +48,40 @@ def test_unnamed_root_below_a_git_home_is_refused(git_home, monkeypatch):
         WorktreeAuthorizer(None)
 
 
+def _authorize(named: Path, named_by: str, monkeypatch) -> WorktreeAuthorizer:
+    if named_by == "--repo":
+        return WorktreeAuthorizer(str(named))
+    monkeypatch.setenv("CRG_REPO_ROOT", str(named))
+    return WorktreeAuthorizer(None)
+
+
 @pytest.mark.parametrize("named_by", ["--repo", "CRG_REPO_ROOT"])
-def test_a_named_subfolder_of_a_git_home_is_served(git_home, monkeypatch, named_by):
+def test_a_named_subfolder_of_a_git_home_is_refused(git_home, monkeypatch, named_by):
     sub = git_home / "sub"
     monkeypatch.chdir(sub)
-    if named_by == "--repo":
-        authorizer = WorktreeAuthorizer(str(sub))
-    else:
-        monkeypatch.setenv("CRG_REPO_ROOT", str(sub))
-        authorizer = WorktreeAuthorizer(None)
+    with pytest.raises(MultiWorktreeError, match="--repo"):
+        _authorize(sub, named_by, monkeypatch)
+
+
+@pytest.mark.parametrize("named_by", ["--repo", "CRG_REPO_ROOT"])
+def test_naming_the_git_home_itself_serves_it(git_home, monkeypatch, named_by):
+    monkeypatch.chdir(git_home / "sub")
+    authorizer = _authorize(git_home, named_by, monkeypatch)
     assert authorizer.root_named
     assert authorizer.primary_root == git_home
+
+
+@pytest.mark.parametrize("named_by", ["--repo", "CRG_REPO_ROOT"])
+def test_a_named_subfolder_of_a_normal_repo_is_served_but_not_trusted(
+    tmp_path, monkeypatch, named_by,
+):
+    project = _git_repo(tmp_path / "project")
+    (project / "src").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "elsewhere")
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    authorizer = _authorize(project / "src", named_by, monkeypatch)
+    assert authorizer.primary_root == project
+    assert not authorizer.root_named
 
 
 def test_a_repository_below_a_git_home_is_served(git_home, monkeypatch):
