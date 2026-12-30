@@ -315,6 +315,15 @@
   files and reports them, instead of removing them from the graph. `watch`
   logs such a file and keeps running, and later updates do not try it again
   only because it failed.
+- `detect-changes` and the review tools now count a decorator, attribute or
+  template header as part of the definition below it. A diff that only dropped
+  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
+  changed function and no risk in Python and Rust, and the same went for
+  TypeScript methods and exported classes, Dart and C++ templates. Adding or
+  removing a whole decorated function still marks only that function, even
+  when git puts the hunk on the next function's decorator. The parser epoch
+  is now 2, so the next `update` parses every file again; on a large graph,
+  or one with no parser record, run `build` once.
 
 ### Security
 

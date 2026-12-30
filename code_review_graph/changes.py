@@ -168,10 +168,14 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
 #: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
 #: ``--relative`` writes paths from the graph's root, not from the top of the
 #: git repository, and leaves out files outside it: the root may be a subfolder.
+#: ``diff.indentHeuristic=false`` lets git slide a hunk that only adds or only
+#: removes a decorated function down onto the next one's decorator, which then
+#: marks that untouched function too.
 _PLAIN_DIFF_OPTIONS = (
     "--relative",
     "--unified=0",
     "--inter-hunk-context=0",
+    "--indent-heuristic",
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
@@ -826,6 +830,11 @@ def compute_file_churn_with_status(
 # ---------------------------------------------------------------------------
 
 
+def _first_line(node: GraphNode | NodeInfo) -> int:
+    """The line a definition starts on, its decorators and attributes included."""
+    return (node.line_start or 0) - node.extra.get("lines_above", 0)
+
+
 def map_changes_to_nodes(
     store: GraphStore,
     changed_ranges: dict[str, list[tuple[int, int]]],
@@ -878,7 +887,7 @@ def map_changes_to_nodes(
                 continue
             # Check overlap with any changed range.
             for start, end in ranges:
-                if node.line_start <= end and node.line_end >= start:
+                if _first_line(node) <= end and node.line_end >= start:
                     result.append(node)
                     seen.add(node.qualified_name)
                     break
@@ -1267,7 +1276,7 @@ def _review_pure_deletions(
                 and node.line_start is not None
                 and node.line_end is not None
                 and any(
-                    node.line_start <= hunk.anchor < node.line_end
+                    _first_line(node) <= hunk.anchor < node.line_end
                     for hunk in held.hunks
                 )
             )
@@ -1278,7 +1287,7 @@ def _review_pure_deletions(
         for qualified_name, info in old_side.nodes:
             hit = [
                 hunk for hunk in held.hunks
-                if info.line_start <= hunk.old_end
+                if _first_line(info) <= hunk.old_end
                 and info.line_end >= hunk.old_start
             ]
             if not hit:
