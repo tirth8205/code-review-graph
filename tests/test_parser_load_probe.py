@@ -205,6 +205,56 @@ def test_update_does_not_retry_a_dependent_whose_grammar_did_not_load(
     assert pending == []
 
 
+def _csharp_pending(store: GraphStore) -> list[str]:
+    return json.loads(store.get_metadata(incremental._CSHARP_PENDING_METADATA_KEY) or "[]")
+
+
+def test_update_does_not_list_a_csharp_file_only_because_its_grammar_did_not_load(
+    tmp_path, monkeypatch
+):
+    """Listed, it is parsed again in every later update, even an edit hook's."""
+    (tmp_path / "a.cs").write_text("namespace N { class A { void M() {} } }\n")
+    (tmp_path / "b.py").write_text("def b():\n    pass\n", encoding="utf-8")
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(tmp_path, store)
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "csharp", False)
+        (tmp_path / "a.cs").write_text("namespace N { class A { void M2() {} } }\n")
+
+        first = incremental_update(tmp_path, store, changed_files=["a.cs"])
+        pending = _csharp_pending(store)
+        (tmp_path / "b.py").write_text("def b2():\n    pass\n", encoding="utf-8")
+        # Like an edit hook or a watch batch, which do not look for stale files.
+        later = incremental_update(
+            tmp_path, store, changed_files=["b.py"], reconcile_stale=False,
+        )
+
+    assert [error["file"] for error in first["errors"]] == ["a.cs"]
+    assert pending == []
+    assert later["errors"] == []
+
+
+def test_update_keeps_a_listed_csharp_file_whose_grammar_did_not_load(
+    tmp_path, monkeypatch
+):
+    """Its old rows are kept, so taking it off would mark its upgrade done."""
+    (tmp_path / "a.cs").write_text("namespace N { class A { void M() {} } }\n")
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(tmp_path, store)
+        store.set_metadata(incremental._CSHARP_PENDING_METADATA_KEY, json.dumps(["a.cs"]))
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "csharp", False)
+
+        failed = incremental_update(tmp_path, store, changed_files=[])
+        still_pending = _csharp_pending(store)
+
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "csharp", True)
+        incremental_update(tmp_path, store, changed_files=[])
+        done = _csharp_pending(store)
+
+    assert [error["file"] for error in failed["errors"]] == ["a.cs"]
+    assert still_pending == ["a.cs"]
+    assert done == []
+
+
 def test_watch_logs_a_grammar_failure_and_keeps_running(caplog):
     grammar = {"file": "a.ts", "error": incremental._GRAMMAR_NOT_LOADED}
 

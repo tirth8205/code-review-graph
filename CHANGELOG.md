@@ -211,8 +211,8 @@
   names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
   still cannot be loaded, `update` keeps what the graph holds for the changed
   files and reports them, instead of removing them from the graph. `watch`
-  logs such a file and keeps running, and an update does not try it again
-  as a dependent on every later run.
+  logs such a file and keeps running, and later updates do not try it again
+  only because it failed.
 
 ### Security
 

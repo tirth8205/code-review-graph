@@ -4385,8 +4385,14 @@ def incremental_update(
         store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
     if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
+        # A file whose grammar did not load stays listed only if it was listed
+        # already, so its upgrade is not marked done. Listed for that alone, it
+        # would wait on the same probe in every later update.
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-            error["file"] for error in errors if error["file"].endswith(".cs")
+            error["file"] for error in errors
+            if error["file"].endswith(".cs") and (
+                error["error"] != _GRAMMAR_NOT_LOADED or error["file"] in pending_csharp
+            )
         )))
     if identity_pending is not None and remaining_identity != identity_pending:
         _store_cpp_identity_pending(store, remaining_identity)
