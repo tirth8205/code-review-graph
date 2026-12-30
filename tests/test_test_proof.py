@@ -29,17 +29,27 @@ def pytest_collection_modifyitems(config, items):
     random.Random(config.getoption("--randomly-seed")).shuffle(items)
 """
 
+# Fails in every order but the written one.
 ORDER_MATTERS = """\
 import pytest
 
 STARTED = []
 
-def test_first():
-    STARTED.append(1)
+@pytest.mark.parametrize("n", range(13))
+def test_step(n):
+    STARTED.append(n)
+    assert STARTED == list(range(n + 1))
+"""
 
-@pytest.mark.parametrize("n", range(12))
-def test_later(n):
-    assert STARTED
+# Fails on its second run, whatever the order.
+FAILS_NOW_AND_THEN = """\
+from pathlib import Path
+
+def test_now_and_then():
+    with Path("runs.txt").open("a+") as runs:
+        runs.write("x")
+        runs.seek(0)
+        assert runs.read() != "xx"
 """
 
 
@@ -102,15 +112,19 @@ def test_a_test_that_needs_another_one_first_fails(repo: Path) -> None:
     )
     assert in_order.returncode == 0, in_order.stdout
 
-    result = _proof(repo, "order")
+    result = _proof(repo, "order", "--seed", "11", "--seed", "12", "--seed", "13")
     assert result.returncode == 1, result.stdout + result.stderr
-    seed = re.search(r"repeat it with --seed (\d+)", result.stdout)
-    assert seed is not None, result.stdout
-    assert f"random order, seed {seed[1]}" in result.stdout
-    assert f"{seed[1]} (fail)" in _summary(repo)
+    assert re.findall(r"random order, seed (\d+)", result.stdout) == ["11", "12", "13"]
+    assert "Seeds: 11 (fail), 12 (fail), 13 (fail)." in _summary(repo)
+    assert "repeat it with --seed 11\n" in result.stdout
 
-    again = _proof(repo, "order", "--seed", seed[1])
-    assert again.returncode == 1, "the same seed must give the same answer"
+
+def test_a_test_that_fails_only_now_and_then_fails(repo: Path) -> None:
+    _commit(repo, {"tests/test_flaky.py": FAILS_NOW_AND_THEN})
+    result = _proof(repo, "order", "--seed", "11", "--seed", "12", "--seed", "13")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Seeds: 11 (pass), 12 (fail), 13 (pass)." in _summary(repo)
+    assert "repeat it with --seed 12\n" in result.stdout
 
 
 @pytest.mark.parametrize(("files", "runs"), [(1, 3), (15, 3), (16, 1)])
