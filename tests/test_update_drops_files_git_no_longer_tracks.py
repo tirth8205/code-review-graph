@@ -347,7 +347,7 @@ def test_every_file_stays_when_git_gives_no_answer(
     _git(repo, "rm", "-q", "--cached", "lib.py")
     _ignore(repo, "lib.py")
     stored = ["lib.py", "main.py", "other.py"]
-    assert incremental._files_git_leaves_out(repo, stored) == {"lib.py"}
+    assert incremental._files_git_leaves_out(repo, stored) == {"lib.py": None}
     real = incremental.run_git
 
     def broken(args, *rest, **options):
@@ -362,5 +362,5 @@ def test_every_file_stays_when_git_gives_no_answer(
 
     monkeypatch.setattr(incremental, "run_git", broken)
     with caplog.at_level(logging.WARNING, logger="code_review_graph.incremental"):
-        assert incremental._files_git_leaves_out(repo, stored) == set()
+        assert incremental._files_git_leaves_out(repo, stored) == {}
     assert "Leaving no file out of the graph" in caplog.text

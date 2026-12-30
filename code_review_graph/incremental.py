@@ -3169,11 +3169,19 @@ def _reconcile_stale_files(
     return stale_files
 
 
+def _same_entry(path: Path, other: Path) -> bool:
+    """Whether two paths name one file or folder. A link is not followed."""
+    try:
+        return os.path.samestat(os.lstat(path), os.lstat(other))
+    except OSError:
+        return False
+
+
 def _files_git_leaves_out(
     repo_root: Path,
     files: Iterable[str],
     recurse_submodules: bool | None = None,
-) -> set[str]:
+) -> dict[str, str | None]:
     """The *files* (relative paths, on disk) that a build would not take from Git.
 
     A build asks Git for its files: an ignored file that Git does not track is
@@ -3181,28 +3189,49 @@ def _files_git_leaves_out(
     all the files, and the slower look for untracked files is made only when
     its index does not hold every one.
 
+    A disk that ignores letter case or accent form opens a file by names other
+    than the one Git has, and a watcher stores the name the disk gives. A build
+    takes the same file under Git's name, so each path comes with that name, or
+    ``None`` when Git does not have the file at all.
+
     Nothing is left out when Git gives no answer, or lists nothing at all (a
     build then walks the folder). A file in a submodule stays: whoever built
     the graph may have asked for submodules, and an update cannot tell.
     """
     if detect_vcs(repo_root) != "git":
-        return set()
+        return {}
     try:
         tracked = set(get_all_tracked_files(repo_root, recurse_submodules, require_vcs=True))
         left = set(files) - tracked
         if not left:
-            return left
+            return {}
         untracked = _get_untracked_files(repo_root, require_vcs=True)
     except ChangeDiscoveryError as exc:
         logger.warning("Leaving no file out of the graph: %s", exc)
-        return set()
+        return {}
     listed = tracked.union(untracked)
-    if not listed:
-        return set()
+    left -= listed
+    if not listed or not left:
+        return {}
+    by_key: dict[str, list[str]] = {}
+    for name in listed:
+        by_key.setdefault(_path_key(name), []).append(name)
+
+    def name_in_git(path: str) -> str | None:
+        if path in listed:
+            return path
+        return next(
+            (
+                name for name in sorted(by_key.get(_path_key(path), ()))
+                if _same_entry(repo_root / path, repo_root / name)
+            ),
+            None,
+        )
+
     # Git lists a submodule, or a link to a folder, as one path.
     return {
-        path for path in left - listed
-        if not any(str(folder) in listed for folder in PurePosixPath(path).parents)
+        path: name_in_git(path) for path in left
+        if not any(name_in_git(str(folder)) for folder in PurePosixPath(path).parents)
     }
 
 
@@ -3876,13 +3905,26 @@ def _same_interface(
     )
     if before is None or path.is_symlink() or not path.is_file():
         return False
+    if not _parse_early(parser, path, rel_path, parsed_early):
+        return False
+    nodes = parsed_early[rel_path][0]
+    return bool(nodes) and nodes[0].extra.get(INTERFACE_KEY) == before
+
+
+def _parse_early(
+    parser: CodeParser,
+    path: Path,
+    rel_path: str,
+    parsed_early: dict[str, tuple[list, list, str, float, int]],
+) -> bool:
+    """Parse a file ahead of the others into *parsed_early*. False if it failed."""
     started = parse_clock()
     try:
         source = path.read_bytes()
         nodes, edges = parser.parse_bytes(path, source)
     except Exception as exc:
         # The update parses the file again and reports the error.
-        logger.debug("Could not compare the interface of %s: %s", rel_path, exc)
+        logger.debug("Could not parse %s early: %s", rel_path, exc)
         return False
     if _grammar_failed(parser, path, source):
         # Left to the update's own parse, which reports the file as failed so
@@ -3892,7 +3934,7 @@ def _same_interface(
         nodes, edges, hashlib.sha256(source).hexdigest(),
         parse_clock() - started, len(source),
     )
-    return bool(nodes) and nodes[0].extra.get(INTERFACE_KEY) == before
+    return True
 
 
 def incremental_update(
@@ -4107,11 +4149,14 @@ def incremental_update(
         )
     # Files on disk that are not part of the project: those in the graph leave
     # it, and those a diff goes on listing (until the removal is committed) are
-    # not put back.
-    left_out: set[str] = set()
+    # not put back. A file Git has under another name goes in under that one.
+    left_out: dict[str, str | None] = {}
     left_out_stored: list[str] = []
+    in_graph: dict[str, str] = {}
     if reconcile_stale:
         prefix = normalize_file_path(repo_root).rstrip("/") + "/"
+        # Files behind a followed link stay anyway, as Git lists the link.
+        # Taken out here, they do not cost a second question to Git.
         in_graph = {
             path.removeprefix(prefix): path
             for path in (known_text or set()) - _load_followed_files(store)
@@ -4122,7 +4167,8 @@ def incremental_update(
             [*in_graph, *(path for path in changed_files if os.path.isfile(repo_root / path))],
             recurse_submodules,
         )
-        left_out_stored = sorted(in_graph[path] for path in left_out & in_graph.keys())
+        left_out_stored = sorted(in_graph[path] for path in left_out.keys() & in_graph.keys())
+    git_names = {name for name in left_out.values() if name}
     if followed_dirs is None:
         followed_dirs = _load_followed_dirs(store) if follow else {}
     if not follow:
@@ -4139,7 +4185,7 @@ def incremental_update(
                 for p in [
                     *changed_files, *content_mismatches,
                     *sorted(pending_csharp), *sorted(pending_nested), *followed_new,
-                    *sorted(pending_parser), *left_out_stored,
+                    *sorted(pending_parser), *left_out_stored, *sorted(git_names),
                 ]
             ]
         )
@@ -4409,7 +4455,11 @@ def incremental_update(
         A part result would replace the full rows. A file with no rows is
         stored with what the parse found, as a full build does.
         """
-        return not nodes or bool(store.get_nodes_by_file(str(repo_root / rel_path)))
+        return (
+            not nodes
+            or rel_path in not_renamed
+            or bool(store.get_nodes_by_file(str(repo_root / rel_path)))
+        )
 
     def remove_stored(paths: list[str]) -> int:
         remove_paths = expand_changed_file_paths(store, paths, repo_root=repo_root)
@@ -4425,6 +4475,28 @@ def incremental_update(
     to_read = set(to_parse)
     if to_read != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(to_read)))
+
+    # A file goes in under Git's name before the disk's name goes out, so a stop
+    # in between loses neither. One that does not parse keeps the rows it has.
+    not_renamed: set[str] = set()
+    for rel_path in sorted(git_names & to_read):
+        full_path = str(repo_root / rel_path)
+        if store.get_nodes_by_file(full_path):
+            continue
+        if not _parse_early(parser, repo_root / rel_path, rel_path, parsed_early):
+            not_renamed.add(rel_path)
+            continue
+        # Stored once more below: taking the old name out takes along the edges
+        # that name it.
+        nodes, edges, fhash, _seconds, _size = parsed_early[rel_path]
+        store.store_file_nodes_edges(full_path, nodes, edges, fhash)
+    if not_renamed:
+        kept = {
+            in_graph[path] for path, name in left_out.items()
+            if name in not_renamed and path in in_graph
+        }
+        left_out_stored = [path for path in left_out_stored if path not in kept]
+        stale_files = [path for path in stale_files if path not in kept]
 
     # Before any parse: these files are still on disk, so an importer parsed
     # again names them, and a later removal would take that new edge along.
