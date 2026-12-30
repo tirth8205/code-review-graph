@@ -295,6 +295,10 @@
   report the base method as dead. When two classes share the subclass's name
   and the file that defines it is not known, the call is left as before. Run
   `build` once to relink calls already stored (#1261).
+- `build` starts over when a graph opens but is damaged further in. Before,
+  `build` and `update` ended in a traceback on every run until you deleted the
+  file. Other commands now print one line that says how to fix it, and leave the
+  file alone.
 
 ### Security
 

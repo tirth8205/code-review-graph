@@ -55,7 +55,7 @@ from .constants import (
 )
 from .data_links import refuse_linked_database
 from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
-from .errors import GraphStoreError, is_lock_error
+from .errors import GraphStoreError, is_damage_error, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -1191,9 +1191,11 @@ def _is_unreadable_database(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
 
     A missing directory or a permission error also raises
     ``sqlite3.DatabaseError``; deleting the file would be wrong there, so
-    only SQLite's own corruption messages, or a file that does not carry the
-    SQLite header, count as corruption.
+    only SQLite's own corruption code or messages, or a file that does not
+    carry the SQLite header, count as corruption.
     """
+    if is_damage_error(exc):
+        return True
     message = str(exc).lower()
     if any(known in message for known in _CORRUPTION_MESSAGES):
         return True
@@ -1230,6 +1232,20 @@ def _has_incompatible_schema(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
     finally:
         probe.close()
     return True
+
+
+def corruption_error(
+    db_path: str | Path, exc: sqlite3.DatabaseError
+) -> CorruptGraphDatabaseError | None:
+    """*exc* as a :class:`CorruptGraphDatabaseError`, or None when it is not damage.
+
+    For a file that opens and turns out to be damaged further in: SQLite reads
+    a page only when a statement needs it, so opening the graph proves little.
+    """
+    path = Path(db_path)
+    if is_lock_error(exc) or not _is_unreadable_database(path, exc):
+        return None
+    return CorruptGraphDatabaseError(path, exc)
 
 
 def discard_corrupt_database(db_path: str | Path) -> bool:

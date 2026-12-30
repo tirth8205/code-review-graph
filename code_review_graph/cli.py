@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
 from . import install_manifest, install_plan
-from .errors import CodeReviewGraphError, is_lock_error
+from .errors import CodeReviewGraphError, is_damage_error, is_lock_error
 
 if TYPE_CHECKING:
     from .install_gitignore import Plan as _GitignorePlan
@@ -1852,6 +1852,16 @@ def main() -> None:
             "graph is unchanged.\n"
             "Wait for the other process (a watcher, a daemon, or another "
             "code-review-graph run) to finish and try again.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+    except sqlite3.DatabaseError as exc:
+        # The graph opened, and a page this command needed is damaged.
+        if not is_damage_error(exc):
+            raise
+        print(
+            f"Error: the graph database is damaged ({exc}). Run "
+            "`code-review-graph build` to rebuild it from scratch.",
             file=sys.stderr,
         )
         raise SystemExit(1) from None
