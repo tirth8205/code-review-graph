@@ -239,6 +239,29 @@ end
     assert {row["name"] for row in callers["results"]} == {"build", "explicit"}
 
 
+def test_ruby_class_body_does_not_capture_a_local_named_new(tmp_path):
+    """Class bodies start a local scope, but ordinary blocks close over the outer one."""
+    with _build(tmp_path, {"widget.rb": """\
+class Other
+  def save; end
+end
+new = Other.new
+class Widget
+  def save; end
+  item = new
+  item.save
+  new.save
+end
+[1].each { item = new; item.save }
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["target"].endswith("save")
+        ]
+
+    assert targets == ["Widget.save", "Widget.save", "Other.save"]
+
+
 def test_ruby_a_class_named_classmethods_keeps_its_instance_methods(tmp_path):
     with _build(tmp_path, {"outer.rb": """\
 module Outer

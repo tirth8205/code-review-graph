@@ -12023,8 +12023,14 @@ class CodeParser:
             if test_file:
                 described = narrowed(node, described, nesting)
             nesting = self._ruby_nesting(node, nesting)
+            # A class or module starts a local scope only at its body. The
+            # superclass or the expression in "class << obj" still sees locals.
+            body = (
+                node.child_by_field_name("body")
+                if node.type in ("class", "module", "singleton_class") else None
+            )
             for child in node.children:
-                walk(child, local, described, nesting, depth + 1)
+                walk(child, {} if child == body else local, described, nesting, depth + 1)
             if node.type == "assignment":
                 left = node.child_by_field_name("left")
                 if left is not None and left.type == "identifier":
