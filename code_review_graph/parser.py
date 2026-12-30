@@ -4507,12 +4507,13 @@ class CodeParser:
                 self._import_types[custom.name] = list(custom.import_node_types)
                 self._call_types[custom.name] = list(custom.call_node_types)
 
-    def _get_parser(self, language: str, *, has_fallback: bool = False):  # type: ignore[arg-type]
+    def _get_parser(self, language: str, *, needed: bool = True):  # type: ignore[arg-type]
         """Return the tree-sitter parser for *language*, or None.
 
         A grammar that does not load during :meth:`parse_bytes` marks that
-        parse as missing part of the file, unless *has_fallback* says the
-        caller reads the file another way just as well.
+        parse as missing part of its file. Pass ``needed=False`` when the
+        parse does not need the grammar for its own file: the caller reads
+        the file another way just as well, or reads another file.
         """
         if language not in self._parsers:
             # Custom languages map their name onto a packaged grammar.
@@ -4521,7 +4522,7 @@ class CodeParser:
             parser = _load_tree_sitter_parser(grammar)
             if parser is None:
                 missing = _MISSING_GRAMMARS.get()
-                if missing is not None and not has_fallback:
+                if missing is not None and needed:
                     missing.add(grammar)
                 return None
             self._parsers[language] = parser
@@ -5578,7 +5579,7 @@ class CodeParser:
         """
         # Svelte uses HTML-like structure; reuse the vue grammar which
         # also handles generic HTML with <script> elements.
-        svelte_parser = self._get_parser("svelte", has_fallback=True)
+        svelte_parser = self._get_parser("svelte", needed=False)
         # Fall back to the vue grammar if a dedicated svelte grammar
         # is not available in the installed tree-sitter language pack.
         if not svelte_parser:
@@ -11202,7 +11203,7 @@ class CodeParser:
         except OSError:
             return {}
 
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}
         try:
@@ -11279,7 +11280,7 @@ class CodeParser:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
             return {}, {}
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}, {}
         try:
@@ -12050,7 +12051,7 @@ class CodeParser:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
             return {}
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}
         try:
@@ -22319,7 +22320,7 @@ class CodeParser:
         except (OSError, PermissionError):
             return {}
         try:
-            parser = self._get_parser("python")
+            parser = self._get_parser("python", needed=False)
             if not parser:
                 return {}
             tree = parser.parse(source)  # type: ignore[union-attr]
@@ -25299,7 +25300,7 @@ class CodeParser:
         except (OSError, PermissionError):
             return None
 
-        parser = self._get_parser(language)
+        parser = self._get_parser(language, needed=False)
         if not parser:
             return None
 
@@ -25404,7 +25405,7 @@ class CodeParser:
         path = Path(module_file)
         language = self.detect_language(path)
         parser = (
-            self._get_parser(language)
+            self._get_parser(language, needed=False)
             if language in ("javascript", "typescript", "tsx", "vue")
             else None
         )

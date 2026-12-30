@@ -190,3 +190,44 @@ def test_update_stores_svelte_parsed_with_the_vue_fallback(tmp_path, monkeypatch
 
     assert result["errors"] == []
     assert "after" in names and "before" not in names
+
+
+def test_update_stores_a_file_when_only_an_imported_file_lacks_its_grammar(
+    tmp_path, monkeypatch,
+):
+    """Reading another file's exports is not reading this file.
+
+    The TypeScript file is whole without the JavaScript grammar: only the link
+    to its import is lost, as a full build would lose it.
+    """
+    (tmp_path / "handler.js").write_text(
+        "export function run() { return 0 }\nexport default () => 1\n", encoding="utf-8",
+    )
+    app = tmp_path / "app.ts"
+    app.write_text(
+        "import run from './handler'\nexport function before() { return run() }\n",
+        encoding="utf-8",
+    )
+    asked: set[tuple[str, str]] = set()
+    helpers = ("_resolve_exported_symbol", "_js_default_export_names")
+    for helper in helpers:
+        original = getattr(parser_module.CodeParser, helper)
+
+        def spy(self, module_file, *args, _helper=helper, _original=original, **kwargs):
+            asked.add((_helper, Path(module_file).name))
+            return _original(self, module_file, *args, **kwargs)
+
+        monkeypatch.setattr(parser_module.CodeParser, helper, spy)
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(tmp_path, store)
+        app.write_text(app.read_text(encoding="utf-8").replace("before", "after"))
+        asked.clear()
+
+        monkeypatch.setitem(parser_module._PARSER_PROBE_RESULTS, "javascript", False)
+        result = incremental_update(tmp_path, store, changed_files=["app.ts"])
+        names = {node.name for node in store.get_nodes_by_file(str(app))}
+
+    # Both readers of another file's exports were asked about handler.js.
+    assert {(helper, "handler.js") for helper in helpers} <= asked
+    assert result["errors"] == []
+    assert "after" in names and "before" not in names
