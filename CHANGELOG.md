@@ -324,6 +324,17 @@
   when git puts the hunk on the next function's decorator. The parser epoch
   is now 2, so the next `update` parses every file again; on a large graph,
   or one with no parser record, run `build` once.
+- JavaScript and TypeScript: a call through a default import goes to the
+  function or class behind it, whatever name the importing file gives it. With
+  `import run from "./handler"` and `export default function createHandler()`,
+  the call went to `handler.ts::run`, which either does not exist or is another
+  export. `export { createHandler as default }`, `export { default } from` and
+  `export { default as run } from` are followed as well. A default export
+  without a name, such as `export default () => 1`, stays unresolved.
+  `export *` never passes on a default export, and a module object exported
+  as default (`import * as ns`, `require`) is not taken for one of its
+  functions. The parser epoch is now 2, so the next `update` parses every file
+  again once (on a large graph, `status` asks for one `build`).
 
 ### Security
 
