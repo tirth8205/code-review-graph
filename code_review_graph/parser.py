@@ -764,6 +764,66 @@ def _is_static_dead_guard_child(parent, child) -> bool:
     return False
 
 
+def _go_instantiated_callee(node) -> Optional[tuple[Optional[str], str]]:
+    """Return ``(receiver, name)`` for a Go call with explicit type arguments.
+
+    Without types the grammar cannot tell ``Map[int](x)`` from a conversion to
+    a generic type, nor ``New[int]()`` from a call to a slice element, and
+    reads them as those. So one name in the brackets counts as a type argument
+    only when it is a predeclared type or starts with a capital, as exported
+    types and type parameters do: ``handlers[i](x)`` still names no function.
+    """
+    if node.type == "type_conversion_expression":
+        generic = node.child_by_field_name("type")
+        if generic is None or generic.type != "generic_type":
+            return None
+        callee = generic.child_by_field_name("type")
+        arguments = generic.child_by_field_name("type_arguments")
+        elements = arguments.named_children if arguments is not None else []
+        if len(elements) == 1 and len(elements[0].named_children) == 1:
+            argument = elements[0].named_children[0]
+        else:
+            argument = None
+    elif node.type == "call_expression":
+        indexed = node.child_by_field_name("function")
+        if indexed is None or indexed.type != "index_expression":
+            return None
+        callee = indexed.child_by_field_name("operand")
+        argument = indexed.child_by_field_name("index")
+        if argument is None:
+            return None
+    else:
+        return None
+
+    if argument is not None and argument.type in (
+        "identifier", "type_identifier", "selector_expression", "qualified_type",
+    ):
+        name = argument.text.decode("utf-8", errors="replace").rsplit(".", 1)[-1]
+        if name not in CodeParser._GO_PREDECLARED_TYPES and not name[:1].isupper():
+            return None
+    elif node.type == "call_expression":
+        return None
+
+    if callee is None:
+        return None
+    if callee.type in ("identifier", "type_identifier"):
+        return None, callee.text.decode("utf-8", errors="replace")
+    if callee.type == "selector_expression":
+        receiver = callee.child_by_field_name("operand")
+        name_node = callee.child_by_field_name("field")
+    elif callee.type == "qualified_type":
+        receiver = callee.child_by_field_name("package")
+        name_node = callee.child_by_field_name("name")
+    else:
+        return None
+    if receiver is None or name_node is None:
+        return None
+    return (
+        receiver.text.decode("utf-8", errors="replace"),
+        name_node.text.decode("utf-8", errors="replace"),
+    )
+
+
 def _is_in_static_dead_guard(node) -> bool:
     """Return True if *node* sits in a statically-dead branch (non-Python).
 
@@ -1861,7 +1921,8 @@ _CALL_TYPES: dict[str, list[str]] = {
     "javascript": ["call_expression", "new_expression"],
     "typescript": ["call_expression", "new_expression"],
     "tsx": ["call_expression", "new_expression"],
-    "go": ["call_expression"],
+    # ``Map[int](x)`` reads as a conversion; see _go_instantiated_callee.
+    "go": ["call_expression", "type_conversion_expression"],
     "rust": ["call_expression", "macro_invocation"],
     "java": ["method_invocation", "object_creation_expression", "method_reference"],
     "c": ["call_expression"],
@@ -19444,6 +19505,11 @@ class CodeParser:
                 method.text.decode("utf-8", errors="replace"),
             )
 
+        if language == "go":
+            instantiated = _go_instantiated_callee(node)
+            if instantiated is not None:
+                return instantiated if instantiated[0] else (None, None)
+
         if language == "go" and node.type == "call_expression":
             callee = node.child_by_field_name("function")
             if callee is None or callee.type != "selector_expression":
@@ -27714,6 +27780,13 @@ class CodeParser:
             return None
 
         first = node.children[0]
+
+        if language == "go":
+            callee = _go_instantiated_callee(node)
+            if callee is not None:
+                return callee[1]
+            if node.type == "type_conversion_expression":
+                return None
 
         if language == "rust" and node.type == "call_expression":
             callee = node.child_by_field_name("function")
