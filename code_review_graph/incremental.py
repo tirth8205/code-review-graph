@@ -378,6 +378,18 @@ _JAVA_RECORD_METADATA_KEY = "java_record_identity_version"
 _JAVA_RECORD_WORD_RE = re.compile(rb"\brecord\b")
 _CPP_IDENTITY_PENDING_KEY = "cpp_identity_pending"
 _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
+# An update reports a file like this as failed, so that it keeps its rows.
+_GRAMMAR_NOT_LOADED = "its tree-sitter grammar could not be loaded"
+
+
+def _grammar_failed(parser: Any, path: Path, source: bytes) -> bool:
+    """Whether *parser*'s process could not load the grammar of *path*.
+
+    Asked in the process that parsed the file: a pool worker on spawn has its
+    own probe results, and the parent never probes some grammars at all.
+    """
+    check = getattr(parser, "grammar_failed_to_load", None)
+    return callable(check) and check(path, source) is True
 
 
 def _load_pending_paths(store: GraphStore, key: str) -> set[str]:
@@ -3454,8 +3466,13 @@ def _parse_single_file(
         size = len(raw)
         fhash = hashlib.sha256(raw).hexdigest()
         nodes, edges = parser.parse_bytes(abs_path, raw)
+        # The hash comes back with this error: a full build still stores the
+        # file with no rows, as it always has.
+        error = _GRAMMAR_NOT_LOADED if not nodes and _grammar_failed(
+            parser, abs_path, raw,
+        ) else None
         return _parsed_file(
-            (rel_path, nodes, edges, None, fhash), parse_clock() - started, size,
+            (rel_path, nodes, edges, error, fhash), parse_clock() - started, size,
         )
     except Exception as e:
         return _parsed_file(
@@ -3649,6 +3666,10 @@ def full_build(
                 for i, item in enumerate(results, 1):
                     rel_path, nodes, edges, error, fhash = item
                     profile.record_result(item)
+                    if error == _GRAMMAR_NOT_LOADED:
+                        # The probe has warned once for the language; one
+                        # error per file would flood a large repository.
+                        error = None
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -4244,6 +4265,8 @@ def incremental_update(
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
+                if not nodes and _grammar_failed(parser, abs_path, source):
+                    raise RuntimeError(_GRAMMAR_NOT_LOADED)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
                 continue
@@ -4286,7 +4309,12 @@ def incremental_update(
                     total_nodes += len(nodes)
                     total_edges += len(edges)
 
-    failed_dependents = dependent_files & {error["file"] for error in errors}
+    # A file whose grammar did not load keeps its rows but is not retried:
+    # that would wait on the same probe in every later run, up to the whole
+    # load limit. A build parses it again once the grammar loads.
+    failed_dependents = dependent_files & {
+        error["file"] for error in errors if error["error"] != _GRAMMAR_NOT_LOADED
+    }
     if failed_dependents != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
     error_files = {Path(error["file"]).as_posix() for error in errors}
@@ -4359,8 +4387,14 @@ def incremental_update(
         _has_extension(p, ".cs") for p in all_files
     ):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
+        # A file whose grammar did not load stays listed only if it was listed
+        # already, so its upgrade is not marked done. Listed for that alone, it
+        # would wait on the same probe in every later update.
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-            error["file"] for error in errors if _has_extension(error["file"], ".cs")
+            error["file"] for error in errors
+            if _has_extension(error["file"], ".cs") and (
+                error["error"] != _GRAMMAR_NOT_LOADED or error["file"] in pending_csharp
+            )
         )))
     if identity_pending is not None and remaining_identity != identity_pending:
         _store_cpp_identity_pending(store, remaining_identity)
@@ -4566,8 +4600,21 @@ class _WatchDebouncer(threading.Thread):
 
 
 def _raise_watch_update_errors(result: dict, context: str) -> None:
-    """Fail the watch boundary when an incremental update reports errors."""
-    errors = result.get("errors") or []
+    """Fail the watch boundary when an incremental update reports errors.
+
+    A file whose grammar did not load is only logged. It keeps its rows, and
+    the cause is outside the repository, so stopping would only stop the
+    watcher again on every start until the grammar loads.
+    """
+    errors = []
+    for error in result.get("errors") or []:
+        if error.get("error") == _GRAMMAR_NOT_LOADED:
+            logger.warning(
+                "%s: %s, so its graph rows were kept", error.get("file", "unknown"),
+                _GRAMMAR_NOT_LOADED,
+            )
+        else:
+            errors.append(error)
     if not errors:
         return
     details = "; ".join(

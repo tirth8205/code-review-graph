@@ -308,6 +308,13 @@
   `build` and `update` ended in a traceback on every run until you deleted the
   file. Other commands now print one line that says how to fix it, and leave the
   file alone.
+- On a slow or busy machine a build could leave out every file of a language,
+  because its parser had only 5 seconds to load. It has 20 now, and the warning
+  names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
+  still cannot be loaded, `update` keeps what the graph holds for the changed
+  files and reports them, instead of removing them from the graph. `watch`
+  logs such a file and keeps running, and later updates do not try it again
+  only because it failed.
 
 ### Security
 
