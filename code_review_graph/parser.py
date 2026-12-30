@@ -2217,6 +2217,23 @@ _PY_MODULE_BINDING_KEY = "__crg_py_module_binding__:"
 # ``name::item()`` means ``<file>::item``. A name the module only re-exports
 # with ``pub use`` is not one of them.
 _RUST_INLINE_MODULE_KEY = "__crg_rust_inline_module__:"
+# How a local binding hides an imported or file-level name a bare call uses
+# (#1355). A parameter or variable is a value no node holds; a nested
+# function or class has a node of its own in the same file.
+_SHADOW_VALUE = "value"
+_SHADOW_DEFINITION = "definition"
+# Each parse thread's scope bindings for the file it is parsing.
+_SHADOW_SCOPE_STATE = threading.local()
+# JS/TS nodes that open a function scope.
+_JS_SHADOW_FUNCTION_TYPES = frozenset({
+    "function_declaration",
+    "function_expression",
+    "function",
+    "arrow_function",
+    "method_definition",
+    "generator_function",
+    "generator_function_declaration",
+})
 # Value syntax that pins a Python name to a builtin container or scalar. A
 # method called on such a name can never belong to a repository node, so the
 # resolver must not attribute it to one. Derived from the literal grammar, not
@@ -9189,6 +9206,12 @@ class CodeParser:
             if edge.extra.get("receiver_constant"):
                 # The file says which class this is, so a same-named definition
                 # here is not it. The graph-wide resolver finds the real one.
+                resolved.append(edge)
+                continue
+            if edge.extra.get("shadowed_bare_call"):
+                # A local binding hides the file-level name (#1355). The first
+                # same-named definition here is not it; a nested one is found
+                # by the graph-wide resolver.
                 resolved.append(edge)
                 continue
             receiver = edge.extra.get("receiver")
@@ -19216,6 +19239,29 @@ class CodeParser:
                 )
             elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
+            elif (
+                language in ("python", "javascript", "typescript", "tsx")
+                and "." not in call_name
+                and "::" not in call_name
+                and (
+                    call_name in (import_map or {})
+                    or call_name in (defined_names or set())
+                )
+                and (
+                    shadow := self._bare_call_shadow(
+                        child, call_name, language, source,
+                    )
+                )
+            ):
+                # A parameter, local or nested definition of this name hides
+                # the import or file-level one (#1355).
+                target = call_name
+                call_extra["shadowed_bare_call"] = shadow
+                if shadow == _SHADOW_VALUE:
+                    # No node holds a parameter or local value, so nothing may
+                    # bind the call later: not the graph-wide bare resolver,
+                    # nor the by-name fallback of callers_of.
+                    call_extra["unresolved_targets"] = []
             else:
                 target = self._resolve_call_target(
                     call_name, file_path, language,
@@ -24660,6 +24706,339 @@ class CodeParser:
         }:
             return f"{self._qualify(prefix[-1], resolved, None)}.{method}"
         return self._qualify(method, resolved, None)
+
+    # -- Bare calls on a name a local binding hides (#1355) -------------------
+    #
+    # ``def by_param(helper): return helper()`` calls the argument, not the
+    # imported ``helper``. The walk goes from the call out to the module and
+    # stops at the first scope that binds the name. What one scope binds is
+    # read once per parse, so a long function with many calls stays linear.
+
+    @staticmethod
+    def _shadow_scope_cache(source: bytes) -> dict:
+        """The bindings already read for each scope of the file being parsed."""
+        state = _SHADOW_SCOPE_STATE
+        if getattr(state, "source", None) is not source:
+            state.source = source
+            state.scopes = {}
+        return state.scopes
+
+    _PY_PATTERN_LIST_TYPES = frozenset({
+        "parameters",
+        "lambda_parameters",
+        "tuple_pattern",
+        "list_pattern",
+        "pattern_list",
+        "list_splat_pattern",
+        "dictionary_splat_pattern",
+        "as_pattern_target",
+    })
+
+    @staticmethod
+    def _collect_py_pattern_names(node, out: set[str]) -> None:
+        """Add the names a Python parameter list or target pattern binds.
+
+        The walk uses a stack, not recursion, so a deeply nested pattern in a
+        repo file cannot raise RecursionError and drop the file.
+        """
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            ntype = cur.type
+            if ntype == "identifier":
+                out.add(cur.text.decode("utf-8", errors="replace"))
+            elif ntype in ("default_parameter", "typed_default_parameter"):
+                stack.append(cur.child_by_field_name("name"))
+            elif ntype == "typed_parameter":
+                stack.extend(sub for sub in cur.children if sub.type != "type")
+            elif ntype in CodeParser._PY_PATTERN_LIST_TYPES:
+                stack.extend(cur.children)
+
+    @staticmethod
+    def _py_scope_local_bindings(
+        body, values: set[str], defs: set[str], globals_: set[str],
+    ) -> None:
+        """Add what a Python function body binds: values, definitions, globals.
+
+        Nested functions, classes, lambdas and comprehensions are scopes of
+        their own, so only their names count here. Imports inside the body
+        are left to the import table.
+        """
+        if body is None:
+            return
+        stack = [body]
+        skip_types = {
+            "list_comprehension",
+            "set_comprehension",
+            "dictionary_comprehension",
+            "generator_expression",
+            "lambda",
+            "import_statement",
+            "import_from_statement",
+        }
+        while stack:
+            cur = stack.pop()
+            ctype = cur.type
+            if ctype in ("function_definition", "class_definition"):
+                name_node = cur.child_by_field_name("name")
+                if name_node is not None:
+                    defs.add(name_node.text.decode("utf-8", errors="replace"))
+                continue
+            if ctype in skip_types:
+                continue
+            if ctype == "global_statement":
+                for sub in cur.children:
+                    if sub.type == "identifier":
+                        globals_.add(sub.text.decode("utf-8", errors="replace"))
+                continue
+            if ctype in ("assignment", "augmented_assignment", "for_statement"):
+                CodeParser._collect_py_pattern_names(
+                    cur.child_by_field_name("left"), values,
+                )
+            elif ctype == "named_expression":
+                CodeParser._collect_py_pattern_names(
+                    cur.child_by_field_name("name"), values,
+                )
+            elif ctype == "as_pattern":
+                CodeParser._collect_py_pattern_names(
+                    cur.child_by_field_name("alias"), values,
+                )
+            stack.extend(cur.children)
+
+    @staticmethod
+    def _py_scope_bindings(scope, cache: dict) -> tuple[
+        frozenset[str], frozenset[str], frozenset[str],
+    ]:
+        """``(values, definitions, globals)`` one Python scope binds, cached."""
+        key = ("python", scope.type, scope.start_byte, scope.end_byte)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        values: set[str] = set()
+        defs: set[str] = set()
+        globals_: set[str] = set()
+        if scope.type == "function_definition":
+            CodeParser._collect_py_pattern_names(
+                scope.child_by_field_name("parameters"), values,
+            )
+            CodeParser._py_scope_local_bindings(
+                scope.child_by_field_name("body"), values, defs, globals_,
+            )
+        elif scope.type == "lambda":
+            CodeParser._collect_py_pattern_names(
+                scope.child_by_field_name("parameters"), values,
+            )
+        else:
+            for sub in scope.children:
+                if sub.type == "for_in_clause":
+                    CodeParser._collect_py_pattern_names(
+                        sub.child_by_field_name("left"), values,
+                    )
+        result = (frozenset(values), frozenset(defs), frozenset(globals_))
+        cache[key] = result
+        return result
+
+    @staticmethod
+    def _py_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
+        """How the nearest Python scope that binds *name* binds it, if any."""
+        comp_types = {
+            "list_comprehension",
+            "set_comprehension",
+            "dictionary_comprehension",
+            "generator_expression",
+        }
+        child = node
+        cur = node.parent
+        while cur is not None:
+            ctype = cur.type
+            in_scope = False
+            if ctype in comp_types:
+                # The first ``for`` clause's iterable runs in the outer scope.
+                first = next(
+                    (sub for sub in cur.children if sub.type == "for_in_clause"),
+                    None,
+                )
+                outer = first.child_by_field_name("right") if first else None
+                in_scope = outer is None or not (
+                    outer.start_byte <= node.start_byte
+                    and node.end_byte <= outer.end_byte
+                )
+            elif ctype in ("lambda", "function_definition"):
+                # Defaults and decorators run in the outer scope too.
+                body = cur.child_by_field_name("body")
+                in_scope = body is not None and child.id == body.id
+            if in_scope:
+                values, defs, globals_ = CodeParser._py_scope_bindings(cur, cache)
+                if name in globals_:
+                    return None
+                if name in values:
+                    return _SHADOW_VALUE
+                if name in defs:
+                    return _SHADOW_DEFINITION
+            child = cur
+            cur = cur.parent
+        return None
+
+    @staticmethod
+    def _collect_js_pattern_names(node, out: set[str]) -> None:
+        """Add the names a JS/TS parameter list or binding pattern binds.
+
+        The walk uses a stack, not recursion, so a deeply nested pattern in a
+        repo file cannot raise RecursionError and drop the file.
+        """
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            ntype = cur.type
+            if ntype in ("identifier", "shorthand_property_identifier_pattern"):
+                out.add(cur.text.decode("utf-8", errors="replace"))
+            elif ntype == "pair_pattern":
+                stack.append(cur.child_by_field_name("value"))
+            elif ntype in ("assignment_pattern", "object_assignment_pattern"):
+                stack.append(cur.child_by_field_name("left"))
+            elif ntype in ("required_parameter", "optional_parameter"):
+                stack.append(cur.child_by_field_name("pattern"))
+            elif ntype in (
+                "object_pattern", "array_pattern", "rest_pattern", "formal_parameters",
+            ):
+                stack.extend(cur.children)
+
+    @staticmethod
+    def _js_decl_names(stmt, values: set[str], defs: set[str]) -> None:
+        """Add the names one JS/TS declaration binds.
+
+        A function or class declaration, or a variable set to a function,
+        gets a node of its own; any other variable holds a value no node has.
+        """
+        stype = stmt.type
+        if stype in ("lexical_declaration", "variable_declaration"):
+            for sub in stmt.children:
+                if sub.type != "variable_declarator":
+                    continue
+                name_node = sub.child_by_field_name("name")
+                value = sub.child_by_field_name("value")
+                if (
+                    name_node is not None
+                    and name_node.type == "identifier"
+                    and value is not None
+                    and value.type in CodeParser._JS_FUNC_VALUE_TYPES
+                ):
+                    defs.add(name_node.text.decode("utf-8", errors="replace"))
+                else:
+                    CodeParser._collect_js_pattern_names(name_node, values)
+        elif stype in (
+            "function_declaration",
+            "generator_function_declaration",
+            "class_declaration",
+            "abstract_class_declaration",
+        ):
+            name_node = stmt.child_by_field_name("name")
+            if name_node is not None:
+                defs.add(name_node.text.decode("utf-8", errors="replace"))
+
+    @staticmethod
+    def _js_hoisted_var_names(body, values: set[str], defs: set[str]) -> None:
+        """Add the ``var`` names a function body binds, nested blocks included."""
+        if body is None:
+            return
+        stack = [body]
+        while stack:
+            cur = stack.pop()
+            ctype = cur.type
+            if ctype in _JS_SHADOW_FUNCTION_TYPES:
+                continue
+            if ctype == "variable_declaration":
+                CodeParser._js_decl_names(cur, values, defs)
+                continue
+            stack.extend(cur.children)
+
+    @staticmethod
+    def _js_scope_bindings(scope, cache: dict) -> tuple[frozenset[str], frozenset[str]]:
+        """``(values, definitions)`` one JS/TS scope binds, cached."""
+        key = ("javascript", scope.type, scope.start_byte, scope.end_byte)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        values: set[str] = set()
+        defs: set[str] = set()
+        ctype = scope.type
+        if ctype == "catch_clause":
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("parameter"), values,
+            )
+        elif ctype in ("for_statement", "for_in_statement"):
+            init = scope.child_by_field_name("initializer")
+            if init is not None:
+                CodeParser._js_decl_names(init, values, defs)
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("left"), values,
+            )
+        elif ctype in _JS_SHADOW_FUNCTION_TYPES:
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("parameters"), values,
+            )
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("parameter"), values,
+            )
+            CodeParser._js_hoisted_var_names(
+                scope.child_by_field_name("body"), values, defs,
+            )
+        else:
+            for stmt in scope.children:
+                CodeParser._js_decl_names(stmt, values, defs)
+        result = (frozenset(values), frozenset(defs))
+        cache[key] = result
+        return result
+
+    @staticmethod
+    def _js_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
+        """How the nearest JS/TS scope that binds *name* binds it, if any."""
+        child = node
+        cur = node.parent
+        while cur is not None:
+            ctype = cur.type
+            if ctype == "program":
+                return None
+            in_scope = ctype in (
+                "catch_clause",
+                "for_statement",
+                "for_in_statement",
+                "statement_block",
+                "switch_case",
+                "switch_default",
+            )
+            if ctype in _JS_SHADOW_FUNCTION_TYPES:
+                body = cur.child_by_field_name("body")
+                in_scope = body is not None and child.id == body.id
+            if in_scope:
+                values, defs = CodeParser._js_scope_bindings(cur, cache)
+                if name in values:
+                    return _SHADOW_VALUE
+                if name in defs:
+                    return _SHADOW_DEFINITION
+            child = cur
+            cur = cur.parent
+        return None
+
+    @staticmethod
+    def _bare_call_shadow(
+        node, name: str, language: str, source: bytes,
+    ) -> Optional[str]:
+        """``"value"`` or ``"definition"`` when a local binding hides *name*.
+
+        ``None`` when no enclosing scope binds it, so the import or the
+        file-level name is what the call reaches.
+        """
+        cache = CodeParser._shadow_scope_cache(source)
+        if language == "python":
+            return CodeParser._py_bare_call_shadow(node, name, cache)
+        if language in ("javascript", "typescript", "tsx"):
+            return CodeParser._js_bare_call_shadow(node, name, cache)
+        return None
 
     def _resolve_call_target(
         self,
