@@ -1,4 +1,4 @@
-"""A graph write that fails part way leaves every table as it was (#PRNUM).
+"""A graph write that fails part way leaves every table as it was (#1418).
 
 Each write below is made to fail at its first row, then at its second, and so
 on until it gets through. SQLite itself raises the error, from a trigger, so

@@ -1,4 +1,4 @@
-"""What the Subversion commands print is read right, and a broken ``svn`` is told apart (#PRNUM).
+"""What the Subversion commands print is read right, and a broken ``svn`` is told apart (#1418).
 
 No ``svn`` is needed, so nothing skips. The answers below were recorded from
 Subversion 1.15 in one working copy: an edited file, one with new properties

@@ -1,4 +1,4 @@
-"""One failed step after a build is named, stops no other step, and can be repaired (#PRNUM).
+"""One failed step after a build is named, stops no other step, and can be repaired (#1418).
 
 The steps are call targets, signatures, the search index, flows and
 communities. Each fails here in turn, with an SQLite error, a missing import or

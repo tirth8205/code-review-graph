@@ -1,4 +1,4 @@
-"""What the watch daemon does when its usual way is shut (#PRNUM).
+"""What the watch daemon does when its usual way is shut (#1418).
 
 Without watchdog it looks at the time stamp of its config file. When another
 daemon holds the lock it stops and says who that is. When it goes to the

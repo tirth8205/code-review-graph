@@ -1,4 +1,4 @@
-"""An ``update`` gives the same graph as a fresh ``build``, whatever changed before it (#PRNUM).
+"""An ``update`` gives the same graph as a fresh ``build``, whatever changed before it (#1418).
 
 Each example is a small Git repository in Python, TypeScript and Go. It goes
 through random steps (edit, rename, delete, restore, add, move a function,

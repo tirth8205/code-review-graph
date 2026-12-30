@@ -1,4 +1,4 @@
-"""An ``update`` drops a file that Git ignores and no longer tracks, as a ``build`` does (#PRNUM).
+"""An ``update`` drops a file that Git ignores and no longer tracks, as a ``build`` does (#1418).
 
 ``git rm --cached lib.py`` plus an ignore rule leaves lib.py on disk, outside
 the project. A build asks Git which files there are and left it out; an update
