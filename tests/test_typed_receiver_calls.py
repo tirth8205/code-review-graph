@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.parser import CodeParser
 
 
@@ -9,6 +11,80 @@ def _calls_from(edges, source_suffix: str) -> list[str]:
         for edge in edges
         if edge.kind == "CALLS" and edge.source.endswith(source_suffix)
     ]
+
+
+def test_python_typed_receivers_keep_unicode_class_names(tmp_path: Path) -> None:
+    source = tmp_path / "names.py"
+    source.write_text(
+        "class Caf:\n    def work(self): ...\n\n"
+        "class Café:\n    def work(self): ...\n\n"
+        "class 连接池:\n    def work(self): ...\n\n"
+        "def use(value: Café):\n    value.work()\n\n"
+        "def call(value: 连接池):\n    value.work()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(source)
+
+    path = source.resolve().as_posix()
+    assert _calls_from(edges, "::use") == [f"{path}::Café.work"]
+    assert _calls_from(edges, "::call") == [f"{path}::连接池.work"]
+
+
+def test_python_typed_receivers_keep_combining_marks(tmp_path: Path) -> None:
+    # ``é`` written as ``e`` and an accent, and a Hindi name with vowel signs:
+    # the marks belong to the name, so ``Cafe`` and ``स`` must not win.
+    decomposed = "Café"
+    source = tmp_path / "marks.py"
+    source.write_text(
+        "class Cafe:\n    def work(self): ...\n\n"
+        f"class {decomposed}:\n    def work(self): ...\n\n"
+        "class स:\n    def work(self): ...\n\n"
+        "class संग्रह:\n    def work(self): ...\n\n"
+        f"def use(value: {decomposed}):\n    value.work()\n\n"
+        "def call(value: संग्रह):\n    value.work()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(source)
+
+    path = source.resolve().as_posix()
+    assert _calls_from(edges, "::use") == [f"{path}::{decomposed}.work"]
+    assert _calls_from(edges, "::call") == [f"{path}::संग्रह.work"]
+
+
+def test_java_package_qualified_unicode_type_is_not_the_same_package_class(
+    tmp_path: Path,
+) -> None:
+    # ``com.acme.other.Élan`` names the other package's class; the one beside
+    # the caller has the same short name and must not stand in for it.
+    java = tmp_path / "src" / "main" / "java" / "com" / "acme"
+    for package in ("shop", "other"):
+        (java / package).mkdir(parents=True)
+        for name in ("Élan", "连接池"):
+            (java / package / f"{name}.java").write_text(
+                f"package com.acme.{package};\n"
+                f"public class {name} {{\n  public int work() {{ return 1; }}\n}}\n",
+                encoding="utf-8",
+            )
+    consumer = java / "shop" / "Use.java"
+    consumer.write_text(
+        "package com.acme.shop;\n"
+        "class Use {\n"
+        "  void accented(com.acme.other.Élan value) { value.work(); }\n"
+        "  void chinese(com.acme.other.连接池 value) { value.work(); }\n"
+        "  void local(Élan value) { value.work(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(consumer)
+
+    other = (java / "other").resolve().as_posix()
+    shop = (java / "shop").resolve().as_posix()
+    assert _calls_from(edges, "Use.accented") == [f"{other}/Élan.java::Élan.work"]
+    assert _calls_from(edges, "Use.chinese") == [f"{other}/连接池.java::连接池.work"]
+    assert _calls_from(edges, "Use.local") == [f"{shop}/Élan.java::Élan.work"]
 
 
 def test_python_imported_class_and_typed_receivers_resolve(tmp_path: Path) -> None:
@@ -245,3 +321,80 @@ def test_this_call_resolves_to_its_enclosing_class(tmp_path: Path) -> None:
     assert _calls_from(edges, "::Second.run") == [
         f"{source.resolve().as_posix()}::Second.work",
     ]
+
+
+def test_python_builtin_type_receiver_resolves_like_typing_type(tmp_path: Path) -> None:
+    module = tmp_path / "m.py"
+    module.write_text(
+        "from typing import Type\n\n\n"
+        "class Pool:\n"
+        "    @classmethod\n"
+        "    def create(cls):\n"
+        "        return cls()\n\n\n"
+        "def use_typing(cls: Type[Pool]):\n"
+        "    return cls.create()\n\n\n"
+        "def use_builtin(cls: type[Pool]):\n"
+        "    return cls.create()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    target = f"{module.resolve().as_posix()}::Pool.create"
+    assert _calls_from(edges, "::use_typing") == [target]
+    assert _calls_from(edges, "::use_builtin") == [target]
+
+
+_DECOY_AND_POOL = (
+    "from typing import Optional, Type\n\n\n"
+    "class Decoy:\n"
+    "    @classmethod\n"
+    "    def create(cls):\n"
+    "        return cls()\n\n\n"
+    "class Pool:\n"
+    "    @classmethod\n"
+    "    def create(cls):\n"
+    "        return cls()\n\n\n"
+)
+
+
+@pytest.mark.parametrize("wrapper", ["type", "Type"])
+@pytest.mark.parametrize(
+    "use",
+    [
+        "def use(cls: {w}[Pool]):\n    return cls.create()\n",
+        "def use(cls: '{w}[Pool]'):\n    return cls.create()\n",
+        "def use(cls: {w}['Pool']):\n    return cls.create()\n",
+        "def use(cls: {w}[Pool] | None):\n"
+        "    if cls is not None:\n"
+        "        return cls.create()\n",
+        "def use(cls: Optional[{w}[Pool]]):\n"
+        "    if cls is not None:\n"
+        "        return cls.create()\n",
+        "def use():\n    cls: {w}[Pool] = Pool\n    return cls.create()\n",
+    ],
+    ids=["plain", "quoted", "inner-quoted", "or-none", "optional", "local"],
+)
+def test_python_type_wrapper_forms_pick_the_named_class(
+    tmp_path: Path, wrapper: str, use: str,
+) -> None:
+    """Issue #1302: ``type[X]`` types a receiver in every form ``Type[X]`` does."""
+    module = tmp_path / "m.py"
+    module.write_text(_DECOY_AND_POOL + use.format(w=wrapper), encoding="utf-8")
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    assert _calls_from(edges, "::use") == [f"{module.resolve().as_posix()}::Pool.create"]
+
+
+@pytest.mark.parametrize("wrapper", ["type", "Type"])
+def test_python_bare_type_wrapper_names_no_class(tmp_path: Path, wrapper: str) -> None:
+    module = tmp_path / "m.py"
+    module.write_text(
+        _DECOY_AND_POOL + f"def use(cls: {wrapper}):\n    return cls.create()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(module)
+
+    assert _calls_from(edges, "::use") == ["create"]

@@ -460,6 +460,53 @@ def test_impact_radius_nonempty_has_no_confidence_key(repo):
     assert "confidence" not in result
 
 
+@pytest.mark.parametrize("detail", ["minimal", "standard", "compact"])
+@pytest.mark.parametrize("by_symbol", [True, False])
+def test_empty_impact_with_matching_unresolved_calls(repo, monkeypatch, detail, by_symbol):
+    # The graph is up to date, but the bare name cannot join a qualified seed.
+    # A same-named call is a possible omission, not a proven dependent.
+    monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, True))
+    service = (repo / "shop.ex").as_posix()
+    caller = (repo / "client.ex").as_posix()
+    with _store(repo) as store:
+        store.upsert_node(NodeInfo("File", service, service, 1, 3, language="elixir"))
+        store.upsert_node(NodeInfo("Function", "run", service, 2, 2, language="elixir"))
+        store.upsert_node(NodeInfo("File", caller, caller, 1, 4, language="elixir"))
+        store.upsert_node(NodeInfo("Function", "process", caller, 1, 4, language="elixir"))
+        for line, name in enumerate(("run", "unrelated"), start=1):
+            store.upsert_edge(EdgeInfo("CALLS", f"{caller}::process", name, caller, line))
+        store.commit()
+
+    result = get_impact_radius(
+        targets=[f"{service}::run"] if by_symbol else None,
+        changed_files=None if by_symbol else ["shop.ex"],
+        repo_root=str(repo), detail_level=detail,
+    )
+
+    assert result["unresolved_call_sites"] == 1
+    assert result.get("total_impacted", result.get("impacted_file_count")) == 0
+    note = result["confidence"]
+    assert "1 unresolved" in note and "may be incomplete" in note
+    assert "real absence" not in note
+    assert len(note) <= MAX_CONFIDENCE_CHARS
+
+
+def test_empty_impact_keeps_stale_and_verified_markers(repo, monkeypatch):
+    with _store(repo) as store:
+        args = (store, repo, ["app.ex"], ["app.ex"])
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, True))
+        assert "real absence" in uncertainty.empty_impact_confidence(*args)
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, False))
+        note = uncertainty.empty_impact_confidence(*args, unresolved_call_sites=2)
+        assert "2 unresolved call sites match" in note
+        assert "nothing depends" not in note
+        note = uncertainty.empty_impact_confidence(*args, "python", unresolved_call_sites=2)
+        assert "callers can be missing" in note
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: ("graph is stale", False))
+        note = uncertainty.empty_impact_confidence(*args, unresolved_call_sites=2)
+        assert note == "graph is stale"
+
+
 def test_impact_radius_minimal_carries_the_marker(repo):
     result = get_impact_radius(
         changed_files=["never_parsed.py"], repo_root=str(repo),

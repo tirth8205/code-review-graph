@@ -94,17 +94,33 @@ def _git(directory: Path, *args: str) -> str | None:
     return result.stdout.strip()
 
 
-def _toplevel(directory: Path) -> Path | None:
+def _home_seen_from_below(directory: Path, root: Path) -> bool:
+    """True when ``root`` is the home folder and ``directory`` is below it.
+
+    A home folder kept in Git (dotfiles) is not the repository of every folder
+    under it, so the hooks pass over it there, as the CLI does (#1255).
+    """
+    from .incremental import _enclosing_home
+
+    home = _enclosing_home(directory)
+    return home is not None and root == home
+
+
+def _toplevel(directory: Path, allow: Path | None = None) -> Path | None:
     """Return the work tree that holds ``directory``: the innermost one.
 
     A work tree whose repository is a bare one found by walking up is not
-    used, on any git version: see :func:`enclosing_bare_git_dir`.
+    used, on any git version: see :func:`enclosing_bare_git_dir`. Nor is a
+    home folder repository seen from a folder below it, unless it is
+    ``allow``, the repository of a session started in the home folder.
     """
     root = _git(directory, "rev-parse", "--show-toplevel")
     if not root:
         return None
     resolved = Path(root).resolve()
     if enclosing_bare_git_dir(directory) is not None or enclosing_bare_git_dir(resolved):
+        return None
+    if resolved != allow and _home_seen_from_below(directory, resolved):
         return None
     return resolved
 
@@ -184,16 +200,21 @@ def _repo_for_file(
     build nothing. Any other repository is left alone, so an edit somewhere
     else on disk cannot start a build there. A submodule with no graph of its
     own hands the edit to its superproject, whose graph can hold the
-    submodule's files.
+    submodule's files. A home folder repository is used for a file below home
+    only by a session started in the home folder itself (#1255).
     """
     start = _existing_dir(path.parent)
-    repo = _toplevel(start) if start is not None else None
+    if start is None:
+        return None
+    repo = _toplevel(start, allow=session_repo)
     seen: set[Path] = set()
     while repo is not None and repo not in seen:
         if (repo == session_repo and not existing_only) or _has_graph(repo):
             return repo
         seen.add(repo)
         repo = _superproject(repo)
+        if repo is not None and repo != session_repo and _home_seen_from_below(start, repo):
+            return None
     return None
 
 

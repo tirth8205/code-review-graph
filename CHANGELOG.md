@@ -104,6 +104,13 @@
 
 ### Changed
 
+- `update`, the hooks and `watch` are much faster after an edit inside a
+  function in Python, JavaScript, TypeScript, Go or Rust. They no longer
+  parse again the files that import the edited one, since nothing those files
+  can see has changed. In a graph you already have, this starts with the second
+  edit of a file. With Jedi enrichment on, or when an importer holds a call
+  Jedi resolved in an earlier `build --enrich`, the importers are still parsed
+  again, as Jedi reads function bodies.
 - The git hooks now update the graph in the background, so a commit, branch
   switch, merge, pull or rebase no longer waits for it. They run the new
   hook-only command `hook-sync`, which starts the update on its own at low
@@ -141,11 +148,62 @@
 
 ### Fixed
 
+- In a repository with ReScript files, imports and calls in other languages
+  no longer point at a `.res` file of the same name. A Python `import Config`
+  or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
+  once to drop links of this kind already in your graph.
+- A path given to a review matches only whole parts of a stored path, so
+  `core.py` no longer picks up `score.py`. An empty path is listed as
+  unmatched instead of counting every file as changed.
+- When `Box` and `Box<T>` share a C# file, `update` now links `new Box()` as
+  a new build does. Removing `Box` no longer links the call to `Box<T>` with
+  confidence 1.0, and removing `Box<T>` or swapping the two gives the same
+  link and confidence as a new build.
+- With an explicit `changed_files` list, `detect_changes_tool` and
+  `get_minimal_context_tool` no longer score edits and deletions from other
+  files in the same working tree.
+- Change reviews now keep edits with the right file when Git quotes a name
+  with a space, such as `café menu.py`, or when edited lines look like Git
+  diff headers.
+- Python calls on a value typed `None | Pool`, `Union[Pool, None]` or
+  `t.Union[Pool, None]` now link to `Pool`, for a parameter, a local, a field
+  or a return value alike. A union of two classes, such as `Pool | Spare`, no
+  longer links to the first one. Run `build` once to fix a graph already
+  stored (#1303).
+- Search no longer loses a function when tests that share its name fill the
+  first page of matches. A test that matches every word still ranks above a
+  function that matches only some of them, and a search that asks for tests
+  still gets them first (#419).
+- Changes to a PostgreSQL procedure with a dollar-quoted body now point to
+  the right name even in `app."run.batch"`. Comments and strings inside the
+  body that say `CREATE PROCEDURE` no longer add procedures to the graph.
+- A plain Python call inside a method, such as `sorted(xs)` in
+  `Report.sorted` or an imported `ip_address(...)` in `Peer.ip_address`, no
+  longer links to a method of the same name, so the method no longer seems to
+  call itself. Python never looks a bare name up in the class body from a
+  function. A function nested in the method, and a call written in the class
+  body, still link as before. (#1333)
+- Running from a folder under a Git-backed home directory no longer
+  installs into or uses a graph for the home dotfiles repository (#1255).
+  The edit and session hooks leave that repository alone there too, unless
+  the session started in the home folder itself. The Claude Code session hook
+  now runs `status` with no `--repo`, so it reports the folder's own graph;
+  run `install` again to get the new hook. `serve --multi-worktree` started
+  there stops with an error, unless `--repo` or `CRG_REPO_ROOT` names the root.
+- In Python, JavaScript and TypeScript, a call on a parameter or local
+  variable that has the same name as an imported or file-level function no
+  longer links to that function (#1355). The call stays unresolved. When a
+  nested function or class of that name hides it, the call links to the
+  nested one. Files take this up when they next change, or on a full build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
   logs a warning and puts a plain lock file in its place, so the lock still
   works.
+- A bare method call in a Java or Swift class, or a Swift `self.` call, no
+  longer links to an unrelated method declared earlier in the same file. It
+  still finds a Java default method, a Swift protocol extension method and a
+  method brought in by `import static` (#1376).
 - C# calls through `?.` and `///` summaries are in the graph again on a new
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
@@ -153,13 +211,42 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
+- In TypeScript and TSX, calls like `m.get()` on a `Map`, `xs.map()` on an
+  array, or a call on a `const` made with `new`, no longer point to a
+  same-named method of an unrelated imported class (#1378). The parser epoch
+  is now 2, so the next `update` parses every file again once.
+- Change reviews now find the changed and removed functions when the graph's
+  root is a subfolder of the git repository, such as one service of a monorepo.
+  They used to report no changed functions and a risk of 0.00. Risk scores for
+  such a graph now also count how often each file changes (#594).
+- When parsing a file without a project root, a Git or SVN checkout in your
+  home folder no longer makes unrelated files there import targets (#1255).
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
+- When a wiki page cannot be read, the debug log says why but no longer
+  repeats the page name the caller asked for, or its path.
+- The release gate's corpus check passes again, and can catch lost edges on
+  newtonsoft-json. There the C# `new T()` and `?.` calls and the xUnit and
+  MSTest test attributes added about 23% more edges on purpose, so a later
+  drop of up to a quarter still sat inside the band of the old baseline. On
+  fastapi, its 1,484 Markdown files are now indexed, which put its file and
+  node counts out of band. Both baselines are re-recorded; the time budgets
+  keep their old values.
+- SQL tables, views and functions keep dots and escaped quotes inside a quoted
+  name. Tables named `"sale.total"` and `"refund.total"` in the same file no
+  longer collapse into one graph node (#744). Tables quoted with backticks do
+  the same, so `` `my.table` `` is no longer stored as `table`.
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
+- An empty impact report now warns when unresolved calls match a changed
+  symbol by name and the graph may have missed a dependent (#1322).
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- `update` now runs the call and reference resolvers for a changed file whose
+  extension has capital letters, such as `Item.CS`, `Item.PHP` or `vars.TF`, as
+  `build` does. Before, code that was already in the graph stayed unlinked from
+  what such a file added (#1358).
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
@@ -208,11 +295,85 @@
   one directly are kept before those one step further away. Files parsed
   before this release get the edge when they are next parsed; run `build`
   to add it everywhere at once.
+- Python: when a method or class is written twice in the same block, the
+  later one now gives a call its return type, as Python does. So
+  `conn = self.make()` links `conn.urlopen(url)` to the class the later
+  `make` returns; before, the call stayed a bare `urlopen`. Two definitions
+  in the branches of an `if` or `try` still type nothing unless they agree.
+  Run `build` to pick this up in a graph you already have (#1297).
 - The `impact_accuracy` co-change mode now starts from a changed file the
   graph holds code for, not the first changed file by name. That file was
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- Python: a receiver typed with the built-in `type[Pool]` now links its calls
+  to `Pool`, as `Type[Pool]` already did, also when quoted, with `| None` or
+  inside `Optional[...]` (#1302).
+- Calls on typed receivers now keep letters from any script in the class
+  name, with their accents and vowel signs. A parameter typed `Café` used to
+  reach methods on `Caf`. A Java parameter typed `com.acme.other.Élan` now
+  reaches that package's `Élan`, not the one beside the caller.
+- PHP: `App::make(X::class)` and `App::makeWith(X::class, ...)` count as a
+  Laravel container lookup only when `App` there is Laravel's facade:
+  `\App`, `use App;`, `use Illuminate\Support\Facades\App` (under any
+  name), or a plain `App` in a file with no namespace. A repo's own `App`
+  class, or another class imported as `App`, no longer pins the call on the
+  result to `X` (#1304). Run `build` to drop the old edges from a graph you
+  already have.
+- A Go call on a struct that embeds a standard-library type, such as
+  `s.Lock()` on a `struct { sync.Mutex }`, no longer links to an unrelated
+  repository method of the same name; it stays unresolved. A method that
+  comes from a repository type one level deeper, or through an alias, is
+  still found. A call on a method's own receiver now finds the receiver
+  type's methods in every file of its package. Files parsed before this
+  release are marked when they are next parsed; run `build` to mark them all
+  at once.
+- In Python, a method called on an instance of a subclass now links to the
+  base class that defines it. `manager = PoolManager()` followed by
+  `manager.request()`, where `request` is defined on `PoolManager`'s base
+  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
+  report the base method as dead. When two classes share the subclass's name
+  and the file that defines it is not known, the call is left as before. Run
+  `build` once to relink calls already stored (#1261).
+- `build` starts over when a graph opens but is damaged further in. Before,
+  `build` and `update` ended in a traceback on every run until you deleted the
+  file. Other commands now print one line that says how to fix it, and leave the
+  file alone.
+- On a slow or busy machine a build could leave out every file of a language,
+  because its parser had only 5 seconds to load. It has 20 now, and the warning
+  names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
+  still cannot be loaded, `update` keeps what the graph holds for the changed
+  files and reports them, instead of removing them from the graph. `watch`
+  logs such a file and keeps running, and later updates do not try it again
+  only because it failed.
+- `detect-changes` and the review tools now count a decorator, attribute or
+  template header as part of the definition below it. A diff that only dropped
+  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
+  changed function and no risk in Python and Rust, and the same went for
+  TypeScript methods and exported classes, Dart and C++ templates. Adding or
+  removing a whole decorated function still marks only that function, even
+  when git puts the hunk on the next function's decorator. The parser epoch
+  is now 2, so the next `update` parses every file again; on a large graph,
+  or one with no parser record, run `build` once.
+- JavaScript and TypeScript: a call through a default import goes to the
+  function or class behind it, whatever name the importing file gives it. With
+  `import run from "./handler"` and `export default function createHandler()`,
+  the call went to `handler.ts::run`, which either does not exist or is another
+  export. `export { createHandler as default }`, `export { default } from` and
+  `export { default as run } from` are followed as well. A default export
+  without a name, such as `export default () => 1`, stays unresolved.
+  `export *` never passes on a default export, and a module object exported
+  as default (`import * as ns`, `require`) is not taken for one of its
+  functions. The parser epoch is now 2, so the next `update` parses every file
+  again once (on a large graph, `status` asks for one `build`).
+- `crg-daemon add` and `crg-daemon remove` no longer delete repos the daemon
+  is skipping right now, such as one on a drive that isn't mounted, from
+  `watch.toml`, and they keep your comments. `add` appends one `[[repos]]`
+  table and `remove` deletes only that repo's table. `add` also refuses an
+  alias such a repo already uses, and `remove` can remove it by alias or
+  path, so a repo whose folder is gone no longer stays in the file. If the
+  file can't be edited line by line, it is written out again and a warning
+  says its comments are gone.
 
 ### Security
 
@@ -232,6 +393,18 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
+- `serve --http` refuses a request that sends more than one `Host` or
+  `Origin` header. Before, the last copy won, so a foreign `Origin` followed
+  by a localhost one got through. A port written with digits that are not
+  ASCII, such as `²`, is now refused, where it used to crash the check in
+  `serve --http` and `visualize --serve`.
+
+### Internal
+
+- The C# test case for `global::GenericBase<int>` now compiles: the class is
+  no longer declared inside a namespace, which `global::` does not look in.
+- Windows CI now runs the C# namespace, dbt, multi-language and import tests.
+  Their assertions use the graph's forward-slash paths on every platform.
 
 ## [2.4.0.1] - 2026-12-15
 
