@@ -141,6 +141,9 @@
 
 ### Fixed
 
+- JavaScript and TypeScript `#private` methods, and private fields that hold a
+  function, are now in the graph as `Queue.#run`. They were missing, so a call
+  to one led nowhere and the calls inside it were listed under the file.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
