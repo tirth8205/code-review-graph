@@ -164,6 +164,10 @@
   array, or a call on a `const` made with `new`, no longer point to a
   same-named method of an unrelated imported class (#1378). The parser epoch
   is now 2, so the next `update` parses every file again once.
+- Change reviews now find the changed and removed functions when the graph's
+  root is a subfolder of the git repository, such as one service of a monorepo.
+  They used to report no changed functions and a risk of 0.00. Risk scores for
+  such a graph now also count how often each file changes (#594).
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
 - When a wiki page cannot be read, the debug log says why but no longer
