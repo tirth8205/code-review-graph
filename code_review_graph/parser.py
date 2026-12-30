@@ -4448,6 +4448,9 @@ class CodeParser:
         # files never existed on disk. See ``forget.forget_files``.
         self._excluded_files: set[str] = set()
         self._export_symbol_cache: dict[str, Optional[str]] = {}
+        # JS/TS module file -> names its own default export mentions (None
+        # when it has none); see :meth:`_js_default_export_names`.
+        self._default_export_names_cache: dict[str, Optional[frozenset[str]]] = {}
         self._tsconfig_resolver = TsconfigResolver()
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
@@ -4533,6 +4536,7 @@ class CodeParser:
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
         self._export_symbol_cache.clear()
+        self._default_export_names_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
         self._tsconfig_resolver = TsconfigResolver()
@@ -25093,9 +25097,21 @@ class CodeParser:
         module = import_map[local_name]
         if f"{_JS_DEFAULT_IMPORT_KEY}{local_name}" in import_map:
             module_file = self._resolve_module_to_file(module, file_path, language)
-            target = module_file and self._resolve_exported_symbol(module_file, "default")
-            if target:
-                return target
+            if module_file:
+                target = self._resolve_exported_symbol(module_file, "default")
+                if target:
+                    return target
+                mentioned = self._js_default_export_names(module_file)
+                if (
+                    mentioned is not None
+                    and local_name not in mentioned
+                    and self._resolve_exported_symbol(module_file, local_name)
+                ):
+                    # The default export has no name the parser can follow and
+                    # never mentions ``local_name``, so the module's own symbol of
+                    # that name is a different one. Keep the call on the default
+                    # export, which no node stands for.
+                    return self._qualify("default", module_file, None)
         return self._resolve_imported_symbol(
             self._js_imported_symbol_name(local_name, import_map),
             module,
@@ -25293,6 +25309,55 @@ class CodeParser:
 
         self._export_symbol_cache[cache_key] = None
         return None
+
+    def _js_default_export_names(self, module_file: str) -> Optional[frozenset[str]]:
+        """The names that the default export of JS/TS file *module_file* mentions.
+
+        ``export default memo(Button)`` mentions ``memo`` and ``Button``. None
+        when the file has no default export of its own, as with CommonJS
+        (``module.exports = run``) or a file of ``export *`` lines only.
+        """
+        if module_file in self._default_export_names_cache:
+            return self._default_export_names_cache[module_file]
+        path = Path(module_file)
+        language = self.detect_language(path)
+        parser = (
+            self._get_parser(language)
+            if language in ("javascript", "typescript", "tsx", "vue")
+            else None
+        )
+        try:
+            source = path.read_bytes() if parser else None
+        except OSError:
+            source = None
+        exports = []
+        if parser and source is not None:
+            for statement in parser.parse(source).root_node.children:
+                if statement.type != "export_statement":
+                    continue
+                if any(sub.type == "default" for sub in statement.children):
+                    exports.append(statement)
+                    continue
+                # ``export { x as default }`` and ``export { default } from``
+                exports.extend(
+                    spec
+                    for clause in statement.children
+                    if clause.type == "export_clause"
+                    for spec in clause.children
+                    if spec.type == "export_specifier"
+                    and spec.children
+                    and spec.children[-1].text == b"default"
+                )
+        names: set[str] = set()
+        stack = list(exports)
+        while stack:
+            current = stack.pop()
+            if current.type in ("identifier", "type_identifier", "shorthand_property_identifier"):
+                names.add(current.text.decode("utf-8", errors="replace"))
+            stack.extend(current.children)
+        result = frozenset(names) if exports else None
+        self._default_export_names_cache[module_file] = result
+        return result
 
     def _resolve_default_export(
         self,
