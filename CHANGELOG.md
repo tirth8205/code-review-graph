@@ -277,6 +277,13 @@
   type's methods in every file of its package. Files parsed before this
   release are marked when they are next parsed; run `build` to mark them all
   at once.
+- In Python, a method called on an instance of a subclass now links to the
+  base class that defines it. `manager = PoolManager()` followed by
+  `manager.request()`, where `request` is defined on `PoolManager`'s base
+  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
+  report the base method as dead. When two classes share the subclass's name
+  and the file that defines it is not known, the call is left as before. Run
+  `build` once to relink calls already stored (#1261).
 
 ### Security
 

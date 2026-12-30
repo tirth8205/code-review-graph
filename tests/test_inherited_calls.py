@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
@@ -548,6 +550,153 @@ def test_python_parent_outside_the_graph_stops_the_walk(tmp_path):
 
     # Mixin may declare ``other`` too, and Python would look there first.
     assert row["target"] == "other"
+
+
+def test_python_instance_of_a_subclass_reaches_the_inherited_method(tmp_path):
+    """``manager.request()`` on a ``PoolManager()`` runs the base class's
+    ``request``; the receiver's own methods still bind to themselves. See: #1261"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n"
+            "    def urlopen(self, url):\n        return url\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n\n"
+            "def run():\n"
+            "    manager = PoolManager()\n"
+            "    manager.urlopen('/')\n"
+            "    return manager.request('/')\n\n\n"
+            "def typed(manager: PoolManager):\n"
+            "    return manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        inherited = _call_from(store, "use.py::run", "request")
+        own = _call_from(store, "use.py::run", "urlopen")
+        typed = _call_from(store, "use.py::typed", "request")
+    finally:
+        store.close()
+
+    assert inherited["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert inherited["tier"] == "INFERRED"
+    assert inherited["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+    assert own["target"] == f"{root}/net/pool.py::PoolManager.urlopen"
+    assert typed["target"] == inherited["target"]
+
+
+def test_python_instance_keeps_the_method_its_class_overrides(tmp_path):
+    """``child.ping()`` runs ``Child.ping`` when both ``Child`` and its base
+    declare ``ping``; the base's ``ping`` is never the answer. See: #1281"""
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Child(Base):\n    def ping(self):\n        return 2\n\n\n"
+            "def run():\n    child = Child()\n    return child.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "tree.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/tree.py::Child.ping"
+    assert "inherited_through" not in row["extra"]
+
+
+def test_python_module_level_instance_reaches_the_inherited_method(tmp_path):
+    """A call outside any function has the file as its caller, which has no
+    language of its own; it still reaches the inherited method. See: #1281"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n    pass\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n"
+            "manager = PoolManager()\n"
+            "manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "use.py", "request")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert row["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+
+
+def test_python_instance_with_two_declaring_parents_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class A:\n    def m(self):\n        return 0\n\n\n"
+            "class B:\n    def m(self):\n        return 1\n\n\n"
+            "class C(A, B):\n    pass\n\n\n"
+            "def run():\n    c = C()\n    return c.m()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "tree.py::run", "m")
+    finally:
+        store.close()
+
+    assert row["target"] == "m"
+    assert row["tier"] == "UNRESOLVED"
+
+
+def test_python_instance_whose_base_is_outside_the_graph_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "base.py": "class Base:\n    def other(self):\n        return 1\n",
+        "child.py": (
+            "from base import Base\n"
+            "from somewhere import Mixin\n\n\n"
+            "class Child(Base, Mixin):\n    pass\n\n\n"
+            "def run():\n    child = Child()\n    return child.other()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "child.py::run", "other")
+    finally:
+        store.close()
+
+    # Mixin may declare ``other`` too, and Python would look there first.
+    assert row["target"] == "other"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "from lib import x\n\n\ndef build():\n    return x.Foo()\n",
+        "from lib.x import make\n\n\ndef build():\n    return make()\n",
+    ],
+    ids=["dotted-constructor", "return-annotation"],
+)
+def test_python_instance_of_a_same_named_class_keeps_its_own_method(tmp_path, setup):
+    """A local ``Foo`` must not take a call away from the imported ``Foo``."""
+    head, _, body = setup.partition("\n\n\ndef build():\n    return ")
+    store = _build(tmp_path, {
+        "lib/x.py": (
+            "class Foo:\n    def ping(self):\n        return 2\n\n\n"
+            "def make() -> Foo:\n    return Foo()\n"
+        ),
+        "use.py": (
+            f"{head}\n\n\n"
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Foo(Base):\n    pass\n\n\n"
+            f"def run():\n    s = {body.strip()}\n    return s.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "use.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/lib/x.py::Foo.ping"
 
 
 # -- Updates, cost and other readers -------------------------------------------
