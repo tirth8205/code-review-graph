@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import crg_home, env_float, python_cli_args, release_os_memory
+from .watch_observer import make_observer
 
 logger = logging.getLogger(__name__)
 
@@ -1292,7 +1293,6 @@ class ConfigWatcher:
         """Begin watching the config file for modifications."""
         try:
             from watchdog.events import FileSystemEventHandler
-            from watchdog.observers import Observer
 
             watcher = self
 
@@ -1302,7 +1302,7 @@ class ConfigWatcher:
                         watcher._on_config_changed()
 
             handler = _Handler()
-            self._observer = Observer()
+            self._observer = make_observer()
             self._observer.schedule(
                 handler,
                 str(self._config_path.parent),
