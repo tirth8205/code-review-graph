@@ -262,6 +262,13 @@
   name, with their accents and vowel signs. A parameter typed `Café` used to
   reach methods on `Caf`. A Java parameter typed `com.acme.other.Élan` now
   reaches that package's `Élan`, not the one beside the caller.
+- PHP: `App::make(X::class)` and `App::makeWith(X::class, ...)` count as a
+  Laravel container lookup only when `App` there is Laravel's facade:
+  `\App`, `use App;`, `use Illuminate\Support\Facades\App` (under any
+  name), or a plain `App` in a file with no namespace. A repo's own `App`
+  class, or another class imported as `App`, no longer pins the call on the
+  result to `X` (#1304). Run `build` to drop the old edges from a graph you
+  already have.
 
 ### Security
 

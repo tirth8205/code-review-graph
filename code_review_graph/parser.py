@@ -3379,10 +3379,12 @@ def _php_container_lookup_class(node) -> Optional[str]:
     ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
     ``$this->app->make(X::class)`` and ``App::make(X::class)`` (and
     ``makeWith``) return an ``X``, as ``new X()`` does (#850). A string key,
-    no argument, or any other shape names no class.
+    no argument, or any other shape names no class. ``App`` counts only when
+    the file's namespace and imports make it Laravel's facade (#1304).
     """
     if node is None:
         return None
+    facade = None
     if node.type == "function_call_expression":
         function = node.child_by_field_name("function")
         if function is None or function.type not in ("name", "qualified_name"):
@@ -3405,12 +3407,11 @@ def _php_container_lookup_class(node) -> Optional[str]:
         if (
             scope is None
             or method is None
-            or scope.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
-            not in _PHP_CONTAINER_FACADES
             or method.text.decode("utf-8", errors="replace").casefold()
             not in _PHP_CONTAINER_METHODS
         ):
             return None
+        facade = scope
     else:
         return None
 
@@ -3437,6 +3438,10 @@ def _php_container_lookup_class(node) -> Optional[str]:
     ):
         return None
     class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
+    # Reading the facade walks the file's imports, so it comes last:
+    # ``TextInput::make('name')`` is common and has no ``X::class``.
+    if facade is not None and not CodeParser._php_is_container_facade(facade):
+        return None
     return class_name or None
 
 
@@ -19568,6 +19573,39 @@ class CodeParser:
         if namespace:
             return f"{namespace}\\{normalized}"
         return normalized
+
+    @classmethod
+    def _php_is_container_facade(cls, reference_node) -> bool:
+        """Recognize the App facade in the call's own PHP namespace scope."""
+        reference = reference_node.text.decode("utf-8", errors="replace")
+        if reference.startswith("\\"):
+            return reference.lstrip("\\").casefold() in _PHP_CONTAINER_FACADES
+
+        # Bracketed namespaces are ancestors of their calls; a file-scoped
+        # declaration instead affects the later top-level statements.
+        scope = reference_node
+        namespace = ""
+        while scope.parent is not None:
+            parent = scope.parent
+            if parent.type == "namespace_definition":
+                namespace = cls._php_namespace_name(parent)
+                break
+            scope = parent
+
+        imports: dict[str, str] = {}
+        for statement in scope.named_children:
+            if statement.start_byte >= reference_node.start_byte:
+                break
+            if statement.type == "namespace_definition" and not any(
+                child.type == "compound_statement" for child in statement.named_children
+            ):
+                namespace = cls._php_namespace_name(statement)
+                imports.clear()
+            elif statement.type == "namespace_use_declaration":
+                imports.update(cls._php_import_bindings(statement))
+
+        target = cls._php_resolve_class_reference(reference, namespace, imports)
+        return target.casefold() in _PHP_CONTAINER_FACADES
 
     def _php_class_extends_eloquent_model(
         self,
