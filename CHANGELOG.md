@@ -148,6 +148,9 @@
 - With an explicit `changed_files` list, `detect_changes_tool` and
   `get_minimal_context_tool` no longer score edits and deletions from other
   files in the same working tree.
+- Change reviews now keep edits with the right file when Git quotes a name
+  with a space, such as `café menu.py`, or when edited lines look like Git
+  diff headers.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
