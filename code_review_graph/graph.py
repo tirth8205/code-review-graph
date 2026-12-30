@@ -6357,6 +6357,23 @@ class GraphStore:
             found.update(row["file_path"] for row in rows)
         return found
 
+    def has_jedi_calls_in(self, file_paths: Iterable[str]) -> bool:
+        """Return whether Jedi resolved a call made in one of *file_paths*."""
+        wanted = list(file_paths)
+        batch_size = 450
+        for i in range(0, len(wanted), batch_size):
+            batch = wanted[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            row = self._conn.execute(  # nosec B608
+                f"SELECT 1 FROM edges WHERE file_path IN ({placeholders}) "
+                "AND kind = 'CALLS' AND extra LIKE ? AND json_valid(extra) "
+                "AND json_extract(extra, '$.call_resolution') = ? LIMIT 1",
+                [*batch, "%jedi%", "jedi"],
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
+
     def has_edge_with_backslash_path(self) -> bool:
         """Return whether any edge's file path still holds a backslash (before #774)."""
         row = self._conn.execute(

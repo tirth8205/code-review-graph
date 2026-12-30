@@ -613,7 +613,8 @@ exit `75` (`EX_TEMPFAIL`).
 ## Large repositories
 
 - The first `build` parses every file. Later `update` runs parse only changed
-  files and their dependents.
+  files, and their dependents when the edit is one they can see. An edit inside
+  a function is not, in Python, JavaScript, TypeScript, Go and Rust.
 - Files go to the parse workers in chunks of up to 20, with at most two chunks
   waiting per worker, so memory stays flat however big the repository is.
   Releases before 2.4.0.1 sent every file at once and could run out of memory

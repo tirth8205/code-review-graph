@@ -30,8 +30,8 @@ language server.
   stores nodes and edges in one SQLite file (`.code-review-graph/graph.db`), and
   answers queries across more than 35 languages plus notebooks from one process,
   including cross-language edges.
-- It persists. `update` re-parses only changed files and their dependents;
-  hooks and `watch` keep it current between sessions.
+- It persists. `update` re-parses only changed files, and their dependents when
+  the edit is one they can see; hooks and `watch` keep it current between sessions.
 - Review-oriented relationships: `tests_for`, execution flows, communities and
   risk-scored change analysis, which LSP does not model.
 

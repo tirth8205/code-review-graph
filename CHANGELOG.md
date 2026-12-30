@@ -97,6 +97,13 @@
 
 ### Changed
 
+- `update`, the hooks and `watch` are much faster after an edit inside a
+  function in Python, JavaScript, TypeScript, Go or Rust. They no longer
+  parse again the files that import the edited one, since nothing those files
+  can see has changed. In a graph you already have, this starts with the second
+  edit of a file. With Jedi enrichment on, or when an importer holds a call
+  Jedi resolved in an earlier `build --enrich`, the importers are still parsed
+  again, as Jedi reads function bodies.
 - The git hooks now update the graph in the background, so a commit, branch
   switch, merge, pull or rebase no longer waits for it. They run the new
   hook-only command `hook-sync`, which starts the update on its own at low
