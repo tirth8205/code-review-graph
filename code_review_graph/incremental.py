@@ -450,23 +450,19 @@ def _java_record_files(store: GraphStore, repo_root: Path) -> set[str]:
     return files
 
 
-def _load_dependents_pending(store: GraphStore) -> set[str]:
-    """Importers whose forced re-parse failed, for the next update to retry.
+def _load_dependents_pending(store: GraphStore, repo_root: Path) -> set[str]:
+    """Files to read again although nothing shows that they changed.
 
-    Their seed's new hash is already stored, so nothing else would find them.
+    Importers whose forced re-parse failed, and every file an update that
+    stopped half way had to read. The new hash of the file that changed may be
+    stored already, or its rows gone, so nothing else would find them.
+
+    Only files the graph holds: a new file still shows as changed, and one that
+    ``forget`` or an ignore rule took out must not come back.
     """
-    try:
-        files = json.loads(store.get_metadata(_DEPENDENTS_PENDING_KEY) or "[]")
-    except (TypeError, ValueError):
-        return set()
-    if not isinstance(files, list):
-        return set()
     return {
-        path for path in files
-        if isinstance(path, str)
-        and path
-        and not Path(path).is_absolute()
-        and ".." not in Path(path).parts
+        path for path in _load_pending_paths(store, _DEPENDENTS_PENDING_KEY)
+        if store.get_nodes_by_file(str(repo_root / path))
     }
 
 
@@ -4173,8 +4169,9 @@ def incremental_update(
         store, repo_root, [*changed_files, *stale_files],
     )
 
-    # A failed importer still needs a retry even if the diff is now empty.
-    dependents_pending = _load_dependents_pending(store)
+    # A failed importer, or a file a stopped update had to read, still needs a
+    # retry even if the diff is now empty.
+    dependents_pending = _load_dependents_pending(store, repo_root)
     # Authoritative empty syncs (``base`` equals the last-stored HEAD) must
     # still fall through to the freshness write below — otherwise an empty
     # commit leaves the graph looking stale (#952 / PR #673 review).
@@ -4422,6 +4419,13 @@ def incremental_update(
         restore_csharp_references(store, paths)
         return store.remove_files_permanently(paths, stored_paths=True)
 
+    # Before the first write, and taken back after the last one. If this update
+    # stops in between, the next one reads these files again: a changed file
+    # that is stored or gone no longer leads it to the importers.
+    to_read = set(to_parse)
+    if to_read != dependents_pending:
+        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(to_read)))
+
     # Before any parse: these files are still on disk, so an importer parsed
     # again names them, and a later removal would take that new edge along.
     removed_files = remove_stored(left_out_stored) if left_out_stored else 0
@@ -4499,14 +4503,6 @@ def incremental_update(
                     total_nodes += len(nodes)
                     total_edges += len(edges)
 
-    # A file whose grammar did not load keeps its rows but is not retried:
-    # that would wait on the same probe in every later run, up to the whole
-    # load limit. A build parses it again once the grammar loads.
-    failed_dependents = dependent_files & {
-        error["file"] for error in errors if error["error"] != _GRAMMAR_NOT_LOADED
-    }
-    if failed_dependents != dependents_pending:
-        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
     error_files = {Path(error["file"]).as_posix() for error in errors}
     if parser_check.parses_differently:
         # Not the recorded parser, so the rows just stored are not the ones it
@@ -4670,6 +4666,15 @@ def incremental_update(
         if not keep_anchor:
             freshness_advanced = _store_vcs_metadata(repo_root, store)
         store.commit()
+
+    # A file whose grammar did not load keeps its rows but is not retried:
+    # that would wait on the same probe in every later run, up to the whole
+    # load limit. A build parses it again once the grammar loads.
+    failed_dependents = dependent_files & {
+        error["file"] for error in errors if error["error"] != _GRAMMAR_NOT_LOADED
+    }
+    if failed_dependents != to_read:
+        store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
 
     if parsed_files >= 20 and hasattr(parser, "clear_caches"):
         parser.clear_caches(include_parsers=True, release_memory=(parsed_files >= 50))

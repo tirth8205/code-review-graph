@@ -565,3 +565,26 @@ def test_gap_old_candidates_stay_on_a_call(project):
     project.update()
 
     project.check()
+
+
+@_known_gap("flows.py: a function that gets its first caller keeps the flow it headed until then")
+def test_gap_flow_stays_after_its_head_gets_a_caller(project):
+    """Flows are not nodes or edges, so the random steps do not compare them."""
+    def flows(db: Path) -> set[str]:
+        with GraphStore(db) as store:
+            return {
+                name.replace(f"{project.root.as_posix()}/", "") for (name,) in store._conn.execute(
+                    "SELECT n.qualified_name FROM flows f JOIN nodes n ON n.id = f.entry_point_id"
+                )
+            }
+
+    assert "app/b.py::gamma" in flows(project.db)
+    project.write("app/c.py", Source("py", "app", (Function("delta", 1),)))
+    _updated(project)
+    project.write("app/c.py", Source("py", "app", (Function("delta", 1, "gamma"),), "app/b.py"))
+    _updated(project)
+
+    project.fresh_rows()
+    extra = flows(project.db) - flows(project.fresh / "graph.db")
+    if extra:
+        raise GraphsDifferError(f"only in update flows: {sorted(extra)}")

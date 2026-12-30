@@ -197,6 +197,25 @@ def test_untracked_file_install_wrote_leaves(repo, store, tmp_path):
     _assert_same_as_a_build(repo, store, tmp_path)
 
 
+def test_file_that_leaves_no_longer_holds_up_the_cpp_name_upgrade(repo, store):
+    _write(repo, {"part.cpp": "void part(int value) {}\n"})
+    _commit(repo)
+    _update(repo, store)
+    # As after an upgrade that could not parse part.cpp.
+    store.set_metadata("cpp_identity_version", "older")
+    store.set_metadata("cpp_identity_pending", json.dumps(
+        {"version": incremental.CPP_IDENTITY_VERSION, "files": ["part.cpp"]},
+    ))
+    _git(repo, "rm", "-q", "--cached", "part.cpp")
+    _ignore(repo, "part.cpp")
+
+    _update(repo, store)
+
+    assert "part.cpp" not in _files(repo, store)
+    assert json.loads(store.get_metadata("cpp_identity_pending"))["files"] == []
+    assert store.get_metadata("cpp_identity_version") == incremental.CPP_IDENTITY_VERSION
+
+
 def test_tracked_file_stays_although_a_rule_names_it(repo, store, tmp_path):
     _ignore(repo, "*.py")
 
