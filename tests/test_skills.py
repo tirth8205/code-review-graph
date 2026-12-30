@@ -409,12 +409,14 @@ class TestGenerateHooksConfig:
         """Regression test for #558: hooks must not embed absolute paths.
 
         The repo root should be resolved at runtime so settings.json is
-        shareable across collaborators: the session hook through git
-        rev-parse, the edit hook from the edited file in the event JSON (#311).
+        shareable across collaborators: the session hook through ``status``,
+        which finds the project itself (#1255), the edit hook from the edited
+        file in the event JSON (#311).
         """
         config = generate_hooks_config(Path("/my/specific/checkout/path"))
         session = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-        assert "git rev-parse --show-toplevel" in session
+        assert " status || true;" in session
+        assert "--repo" not in session
         update = config["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         assert "code-review-graph hook-update" in update
         assert "--repo" not in update
@@ -1621,7 +1623,7 @@ class TestCodeBuddyPlatform:
             command = hook["command"]
             assert "command -v code-review-graph" in command
             assert (
-                "git rev-parse --show-toplevel" in command
+                "code-review-graph status || true;" in command
                 or "code-review-graph hook-update" in command
             )
             assert str(repo_root) not in command

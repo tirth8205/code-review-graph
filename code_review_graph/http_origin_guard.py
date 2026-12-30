@@ -121,7 +121,7 @@ def normalize_allowed_host(value: str) -> str:
 
 def _normalize_port(value: str) -> str | None:
     """Return a canonical valid TCP port, or ``None`` when invalid."""
-    if not value.isdigit():
+    if not (value.isascii() and value.isdigit()):
         return None
     port = int(value)
     if not 0 <= port <= 65535:
@@ -302,22 +302,29 @@ class LoopbackOriginGuard:
             await self.app(scope, receive, send)
             return
 
-        headers = {
-            key.decode("latin-1").lower(): value.decode("latin-1")
-            for key, value in scope["headers"]
-        }
+        host_values: list[str] = []
+        origin_values: list[str] = []
+        for key, value in scope["headers"]:
+            name = key.decode("latin-1").lower()
+            if name == "host":
+                host_values.append(value.decode("latin-1"))
+            elif name == "origin":
+                origin_values.append(value.decode("latin-1"))
 
         # DNS rebinding: the browser resolves a name the page controls to this
-        # server but still sends that name in Host.
-        host_header = headers.get("host")
-        if not self._host_allowed(host_header):
+        # server but still sends that name in Host. Duplicate Host headers are
+        # rejected rather than letting the last header overwrite an earlier one.
+        if len(host_values) != 1 or not self._host_allowed(host_values[0]):
             await self._forbid(send, "Forbidden: unrecognized Host header")
             return
+        host_header = host_values[0]
 
         # Cross-site browser requests carry Origin; non-browser MCP clients omit
-        # it, so an absent Origin is not treated as suspicious.
-        origin = headers.get("origin")
-        if origin is not None and not self._origin_allowed(origin, host_header or ""):
+        # it, so an absent Origin is not treated as suspicious. Duplicate Origin
+        # headers are rejected rather than letting a trailing loopback value win.
+        if len(origin_values) > 1 or (
+            origin_values and not self._origin_allowed(origin_values[0], host_header)
+        ):
             await self._forbid(send, "Forbidden: cross-origin request")
             return
 

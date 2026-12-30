@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
-from code_review_graph.changes import parse_git_diff_ranges
+from code_review_graph.changes import DiffRanges, parse_git_diff_ranges
 from code_review_graph.errors import ChangeDiscoveryError
 from code_review_graph.git_runner import git_argv
 from code_review_graph.graph import GraphStore
@@ -419,6 +419,38 @@ def test_git_discovery_preserves_literal_separator_characters(
 # ------------------------------------------------------------------
 
 
+def test_quoted_paths_with_spaces_keep_their_own_diff_ranges(tmp_path: Path) -> None:
+    """Git appends a tab even when it also C-quotes the name."""
+    repo = _init_repo(tmp_path)
+    _git_ok(repo, "config", "core.quotePath", "true")
+    _git_ok(repo, "config", "diff.renames", "true")
+    old, new = "旧 文件.py", "新 文件.py"
+    (repo / old).write_text("first = 1\nsecond = 2\nthird = 3\nfourth = 4\n")
+    _git_ok(repo, "add", "--", old)
+    _git_ok(repo, "commit", "-m", "add file with a space")
+
+    (repo / "a.py").write_text("def alpha():\n    return 2\n")
+    _git_ok(repo, "mv", "--", old, new)
+    (repo / new).write_text("first = 1\nthird = 3\nfourth = 4\n")
+
+    ranges = parse_git_diff_ranges(str(repo), base="HEAD")
+    assert ranges == {"a.py": [(2, 2)], new: [(1, 1)]}
+    assert isinstance(ranges, DiffRanges)
+    assert ranges.deletions[new].old_path == old
+
+
+def test_quoted_headers_in_a_hunk_do_not_steal_the_next_edit(tmp_path: Path) -> None:
+    """The removed and added lines look exactly like a pair of quoted paths."""
+    repo = _init_repo(tmp_path)
+    path = repo / "example.txt"
+    path.write_text('-- "a/caf\\303\\251 menu"\t\nkeep\nold\n')
+    _git_ok(repo, "add", "--", path.name)
+    _git_ok(repo, "commit", "-m", "add example")
+    path.write_text('++ "b/caf\\303\\251 menu"\t\nkeep\nnew\n')
+
+    assert parse_git_diff_ranges(str(repo), base="HEAD") == {path.name: [(1, 1), (3, 3)]}
+
+
 def test_parse_git_diff_ranges_real_git(git_repo: Path) -> None:
     """parse_git_diff_ranges should return non-empty line ranges for hello.py."""
     ranges = parse_git_diff_ranges(str(git_repo), base="HEAD~1")
@@ -467,6 +499,90 @@ def test_changed_lines_do_not_depend_on_the_users_git_config(
     assert parse_git_diff_ranges(str(repo), base) == {"app.py": [(2, 2), (10, 10)]}
     review = detect_changes_func(base=base, repo_root=str(repo))
     assert {row["name"] for row in review["changed_functions"]} == {"first", "last"}
+
+
+def _repo_with_a_service(tmp_path: Path) -> Path:
+    """A repository whose ``svc`` folder has its own graph, committed once."""
+    repo = _init_repo(tmp_path)
+    source = "".join(
+        f"def {name}():\n    return '{name} 1'\n\n\n" for name in ("first", "middle", "last")
+    )
+    # A folder without .git is a project root once it has a graph folder.
+    (repo / "svc/.code-review-graph").mkdir(parents=True)
+    for path in ("svc/src/app.py", "other/app.py"):
+        (repo / path).parent.mkdir(parents=True)
+        (repo / path).write_text(source, encoding="utf-8")
+    _git_ok(repo, "add", "svc/src", "other")
+    _git_ok(repo, "commit", "-m", "add svc and other")
+    return repo
+
+
+def _review_after_build(root: Path, base: str) -> dict:
+    build = build_or_update_graph(full_rebuild=True, repo_root=str(root), postprocess="none")
+    assert build["status"] == "ok", build
+    return detect_changes_func(base=base, repo_root=str(root))
+
+
+@pytest.mark.parametrize("relative", [None, "true", "false"])
+@pytest.mark.parametrize("folder", [".", "svc"])
+def test_review_finds_changed_functions_when_the_root_is_a_subfolder(
+    tmp_path: Path, folder: str, relative: str | None,
+) -> None:
+    """Edits and removals are found from the graph's root, wherever git's top is."""
+    repo = _repo_with_a_service(tmp_path)
+    root = (repo / folder).resolve()
+    app = repo / "svc/src/app.py"
+    lines = app.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines[9] = "    return 'last 2'\n"
+    del lines[4:8]
+    app.write_text("".join(lines), encoding="utf-8")
+    other = repo / "other/app.py"
+    other.write_text(other.read_text(encoding="utf-8").replace("1", "3"), encoding="utf-8")
+    if relative:
+        _git_ok(repo, "config", "--global", "diff.relative", relative)
+
+    review = _review_after_build(root, "HEAD")
+
+    changed = {
+        (Path(row["file_path"]).relative_to(repo).as_posix(), row["name"])
+        for row in review["changed_functions"]
+    }
+    outside = {("other/app.py", name) for name in ("first", "middle", "last")}
+    assert changed == {("svc/src/app.py", "last")} | (outside if folder == "." else set())
+    assert [row["name"] for row in review["removed_symbols"]] == ["middle"]
+    assert review["risk_score"] > 0
+
+
+@pytest.mark.parametrize("folder", [".", "svc"])
+def test_removed_function_is_found_in_a_renamed_file_of_a_subfolder(
+    tmp_path: Path, folder: str,
+) -> None:
+    """The old side is read from the file's old path, relative to the same root."""
+    repo = _repo_with_a_service(tmp_path)
+    _git_ok(repo, "mv", "svc/src/app.py", "svc/src/renamed.py")
+    renamed = repo / "svc/src/renamed.py"
+    lines = renamed.read_text(encoding="utf-8").splitlines(keepends=True)
+    renamed.write_text("".join(lines[:4] + lines[8:]), encoding="utf-8")
+    _git_ok(repo, "commit", "-am", "rename and remove middle")
+
+    review = _review_after_build((repo / folder).resolve(), "HEAD~1")
+
+    assert [row["name"] for row in review["removed_symbols"]] == ["middle"]
+    assert review["changed_functions"] == []
+
+
+@pytest.mark.parametrize("folder", [".", "svc"])
+def test_old_files_are_read_from_the_root_in_one_call(tmp_path: Path, folder: str) -> None:
+    """The old bytes of a file are found by its path from the graph's root."""
+    from code_review_graph.changes import _blobs_at
+
+    repo = _repo_with_a_service(tmp_path)
+    root = (repo / folder).resolve()
+    app = (repo / "svc/src/app.py").relative_to(root).as_posix()
+
+    blobs = _blobs_at(str(root), "HEAD", [app, "none.py"])
+
+    assert blobs == {app: (repo / "svc/src/app.py").read_bytes(), "none.py": None}
 
 
 def test_review_base_excludes_commits_unique_to_base_branch(tmp_path: Path) -> None:
