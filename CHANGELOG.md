@@ -176,6 +176,12 @@
   call itself. Python never looks a bare name up in the class body from a
   function. A function nested in the method, and a call written in the class
   body, still link as before. (#1333)
+- Running from a folder under a Git-backed home directory no longer
+  installs into or uses a graph for the home dotfiles repository (#1255).
+  The edit and session hooks leave that repository alone there too, unless
+  the session started in the home folder itself. The Claude Code session hook
+  now runs `status` with no `--repo`, so it reports the folder's own graph;
+  run `install` again to get the new hook.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
