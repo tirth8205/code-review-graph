@@ -4,10 +4,11 @@ Each language's samples are damaged at random (cut, repeated, swapped, nested
 hundreds deep, given NUL bytes and odd Unicode) and mixed with short random
 text. A grammar is C code, so Python cannot stop one that loops for ever: every
 input is parsed in a child process with a time limit. A hang, a crash or an
-exception fails the test, but for one: ``RecursionError`` is how Python says
-that a file is nested too deep, and a build names that file and goes on.
+exception fails the test, but for one: ``RecursionError`` passes when the input
+nests hundreds deep, as a build names such a file and goes on.
 
-The default run is short and always the same. Three settings make it longer:
+The default run is short, and the same until a language's samples change. Three
+settings make it longer:
 
 ``CRG_FUZZ_INPUTS``   inputs for each language (default 10)
 ``CRG_FUZZ_SECONDS``  fuzz for this long in all, shared out between languages
@@ -32,6 +33,7 @@ import traceback
 from pathlib import Path
 
 import pytest
+import tree_sitter_language_pack as language_pack
 
 from code_review_graph import parser as parser_module
 from code_review_graph.graph import GraphStore
@@ -50,6 +52,9 @@ _START_LIMIT = 120.0
 _SHRINK_LIMIT = 2.0
 _SHRINK_BUDGET = 40.0
 _MAX_BYTES = 20_000
+#: Levels a syntax tree must have before ``RecursionError`` is allowed. Python
+#: stops at 1,000 calls inside each other, and the deepest sample has 30 levels.
+_DEEP = 200
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 #: Nothing is here, so no import in an input finds a file.
@@ -276,12 +281,35 @@ def _make_input(language: str, number: int) -> tuple[str, bytes]:
 # --- Parsing them in a child process ---------------------------------------
 
 
+class _Grammar:
+    """Child process: a grammar's parser that keeps the trees of one input."""
+
+    trees: list = []
+
+    def __init__(self, parser) -> None:
+        self._parser = parser
+        self.language = parser.language
+
+    def parse(self, source: bytes):
+        self.trees.append(self._parser.parse(source))
+        return self.trees[-1]
+
+
+def _is_deep(tree) -> bool:
+    level = [tree.root_node]
+    for _ in range(_DEEP):
+        level = [child for node in level for child in node.children]
+    return bool(level)
+
+
 @functools.cache
 def _parser() -> CodeParser:
     """Child process: its one parser, as a build has one."""
     # The product first loads a grammar in a process of its own, in case it
     # hangs. This process is already one that may be killed.
     parser_module._parser_load_probe_succeeds = lambda grammar, timeout_seconds=None: True
+    load = language_pack.get_parser
+    language_pack.get_parser = lambda grammar: _Grammar(load(grammar))
     return CodeParser()
 
 
@@ -300,12 +328,15 @@ def _serve(connection, parse) -> None:
             name, data = connection.recv()
         except EOFError:
             return
+        _Grammar.trees.clear()
         try:
             answer = parse(name, data)
-        except RecursionError:
-            answer = []
         except Exception as error:
-            answer = (type(error).__name__, traceback.format_exc())
+            if isinstance(error, RecursionError) and any(map(_is_deep, _Grammar.trees)):
+                answer = []
+            else:
+                # The last calls only: endless recursion has a thousand.
+                answer = (type(error).__name__, traceback.format_exc(limit=-20))
         connection.send(answer)
 
 
@@ -457,7 +488,8 @@ def _misbehave(name: str, data: bytes) -> list[str]:
         os._exit(3)
     if data == b"raise":
         raise ValueError(name)
-    if data == b"nest":
+    if data.startswith(b"nest"):
+        _parser()._get_parser("python").parse(data)
         raise RecursionError
     return [name]
 
@@ -471,7 +503,19 @@ def test_a_hang_a_crash_and_an_exception_are_each_caught():
             assert caught.value.kind == kind
             # The next input gets a child that works.
             assert child.parse("b.pl", b"fine") == ["b.pl"]
-        assert child.parse("a.pl", b"nest") == []
+    finally:
+        child.stop()
+
+
+def test_only_a_file_nested_hundreds_deep_may_raise_a_recursion_error():
+    child = _Child(_misbehave)
+    try:
+        # The last one is long, but it does not nest.
+        for data in (b"nest", b"nest" + b"(" * 20 + b")" * 20, b"nest\n" * 4000):
+            with pytest.raises(_ParseError) as caught:
+                child.parse("a.py", data, _START_LIMIT)
+            assert caught.value.kind == "RecursionError"
+        assert child.parse("a.py", b"nest" + b"(" * 300 + b")" * 300) == []
     finally:
         child.stop()
 

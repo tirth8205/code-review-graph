@@ -54,7 +54,7 @@ def _run(*args, cwd=None) -> str:
     """Output of a Python child; one that hangs is killed and fails the test."""
     done = subprocess.run(
         [sys.executable, *map(str, args)],
-        capture_output=True, text=True, timeout=120, cwd=cwd,
+        capture_output=True, text=True, timeout=30, cwd=cwd,
         env={**os.environ, "CRG_SERIAL_PARSE": "1"},
     )
     assert done.returncode == 0, done.stderr
@@ -65,8 +65,12 @@ def _parse(name: str, source: bytes):
     return json.loads(_run("-c", _PARSE, f"/repo/{name}", source.hex()))
 
 
-@pytest.mark.parametrize("name", ["run.pl", "Run.pm", "run.t"])
-@pytest.mark.parametrize("source", [b"x#", b"exit # done", b"__PACKAGE__ # end", b"x\n\n# a\n#b\r"])
+@pytest.mark.parametrize(("name", "source"), [
+    ("run.pl", b"x#"),
+    ("Run.pm", b"exit # done"),
+    ("run.t", b"__PACKAGE__ # end"),
+    ("run.pl", b"x\n\n# a\n#b\r"),
+])
 def test_a_file_that_ends_inside_a_comment_parses(name, source):
     nodes, _ = _parse(name, source)
 

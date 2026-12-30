@@ -436,16 +436,16 @@ def test_deeply_nested_html_does_not_overflow_the_stack():
 
 def test_twice_the_nesting_takes_about_twice_as_long_to_read():
     def seconds(depth):
-        """The least CPU time to read a parsed page: the grammar's time is not ours."""
+        """The least time to read a parsed page: the grammar's time is not ours."""
         source = b"<div>" * depth + b'<div id="deep"></div>' + b"</div>" * depth
         parser = CodeParser()
         tree = parser._get_parser("html").parse(source)
         parser._parsers["html"] = SimpleNamespace(parse=lambda source: tree)
         times = []
         for _ in range(5):
-            started = time.process_time()
+            started = time.perf_counter()
             nodes, edges = parser.parse_bytes(Path("/repo/page.html"), source)
-            times.append(time.process_time() - started)
+            times.append(time.perf_counter() - started)
             assert [node.name for node in nodes] == ["/repo/page.html", "#deep"]
             assert [(edge.kind, edge.target) for edge in edges] == [
                 ("CONTAINS", "/repo/page.html::#deep"),
