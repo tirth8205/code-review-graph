@@ -508,6 +508,157 @@ def test_java_dotted_class_receivers_keep_their_class(tmp_path):
         store.close()
 
 
+def _caller_names(root: Path, target: str) -> list[str]:
+    out = query_graph("callers_of", f"{root}/{target}", str(root))
+    assert out["status"] == "ok", out
+    return sorted(
+        row["qualified_name"].replace(f"{root}/", "") for row in out["results"]
+    )
+
+
+def test_java_calls_on_a_constant_still_find_their_method(tmp_path):
+    # ``Color.RED`` and ``Config.INSTANCE`` are constants, not classes, so the
+    # call keeps the lookup it had before #1370 instead of a type nothing has.
+    root = tmp_path.resolve()
+    _build(tmp_path, {
+        "Color.java": (
+            'enum Color { RED, BLUE; String describe() { return "x"; } }\n'
+            "class Paint { String go() { return Color.RED.describe(); } }\n"
+        ),
+        "src/shop/Status.java": (
+            "package shop;\n"
+            'enum Status { ACTIVE, GONE; String label() { return "x"; } }\n'
+        ),
+        "src/shop/Use.java": (
+            "package shop;\n"
+            "class Use { String show() { return Status.ACTIVE.label(); } }\n"
+        ),
+        "src/shop/Config.java": (
+            "package shop;\n"
+            "class Config { static final Config INSTANCE = new Config(); void load() {} }\n"
+        ),
+        "src/shop/Boot.java": (
+            "package shop;\n"
+            "class Boot { void start() { Config.INSTANCE.load(); } }\n"
+        ),
+    }).close()
+
+    assert _caller_names(root, "Color.java::Color.describe") == ["Color.java::Paint.go"]
+    assert _caller_names(root, "src/shop/Status.java::Status.label") == [
+        "src/shop/Use.java::Use.show",
+    ]
+    assert _caller_names(root, "src/shop/Config.java::Config.load") == [
+        "src/shop/Boot.java::Boot.start",
+    ]
+
+
+def test_java_test_call_on_a_constant_does_not_land_on_the_tests_own_method(tmp_path):
+    # As before #1370, a Java test makes no guess about a constant's class: a
+    # wrong one would claim the test covers a method it never runs.
+    store = _build(tmp_path, {
+        "src/test/java/shop/PaintTest.java": (
+            "package shop;\n"
+            "class PaintTest { void describe() {} void testIt() { Color.RED.describe(); } }\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "PaintTest.testIt", "describe")
+    finally:
+        store.close()
+
+    assert row["target"] == "describe"
+
+
+def test_typescript_call_on_a_static_constant_still_finds_its_method(tmp_path):
+    store = _build(tmp_path, {
+        "main.ts": (
+            "class Config { static INSTANCE = new Config(); load() {} }\n"
+            "function boot() { Config.INSTANCE.load(); }\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "::boot", "load")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{tmp_path.resolve()}/main.ts::Config.load"
+
+
+def test_java_nested_class_receiver_is_not_a_top_level_class_of_that_name(tmp_path):
+    # ``Outer.Inner`` names the ``Inner`` inside ``Outer``. A top-level
+    # ``Inner`` in the same package, or in the same file, is another class.
+    root = tmp_path.resolve()
+    _build(tmp_path, {
+        "src/p/Outer.java": (
+            "package p;\n"
+            "class Outer { static class Inner { static void make() {} void run() {} } }\n"
+        ),
+        "src/p/Inner.java": (
+            "package p;\n"
+            "class Inner { static void make() {} void run() {} }\n"
+        ),
+        "src/p/Use.java": (
+            "package p;\n"
+            "class Use { void go() { Outer.Inner.make(); new Outer.Inner().run(); } }\n"
+        ),
+        "Shop.java": (
+            "class Cart { static Cart make() { return null; } }\n"
+            "class Shop {\n"
+            "    static class Cart { static Cart make() { return null; } }\n"
+            "    void built() { Shop.Cart.make(); }\n"
+            "}\n"
+        ),
+    }).close()
+
+    use = ["src/p/Use.java::Use.go"]
+    assert _caller_names(root, "src/p/Outer.java::Outer.Inner.make") == use
+    assert _caller_names(root, "src/p/Outer.java::Outer.Inner.run") == use
+    assert _caller_names(root, "src/p/Inner.java::Inner.make") == []
+    assert _caller_names(root, "src/p/Inner.java::Inner.run") == []
+    assert _caller_names(root, "Shop.java::Shop.Cart.make") == ["Shop.java::Shop.built"]
+    assert _caller_names(root, "Shop.java::Cart.make") == []
+
+
+def test_java_nested_class_receiver_follows_the_import_of_its_outer_class(tmp_path):
+    # An import of ``Outer`` says which ``Outer.Inner`` is meant, over one in
+    # the caller's own package; an import from outside the graph means none.
+    root = tmp_path.resolve()
+    store = _build(tmp_path, {
+        "src/main/java/shop/Outer.java": (
+            "package shop;\n"
+            "public class Outer { public static class Inner { public static void make() {} } }\n"
+        ),
+        "src/main/java/app/Outer.java": (
+            "package app;\n"
+            "class Outer { static class Inner { static void make() {} } }\n"
+        ),
+        "src/main/java/app/Use.java": (
+            "package app;\n"
+            "import shop.Outer;\n"
+            "class Use { void go() { Outer.Inner.make(); } }\n"
+        ),
+        "src/main/java/web/Outer.java": (
+            "package web;\n"
+            "class Outer { static class Inner { static void make() {} } }\n"
+        ),
+        "src/main/java/web/Page.java": (
+            "package web;\n"
+            "import org.lib.Outer;\n"
+            "class Page { void show() { Outer.Inner.make(); } }\n"
+        ),
+    })
+    try:
+        used = _call_from(store, "Use.go", "make")
+        shown = _call_from(store, "Page.show", "make")
+    finally:
+        store.close()
+
+    java = f"{root}/src/main/java"
+    assert used["target"] == f"{java}/shop/Outer.java::Outer.Inner.make"
+    assert shown["target"] == "make"
+    assert shown["tier"] == "UNRESOLVED"
+
+
 def test_typescript_expression_calls_keep_constructor_evidence_only(tmp_path):
     store = _build(tmp_path, {
         "main.ts": (

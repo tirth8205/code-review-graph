@@ -2012,6 +2012,8 @@ _RubyClassRef = tuple[str, tuple[str, ...]]
 _JAVA_PACKAGE_QUALIFIED_TYPE = re.compile(r"(?:[a-z_$][\w$]*\.)+[A-Z][\w$]*")
 #: ``Outer.Inner``: a Java class, or a class nested in one, by name alone.
 _JAVA_CLASS_PATH = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)*")
+#: ``RED``, ``INSTANCE``: a name in capitals, the way a constant is written.
+_CONSTANT_NAME = re.compile(r"[A-Z][A-Z0-9_$]*")
 
 # Annotations/decorators that mark test methods (JUnit, TestNG, etc.)
 _TEST_ANNOTATIONS = frozenset({
@@ -18480,7 +18482,9 @@ class CodeParser:
                     # ``run`` was bound to that test itself (#850).
                     call_extra["receiver_form"] = "expression"
                 elif method_name and language in ("java", "javascript", "typescript", "tsx"):
-                    call_extra.update(self._expression_receiver_extra(child, language))
+                    call_extra.update(
+                        self._expression_receiver_extra(child, language, file_path),
+                    )
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
@@ -18568,8 +18572,12 @@ class CodeParser:
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
             elif call_extra.get("receiver_form") == "expression" and "receiver_type" in call_extra:
-                resolved = self._resolve_typed_method_target(
-                    call_extra["receiver_type"], call_name, file_path, language,
+                receiver_type = call_extra["receiver_type"]
+                # ``Outer.Inner`` is not just any class named ``Inner``, so a
+                # dotted class is left for the graph-wide pass, which reads the
+                # whole path once every file is in.
+                resolved = None if "." in receiver_type else self._resolve_typed_method_target(
+                    receiver_type, call_name, file_path, language,
                     import_map or {}, defined_names or set(),
                 )
                 call_extra["receiver_resolution"] = (
@@ -20062,14 +20070,15 @@ class CodeParser:
         owner = receiver.child_by_field_name("object")
         return owner is not None and owner.type == "this"
 
-    @staticmethod
-    def _expression_receiver_extra(node, language: str) -> dict:
+    def _expression_receiver_extra(self, node, language: str, file_path: str) -> dict:
         """Keep unnamed Java and JS/TS receivers out of bare-name lookup (#1370).
 
         A direct construction supplies a class. A literal, chained call or
         subscript alone says nothing about which class owns the method.
         Java can name a class in a dotted receiver too: ``Outer.Inner.make()``,
         ``new Outer.Inner().run()``, ``Outer.this.run()``, ``Face.super.run()``.
+        A constant such as ``Color.RED`` or ``Config.INSTANCE`` is not a class,
+        so its call keeps the path it had before.
         """
         callee = node if language == "java" else node.child_by_field_name("function")
         if callee is None or callee.type not in ("method_invocation", "member_expression"):
@@ -20077,6 +20086,17 @@ class CodeParser:
         obj = callee.child_by_field_name("object")
         if obj is None or obj.type in ("identifier", "this", "super"):
             return {}
+        if obj.type in ("field_access", "member_expression"):
+            last = obj.child_by_field_name("field" if language == "java" else "property")
+            if last is not None and _CONSTANT_NAME.fullmatch(
+                last.text.decode("utf-8", errors="replace"),
+            ):
+                # ``Color.RED.describe()``: the constant's class is not written
+                # here. A lookup by name found it before, and still does. A Java
+                # test makes no such guess, as before.
+                if language == "java" and self._is_test_path(file_path):
+                    return {"receiver_form": "expression"}
+                return {}
         class_node = None
         if obj.type in ("object_creation_expression", "new_expression"):
             class_node = obj.child_by_field_name("type" if language == "java" else "constructor")
