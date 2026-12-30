@@ -111,16 +111,24 @@ def test_only_the_changed_lines_count(repo: Path) -> None:
 
 
 def test_a_changed_line_that_looks_like_a_diff_header_is_not_read_as_one(repo: Path) -> None:
-    """``++ b/x.py`` in a string shows as ``+++ b/x.py`` in the diff."""
-    text = '"""\n++ b/code_review_graph/other.py\n@@ -1 +1,50 @@\n"""\n' + _source(["a", "b"])
-    _commit(repo, "code_review_graph/new.py", text)
+    """``++ b/x.py`` in a string shows as ``+++ b/x.py`` in the diff.
+
+    Taken for a header, it would move the untested lines further down onto
+    another file, and the check would pass.
+    """
+    # The first two lines become a string, and eleven lines join at the end.
+    text = '"""\n++ b/code_review_graph/other.py\n"""\n' + _source(
+        [f"old{n}" for n in range(3, 21)] + [f"new{n}" for n in range(1, 12)]
+    )
+    _commit(repo, "code_review_graph/mod.py", text)
     _report(repo, {
-        "new.py": {5: 1, 6: 0},
-        "other.py": dict.fromkeys(range(1, 51), 0),
+        "mod.py": dict.fromkeys(range(4, 33), 0),
+        "other.py": dict.fromkeys(range(1, 33), 1),
     })
     result = _check(repo)
-    assert result.returncode == 0, result.stdout
-    assert "1 of the 2 changed lines" in result.stdout
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "0 of the 11 changed lines (0.0%) and miss 11" in result.stdout
+    assert "| `code_review_graph/mod.py` | 22-32 |" in result.stdout
     assert "other.py" not in result.stdout
 
 

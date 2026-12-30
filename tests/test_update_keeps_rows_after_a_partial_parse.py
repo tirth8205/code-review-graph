@@ -300,7 +300,7 @@ def test_update_stores_a_file_when_only_an_imported_file_lacks_its_grammar(
         encoding="utf-8",
     )
     asked: set[tuple[str, str]] = set()
-    helpers = ("_resolve_exported_symbol", "_js_default_export_names")
+    helpers = ("_resolve_exported_symbol", "_js_default_export")
     for helper in helpers:
         original = getattr(parser_module.CodeParser, helper)
 

@@ -41,12 +41,15 @@ runs:
           --quiet --output-file "${constraints}"
         echo "constraints=${constraints}" >> "${GITHUB_OUTPUT}"
     # -I keeps pip from being imported out of the checkout, and "set -f" keeps
-    # the shell from reading ".[dev]" as a file pattern.
+    # the shell from reading ".[dev]" as a file pattern. pip gets the tool that
+    # builds this package (hatchling) in a step of its own, which -c does not
+    # reach: older pip reads PIP_CONSTRAINT there, newer pip PIP_BUILD_CONSTRAINT.
     - name: Install the packages
       shell: bash
       env:
-        CONSTRAINTS: ${{ steps.export.outputs.constraints }}
+        PIP_CONSTRAINT: ${{ steps.export.outputs.constraints }}
+        PIP_BUILD_CONSTRAINT: ${{ steps.export.outputs.constraints }}
         PACKAGES: ${{ inputs.packages }}
       run: |
         set -f
-        python -I -m pip install ${PACKAGES} -c "${CONSTRAINTS}"
+        python -I -m pip install ${PACKAGES} -c "${PIP_CONSTRAINT}"

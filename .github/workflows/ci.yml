@@ -204,11 +204,13 @@ jobs:
           --check upgrade-path
           --out "$RUNNER_TEMP/gate/upgrade-path.json"
           -- -m upgrade -q -rxX --tb=short
-      # pip reads PIP_CONSTRAINT, so the clean installs get locked versions too.
+      # pip reads these two, so the clean installs and the builds get locked
+      # versions too.
       - name: Install the wheel and the sdist in a clean place
         if: ${{ !cancelled() }}
         env:
           PIP_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
+          PIP_BUILD_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
         run: >-
           python scripts/promotion_gate.py run
           --check packaging
@@ -226,9 +228,10 @@ jobs:
       - name: Check that the groups made with igraph hold still too
         if: ${{ !cancelled() }}
         env:
-          CONSTRAINTS: ${{ steps.setup.outputs.constraints }}
+          PIP_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
+          PIP_BUILD_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
         run: |
-          python -I -m pip install -e ".[communities]" -c "$CONSTRAINTS"
+          python -I -m pip install -e ".[communities]" -c "$PIP_CONSTRAINT"
           pytest tests/test_determinism.py -m determinism -k leiden_seed -q -rs --tb=short
 
   # Feature pull requests only. A promotion brings in changes that each passed
@@ -362,8 +365,12 @@ jobs:
             .github/requirements-minimum.txt
             .github/constraints-minimum.txt
       # The floors are the direct dependencies. The constraints hold everything
-      # else still, with the grammars at the oldest release we support.
+      # else still, with the grammars at the oldest release we support. The two
+      # variables hold the build tool still too; see .github/actions/setup.
       - name: Install every direct dependency at its declared floor
+        env:
+          PIP_CONSTRAINT: .github/constraints-minimum.txt
+          PIP_BUILD_CONSTRAINT: .github/constraints-minimum.txt
         run: >-
           python -m pip install -e ".[dev]"
           -r .github/requirements-minimum.txt -c .github/constraints-minimum.txt

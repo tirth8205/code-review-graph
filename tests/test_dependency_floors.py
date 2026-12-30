@@ -213,8 +213,11 @@ def test_minimum_job_holds_every_development_tool() -> None:
     assert not wrong, f"run the command at the top of constraints-minimum.txt for: {wrong}"
 
 
-def _pull_request_installs() -> list[tuple[str, str]]:
-    """Every line of a pull request job that installs Python packages."""
+def _pull_request_installs() -> list[tuple[str, str, dict[str, str]]]:
+    """Every line of a pull request job that installs Python packages.
+
+    Each comes with the job it is in and the variables its step sets.
+    """
     found = []
     for path in (WORKFLOWS / "ci.yml", WORKFLOWS / "pr-review.yml", SETUP_ACTION):
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -223,23 +226,49 @@ def _pull_request_installs() -> list[tuple[str, str]]:
             for step in job["steps"]:
                 for line in step.get("run", "").splitlines():
                     if re.search(r"\bpip install\b", line):
-                        found.append((f"{path.name}: {name}", line))
+                        found.append((f"{path.name}: {name}", line, step.get("env", {})))
     return found
 
 
 def test_every_pull_request_job_installs_locked_versions() -> None:
     """A new release of a dependency must not turn an open pull request red."""
     installs = _pull_request_installs()
-    assert [where for where, _ in installs] == [
+    assert [where for where, *_ in installs] == [
         "ci.yml: release-checks",
         "ci.yml: minimum-dependencies",
         "action.yml: action",
     ]
-    assert '-c "$CONSTRAINTS"' in installs[0][1]
+    assert '-c "$PIP_CONSTRAINT"' in installs[0][1]
     assert "-c .github/constraints-minimum.txt" in installs[1][1]
-    assert '-c "${CONSTRAINTS}"' in installs[2][1]
+    assert '-c "${PIP_CONSTRAINT}"' in installs[2][1]
     setup = SETUP_ACTION.read_text(encoding="utf-8")
     assert "uv export --frozen" in setup
+
+
+def test_the_tool_that_builds_this_package_is_held_too() -> None:
+    """pip fetches it apart from the rest, where ``-c`` does not reach.
+
+    Older pip reads PIP_CONSTRAINT there and newer pip PIP_BUILD_CONSTRAINT.
+    """
+    with (REPO / "pyproject.toml").open("rb") as source:
+        document = tomllib.load(source)
+    needed = {Requirement(entry).name for entry in document["build-system"]["requires"]}
+    group = document["dependency-groups"]["build-system"]
+    assert {Requirement(entry).name for entry in group} == needed
+    assert needed <= {package["name"] for package in _locked_packages()}
+    assert needed <= set(_minimum_constraints())
+
+    steps = [(where, env) for where, _, env in _pull_request_installs()]
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    packaging = [
+        step["env"]
+        for step in ci["jobs"]["release-checks"]["steps"]
+        if "--check packaging" in step.get("run", "")
+    ]
+    assert len(packaging) == 1
+    for where, env in [*steps, ("ci.yml: packaging", packaging[0])]:
+        assert env.get("PIP_CONSTRAINT"), where
+        assert env.get("PIP_BUILD_CONSTRAINT") == env["PIP_CONSTRAINT"], where
 
 
 def test_every_package_a_pull_request_job_asks_for_is_in_the_lock() -> None:
