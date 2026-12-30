@@ -3,6 +3,8 @@
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import NodeInfo
 from code_review_graph.search import (
@@ -11,6 +13,9 @@ from code_review_graph.search import (
     rebuild_fts_index,
     rrf_merge,
 )
+
+# Every seeded symbol with "user" in its name.
+USER_NAMES = {"get_users", "create_user", "UserService", "UserResponse"}
 
 
 class TestHybridSearch:
@@ -241,14 +246,23 @@ class TestHybridSearch:
 
     # --- FTS5 injection safety ---
 
-    def test_fts_query_with_special_chars(self):
-        """FTS5 special characters are safely handled."""
+    @pytest.mark.parametrize(("query", "names"), [
+        ("OR user", USER_NAMES),
+        ("user*", USER_NAMES),
+        ('"user"', USER_NAMES),
+        ("NOT thing", set()),
+        ("a AND b", set()),
+    ])
+    def test_fts_operators_are_read_as_plain_words(self, query, names):
+        """An FTS5 operator in a query is a word to look for, not a command."""
         rebuild_fts_index(self.store)
-        # These should not crash — FTS5 operators like AND, OR, NOT, *, etc.
-        for dangerous_query in ['OR user', 'NOT thing', 'user*', '"user"', 'a AND b']:
-            results = hybrid_search(self.store, dangerous_query)
-            # Just assert no exception was raised
-            assert isinstance(results, list)
+        out: list[str] = []
+
+        results = hybrid_search(self.store, query, _out_mode=out)
+
+        assert {result["name"] for result in results} == names
+        # "keyword" here would mean that FTS5 refused the query.
+        assert out == ["fts" if names else "none"]
 
     # --- _out_mode tracking ---
 

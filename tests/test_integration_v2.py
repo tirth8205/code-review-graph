@@ -341,13 +341,10 @@ class TestV2Integration:
                 + wiki_result["pages_updated"]
                 + wiki_result["pages_unchanged"]
             )
-            # At least one community page should have been generated
-            assert total >= 0  # might be 0 if no communities stored
-            if stored_comms:
-                assert total > 0, "Wiki should generate pages for communities"
-                # Verify index file exists
-                index_path = Path(wiki_dir) / "index.md"
-                assert index_path.exists(), "Wiki should generate index.md"
+            # One page for each community, and the index.
+            pages = {f"{comm['name']}.md" for comm in stored_comms} | {"index.md"}
+            assert {page.name for page in Path(wiki_dir).iterdir()} == pages
+            assert total == len(pages)
 
         # ---- Step 11: Registry (basic API test) ----
         with tempfile.TemporaryDirectory() as reg_dir:
@@ -379,12 +376,15 @@ class TestV2Integration:
         flows = trace_flows(self.store)
         store_flows(self.store, flows)
 
-        affected = get_affected_flows(self.store, changed_files=["auth.py"])
-        assert "affected_flows" in affected
-        assert "total" in affected
-        # auth.py contains login/logout/verify_token -- flows through them
-        # should be detected
-        assert affected["total"] >= 0  # May be 0 if no flow touches auth.py
+        def affected_by(changed_file):
+            affected = get_affected_flows(self.store, changed_files=[changed_file])
+            assert affected["total"] == len(affected["affected_flows"])
+            return {flow["name"] for flow in affected["affected_flows"]}
+
+        # login and logout start in auth.py; both API handlers call its verify_token.
+        assert affected_by("auth.py") == {"login", "logout", "get_users", "create_user"}
+        assert affected_by("db.py") == {"get_users", "create_user"}
+        assert affected_by("utils.py") == set()
 
     def test_pipeline_idempotent(self):
         """Running the pipeline twice yields consistent results."""

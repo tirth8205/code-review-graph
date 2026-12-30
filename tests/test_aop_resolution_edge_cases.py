@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -26,6 +25,7 @@ from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 from code_review_graph.tools.query import query_graph
+from tests.growth import assert_time_grows_with_size
 
 ASPECT_SOURCE = """\
 package com.acme.aspect;
@@ -820,18 +820,24 @@ public class Probe {{
         "*a" * 12 + "b",
     ],
 )
-def test_hostile_patterns_finish_at_once(pattern: str) -> None:
-    subjects = [
-        "com." + ".".join(["a" * 20] * 12) + ".run",
-        "com." + ".".join(["a" * 8] * 30) + ".run",
-        "a" * 40,
-        ".".join(["a" * 40] * 3),
-    ]
+def test_hostile_patterns_take_time_in_line_with_the_subject(pattern: str) -> None:
+    small, large = (
+        [
+            "com." + ".".join(["a" * 20] * 12 * n) + ".run",
+            "com." + ".".join(["a" * 8] * 30 * n) + ".run",
+            "a" * 40 * n,
+            ".".join(["a" * 40 * n] * 3),
+        ]
+        for n in (1, 8)
+    )
     matcher = _DottedPattern(pattern)
-    started = time.monotonic()
-    for subject in subjects:
-        assert not matcher.match(subject)
-    assert time.monotonic() - started < 2.0
+
+    answers = assert_time_grows_with_size(
+        lambda subjects: [matcher.match(subject) for subject in subjects],
+        small, large, times=8,
+    )
+
+    assert answers == ([False] * 4, [False] * 4)
 
 
 @pytest.mark.parametrize(

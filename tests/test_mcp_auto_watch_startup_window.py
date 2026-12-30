@@ -10,7 +10,6 @@ graph until it is edited again or the server restarts.
 
 from __future__ import annotations
 
-import functools
 import subprocess
 import threading
 import time
@@ -74,47 +73,41 @@ def test_edit_saved_during_startup_postprocessing_reaches_graph(tmp_path, monkey
 
     monkeypatch.setattr(incremental, "incremental_update", tracking_update)
 
-    stop = threading.Event()
-    monkeypatch.setattr(
-        incremental, "watch", functools.partial(incremental.watch, stop_event=stop),
-    )
-    threads: list[threading.Thread] = []
+    watchers: list[threading.Thread] = []
     real_start = crg_main.start_watch_thread
 
     def capture(*args, **kwargs):
-        thread = real_start(*args, **kwargs)
-        threads.append(thread)
-        return thread
+        watcher = real_start(*args, **kwargs)
+        watchers.append(watcher)
+        return watcher
 
     monkeypatch.setattr(crg_main, "start_watch_thread", capture)
     outcome: dict[str, bool] = {}
 
     def serve(**_kwargs):
-        try:
-            assert reconciled.wait(30), "startup reconciliation never finished"
-            time.sleep(EDIT_AFTER_RECONCILIATION_SECONDS)
-            # The user (or agent) saves a file while the server is starting.
-            leaf.write_text(
-                "def leafHelper():\n    return 1\n\ndef lateEditHelper():\n    return 2\n",
-                encoding="utf-8",
-            )
-            deadline = time.time() + SLOW_POSTPROCESS_SECONDS + 10
-            found = False
-            while time.time() < deadline and not found:
-                with GraphStore(db_path) as store:
-                    found = "lateEditHelper" in {
-                        node.name for node in store.get_nodes_by_file(str(leaf))
-                    }
-                time.sleep(0.2)
-            outcome["found"] = found
-        finally:
-            stop.set()
-            for thread in threads:
-                thread.join(timeout=SLOW_POSTPROCESS_SECONDS + 15)
+        assert reconciled.wait(30), "startup reconciliation never finished"
+        time.sleep(EDIT_AFTER_RECONCILIATION_SECONDS)
+        # The user (or agent) saves a file while the server is starting.
+        leaf.write_text(
+            "def leafHelper():\n    return 1\n\ndef lateEditHelper():\n    return 2\n",
+            encoding="utf-8",
+        )
+        deadline = time.time() + SLOW_POSTPROCESS_SECONDS + 10
+        found = False
+        while time.time() < deadline and not found:
+            with GraphStore(db_path) as store:
+                found = "lateEditHelper" in {
+                    node.name for node in store.get_nodes_by_file(str(leaf))
+                }
+            time.sleep(0.2)
+        outcome["found"] = found
 
     monkeypatch.setattr(crg_main.mcp, "run", serve)
     crg_main.main(repo_root=str(repo), auto_watch=True)
 
+    # The server stops its watcher before it returns.
+    [watcher] = watchers
+    assert not watcher.is_alive()
     with GraphStore(db_path) as store:
         assert "betaHelper" in {n.name for n in store.get_nodes_by_file(str(module))}
     assert outcome.get("found"), (
