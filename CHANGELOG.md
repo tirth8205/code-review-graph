@@ -204,6 +204,7 @@
   and `callers_of` lists it as before; a method of another class is never
   picked. In a file with no namespace, `A` is the `A` from another such
   file, and `new a()` finds class `A`, as PHP names ignore case.
+  Namespace aliases such as `use App\Models as M` also work in `M\Post`.
   `new self()`, `new static()` and `new parent()` look in the caller's own
   class or its parent. Run `build` to pick this up (#1290).
 - A JS or TS file that only re-exports (`export { x } from "./x"`,

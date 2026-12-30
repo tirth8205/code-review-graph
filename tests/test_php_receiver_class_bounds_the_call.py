@@ -70,8 +70,10 @@ def _child(body: str) -> str:
     )
 
 
-def _build(tmp_path: Path, files: dict[str, str]) -> None:
-    for rel, source in {"composer.json": _COMPOSER, **files}.items():
+def _build(tmp_path: Path, files: dict[str, str], *, composer: bool = True) -> None:
+    if composer:
+        files = {"composer.json": _COMPOSER, **files}
+    for rel, source in files.items():
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
@@ -105,6 +107,70 @@ def _call_extra(tmp_path: Path, source: str) -> tuple[str, dict]:
         store.close()
     assert row is not None
     return row["target_qualified"], json.loads(row["extra"])
+
+
+@pytest.mark.parametrize("composer", [True, False], ids=["composer", "no-composer"])
+@pytest.mark.parametrize("call", [r"(new M\Post())->save()", r"app(M\Post::class)->save()"])
+def test_namespace_alias_keeps_the_real_caller(tmp_path: Path, composer: bool, call: str):
+    _build(tmp_path, {
+        "app/Models/Post.php": (
+            "<?php\nnamespace App\\Models;\nclass Post { public function save() {} }\n"
+        ),
+        "app/Support/Other.php": _OTHER.replace("helper", "save"),
+        "app/Http/Caller.php": (
+            "<?php\nnamespace App\\Http;\nuse App\\Models as M;\n"
+            f"class Caller {{ public function run() {{ {call}; }} }}\n"
+        ),
+    }, composer=composer)
+    post = "app/Models/Post.php::Post.save"
+    assert _callers(tmp_path, post) == {"run"}
+    assert _callers(tmp_path, "app/Support/Other.php::Other.save") == set()
+    target, extra = _call_extra(tmp_path, "app/Http/Caller.php::Caller.run")
+    assert target == f"{tmp_path.as_posix()}/{post}"
+    assert "unresolved_targets" not in extra
+
+
+@pytest.mark.parametrize("call", [
+    r"$post = new \M\Post(); $post->save()",
+    r"app(\M\Post::class)->save()",
+])
+def test_absolute_receiver_bypasses_namespace_alias(tmp_path: Path, call: str):
+    _build(tmp_path, {
+        "lib/Post.php": "<?php\nnamespace M;\nclass Post { public function save() {} }\n",
+        "app/Models/Post.php": (
+            "<?php\nnamespace App\\Models;\nclass Post { public function save() {} }\n"
+        ),
+        "app/Caller.php": (
+            "<?php\nnamespace App;\nuse App\\Models as M;\n"
+            f"class Caller {{ public function run() {{ {call}; }} }}\n"
+        ),
+    })
+    assert _callers(tmp_path, "lib/Post.php::Post.save") == {"run"}
+    assert _callers(tmp_path, "app/Models/Post.php::Post.save") == set()
+
+
+def test_namespace_alias_is_local_to_each_block(tmp_path: Path):
+    _build(tmp_path, {
+        "app/Models/Post.php": (
+            "<?php\nnamespace App\\Models;\nclass Post { public function save() {} }\n"
+        ),
+        "app/Other/Post.php": (
+            "<?php\nnamespace App\\Other;\nclass Post { public function save() {} }\n"
+        ),
+        "app/Caller.php": r"""<?php
+namespace App\Http {
+    use App\Models as M;
+    use App\Other\Post;
+    class Caller { public function run() { (new m\Post())->save(); } }
+}
+namespace App\Jobs {
+    use App\Other as M;
+    class Job { public function handle() { app(M\Post::class)->save(); } }
+}
+""",
+    })
+    assert _callers(tmp_path, "app/Models/Post.php::Post.save") == {"run"}
+    assert _callers(tmp_path, "app/Other/Post.php::Post.save") == {"handle"}
 
 
 @pytest.mark.parametrize("body", [

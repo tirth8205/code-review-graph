@@ -469,6 +469,16 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         if not candidates:
             continue
 
+        if language == "php" and isinstance(receiver_scope, str) and "\\" in receiver_scope:
+            # An import of Other\Post cannot override M\Post when M names
+            # a different namespace. Restrict the short-name matches first.
+            candidates = [
+                candidate for candidate in candidates
+                if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
+            ]
+            if not candidates:
+                continue
+
         if len(candidates) == 1:
             new_target = candidates[0]
             via = "single_match"
