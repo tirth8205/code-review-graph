@@ -8,7 +8,8 @@ the name, and it says nothing about the default export.
 The same holds when another module passes the default on, as with
 ``export { default as run } from "./handler"``. A default that may well be the
 named function (``export default memo(run)``, ``module.exports = run``) still
-reaches it, also through such a module.
+reaches it, also through such a module. That function is one of the module that
+holds the default, never a ``run`` of a module that only passes it on.
 
 From the first and second review of promotion PR #1403.
 """
@@ -245,6 +246,83 @@ def test_a_re_exported_default_that_may_be_the_named_function_reaches_it(
     files = {name: handler, "index.ts": index}
 
     assert _calls_through(tmp_path, files, importer) == [f"{name}::run"]
+
+
+WRAPPED = "function run() { return 1; }\nexport default memo(run);\n"
+COMMONJS = "function run() { return 1; }\nmodule.exports = run;\n"
+COMMONJS_UNNAMED = "module.exports = () => 1;\n"
+OTHER = "export function run() { return 2; }\n"
+
+
+@pytest.mark.parametrize(
+    ("holder", "text", "own_target"),
+    [
+        pytest.param("handler.js", WRAPPED, "handler.js::run", id="wrapped"),
+        pytest.param("handler.js", COMMONJS, "handler.js::run", id="CommonJS"),
+        pytest.param("handler.js", COMMONJS_UNNAMED, None, id="unnamed CommonJS"),
+        pytest.param("handler.vue", "<script>\nexport default {};\n</script>\n", None, id="Vue"),
+        pytest.param("handler.json", "{}\n", None, id="JSON"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("files", "importer", "passes_on"),
+    [
+        pytest.param(
+            {"index.ts": f'export {{ default }} from "./HOLDER";\n{OTHER}'},
+            DEFAULT_IMPORT, "index.ts", id="its own",
+        ),
+        pytest.param(
+            {"index.ts": 'export { default } from "./HOLDER";\nexport * from "./other";\n'},
+            DEFAULT_IMPORT, "index.ts", id="from a third module",
+        ),
+        pytest.param(
+            {
+                "index.ts": 'export { default } from "./mid";\nexport * from "./other";\n',
+                "mid.ts": 'export { default } from "./HOLDER";\n',
+            },
+            DEFAULT_IMPORT, "index.ts", id="default passed on twice",
+        ),
+        pytest.param(
+            {
+                "index.ts": 'export { default as run } from "./mid";\n',
+                "mid.ts": f'export {{ default }} from "./HOLDER";\n{OTHER}',
+            },
+            NAMED_IMPORT, "mid.ts", id="under a name, its own",
+        ),
+        pytest.param(
+            {
+                "index.ts": 'export { default as run } from "./mid";\n',
+                "mid.ts": 'export { default } from "./HOLDER";\nexport { run } from "./other";\n',
+            },
+            NAMED_IMPORT, "mid.ts", id="under a name, from a third module",
+        ),
+    ],
+)
+def test_a_namesake_of_the_module_that_passes_the_default_on_is_not_it(
+    tmp_path, holder, text, own_target, files, importer, passes_on,
+):
+    files = {name: body.replace("HOLDER", holder) for name, body in files.items()}
+    files |= {holder: text, "other.ts": OTHER}
+
+    # The default is the holder's own ``run``, or nothing the parser can name.
+    assert _calls_through(tmp_path, files, importer) == [own_target or f"{passes_on}::default"]
+
+
+def test_a_component_folder_does_not_lead_to_a_type_of_that_name(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "Button.tsx": "function Button() { return <b />; }\nexport default memo(Button);\n",
+            "types.ts": "export interface Button { label: string }\n",
+            "index.ts": 'export { default } from "./Button";\nexport * from "./types";\n',
+            "App.tsx": (
+                'import Button from "./index";\n'
+                "export function App() { return <Button />; }\n"
+            ),
+        },
+    )
+
+    assert _calls(tmp_path, "App.tsx") == ["Button.tsx::Button"]
 
 
 def test_a_re_exported_default_without_a_namesake_keeps_the_name_it_is_given(tmp_path):

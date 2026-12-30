@@ -4476,9 +4476,9 @@ class CodeParser:
         # files never existed on disk. See ``forget.forget_files``.
         self._excluded_files: set[str] = set()
         self._export_symbol_cache: dict[str, Optional[str]] = {}
-        # JS/TS module file -> names its own default export mentions (None
-        # when it has none); see :meth:`_js_default_export_names`.
-        self._default_export_names_cache: dict[str, Optional[frozenset[str]]] = {}
+        # JS/TS module file -> the file that holds its default export, and the
+        # names that export mentions; see :meth:`_js_default_export`.
+        self._default_export_cache: dict[str, tuple[str, Optional[frozenset[str]]]] = {}
         self._tsconfig_resolver = TsconfigResolver()
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
@@ -4588,7 +4588,7 @@ class CodeParser:
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
         self._export_symbol_cache.clear()
-        self._default_export_names_cache.clear()
+        self._default_export_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
         self._tsconfig_resolver = TsconfigResolver()
@@ -24867,7 +24867,7 @@ class CodeParser:
     ) -> None:
         """Add what a Python function or class body binds: values, definitions,
         globals and imports. *import_statements* gets the imports themselves,
-        and *definitions* the functions and classes, by name.
+        and *definitions* the functions, classes and imports, by name.
 
         Nested functions, classes, lambdas and comprehensions are scopes of
         their own, so only their names count here.
@@ -24896,9 +24896,14 @@ class CodeParser:
             if ctype in skip_types:
                 continue
             if ctype in ("import_statement", "import_from_statement"):
-                CodeParser._collect_py_import_names(cur, imports)
+                imported: set[str] = set()
+                CodeParser._collect_py_import_names(cur, imported)
+                imports |= imported
                 if import_statements is not None:
                     import_statements.append(cur)
+                if definitions is not None:
+                    for name in imported:
+                        definitions.setdefault(name, []).append(cur)
                 continue
             if ctype == "global_statement":
                 for sub in cur.children:
@@ -24991,8 +24996,9 @@ class CodeParser:
 
         A class body runs from top to bottom, with its methods' decorators,
         default values and annotations, so a bare name there means a member
-        defined above it before anything outside the class. What runs in a
-        function, lambda or comprehension never sees the class body.
+        defined above it before anything outside the class, unless an import
+        in the class body has replaced that member. What runs in a function,
+        lambda or comprehension never sees the class body.
         """
         child = node
         cur = node.parent
@@ -25014,14 +25020,18 @@ class CodeParser:
             )
             if cache is not None:
                 cache[child] = members
-        for member in members.get(name, ()):
-            if member.end_byte <= node.start_byte:
-                # Set only where two classes of the file share a name (#999).
-                scope = import_map.get(f"__crg_method_scope__:{member.id}")
-                return self._qualify(
-                    name, file_path, scope or self._get_name(cur, "python", "class"),
-                )
-        return None
+        member = max(
+            (m for m in members.get(name, ()) if m.end_byte <= node.start_byte),
+            key=lambda m: m.start_byte,
+            default=None,
+        )
+        if member is None or member.type not in ("function_definition", "class_definition"):
+            return None
+        # Set only where two classes of the file share a name (#999).
+        scope = import_map.get(f"__crg_method_scope__:{member.id}")
+        return self._qualify(
+            name, file_path, scope or self._get_name(cur, "python", "class"),
+        )
 
     @staticmethod
     def _py_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
@@ -25196,6 +25206,12 @@ class CodeParser:
             if ctype == "variable_declaration":
                 CodeParser._js_decl_names(cur, values, defs)
                 continue
+            if ctype == "for_in_statement":
+                kind = cur.child_by_field_name("kind")
+                if kind is not None and kind.type == "var":
+                    CodeParser._collect_js_pattern_names(
+                        cur.child_by_field_name("left"), values,
+                    )
             stack.extend(cur.children)
 
     @staticmethod
@@ -25569,29 +25585,36 @@ class CodeParser:
         """Resolve a default export of *module_file* that has no name to follow.
 
         *name* is what the module that imports it, or passes it on, calls it.
-        That is the best guess at the function or class behind it, unless the
-        module has a symbol of that name and the default never mentions it:
-        that symbol is a different one. The target is then the default export,
-        which no node stands for.
+        That is the best guess at the function or class behind it, so a symbol
+        of that name in the module that holds the default is the target, unless
+        the default never mentions it. Such a symbol is a different one, and so
+        is one of a module that only passes the default on. The target is then
+        the default export, which no node stands for.
         """
-        mentioned = self._js_default_export_names(module_file)
-        own = self._resolve_exported_symbol(module_file, name, seen)
-        if own and mentioned is not None and name not in mentioned:
+        holder, mentioned = self._js_default_export(module_file)
+        own = self._resolve_exported_symbol(holder, name, seen)
+        if own and (mentioned is None or name in mentioned):
+            return own
+        if own or (
+            holder != module_file and self._resolve_exported_symbol(module_file, name, seen)
+        ):
             return self._qualify("default", module_file, None)
-        return own or self._qualify(name, module_file, None)
+        return self._qualify(name, module_file, None)
 
-    def _js_default_export_names(self, module_file: str) -> Optional[frozenset[str]]:
-        """The names that the default export of JS/TS file *module_file* mentions.
+    def _js_default_export(self, module_file: str) -> tuple[str, Optional[frozenset[str]]]:
+        """The file that holds the default export of *module_file*, and its names.
 
-        ``export default memo(Button)`` mentions ``memo`` and ``Button``. An
-        unnamed function, class or object is new, so whatever its body
-        mentions, the default is none of it. ``export { default } from "./x"``
-        mentions what the default of ``x`` does. None when the file has no
-        default export of its own, as with CommonJS (``module.exports = run``)
-        or a file of ``export *`` lines only.
+        ``export { default } from "./x"`` passes on the default of ``x``, so
+        ``x`` holds it, or the file that ``x`` in turn has it from.
+
+        The names are those the export mentions: ``memo`` and ``Button`` in
+        ``export default memo(Button)``. An unnamed function, class or object
+        is new, so whatever its body mentions, the default is none of it. None
+        when the file has no default export the parser can see, as with CommonJS
+        (``module.exports = run``) or a file of ``export *`` lines only.
         """
-        if module_file in self._default_export_names_cache:
-            return self._default_export_names_cache[module_file]
+        if module_file in self._default_export_cache:
+            return self._default_export_cache[module_file]
         path = Path(module_file)
         language = self.detect_language(path)
         parser = (
@@ -25644,9 +25667,9 @@ class CodeParser:
                     )
         if origin:
             # Modules that pass a default round in a circle have none.
-            self._default_export_names_cache[module_file] = None
-            result = self._js_default_export_names(origin)
-            self._default_export_names_cache[module_file] = result
+            self._default_export_cache[module_file] = (module_file, None)
+            result = self._js_default_export(origin)
+            self._default_export_cache[module_file] = result
             return result
         names: set[str] = set()
         stack = list(exports)
@@ -25655,8 +25678,8 @@ class CodeParser:
             if current.type in ("identifier", "type_identifier", "shorthand_property_identifier"):
                 names.add(current.text.decode("utf-8", errors="replace"))
             stack.extend(current.children)
-        result = frozenset(names) if exports or has_default else None
-        self._default_export_names_cache[module_file] = result
+        result = (module_file, frozenset(names) if exports or has_default else None)
+        self._default_export_cache[module_file] = result
         return result
 
     def _resolve_default_export(

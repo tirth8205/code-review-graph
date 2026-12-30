@@ -44,6 +44,7 @@ def _skip_calls(root: Path, name: str, body: str) -> list[str]:
         pytest.param("const K = class { static { var skip = 1; } };", id="class expression"),
         pytest.param("class K { static { if (K) { var skip = () => 1; } } }", id="nested block"),
         pytest.param("class K { f = () => { var skip = 1; return skip; }; }", id="field value"),
+        pytest.param("for (const skip of [1]) {}", id="loop variable of the loop only"),
         pytest.param(
             "class K { [(() => { var skip = 1; return 'k'; })()]() {} }", id="computed key",
         ),
@@ -64,6 +65,13 @@ def test_the_function_still_calls_the_import(tmp_path, name, inner):
         pytest.param(
             "function use() { class K { static { if (K) { var skip = () => 1; } skip(); } } }\n",
             id="in a function",
+        ),
+        pytest.param(
+            "class K { static { for (var skip of [() => 1]) {} skip(); } }\n", id="loop variable",
+        ),
+        pytest.param(
+            "function use() { for (var [skip] of [[() => 1]]) {} skip(); }\n",
+            id="loop variable of a function",
         ),
         pytest.param(
             "function use() { var skip = () => 1; class K { static { skip(); } } }\n",

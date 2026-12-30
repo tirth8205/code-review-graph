@@ -119,6 +119,43 @@ def test_only_a_member_defined_above_the_call_counts(tmp_path):
     assert _targets(app, "scale") == [f"{lib.as_posix()}::scale"] * 2 + ["C.scale"]
 
 
+def test_an_import_in_the_class_body_replaces_the_member_above_it(tmp_path):
+    lib = _write(tmp_path / "lib.py", _LIB).as_posix()
+    app = _write(
+        tmp_path / "app.py",
+        f"{_SCALE}"
+        "    def before(self, value=scale(1)): return value\n"
+        "    from lib import scale\n"
+        "    def after(self, value=scale(2)): return value\n",
+    ).as_posix()
+    with GraphStore(tmp_path / "graph.db") as store:
+        assert full_build(tmp_path, store)["errors"] == []
+        run_post_processing(store)
+        targets = {
+            method: [
+                edge.target_qualified
+                for edge in store.get_edges_by_source(f"{app}::C.{method}")
+                if edge.kind == "CALLS"
+            ]
+            for method in ("before", "after")
+        }
+
+    assert targets == {"before": [f"{app}::C.scale"], "after": [f"{lib}::scale"]}
+
+
+def test_a_member_below_an_import_in_the_class_body_replaces_it(tmp_path):
+    _write(tmp_path / "lib.py", _LIB)
+    app = _write(
+        tmp_path / "app.py",
+        "class C:\n"
+        "    from lib import scale\n"
+        "    def scale(n): return n\n"
+        "    def m(self, value=scale(3)): return value\n",
+    )
+
+    assert _targets(app, "scale") == ["C.scale"]
+
+
 def test_a_base_class_member_is_not_in_the_class_body(tmp_path):
     app = _write(
         tmp_path / "app.py",
