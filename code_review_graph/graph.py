@@ -3379,12 +3379,26 @@ class GraphStore:
         ``class``
             the name is annotated, constructed, or is itself an imported
             symbol, so the method has to belong to a class of that name.
+        ``swift_self``
+            a method may be supplied by an extension on this type, a base
+            class or a protocol, including one declared in another file.
         anything else
             a container literal, or a local with no evidence at all. There is
             nothing to attribute the call to, so nothing is attributed and the
             target stays bare for the unresolved path to explain.
         """
         binding = edge_extra.get("receiver_binding")
+        if binding == "swift_self":
+            owners = edge_extra.get("receiver_classes")
+            if not isinstance(owners, list):
+                return []
+            return [
+                candidate for candidate in candidates
+                if any(
+                    isinstance(owner, str) and _same_owner(parent_lookup.get(candidate[0]), owner)
+                    for owner in owners
+                )
+            ]
         if binding == "module":
             module_file = edge_extra.get("receiver_module")
             if not isinstance(module_file, str) or not module_file:
@@ -3459,7 +3473,7 @@ class GraphStore:
                 return [], None
         elif (
             receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS
-        ) and "receiver_binding" not in edge_extra:
+        ) and edge_extra.get("receiver_binding") in (None, "swift_self"):
             if not caller_class:
                 return None
             owner = caller_class

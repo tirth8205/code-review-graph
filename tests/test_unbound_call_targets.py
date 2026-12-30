@@ -166,6 +166,60 @@ def read(input); input.load; end
     assert [row["name"] for row in top_level["results"]] == ["via_self"]
 
 
+def test_ruby_self_finds_inherited_and_included_methods_in_the_same_file(tmp_path):
+    with _build(tmp_path, {"lib/one.rb": """\
+module Helpers; def helper; end; end
+class Base
+  def base_m; end
+  def own; end
+end
+class A < Base
+  include Helpers
+  def m
+    self.helper
+    self.base_m
+    self.own
+  end
+  def own; end
+end
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["source"].endswith("::A.m")
+        ]
+
+    assert targets == ["Helpers.helper", "Base.base_m", "A.own"]
+
+
+def test_ruby_self_finds_a_parent_mixin_and_host_across_files(tmp_path):
+    with _build(tmp_path, {
+        "lib/base.rb": "class Base; def base_m; end; end\n",
+        "lib/helpers.rb": "module Helpers; def helper; end; end\n",
+        "lib/mixin.rb": "module Mixin; def mix; self.host_m; end; end\n",
+        "lib/app.rb": """\
+require_relative "base"
+require_relative "helpers"
+require_relative "mixin"
+class A < Base
+  include Helpers
+  def m
+    self.base_m
+    self.helper
+  end
+end
+class Host
+  include Mixin
+  def host_m; end
+end
+""",
+    }):
+        for target, caller in (
+            ("Base.base_m", "m"), ("Helpers.helper", "m"), ("Host.host_m", "mix"),
+        ):
+            result = query_graph("callers_of", target, str(tmp_path))
+            assert [row["name"] for row in result["results"]] == [caller], target
+
+
 def test_ruby_self_class_and_bare_new_name_the_current_class(tmp_path):
     """``self.class.load`` and ``new.total`` call the class they are written in (#1381)."""
     with _build(tmp_path, {"cfg.rb": """\
@@ -280,6 +334,37 @@ end
 
     assert targets == ["Outer.ClassMethods.save", "Outer.ClassMethods.save"]
     assert query_graph("callers_of", "Outer.save", str(tmp_path))["results"] == []
+
+
+def test_swift_self_finds_parent_and_extension_methods_in_another_file(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Base.swift": """\
+class Base { func baseM() {} }
+protocol Greeter {}
+extension Greeter { func greet() {} }
+""",
+        "Sources/App/Sub.swift": """\
+class Sub: Base, Greeter {
+    func f() { self.baseM(); self.greet() }
+}
+""",
+    }):
+        for target in ("Base.baseM", "Greeter.greet"):
+            result = query_graph("callers_of", target, str(tmp_path))
+            assert [row["name"] for row in result["results"]] == ["f"], target
+
+
+@pytest.mark.parametrize("peer_file", ["Base.swift", "Sub.swift"])
+def test_swift_self_does_not_call_a_peer_instead_of_the_parent(tmp_path, peer_file):
+    files = {
+        "Base.swift": "class Base { func save() {} }\n",
+        "Sub.swift": "class Sub: Base { func f() { self.save() } }\n",
+    }
+    files[peer_file] += "class Other { func save() {} }\n"
+    with _build(tmp_path, files):
+        result = query_graph("callers_of", "Base.save", str(tmp_path))
+        assert [row["name"] for row in result["results"]] == ["f"]
+        assert query_graph("callers_of", "Other.save", str(tmp_path))["results"] == []
 
 
 def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):

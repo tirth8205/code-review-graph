@@ -8588,7 +8588,9 @@ class CodeParser:
         qualifies any bare target that matches a local definition, so that
         ``callers_of`` / ``callees_of`` queries produce correct results.
 
-        External calls (names not defined in this file) remain bare.
+        External calls (names not defined in this file) remain bare. For
+        Ruby and Swift, keep a qualified ``self`` call only when the enclosing
+        type declares the method in this file.
         """
         if any(node.language == "julia" for node in nodes):
             return self._resolve_julia_call_targets(
@@ -8602,6 +8604,12 @@ class CodeParser:
 
         is_cpp = any(node.language == "cpp" for node in nodes)
         is_go = any(node.language == "go" for node in nodes)
+        file_language = nodes[0].language if nodes else None
+        swift_bases: dict[str, list[str]] = {}
+        if file_language == "swift":
+            for edge in edges:
+                if edge.kind == "INHERITS":
+                    swift_bases.setdefault(edge.source, []).append(edge.target)
 
         def cpp_resolution_extra(
             extra: dict,
@@ -8701,6 +8709,24 @@ class CodeParser:
                 resolved.append(edge)
                 continue
             receiver = edge.extra.get("receiver")
+            if (
+                receiver == "self" and file_language in ("ruby", "swift")
+                and edge.kind == "CALLS"
+                and edge.target.startswith(f"{file_path}::")
+            ):
+                # Only claim a method defined on this class. An inherited or
+                # mixed-in method needs a bare target for graph-wide lookup.
+                owner, _, name = edge.target.rpartition(".")
+                scope = owner.rsplit("::", 1)[-1]
+                if (edge.target, scope) not in callable_symbols.get(name, ()):
+                    edge.target = name
+                    if file_language == "swift":
+                        # A parent or extension can live in another file. A
+                        # same-named method on an unrelated type cannot apply.
+                        edge.extra["receiver_binding"] = "swift_self"
+                        edge.extra["receiver_classes"] = [scope, *swift_bases.get(owner, ())]
+                resolved.append(edge)
+                continue
             # A Python member call whose receiver is an expression rather than
             # a name (``os.environ.get(...)``) still has a receiver; the
             # method belongs to it, never to a same-named definition in this
