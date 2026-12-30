@@ -3839,6 +3839,10 @@ def _same_interface(
         # The update parses the file again and reports the error.
         logger.debug("Could not compare the interface of %s: %s", rel_path, exc)
         return False
+    if not nodes and _grammar_failed(parser, path, source):
+        # Left to the update's own parse, which reports the file as failed so
+        # that it keeps its rows.
+        return False
     parsed_early[rel_path] = (
         nodes, edges, hashlib.sha256(source).hexdigest(),
         parse_clock() - started, len(source),
