@@ -206,6 +206,21 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- C++ inheritance parsing now emits `INHERITS` edges for qualified and
+  templated base classes. A qualified base links only to a class its written
+  scope can name from where the derived class is declared, so a global
+  `class T : public testing::Test` is not an inheritor of the repository's
+  `mine::Test` or `proj::testing::Test`. As in C++, the nearest scope that
+  declares the first written name wins, so `Conn::Listener` gives no link when
+  a `using` declaration, alias, typedef, template parameter, local class or
+  inherited member that the graph cannot follow hides the outer `Conn`, whether
+  in the same file or in a visible header. A `using namespace` directive, a
+  class defined out of line, a nearer namespace or class from another file, and
+  an inline namespace count as nearer too, and a class in another file's
+  anonymous namespace is never matched for qualified, bare or templated bases.
+  Queries, the graph view and the exports all follow this rule. The next
+  `update` parses every file again once (on a large graph, `status` asks for
+  `build`), so old and new C++ rows do not mix.
 
 ### Security
 

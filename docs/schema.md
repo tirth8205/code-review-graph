@@ -23,6 +23,11 @@ One row per parsed file.
 | line_end | Line count |
 | file_hash | SHA-256 of the file bytes, used for change detection |
 
+A C++ file also keeps, in `extra`, `cpp_file_decls` (the namespaces, out-of-line
+classes, aliases, typedefs and `using` declarations it declares) and
+`cpp_file_using_directives` (where its `using namespace` directives sit), so a
+qualified base in another file is not linked past a nearer name.
+
 ### Class
 A class, struct, interface, enum, Java record or module definition.
 
@@ -34,6 +39,11 @@ A class, struct, interface, enum, Java record or module definition.
 | language | Source language |
 | parent_name | Enclosing class, for nested classes |
 | modifiers | Access modifiers (`public`, `abstract`, ...) where the grammar exposes them |
+
+A C++ class also keeps, in `extra`, `cpp_namespace` (its namespaces, dotted, `""` for
+the global one), `cpp_inline_namespaces` (which of those are inline) and
+`cpp_enclosing_classes` (the classes around it, dotted, with `(local)` for a
+function). A qualified base is checked against these.
 
 ### Function
 A function, method or constructor.
@@ -184,7 +194,7 @@ names the class the call went through. Both are `INFERRED`.
 |---|---|---|
 | CALLS | caller -> called function | Target may be a bare name until a resolver qualifies it; `target_resolution` records which. Spring AOP advice gets a call to each method its pointcut matches, with `extra.pointcut_kind` and `extra.advice_kind` (`aop_resolver.py`). `new X()` in C#, JavaScript and TypeScript, and a PHP class taken from the Laravel container (`app(X::class)` and the like), is a call to the class `X` |
 | IMPORTS_FROM | importing file -> imported module, file or package directory | `file_path` equals the source. `extra.import_scope` marks a DIRECTORY target: `package` (a Go import names a directory of files) or `tree` (a Ruby `require_all` names everything below one). The read path expands a directory to its members; see `import_scope_ancestors` in `graph.py`. `extra.import_context` marks an import that does not run as the file loads: `type_only` (never runs), `deferred` (runs late, inside a function) or `parent_package` (Python `from . import sibling`: the edge to the file's own package). `extra.reexport` marks a JS or TS re-export (`export * from "./x"`): an update after an ordinary edit parses the barrel again but not the files that import it. An HTML `<script src>`, a Liquid `render` or `include` and an XSLT `xsl:import` or `xsl:include` are imports too |
-| INHERITS | child class -> parent class | |
+| INHERITS | child class -> parent class | For C++ the target is the leaf name, and `extra.cpp_base_scope` keeps the scope it was written under (`lib::util` for `lib::util::Base<A, int>`, `::` for `::Root`). `extra.cpp_base_min_depth` and `extra.cpp_base_hidden` say how far out the lookup may go. Queries and exports link such a base only to a class that scope can name from the child class; see `cpp_base_matches` in `graph.py` |
 | IMPLEMENTS | implementing class -> interface | |
 | CONTAINS | file -> class or function; class -> method | Structural containment |
 | TESTED_BY | function -> test function | |
