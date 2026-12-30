@@ -4,12 +4,14 @@ Each test draws many inputs, more of them awkward than ordinary: brackets,
 colons, ``..``, letters whose length changes with case, and marks that hide
 text or turn it round.
 
-A run draws the same inputs every time, so a pull request never fails by
-chance. Two settings change that, for a longer run at night or by hand:
+A run draws the same inputs every time, whatever ran before it and whatever
+else the code says, so a pull request never fails by chance. Only another
+version of Python or hypothesis may draw others. Two settings change the
+inputs, for a longer run at night or by hand:
 
 * ``CRG_PROPERTY_EXAMPLES``: how many inputs each test draws.
-* ``CRG_PROPERTY_SEED``: a number to draw other inputs. Give the same number
-  again to repeat a run.
+* ``CRG_PROPERTY_SEED``: a number to draw other inputs. Give both settings
+  again to repeat a run, of the whole suite or of this file alone.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -35,6 +38,12 @@ from code_review_graph.graph import GraphStore, _sanitize_name, _unescape_name
 from code_review_graph.http_origin_guard import LoopbackOriginGuard, split_host_port
 from code_review_graph.parser import EdgeInfo, NodeInfo
 from code_review_graph.tools._common import _validate_repo_root
+
+try:
+    from hypothesis.internal.conjecture import providers
+    from hypothesis.internal.constants_ast import Constants
+except ImportError:  # an older hypothesis, which reads no code
+    providers = Constants = None
 
 _SETTINGS = settings(
     max_examples=int(os.environ.get("CRG_PROPERTY_EXAMPLES", "60")),
@@ -52,6 +61,49 @@ def many(*strategies: Any, **named: Any) -> Callable[[Callable[..., None]], Call
         return seed(_SEED)(_SETTINGS(given(*strategies, **named)(test)))
 
     return wrap
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _nothing_drawn_from_loaded_code() -> Iterator[None]:
+    """Keep out the numbers and words hypothesis finds in the code loaded so far.
+
+    They change with the tests that ran before and with any edit to the package.
+    These names are hypothesis's own and may move; the test below then fails.
+    """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        if providers is not None:
+            monkeypatch.setattr(providers, "_get_local_constants", Constants, raising=False)
+            # It keeps what it found, so start empty and put the old one back after.
+            monkeypatch.setattr(providers, "CONSTANTS_CACHE", {}, raising=False)
+        yield
+
+
+def test_other_code_does_not_change_what_is_drawn(tmp_path, monkeypatch) -> None:
+    """Else a test could fail in one pull request and pass on the next run."""
+
+    def drawn() -> list[object]:
+        inputs: list[object] = []
+
+        @many(st.lists(st.one_of(st.integers(), st.floats(), st.text(), st.binary())))
+        def keep(values: list[object]) -> None:
+            inputs.append(repr(values))
+
+        keep()
+        return inputs
+
+    before = drawn()
+    source = tmp_path / "unrelated.py"
+    source.write_text(
+        f"A = {list(range(1000, 1200))}\n"
+        f"B = {[number + 0.5 for number in range(200)]}\n"
+        f"C = {[f'word {number}' for number in range(200)]}\n"
+        f"D = {[b'word %d' % number for number in range(200)]}\n",
+        encoding="utf-8",
+    )
+    unrelated = ModuleType("unrelated")
+    unrelated.__file__ = str(source)
+    monkeypatch.setitem(sys.modules, "unrelated", unrelated)
+    assert drawn() == before
 
 
 # -- Host and Origin ---------------------------------------------------------

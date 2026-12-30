@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 
 from code_review_graph import multi_worktree
+from code_review_graph.constants import SERVE_ROOT_NOT_NAMED_ENV
 from code_review_graph.multi_worktree import (
     MultiWorktreeError,
     MultiWorktreeRouter,
@@ -356,6 +357,13 @@ class TestRouting:
             "serve", "--repo", str(roots.one), "--tools", "a_tool,b_tool", "--auto-watch",
         ]
 
+    def test_only_the_root_the_user_named_is_trusted(self, world, roots) -> None:
+        for request_id, root in enumerate((roots.main, roots.one)):
+            world.call(request_id, "where", root)
+            world.answer(request_id)
+        assert SERVE_ROOT_NOT_NAMED_ENV not in world.child(roots.main).env
+        assert world.child(roots.one).env[SERVE_ROOT_NOT_NAMED_ENV] == "1"
+
     def test_two_calls_while_a_child_starts_share_that_child(self, open_world, roots) -> None:
         world = open_world()
         shaking, go_on = threading.Event(), threading.Event()
@@ -542,6 +550,8 @@ class TestMessagesTheRouterRefuses:
         assert world.error(2) == (-32002, "too many in-flight requests")
         go_on.set()
         assert world.answer(1)["result"]["root"] == str(roots.one)
+        # The place is given back, or in time no child could start.
+        assert world.router.waiting_for_start.acquire(timeout=WAIT)
 
 
 class TestAChildThatFails:
@@ -579,7 +589,17 @@ class TestAChildThatFails:
         world.call(2, "where", roots.one)
         assert "result" in world.answer(2)
 
-    def test_its_open_questions_are_forgotten(self, world, roots) -> None:
+    def test_its_open_questions_are_forgotten(self, world, roots, monkeypatch) -> None:
+        """Else each one would count for ever, and in time no child could ask."""
+        monkeypatch.setattr(multi_worktree, "_MAX_INFLIGHT_REQUESTS", 2)
+        question = {"jsonrpc": "2.0", "id": 7, "method": "roots/list"}
+        for number in range(3):
+            world.call(f"ask {number}", "say", roots.one, message=question)
+            assert world.next(lambda message: "method" in message)["method"] == "roots/list"
+            world.call(f"die {number}", "die", roots.one)
+            assert world.error(f"die {number}") == (-32001, f"MCP child exited: {roots.one}")
+
+    def test_an_answer_to_its_question_does_not_reach_the_next_child(self, world, roots) -> None:
         question = {"jsonrpc": "2.0", "id": 7, "method": "roots/list"}
         world.call(1, "say", roots.one, message=question)
         asked = world.next(lambda message: "method" in message)
