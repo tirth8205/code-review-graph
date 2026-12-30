@@ -183,6 +183,11 @@ _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
 _LOCAL_FUNCTION_NAMES: contextvars.ContextVar[Optional[dict[Any, frozenset[str]]]] = (
     contextvars.ContextVar("_LOCAL_FUNCTION_NAMES", default=None)
 )
+# Grammars that did not load during one :meth:`CodeParser.parse_bytes` call,
+# the ones it hands script blocks or notebook cells to as well.
+_MISSING_GRAMMARS: contextvars.ContextVar[Optional[set[str]]] = (
+    contextvars.ContextVar("_MISSING_GRAMMARS", default=None)
+)
 
 # Marker separating expression-receiver evidence from name-receiver evidence
 # in the receiver-evidence map. ``\x00`` cannot occur in a Python identifier,
@@ -4419,6 +4424,8 @@ class CodeParser:
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self._dbt_model_paths_cache: dict[Path, tuple[Path, ...]] = {}
         self._parsers: dict[str, object] = {}
+        # This thread's last parse; see :meth:`grammar_failed_to_load`.
+        self._last_parse = threading.local()
         self._module_file_cache: dict[str, Optional[str]] = {}
         # Ignore patterns per repository boundary, so a resolver never names
         # a path the build will not index; see :meth:`_path_is_indexed`.
@@ -4497,23 +4504,46 @@ class CodeParser:
                 self._import_types[custom.name] = list(custom.import_node_types)
                 self._call_types[custom.name] = list(custom.call_node_types)
 
-    def _get_parser(self, language: str):  # type: ignore[arg-type]
+    def _get_parser(self, language: str, *, has_fallback: bool = False):  # type: ignore[arg-type]
+        """Return the tree-sitter parser for *language*, or None.
+
+        A grammar that does not load during :meth:`parse_bytes` marks that
+        parse as missing part of the file, unless *has_fallback* says the
+        caller reads the file another way just as well.
+        """
         if language not in self._parsers:
             # Custom languages map their name onto a packaged grammar.
             custom = self._custom_languages.get(language)
             grammar = custom.grammar if custom is not None else language
             parser = _load_tree_sitter_parser(grammar)
             if parser is None:
+                missing = _MISSING_GRAMMARS.get()
+                if missing is not None and not has_fallback:
+                    missing.add(grammar)
                 return None
             self._parsers[language] = parser
         return self._parsers[language]
 
     def grammar_failed_to_load(self, path: Path, source: Optional[bytes] = None) -> bool:
-        """Return whether this process could not load the grammar of *path*.
+        """Return whether a grammar the parse of *path* needed did not load.
+
+        Asked after :meth:`parse_bytes` on the same thread, the answer is that
+        parse's: any grammar it asked for counts, the ones it hands script
+        blocks or notebook cells to as well, so a parse that still returned a
+        File node is caught too. A dbt model needs no grammar, and an empty
+        file has nothing a grammar could find, so neither counts. Otherwise
+        the answer is whether this process could not load the grammar of
+        *path*.
 
         Pass the bytes that were parsed, so a file with no suffix is judged by
         the same shebang the parse saw.
         """
+        last = getattr(self._last_parse, "result", None)
+        if last is not None:
+            last_path, last_source, missing = last
+            if last_path == path and (source is None or source == last_source):
+                has_text = bool(last_source) and not last_source.isspace()
+                return bool(missing) and has_text
         language = self.detect_language(path, source)
         custom = self._custom_languages.get(language or "")
         grammar = custom.grammar if custom is not None else language
@@ -4696,11 +4726,16 @@ class CodeParser:
         *source* so the stored file hash always describes the bytes that were
         actually parsed (issue #746).
         """
+        self._last_parse.result = None
         token = _LOCAL_FUNCTION_NAMES.set({})
+        missing: set[str] = set()
+        missing_token = _MISSING_GRAMMARS.set(missing)
         try:
             nodes, edges = self._extract_bytes(path, source)
         finally:
+            _MISSING_GRAMMARS.reset(missing_token)
             _LOCAL_FUNCTION_NAMES.reset(token)
+        self._last_parse.result = (path, source, frozenset(missing))
         if (
             path.suffix.lower() in (".yaml", ".yml")
             and "templates" in path.parent.parts
@@ -5539,7 +5574,7 @@ class CodeParser:
         """
         # Svelte uses HTML-like structure; reuse the vue grammar which
         # also handles generic HTML with <script> elements.
-        svelte_parser = self._get_parser("svelte")
+        svelte_parser = self._get_parser("svelte", has_fallback=True)
         # Fall back to the vue grammar if a dedicated svelte grammar
         # is not available in the installed tree-sitter language pack.
         if not svelte_parser:

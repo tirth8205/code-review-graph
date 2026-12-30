@@ -386,10 +386,11 @@ _GRAMMAR_NOT_LOADED = "its tree-sitter grammar could not be loaded"
 
 
 def _grammar_failed(parser: Any, path: Path, source: bytes) -> bool:
-    """Whether *parser*'s process could not load the grammar of *path*.
+    """Whether a grammar *parser*'s last parse of *path* needed did not load.
 
-    Asked in the process that parsed the file: a pool worker on spawn has its
-    own probe results, and the parent never probes some grammars at all.
+    Asked straight after that parse, in the process that ran it: a pool
+    worker on spawn has its own probe results, and the parent never probes
+    some grammars at all.
     """
     check = getattr(parser, "grammar_failed_to_load", None)
     return callable(check) and check(path, source) is True
@@ -3489,11 +3490,10 @@ def _parse_single_file(
         size = len(raw)
         fhash = hashlib.sha256(raw).hexdigest()
         nodes, edges = parser.parse_bytes(abs_path, raw)
-        # The hash comes back with this error: a full build still stores the
-        # file with no rows, as it always has.
-        error = _GRAMMAR_NOT_LOADED if not nodes and _grammar_failed(
-            parser, abs_path, raw,
-        ) else None
+        # The hash and what the parse found come back with this error: a full
+        # build still stores them, as it always has, and an update keeps the
+        # old rows.
+        error = _GRAMMAR_NOT_LOADED if _grammar_failed(parser, abs_path, raw) else None
         return _parsed_file(
             (rel_path, nodes, edges, error, fhash), parse_clock() - started, size,
         )
@@ -3839,7 +3839,7 @@ def _same_interface(
         # The update parses the file again and reports the error.
         logger.debug("Could not compare the interface of %s: %s", rel_path, exc)
         return False
-    if not nodes and _grammar_failed(parser, path, source):
+    if _grammar_failed(parser, path, source):
         # Left to the update's own parse, which reports the file as failed so
         # that it keeps its rows.
         return False
@@ -4358,7 +4358,8 @@ def incremental_update(
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
-                if not nodes and _grammar_failed(parser, abs_path, source):
+                # Even with nodes: a part parse would replace the full rows.
+                if _grammar_failed(parser, abs_path, source):
                     raise RuntimeError(_GRAMMAR_NOT_LOADED)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
