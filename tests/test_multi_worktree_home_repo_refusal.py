@@ -1,0 +1,78 @@
+"""``serve --multi-worktree`` refuses a home kept in Git only when no one named the root.
+
+Follow-up to merge batch #1401, source PR #1264. Started below home with no
+``--repo``, root discovery passes over a home ``.git``, but Git itself still
+climbs to it. The authorizer then stops with a clear error. These tests pin
+when it does that and when it must not:
+
+* ``CRG_REPO_ROOT`` names the root just as ``--repo`` does, so a subfolder of
+  the home repository is served, not refused with a message about ``--repo``.
+* A real repository below home is still served.
+* A repository above home is refused just like one at home.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from code_review_graph.multi_worktree import MultiWorktreeError, WorktreeAuthorizer
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", str(path)],
+        check=True, capture_output=True,
+    )
+    return path.resolve()
+
+
+@pytest.fixture()
+def git_home(tmp_path, monkeypatch):
+    """A home folder kept in Git, with a plain folder ``sub`` below it."""
+    home = _git_repo(tmp_path / "home")
+    (home / "sub").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    return home
+
+
+def test_unnamed_root_below_a_git_home_is_refused(git_home, monkeypatch):
+    monkeypatch.chdir(git_home / "sub")
+    with pytest.raises(MultiWorktreeError, match="--repo"):
+        WorktreeAuthorizer(None)
+
+
+@pytest.mark.parametrize("named_by", ["--repo", "CRG_REPO_ROOT"])
+def test_a_named_subfolder_of_a_git_home_is_served(git_home, monkeypatch, named_by):
+    sub = git_home / "sub"
+    monkeypatch.chdir(sub)
+    if named_by == "--repo":
+        authorizer = WorktreeAuthorizer(str(sub))
+    else:
+        monkeypatch.setenv("CRG_REPO_ROOT", str(sub))
+        authorizer = WorktreeAuthorizer(None)
+    assert authorizer.root_named
+    assert authorizer.primary_root == git_home
+
+
+def test_a_repository_below_a_git_home_is_served(git_home, monkeypatch):
+    project = _git_repo(git_home / "project")
+    monkeypatch.chdir(project)
+    authorizer = WorktreeAuthorizer(None)
+    assert authorizer.primary_root == project
+    assert not authorizer.root_named
+
+
+def test_a_repository_above_home_is_refused(tmp_path, monkeypatch):
+    outer = _git_repo(tmp_path / "outer")
+    home = outer / "home"
+    (home / "project").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    monkeypatch.chdir(home / "project")
+    with pytest.raises(MultiWorktreeError, match="--repo"):
+        WorktreeAuthorizer(None)

@@ -134,7 +134,8 @@ class WorktreeAuthorizer:
         self.root_named = bool(repo_root) or _root_named_in_environment()
         raw_root = repo_root or str(find_project_root())
         self.primary_root, self.primary_common = _canonical_git_identity(raw_root)
-        home = _enclosing_home(Path(raw_root)) if not repo_root else None
+        # ``--repo`` and ``CRG_REPO_ROOT`` both name the root, so neither is refused.
+        home = _enclosing_home(Path(raw_root)) if not self.root_named else None
         if home is not None and home.is_relative_to(self.primary_root):
             raise MultiWorktreeError(
                 "No Git repository below the home directory. "
