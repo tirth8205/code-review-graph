@@ -141,6 +141,11 @@
 
 ### Fixed
 
+- Java: a call that only an inherited method can take, such as `d.text()`
+  when `Doc` has `text(String)` and its superclass has `text()`, now links to
+  the superclass method, not to `Doc.text`. Only the number of arguments is
+  compared, not their types. The next update parses an older graph again,
+  or asks for a rebuild if the graph is large (#1356).
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`

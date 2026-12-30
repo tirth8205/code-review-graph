@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from code_review_graph import graph as graph_module
 from code_review_graph.graph import GraphStore
+from code_review_graph.inheritance import java_params_rank
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
@@ -310,6 +312,158 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
     assert inherited["extra"]["inherited_endpoint"] == f"{root}/src/owner/Pet.java::Pet.getName"
     # It was a self-loop: ``pet.addVisit`` sent to ``Owner.addVisit``.
     assert direct["target"] == f"{root}/src/owner/Pet.java::Pet.addVisit"
+
+
+JAVA_OVERLOAD = {
+    "src/Base.java": (
+        "public class Base {\n"
+        "    public String text() { return null; }\n"
+        "}\n"
+    ),
+    "src/Doc.java": (
+        "public class Doc extends Base {\n"
+        "    public Doc text(String value) { return this; }\n"
+        "}\n"
+    ),
+    "src/Use.java": (
+        "public class Use {\n"
+        "    static String none(Doc d) { return d.text(); }\n"
+        "    static Doc one(Doc d) { return d.text(\"x\"); }\n"
+        "}\n"
+    ),
+}
+
+
+def test_java_call_only_the_inherited_overload_fits_reaches_the_ancestor(tmp_path):
+    """``Doc`` adds ``text(String)``; ``d.text()`` still runs ``Base.text()``. See: #1356"""
+    store = _build(tmp_path, JAVA_OVERLOAD)
+    root = tmp_path.resolve()
+    try:
+        none = _call_from(store, "Use.none", "text")
+        one = _call_from(store, "Use.one", "text")
+    finally:
+        store.close()
+
+    assert none["target"] == f"{root}/src/Base.java::Base.text"
+    assert none["extra"]["inherited_endpoint"] == f"{root}/src/Doc.java::Doc.text"
+    assert one["target"] == f"{root}/src/Doc.java::Doc.text"
+    assert "inherited_endpoint" not in one["extra"]
+
+
+def test_java_ancestor_that_cannot_take_the_arguments_is_passed_over(tmp_path):
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Base.java": (
+            "public class Base extends Root {\n"
+            "    public Base text(String a, String b) { return this; }\n"
+            "}\n"
+        ),
+        "src/Root.java": (
+            "public class Root {\n"
+            "    public String text() { return null; }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.none", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Root.java::Root.text"
+
+
+@pytest.mark.parametrize("params", [
+    "(java.util.Map<String, Integer> counts)",
+    '(@Named("a, b") String value)',
+    '(@Named("), x") String value)',
+    "(final int[] values /* one, two */)",
+    "(Doc this, String value)",
+], ids=["generic", "annotation-comma", "annotation-bracket", "comment", "receiver"])
+def test_java_params_rank_counts_only_declared_parameters(params):
+    assert java_params_rank(params, 0) == 0
+    assert java_params_rank(params, 1) == 1
+    assert java_params_rank(params, 2) == 0
+
+
+def test_java_params_rank_distinguishes_fixed_from_expanded_varargs():
+    assert java_params_rank("(String... parts)", 0) == 2
+    assert java_params_rank("(String... parts)", 1) == 1
+    assert java_params_rank("(String... parts)", 3) == 2
+    assert java_params_rank("(int count, String... parts)", 0) == 0
+    assert java_params_rank("(int count, String... parts)", 1) == 2
+    assert java_params_rank("(int count, String... parts)", 2) == 1
+
+
+@pytest.mark.parametrize("params, call", [
+    ("String... parts", '"a", "b", "c"'),
+    ("java.util.Map<String, Integer> counts", "null"),
+    ("@Named(\"a, b\") String value", '"x"'),
+    ("final int[] values /* one, two */", "new int[] {1, 2}"),
+    ("Doc this, String value", '"x"'),
+])
+def test_java_method_that_takes_the_arguments_keeps_the_call(tmp_path, params, call):
+    """Commas that separate no parameter, and varargs, do not move a call."""
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Doc.java": (
+            "public class Doc extends Base {\n"
+            f"    public String text({params}) {{ return null; }}\n"
+            "}\n"
+        ),
+        "src/Use.java": (
+            "public class Use {\n"
+            f"    static String use(Doc d) {{ return d.text({call}); }}\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.use", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Doc.java::Doc.text"
+
+
+def test_java_two_argument_counts_on_one_line_stay_on_the_subclass(tmp_path):
+    """One stored edge stands for both calls, so its count proves nothing."""
+    store = _build(tmp_path, {
+        **JAVA_OVERLOAD,
+        "src/Use.java": (
+            "public class Use {\n"
+            "    static String both(Doc d) { d.text(\"x\"); return d.text(); }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "Use.both", "text")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/src/Doc.java::Doc.text"
+
+
+def test_java_an_update_moves_the_call_as_the_overload_comes_and_goes(tmp_path):
+    root = tmp_path.resolve()
+    store = _build(root, JAVA_OVERLOAD)
+    try:
+        for text, target in (
+            (
+                "public class Doc extends Base {\n"
+                "    public String text() { return null; }\n"
+                "}\n",
+                "src/Doc.java::Doc.text",
+            ),
+            (JAVA_OVERLOAD["src/Doc.java"], "src/Base.java::Base.text"),
+        ):
+            _write(root, {"src/Doc.java": text})
+            _parse_into(store, root, "src/Doc.java")
+            run_post_processing(store)
+            assert _call_from(store, "Use.none", "text")["target"] == f"{root}/{target}"
+    finally:
+        store.close()
 
 
 def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
@@ -1034,3 +1188,201 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
 
     assert row["target"] == f"{root}/base.py::Base.make"
     assert "Util" not in dead
+
+
+@pytest.mark.parametrize("base_methods, doc_methods", [
+    (
+        "public String text() { return null; }",
+        "public String text(String a) { return null; } "
+        "public String text(String a, String b) { return null; }",
+    ),
+    (
+        "public String text() { return null; }",
+        "public String text(String... parts) { return null; }",
+    ),
+    (
+        "public String text(String a) { return null; } "
+        "public String text() { return null; }",
+        "public String text(String a, String b) { return null; }",
+    ),
+], ids=["colliding-subclass", "fixed-before-varargs", "colliding-ancestor"])
+def test_java_compatible_ancestor_overload_wins(tmp_path, base_methods, doc_methods):
+    store = _build(tmp_path, {
+        "src/Base.java": f"public class Base {{ {base_methods} }}",
+        "src/Doc.java": f"public class Doc extends Base {{ {doc_methods} }}",
+        "src/Use.java": "public class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        rows = [row for row in _calls(store) if row["source"].endswith("Use.use")]
+        assert len(rows) == 1, rows
+        call = rows[0]
+        node = store.get_node(call["target"])
+        assert node is not None, call
+        assert node.file_path == str(tmp_path.resolve() / "src/Base.java"), call
+        assert node.params == "()", call
+        assert "ambiguous_targets" not in call["extra"]
+        assert call["extra"]["inherited_endpoint"].endswith("Doc.java::Doc.text")
+    finally:
+        store.close()
+
+
+def test_java_same_file_collision_reaches_ancestor(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": "class Base { String text() { return null; } }",
+        "src/Doc.java": (
+            "class Doc extends Base {\n"
+            " String text(String a) { return null; }\n"
+            " String text(String a, String b) { return null; }\n"
+            "}\n"
+            "class Use { static String use(Doc d) { return d.text(); } }\n"
+        ),
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["target"] == f"{tmp_path.resolve()}/src/Base.java::Base.text", call
+        assert "collision_endpoint" not in call["extra"]
+    finally:
+        store.close()
+
+
+def test_java_ancestor_ambiguity_keeps_only_compatible_overloads(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": (
+            "class Base {\n"
+            " String text() { return null; }\n"
+            " String text(String a) { return null; }\n"
+            " String text(int a) { return null; }\n"
+            "}\n"
+        ),
+        "src/Doc.java": "class Doc extends Base { String text(String a, String b) { return a; } }",
+        "src/Use.java": 'class Use { static String use(Doc d) { return d.text("x"); } }',
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["tier"] == "AMBIGUOUS", call
+        candidates = [store.get_node(name) for name in call["extra"]["ambiguous_targets"]]
+        assert {node.params for node in candidates if node} == {"(String a)", "(int a)"}
+    finally:
+        store.close()
+
+
+def test_java_fixed_ancestor_added_and_removed_without_reparsing_caller(tmp_path):
+    root = tmp_path.resolve()
+    base = "class Base { String text() { return null; } }"
+    empty = "class Base {}"
+    store = _build(root, {
+        "src/Base.java": base,
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String... parts) { return null; } }"
+        ),
+        "src/Use.java": "class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        def check(file_name, owner):
+            call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+            assert call["target"] == f"{root}/src/{file_name}.java::{owner}.text", call
+            assert call["tier"] == ("INFERRED" if owner == "Base" else "EXTRACTED"), call
+
+        check("Base", "Base")
+        _write(root, {"src/Base.java": empty})
+        _parse_into(store, root, "src/Base.java")
+        run_post_processing(store)
+        check("Doc", "Doc")
+        _write(root, {"src/Base.java": base})
+        _parse_into(store, root, "src/Base.java")
+        run_post_processing(store)
+        check("Base", "Base")
+    finally:
+        store.close()
+
+
+def test_java_equal_arity_varargs_can_receive_array(tmp_path):
+    store = _build(tmp_path, {
+        "src/Base.java": "class Base { String text() { return null; } }",
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String... parts) { return null; } }"
+        ),
+        "src/Use.java": (
+            "class Use { static String use(Doc d, String[] words) { return d.text(words); } }"
+        ),
+    })
+    try:
+        call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+        assert call["target"] == f"{tmp_path.resolve()}/src/Doc.java::Doc.text", call
+    finally:
+        store.close()
+
+
+def test_java_colliding_ancestor_identity_tracks_changed_parameters(tmp_path):
+    root = tmp_path.resolve()
+    two = (
+        "class Base {\n"
+        " String text(String a) { return null; }\n"
+        " String text() { return null; }\n"
+        "}\n"
+    )
+    one = "class Base { String text() { return null; } }"
+    store = _build(root, {
+        "src/Base.java": two,
+        "src/Doc.java": (
+            "class Doc extends Base { String text(String a, String b) { return a; } }"
+        ),
+        "src/Use.java": "class Use { static String use(Doc d) { return d.text(); } }",
+    })
+    try:
+        for base in (two, one, two):
+            _write(root, {"src/Base.java": base})
+            _parse_into(store, root, "src/Base.java")
+            run_post_processing(store)
+            call = next(row for row in _calls(store) if row["source"].endswith("Use.use"))
+            node = store.get_node(call["target"])
+            assert node and node.params == "()" and node.file_path == str(root / "src/Base.java")
+            assert call["tier"] == "INFERRED", call
+            snapshot = _snapshot(store)
+            store.refresh_target_resolution()
+            assert _snapshot(store) == snapshot
+    finally:
+        store.close()
+
+
+
+@pytest.mark.parametrize("with_parent", [False, True], ids=["no-parents", "one-subclass"])
+def test_java_inheritance_pass_skips_decoding_unrelated_calls(tmp_path, monkeypatch, with_parent):
+    root = tmp_path.resolve()
+    files = {
+        "src/Plain.java": (
+            "class Plain { void target() {} void run() {\n"
+            + " this.target();\n" * 100
+            + "} }\n"
+        ),
+    }
+    if with_parent:
+        files.update({
+            "src/Base.java": "class Base { void text() {} }",
+            "src/Doc.java": (
+                "class Doc extends Base { void text(String s) {} "
+                "void run() { this.text(); } }"
+            ),
+        })
+    store = _build(root, files)
+    try:
+        unrelated = [
+            row for row in _calls(store)
+            if row["source"].endswith("Plain.run")
+        ]
+        assert len(unrelated) == 100
+        assert all(row["extra"].get("argument_count") == 0 for row in unrelated)
+        before = _snapshot(store)
+        decode = graph_module._load_edge_extra
+        decoded = []
+
+        def record(raw):
+            decoded.append(raw)
+            return decode(raw)
+
+        monkeypatch.setattr(graph_module, "_load_edge_extra", record)
+        assert store._resolve_inherited_endpoints() == 0
+        assert len(decoded) == (1 if with_parent else 0)
+        assert _snapshot(store) == before
+    finally:
+        store.close()

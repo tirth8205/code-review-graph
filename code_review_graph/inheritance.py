@@ -13,11 +13,14 @@ This index answers both questions from the stored graph:
 * A name in an ``extends`` clause, or a declared receiver type, means a class
   only when the file says which one: the same file, a file it imports, a Java
   ``java_type`` or same-package class, or a PHP class in the same namespace.
-* An inherited method is the nearest one up the superclass chain. Where a class
-  has more than one parent that could hold code (Python), it must be the only
-  declaration among all ancestors, so no lookup order can pick another. A
-  parent the graph cannot name stops the walk, because it may declare the
-  method itself.
+* An inherited method is the nearest one up the superclass chain. For Java, a
+  method that cannot take the number of arguments the call passes is not it:
+  ``d.text()`` runs ``Base.text()`` when ``Doc`` only adds ``text(String)``.
+  See: #1356
+* Where a class has more than one parent that could hold code (Python), the
+  method must be the only declaration among all ancestors, so no lookup order
+  can pick another. A parent the graph cannot name stops the walk, because it
+  may declare the method itself.
 
 Contributed in idea by #1036 (Anthony Ala).
 """
@@ -25,6 +28,8 @@ Contributed in idea by #1036 (Anthony Ala).
 from __future__ import annotations
 
 import json
+import posixpath
+import re
 import sqlite3
 from typing import Optional
 
@@ -34,6 +39,12 @@ from typing import Optional
 _SINGLE_SUPERCLASS = frozenset({
     "java", "csharp", "typescript", "tsx", "javascript", "php",
 })
+
+#: What may hold a comma or a bracket that separates no Java parameter.
+_JAVA_LITERAL_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|' r"'(?:\\.|[^'\\])*'|/\*.*?\*/|//[^\n]*", re.DOTALL,
+)
+_JAVA_RECEIVER_PARAMETER = re.compile(r"\bthis\s*$")
 
 #: How far up a chain to walk before giving up.
 _MAX_DEPTH = 32
@@ -66,6 +77,39 @@ def _strip_type(raw: str) -> str:
     for stop in ("<", "(", "["):
         text = text.split(stop, 1)[0]
     return text.strip()
+
+
+def java_params_rank(params: Optional[str], count: int) -> int:
+    """Return 1 for possible fixed arity, 2 for expanded varargs, 0 for mismatch.
+
+    Equal arity varargs may receive an array directly. Unknown parameter lists
+    are conservative candidates: the graph does not resolve argument types.
+    """
+    text = _JAVA_LITERAL_OR_COMMENT.sub(" ", params or "").strip()
+    if not (text.startswith("(") and text.endswith(")")):
+        return 1
+    declared: list[str] = [""]
+    depth = 0
+    for char in text[1:-1]:
+        if char == "," and depth == 0:
+            declared.append("")
+            continue
+        if char in "(<[{":
+            depth += 1
+        elif char in ")>]}":
+            depth -= 1
+        declared[-1] += char
+    if depth != 0:
+        return 1
+    # ``Doc this`` names the receiver, not an argument.
+    declared = [
+        one for one in declared if one.strip() and not _JAVA_RECEIVER_PARAMETER.search(one)
+    ]
+    if count == len(declared):
+        return 1
+    if declared and "..." in declared[-1] and count >= len(declared) - 1:
+        return 2
+    return 0
 
 
 class InheritanceIndex:
@@ -137,13 +181,20 @@ class InheritanceIndex:
         # ``<file>::<parent_name>.<name>``, so its class is everything before
         # the last dot.
         self._methods: dict[tuple[str, str], str] = {}
+        # The parameter lists of every Java method of that name in that class.
+        self._java_params: dict[tuple[str, str], list[tuple[str, Optional[str]]]] = {}
         for row in conn.execute(
-            "SELECT qualified_name, name FROM nodes "
+            "SELECT qualified_name, name, language, params FROM nodes "
             "WHERE kind IN ('Function', 'Test') AND parent_name IS NOT NULL"
         ):
             owner = row["qualified_name"].rpartition(".")[0]
             if owner in self._classes:
-                self._methods.setdefault((owner, row["name"]), row["qualified_name"])
+                key = (owner, row["name"])
+                self._methods.setdefault(key, row["qualified_name"])
+                if row["language"] == "java":
+                    self._java_params.setdefault(key, []).append(
+                        (row["qualified_name"], row["params"]),
+                    )
 
         self._raw_parents: dict[str, list[tuple[str, dict]]] = {}
         for row in conn.execute(
@@ -156,7 +207,7 @@ class InheritanceIndex:
                 )
 
         self._parents: dict[str, tuple[list[str], bool]] = {}
-        self._inherited: dict[tuple[str, str], Optional[str]] = {}
+        self._inherited: dict[tuple[str, str, Optional[int]], Optional[str]] = {}
 
     # -- Lookups ------------------------------------------------------------
 
@@ -170,9 +221,70 @@ class InheritanceIndex:
         """The package a Java file declares, as the parser recorded it."""
         return self._java_package.get(file_path)
 
-    def method_of(self, class_name: str, method: str) -> Optional[str]:
-        """The method *class_name* declares itself, if any."""
-        return self._methods.get((class_name, method))
+    def method_of(
+        self, class_name: str, method: str, arguments: Optional[int] = None,
+    ) -> Optional[str]:
+        """The method *class_name* declares itself, if any.
+
+        With *arguments*, a Java method that cannot take that many is no answer.
+        """
+        found = self._methods.get((class_name, method))
+        if found is None or arguments is None:
+            return found
+        overloads = self._java_params.get((class_name, method))
+        if overloads:
+            return next(iter(self._java_methods_at(class_name, method, arguments)[1]), None)
+        return found
+
+    def _java_methods_at(
+        self, class_name: str, method: str, arguments: int,
+    ) -> tuple[int, list[str]]:
+        ranked = [
+            (java_params_rank(params, arguments), identity)
+            for identity, params in self._java_params.get((class_name, method), ())
+        ]
+        best = min((rank for rank, _ in ranked if rank), default=0)
+        return best, [identity for rank, identity in ranked if rank == best and best]
+
+    def is_java_class(self, class_name: str) -> bool:
+        return class_name in self._classes and self._classes[class_name][2] == "java"
+
+    def java_call_candidates(
+        self, class_name: str, method: str, arguments: int, *, include_self: bool = True,
+    ) -> list[str]:
+        """Arity-compatible identities in the nearest class for the best phase.
+
+        Fixed arity is tried before expanded varargs (JLS 15.12.2). Types and
+        Java's most-specific rule are not modeled; same-phase candidates in
+        the nearest class remain ambiguous. A branching chain still uses the
+        existing conservative inheritance lookup.
+        """
+        current = class_name
+        seen = {current}
+        expanded: list[str] = []
+        for depth in range(_MAX_DEPTH):
+            if depth or include_self:
+                rank, candidates = self._java_methods_at(current, method, arguments)
+                if rank == 1:
+                    return candidates
+                if rank == 2 and not expanded:
+                    expanded = candidates
+            parents, unknown = self._parents_of(current)
+            if len(parents) > 1:
+                inherited = self._only_declaration(current, method, arguments)
+                if inherited is not None:
+                    owner = inherited.rpartition(".")[0]
+                    rank, candidates = self._java_methods_at(owner, method, arguments)
+                    if rank == 1 or not expanded:
+                        return candidates
+                break
+            if not parents or parents[0] in seen or (
+                unknown and self._classes[current][2] not in _SINGLE_SUPERCLASS
+            ):
+                break
+            current = parents[0]
+            seen.add(current)
+        return expanded
 
     def is_shared_name(self, name: str, language: str) -> bool:
         """Do two or more classes in *language* carry this short name?"""
@@ -235,6 +347,15 @@ class InheritanceIndex:
                     c for c in candidates
                     if self._java_package.get(self._classes[c][1]) == package
                 ])
+            # No ``package`` line: the class is in the default package, whose
+            # files sit side by side, as the parser takes them.
+            folder = posixpath.dirname(context_file)
+            return self._only([
+                c for c in candidates
+                if self._classes[c][2] == "java"
+                and self._classes[c][1] not in self._java_package
+                and posixpath.dirname(self._classes[c][1]) == folder
+            ])
         if language == "php":
             namespaces = self._php_namespaces.get(context_file, set())
             if namespaces:
@@ -245,14 +366,16 @@ class InheritanceIndex:
                 ])
         return None
 
-    def inherited_method(self, class_name: str, method: str) -> Optional[str]:
+    def inherited_method(
+        self, class_name: str, method: str, arguments: Optional[int] = None,
+    ) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
 
         The class itself is not consulted: callers check ``method_of`` first.
         """
-        key = (class_name, method)
+        key = (class_name, method, arguments)
         if key not in self._inherited:
-            self._inherited[key] = self._walk(class_name, method)
+            self._inherited[key] = self._walk(class_name, method, arguments)
         return self._inherited[key]
 
     # -- Internals ------------------------------------------------------------
@@ -293,13 +416,15 @@ class InheritanceIndex:
             self._parents[class_name] = (known, unknown)
         return self._parents[class_name]
 
-    def _walk(self, class_name: str, method: str) -> Optional[str]:
+    def _walk(
+        self, class_name: str, method: str, arguments: Optional[int],
+    ) -> Optional[str]:
         current = class_name
         seen = {current}
         for _ in range(_MAX_DEPTH):
             parents, unknown = self._parents_of(current)
             if len(parents) > 1:
-                return self._only_declaration(current, method)
+                return self._only_declaration(current, method, arguments)
             if not parents:
                 return None
             if unknown and self._classes[current][2] not in _SINGLE_SUPERCLASS:
@@ -308,13 +433,15 @@ class InheritanceIndex:
             if parent in seen:
                 return None
             seen.add(parent)
-            found = self._methods.get((parent, method))
+            found = self.method_of(parent, method, arguments)
             if found:
                 return found
             current = parent
         return None
 
-    def _only_declaration(self, class_name: str, method: str) -> Optional[str]:
+    def _only_declaration(
+        self, class_name: str, method: str, arguments: Optional[int],
+    ) -> Optional[str]:
         """The one ancestor declaring *method*, when every ancestor is known."""
         found: set[str] = set()
         seen = {class_name}
@@ -331,7 +458,7 @@ class InheritanceIndex:
                     if parent in seen:
                         continue
                     seen.add(parent)
-                    declared = self._methods.get((parent, method))
+                    declared = self.method_of(parent, method, arguments)
                     if declared:
                         found.add(declared)
                     next_frontier.append(parent)

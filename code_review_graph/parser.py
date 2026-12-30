@@ -32,6 +32,7 @@ from typing import Any, NamedTuple, Optional
 
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
+    ARGUMENT_COUNT_KEY,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
@@ -4993,6 +4994,7 @@ class CodeParser:
             )
             if test_file:
                 edges = self._mark_java_unknown_test_receivers(edges)
+            self._drop_disputed_argument_counts(edges)
 
         # Generate TESTED_BY edges: when a test function calls a production
         # function, create an edge from the production function back to the test.
@@ -10351,6 +10353,23 @@ class CodeParser:
             if same_package:
                 return f"{same_package}::{base_type}.{method}"
         return None
+
+    @staticmethod
+    def _drop_disputed_argument_counts(edges: list[EdgeInfo]) -> None:
+        """Forget the counts of calls that will share one stored edge.
+
+        ``d.text("x"); d.text();`` on one line is one row, whose count would be
+        that of whichever call was written last.
+        """
+        counts: dict[tuple[str, str, int], set[object]] = {}
+        for edge in edges:
+            if edge.kind == "CALLS":
+                counts.setdefault((edge.source, edge.target, edge.line), set()).add(
+                    edge.extra.get(ARGUMENT_COUNT_KEY),
+                )
+        for edge in edges:
+            if edge.kind == "CALLS" and len(counts[edge.source, edge.target, edge.line]) > 1:
+                edge.extra.pop(ARGUMENT_COUNT_KEY, None)
 
     @staticmethod
     def _apply_typed_call_targets(
@@ -19158,6 +19177,13 @@ class CodeParser:
                     call_extra["receiver_form"] = "expression"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
+                if language == "java" and receiver and child.type == "method_invocation":
+                    arguments = child.child_by_field_name("arguments")
+                    if arguments is not None and not arguments.has_error:
+                        call_extra[ARGUMENT_COUNT_KEY] = sum(
+                            1 for argument in arguments.named_children
+                            if argument.type not in ("line_comment", "block_comment")
+                        )
 
             if language == "java" and child.type == "method_invocation":
                 self._emit_spring_webflux_endpoint(
