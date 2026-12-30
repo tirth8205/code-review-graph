@@ -22,11 +22,34 @@ those changes by accident.
 ```bash
 uv run pytest tests/ --tb=short -q                                                    # all tests
 uv run pytest tests/ -n auto --dist loadfile -q                                       # all tests on every CPU, each file on one worker
-uv run pytest --cov=code_review_graph --cov-report=term-missing --cov-fail-under=65   # with the CI coverage gate
+uv run pytest --cov=code_review_graph --cov-report=term-missing --cov-fail-under=89   # with the CI coverage gate
 uv run pytest tests/test_parser.py -v                                                 # one file
 ```
 
-CI runs the suite on Python 3.11, 3.12 and 3.13 and fails below 65% coverage.
+CI runs the suite on Python 3.11, 3.12 and 3.13 and fails below 89% line coverage, child processes included. The 3.13 run also has the `enrichment` and `communities` extras.
+
+Your shell cannot change a result: before any test runs, `tests/conftest.py` clears API keys and every `CRG_` setting except the test switches it lists. A test that takes over five minutes is stopped, and an expected failure that passes turns the run red.
+
+### Suites the ordinary run leaves out
+
+These are slow or need more tools, so they skip unless you ask for them by name. CI runs all of them on a pull request except `corpus`, which the promotion gate runs.
+
+| Command | What it checks | CI job |
+| ------- | -------------- | ------ |
+| `uv run pytest -m cli_surface -n 4 --dist loadfile -q` | Every command, flag and setting of the command line | `opt-in-suites` |
+| `uv run pytest -m platform_lifecycle -q` | Install, reinstall and uninstall for every platform | `opt-in-suites` |
+| `uv run --with xmlschema --with matplotlib python -m pytest -m exports -q` | Every export format | `opt-in-suites` |
+| `uv run pytest -m surface -q` | Every MCP tool and prompt through a real client | `opt-in-suites` |
+| `uv run pytest -m action_e2e -q` | The steps of the GitHub Action | `opt-in-suites` |
+| `uv run pytest -m concurrency -q` | Locks, interrupted builds, the daemon and the watcher | `opt-in-suites` |
+| `CRG_UPGRADE_TEST=1 uv run pytest -m upgrade -q -rxX` | Graphs built by released versions (needs network) | `release-checks` |
+| `uv run pytest tests/test_packaging.py -m packaging -q` | The wheel and the sdist in a clean install (needs network) | `release-checks` |
+| `uv run pytest -m determinism -q -rxX` | The same source gives the same graph | `release-checks` |
+| `uv run pytest -m e2e -q` | The real MCP server over stdio | `e2e` |
+| `uv run pytest -m browser -q` | The graph page in a real browser (needs the `browser-test` extra and `uv run python -m playwright install chromium`) | `viz-browser` |
+| `uv run pytest -m corpus -q` | Eight pinned outside repositories (clones them) | promotion gate |
+
+`tests/test_every_opt_in_suite_runs_in_ci.py` fails if a marker in `pyproject.toml` has no job. The extension has its own tests: `npm ci && npm test` in `code-review-graph-vscode/`.
 
 `tests/test_parser_grammar_contract.py` checks every built-in class, function, import,
 and call dispatch name against its bundled Tree-sitter grammar. When updating a grammar
@@ -41,13 +64,53 @@ existing graph then parses each file again once, so old and new rows do not mix.
 ## Linting and Type Checking
 
 ```bash
-uv run ruff check code_review_graph/
+uv run ruff check code_review_graph/ tests/ scripts/
 uv run mypy code_review_graph/ --ignore-missing-imports --no-strict-optional
 ```
 
 CI also runs `bandit -r code_review_graph/ -c pyproject.toml` and checks that `LATEST_VERSION` in `code_review_graph/migrations.py` equals `SUPPORTED_SCHEMA_VERSION` in the VS Code extension.
 
-The `minimum-dependencies` job installs every direct dependency at the lowest version `pyproject.toml` allows, from `.github/requirements-minimum.txt`, and runs the tests on each supported Python. If you add a dependency or change its lower bound, change that file too; `tests/test_dependency_floors.py` fails if the two disagree.
+The `minimum-dependencies` job installs every direct dependency at the lowest version `pyproject.toml` allows, from `.github/requirements-minimum.txt`, and runs the tests on each supported Python. If you add a dependency or change its lower bound, change that file too, then run the command at the top of `.github/constraints-minimum.txt`, which holds everything else still for that job. `tests/test_dependency_floors.py` fails if the three disagree.
+
+## What CI Checks on a Pull Request
+
+Every job installs the versions in `uv.lock`, so a new release of a dependency cannot turn your pull request red. If you change dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock` too; `lint` fails if the two disagree.
+
+`ci-result` waits for every job that must pass and is red if one of them failed or was cancelled. The browser tests and the Windows leg of `e2e` only report. A new job needs a time limit and a place under `ci-result`; `tests/test_ci_result_covers_every_job.py` fails otherwise.
+
+Two jobs look only at what a pull request into `staging` changes:
+
+- `changed-lines` fails when the tests run under 85% of the changed package lines **and** miss more than ten of them. The job summary lists each missed line.
+- `test-proof` runs the changed test files three times in random order (once if more than 15 changed) and fails if any run does. It prints each seed, so you can repeat one: `uv run --with pytest-randomly python scripts/test_proof.py order --base origin/staging --seed N`. Then it runs them on the code from before your change and lists each file where nothing failed. That part only reports, but for a bug fix such a file does not show the bug.
+
+## Standards
+
+What every change is held to:
+
+1. A pull request does one thing, and names the rule it protects.
+2. A bug fix brings a test that fails without the fix.
+3. A test asserts the exact answer. `>= 0`, "is a list" and "at least one" do not count when the data is fixed.
+4. A test does not depend on the machine, on another test or on a fixed time limit. To test speed, compare two input sizes.
+5. An expected failure names its bug and is strict, so the marker goes when the bug does.
+6. Every suite and every optional extra runs in a named job. Nothing skips unseen.
+7. Coverage never drops below 89%. When the real figure is two points higher, raise the floor.
+8. Code that refuses unsafe input (hosts, repository roots, worktrees, locks) has a test for each refusal.
+9. No input file may hang or crash a build.
+10. The same source gives the same graph, and `update` gives the same graph as a fresh `build`.
+11. Every tool, command, export and platform a user can reach has a test of what it returns on a real graph.
+12. Generated files are never edited by hand. Change the source and run the script that writes them.
+13. Every job and every test has a time limit, and every job works with a fork's read-only token. No job that runs a pull request's code gets a secret or write access.
+14. Actions are pinned to a full commit, with the version after it. The weekly dependency pull requests keep them fresh.
+
+### Review comments
+
+Each review comment starts with one of these, so you know what it asks of you:
+
+- **Blocking:** must be fixed before the merge.
+- **Should fix:** fix it, or say why not.
+- **Optional:** your choice.
+
+Answer every thread with a commit or a reason before the merge. A pull request that combines several others lists every commit added while combining them, and those commits get a review of their own.
 
 ## Code Style
 
@@ -62,7 +125,7 @@ The `minimum-dependencies` job installs every direct dependency at the lowest ve
 2. Make the change and add tests for new behaviour.
 3. Run the tests, ruff and mypy as above.
 4. Update docs where behaviour changed (README, `docs/`, docstrings). README.md has four translations: README.zh-CN.md, README.ja-JP.md, README.ko-KR.md and README.hi-IN.md. If you add or remove a heading, change a code block or a link, or add or remove a table row in README.md, make the same change in all four. `tests/test_readme_parity.py` checks this. README.md is the front page: keep it short, show figures inline, put detail in `docs/` and link to it. Add a bullet under `## [Unreleased]` in `CHANGELOG.md` for anything a user will notice, in user terms, not function names. Changes only contributors see (tests, CI, internal names) go under `### Internal`.
-5. Open a pull request against `staging` (the default branch, so GitHub picks it for you). The template asks for the linked issue, what changed and why, and the commands you ran.
+5. Open a pull request against `staging` (the default branch, so GitHub picks it for you). The template asks for the linked issue, what changed and why, the commands you ran, and whether an AI tool helped.
 
 ## Branching and promotion
 
@@ -82,13 +145,14 @@ Rules that apply to all three branches (enforced by repository rulesets):
 
 - Changes arrive only through a pull request. Direct pushes, force-pushes and branch
   deletion are blocked for everyone, admins included.
-- The same status checks must pass on every PR: `lint`, `type-check`, `security`,
+- The same status checks must pass on every PR (see
+  [What CI Checks on a Pull Request](#what-ci-checks-on-a-pull-request)): `lint`, `type-check`, `security`,
   `schema-sync`, and `test` on Python 3.11 through 3.13. Feature PRs into `staging`
   must also be up to date with `staging` before merging; promotion PRs are exempt from
   the up-to-date rule because a merge-commit promotion always leaves the target one
   commit ahead of its source.
-- Repository admins may bypass the check requirements only when merging a pull
-  request, never by pushing.
+- On `staging` only, a repository admin may merge a pull request past these rules,
+  never push past them. On `testing` and `main` nobody can.
 
 **Feature PRs** target `staging`. Squash-merging is fine for a single-author PR; use a
 merge commit when a PR has several authors so nobody loses attribution. Rebase-merge is
@@ -104,6 +168,10 @@ quarter of an hour or so before it can be merged. That is normal.
 **No promotion is automatic.** Green checks are necessary but not sufficient: a person
 reviews and merges every promotion, and no workflow may merge a pull request.
 `tests/test_promotion_is_manual.py` fails if one tries.
+
+**The QA note.** Every promotion PR carries a short note written by the person who merges
+it: who tried what, on which system, and what they saw. For example: "macOS, Python
+3.13: built two repositories and asked for a review in Claude Code; no problem."
 
 **Promotion to `testing`.** Open it with `gh pr create --base testing --head staging`, read
 what it brings in, wait for the required checks, and merge it yourself with a merge commit.
@@ -121,9 +189,10 @@ against `staging` and promote twice in a row; do not open PRs against `main`.
 
 ### The promotion gate
 
-Every time something lands on `testing`, `.github/workflows/promotion-gate.yml` runs the
-slow checks that are too expensive for a pull request. It also runs on demand from the
-Actions tab. It never runs on a pull request, so no contributor waits for it.
+Every time something lands on `testing`, `.github/workflows/promotion-gate.yml` tests the
+merged state, which no single pull request did. It also runs on demand from the Actions
+tab. It never runs on a pull request, but the `release-checks` job there runs its first
+three checks, so a broken upgrade or wheel shows before the merge.
 
 It runs seven checks:
 
@@ -132,7 +201,7 @@ It runs seven checks:
 | `upgrade-path` | Installs the last three PyPI releases, builds a real graph with each, then opens and updates that graph with the current code. | Blocks |
 | `packaging`    | Builds the wheel and the sdist, installs each into a clean environment with the checkout out of reach, and drives the installed program. | Blocks |
 | `determinism`  | Rebuilds one corpus nine times, serial and parallel, thread and process, under two hash seeds, and compares every table. | Blocks |
-| `suite`        | The ordinary test suite with the 65% coverage floor, on Python 3.11, 3.12 and 3.13. | Blocks |
+| `suite`        | The ordinary test suite with its coverage floor, on Python 3.11, 3.12 and 3.13. | Blocks |
 | `e2e`          | Drives the real MCP server over stdio on Linux, macOS and Windows. | Blocks on Linux and macOS, reports on Windows |
 | `corpus`       | Clones eight pinned third-party repositories, builds a graph over each, and compares twelve measured properties against recorded baselines. | Reports |
 | `browser`      | Renders the generated visualization page in headless Chromium. | Reports |
@@ -179,16 +248,8 @@ assertion that moved: for example the property, its baseline and the measured de
 The gate opens no pull request and merges nothing. Promotion to `main` stays the
 maintainer's decision.
 
-To run any of these by hand:
-
-```bash
-CRG_UPGRADE_TEST=1 uv run pytest -m upgrade -q -rxX   # upgrade-path
-uv run pytest tests/test_packaging.py -m packaging -q # packaging
-uv run pytest -m determinism -q -rxX                  # determinism
-uv run pytest -m corpus -q                            # corpus (clones 8 repos)
-uv run pytest -m browser -q                           # browser (needs the browser-test extra and `uv run python -m playwright install chromium`)
-uv run pytest -m e2e -q                               # e2e
-```
+To run any of these by hand, see
+[Suites the ordinary run leaves out](#suites-the-ordinary-run-leaves-out).
 
 **Releases** are cut from `main` only: move the `[Unreleased]` notes in `CHANGELOG.md`
 under the new version, update `docs/FEATURES.md`, bump the version, tag `vX.Y.Z`, publish

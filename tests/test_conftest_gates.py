@@ -20,7 +20,7 @@ import pytest
 
 CONFTEST = Path(__file__).with_name("conftest.py")
 
-HOOK = "pytest_collection_modifyitems"
+HOOKS = ("pytest_collection_modifyitems", "pytest_configure")
 
 
 def _conftest_tree() -> ast.Module:
@@ -53,12 +53,13 @@ def _opt_in_markers() -> set[str]:
     raise AssertionError(f"_OPT_IN_MARKERS not found in {CONFTEST}")
 
 
-def test_the_collection_hook_is_defined_exactly_once():
-    lines = _top_level_defs(HOOK)
+@pytest.mark.parametrize("hook", HOOKS)
+def test_the_hook_is_defined_exactly_once(hook):
+    lines = _top_level_defs(hook)
     assert len(lines) == 1, (
-        f"{HOOK} is defined {len(lines)} times in {CONFTEST} (lines {lines}); "
-        "only the last definition runs, so every gate above it is dead. Add "
-        "the marker to _OPT_IN_MARKERS instead of defining a second hook."
+        f"{hook} is defined {len(lines)} times in {CONFTEST} (lines {lines}); "
+        "only the last definition runs, so all the work of the ones above it "
+        "is lost. Add to the hook that is there instead of defining a second one."
     )
 
 
