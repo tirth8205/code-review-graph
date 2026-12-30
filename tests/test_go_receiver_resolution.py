@@ -678,12 +678,14 @@ class TestGoTypeShapes:
             "package mw\n"
             "import (\n"
             "\t\"sync\"\n"
+            "\t\"github.com/acme/kit\"\n"
             "\tw \"example.com/demo/web\"\n"
             ")\n"
             "type Base struct{}\n"
             "type Context struct {\n"
             "\t*w.Context\n"
             "\tsync.Mutex\n"
+            "\tkit.Box\n"
             "\tBase\n"
             "}\n",
             encoding="utf-8",
@@ -697,6 +699,15 @@ class TestGoTypeShapes:
             "w.Context": normalize_file_path((tmp_path / "web").resolve()),
             # The standard library is outside the graph: no stamp.
             "sync.Mutex": None,
+            # So is a module that is not here.
+            "kit.Box": None,
             # The file's own package needs none.
             "Base": None,
         }
+        # Only the standard library is surely not the repository's. A module
+        # path with a dot may be a go.work neighbour. See: #1292
+        standard = {
+            edge.target for edge in edges
+            if edge.kind == "INHERITS" and edge.extra.get("go_standard_library") is True
+        }
+        assert standard == {"sync.Mutex"}

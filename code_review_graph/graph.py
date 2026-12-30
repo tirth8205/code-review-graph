@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -48,6 +48,7 @@ from .constants import (
     INHERITED_THROUGH_KEY,
     MAX_IMPACT_DEPTH,
     MAX_IMPACT_NODES,
+    SKIPS_CLASS_SCOPE_KEY,
     env_int,
     normalize_file_path,
     read_only_requested,
@@ -55,7 +56,7 @@ from .constants import (
 )
 from .data_links import refuse_linked_database
 from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
-from .errors import GraphStoreError, is_lock_error
+from .errors import GraphStoreError, is_damage_error, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -688,6 +689,22 @@ _GO_MAX_EMBED_DEPTH = 8
 _GO_CLOSED_KINDS = frozenset({"struct", "other"})
 
 
+class _GoEmbedLevel(NamedTuple):
+    """The types one depth of Go embedding adds, and what the graph cannot see.
+
+    ``types`` are the graph's own. ``hidden`` is an embedding the graph
+    cannot name: an alias, or a package it cannot place, whose methods may be
+    the repository's. ``standard`` is one from the standard library
+    (``sync.Mutex``), whose methods are not. One that is an interface
+    (``io.Reader``) may hold a repository value, but nothing says which, so
+    a call it may answer stays unresolved. See: #1292
+    """
+
+    types: set[tuple[str, str]]
+    hidden: bool
+    standard: bool
+
+
 class _GoTypes:
     """The Go types the graph declares, and the types each one embeds.
 
@@ -720,22 +737,22 @@ class _GoTypes:
         classes = {
             qualified for found in self._types.values() for qualified, _ in found
         }
-        # class node -> (target, package directory stamped on it) of each of
-        # its INHERITS edges
-        self._embeds: dict[str, list[tuple[str, Optional[str]]]] = {}
+        # class node -> (target, package directory stamped on it, whether it
+        # is from the standard library) of each of its INHERITS edges
+        self._embeds: dict[str, list[tuple[str, Optional[str], bool]]] = {}
         for row in conn.execute(
             "SELECT source_qualified, target_qualified, extra FROM edges "
             "WHERE kind = 'INHERITS'"
         ):
             if row["source_qualified"] in classes:
-                package_dir = _load_collision_extra(row["extra"]).get("go_package_dir")
+                extra = _load_collision_extra(row["extra"])
+                package_dir = extra.get("go_package_dir")
                 self._embeds.setdefault(row["source_qualified"], []).append((
                     row["target_qualified"],
                     package_dir if isinstance(package_dir, str) else None,
+                    extra.get("go_standard_library") is True,
                 ))
-        self._levels: dict[
-            tuple[str, str], list[tuple[set[tuple[str, str]], bool]]
-        ] = {}
+        self._levels: dict[tuple[str, str], list[_GoEmbedLevel]] = {}
 
     def declares(self, type_name: str, package_dir: str) -> bool:
         """Does the graph hold a defined type *type_name* in *package_dir*?"""
@@ -775,35 +792,41 @@ class _GoTypes:
 
     def promoted_from(
         self, type_name: str, package_dir: str,
-    ) -> list[tuple[set[tuple[str, str]], bool]]:
+    ) -> list[_GoEmbedLevel]:
         """The types whose methods a value of this type also has, by depth.
 
         Go takes a promoted method from the shallowest embedding that has
         it, so the first level that answers a call is the answer. Each level
-        also says whether it holds an embedding whose methods the graph does
-        not show: an interface, or a type the graph cannot name.
+        also says whether it holds an embedding the graph cannot name (an
+        alias, or a package it cannot place), and whether it holds one from
+        the standard library. See :class:`_GoEmbedLevel`.
         """
         key = (type_name, package_dir)
         if key not in self._levels:
-            levels: list[tuple[set[tuple[str, str]], bool]] = []
+            levels: list[_GoEmbedLevel] = []
             seen = {key}
             frontier = [key]
             for _ in range(_GO_MAX_EMBED_DEPTH):
                 level: set[tuple[str, str]] = set()
                 hidden = False
+                standard = False
                 for current in frontier:
                     for qualified, class_file in self._types.get(current, ()):
-                        for target, target_dir in self._embeds.get(qualified, ()):
+                        for target, target_dir, is_standard in self._embeds.get(
+                            qualified, (),
+                        ):
                             embedded = self._embedded(target, target_dir, class_file)
                             if embedded is None:
-                                hidden = True
+                                if is_standard:
+                                    standard = True
+                                else:
+                                    hidden = True
                             elif embedded not in seen:
                                 seen.add(embedded)
                                 level.add(embedded)
-                                hidden = hidden or not self.is_closed(embedded)
-                if not level and not hidden:
+                if not level and not hidden and not standard:
                     break
-                levels.append((level, hidden))
+                levels.append(_GoEmbedLevel(level, hidden, standard))
                 frontier = sorted(level)
             self._levels[key] = levels
         return self._levels[key]
@@ -1183,9 +1206,11 @@ def _is_unreadable_database(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
 
     A missing directory or a permission error also raises
     ``sqlite3.DatabaseError``; deleting the file would be wrong there, so
-    only SQLite's own corruption messages, or a file that does not carry the
-    SQLite header, count as corruption.
+    only SQLite's own corruption code or messages, or a file that does not
+    carry the SQLite header, count as corruption.
     """
+    if is_damage_error(exc):
+        return True
     message = str(exc).lower()
     if any(known in message for known in _CORRUPTION_MESSAGES):
         return True
@@ -1222,6 +1247,20 @@ def _has_incompatible_schema(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
     finally:
         probe.close()
     return True
+
+
+def corruption_error(
+    db_path: str | Path, exc: sqlite3.DatabaseError
+) -> CorruptGraphDatabaseError | None:
+    """*exc* as a :class:`CorruptGraphDatabaseError`, or None when it is not damage.
+
+    For a file that opens and turns out to be damaged further in: SQLite reads
+    a page only when a statement needs it, so opening the graph proves little.
+    """
+    path = Path(db_path)
+    if is_lock_error(exc) or not _is_unreadable_database(path, exc):
+        return None
+    return CorruptGraphDatabaseError(path, exc)
 
 
 def discard_corrupt_database(db_path: str | Path) -> bool:
@@ -3393,6 +3432,8 @@ class GraphStore:
         ``class``
             the name is annotated, constructed, or is itself an imported
             symbol, so the method has to belong to a class of that name.
+            A Python method that class inherits is found by
+            ``_class_backed_candidates`` instead.
         anything else
             a container literal, or a local with no evidence at all. There is
             nothing to attribute the call to, so nothing is attributed and the
@@ -3453,7 +3494,9 @@ class GraphStore:
         ``getName`` that ``Pet`` inherits; a same-named method elsewhere is no
         answer, not even in the same file. ``$this->run()`` and Java's
         ``this.run()`` name the caller's own class the same way, and
-        ``super.run()`` its parent. See: #984
+        ``super.run()`` its parent. See: #984. ``manager.request()`` on a
+        Python ``PoolManager()`` names ``PoolManager`` the same way, but only
+        answers here when ``request`` is inherited. See: #1261
 
         None when the receiver says nothing about a class, so the usual file
         and import evidence applies.
@@ -3487,6 +3530,30 @@ class GraphStore:
             owner = inheritance.resolve_type(receiver, context_file, "java")
             if owner is None:
                 return None
+        elif (
+            caller_language == "python"
+            and edge_extra.get("receiver_binding") == "class"
+            and (
+                edge_extra.get("receiver_form") == "expression"
+                or (
+                    isinstance(receiver, str)
+                    and bool(receiver)
+                    and receiver not in _SELF_RECEIVERS
+                    and receiver not in _SUPER_RECEIVERS
+                )
+            )
+        ):
+            # ``manager.request()`` on a ``PoolManager()``: when the class does
+            # not declare ``request`` itself, the base class that does is the
+            # answer. A method the class declares keeps the usual path, and a
+            # bare ``helper()`` never reaches an inherited method in Python.
+            owner = GraphStore._class_binding_owner(
+                edge_extra, context_file, caller_language, inheritance,
+            )
+            if owner is None or inheritance.method_of(owner, bare_name) is not None:
+                return None
+            inherited = inheritance.inherited_method(owner, bare_name)
+            return ([inherited], owner) if inherited is not None else None
         else:
             return None
 
@@ -3511,6 +3578,30 @@ class GraphStore:
             # which outside C# is just a name.
             return None
         return [], None
+
+    @staticmethod
+    def _class_binding_owner(
+        edge_extra: dict,
+        context_file: str,
+        caller_language: str,
+        inheritance: InheritanceIndex,
+    ) -> Optional[str]:
+        """The class node a ``receiver_binding == "class"`` edge names, if sure."""
+        class_name = edge_extra.get("receiver_class")
+        if not isinstance(class_name, str) or not class_name:
+            return None
+        class_file = edge_extra.get("receiver_class_file")
+        if class_file is not None and not isinstance(class_file, str):
+            return None
+        if class_file:
+            qualified = f"{class_file}::{class_name}"
+            return qualified if inheritance.is_class(qualified) else None
+        # A bare name does not say which of two same-named classes was meant:
+        # ``x.Foo()`` or an imported factory's ``-> Foo`` is not the local
+        # ``Foo``. Leave those to the file and import evidence.
+        if inheritance.is_shared_name(class_name, caller_language):
+            return None
+        return inheritance.resolve_type(class_name, context_file, caller_language)
 
     @staticmethod
     def _go_receiver_type(
@@ -3594,27 +3685,34 @@ class GraphStore:
         # may be a type with the interface's own name (``gh.Config`` holding
         # a ``config.Config``).
         hidden = not index.is_closed(receiver) or through_alias({package_dir})
-        for level, level_hidden in index.promoted_from(type_name, package_dir):
+        # An embedding from the standard library, such as ``sync.Mutex``.
+        standard = False
+        for level in index.promoted_from(type_name, package_dir):
             # ``type Context struct { *web.Context }`` has ``web.Context``'s
             # methods.
-            promoted = methods_of(level)
+            promoted = methods_of(level.types)
             if promoted:
-                if hidden:
+                if hidden or standard:
                     # A shallower embedding the graph cannot see into, such
-                    # as an interface, may have the method first.
+                    # as an interface or ``sync.Mutex``, may have the method
+                    # first.
                     return [], methods, False
                 return promoted, candidates, False
             hidden = (
-                hidden or level_hidden
-                or through_alias({directory for _, directory in level})
+                hidden or level.hidden
+                or any(not index.is_closed(key) for key in level.types)
+                or through_alias({directory for _, directory in level.types})
             )
+            standard = standard or level.standard
         if hidden:
-            # The method may come from an interface, or from a type outside
-            # the graph that is one (``struct { io.Reader }``).
+            # The method may come from an interface, from an alias, or from a
+            # package the graph cannot place.
             return [], methods, False
-        # A struct the graph holds in full, with every type it embeds, and
-        # none has the method: ``opts.Remotes()`` calls a func-typed field.
-        # No method of another type can answer.
+        # A struct the graph holds in full, with every type it embeds that is
+        # not from the standard library, and none has the method:
+        # ``opts.Remotes()`` calls a func-typed field, and ``s.Lock()`` on a
+        # ``struct { sync.Mutex }`` calls ``sync.Mutex.Lock``. No method of
+        # another type can answer. See: #1292
         return [], [], bool(candidates)
 
     @staticmethod
@@ -3693,6 +3791,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+            # A plain Python call in a function never means a method.
+            return not parent_name
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -4657,6 +4758,13 @@ class GraphStore:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
                     )
+                if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+                    # ``sorted(xs)`` inside ``Report.sorted`` calls the
+                    # builtin: a plain Python name never means a method.
+                    candidates = [
+                        candidate for candidate in candidates
+                        if not parent_lookup.get(candidate[0])
+                    ]
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
@@ -4668,13 +4776,27 @@ class GraphStore:
             go_settled = False
             super_settled = False
             go_receiver = self._go_receiver_type(edge_extra, go_result_type)
+            if (
+                go_receiver is None
+                and caller_language == "go"
+                and edge_extra.get("go_method_receiver")
+            ):
+                # ``s.Lock()`` in ``func (s *Store) Save()``: ``s`` is a
+                # ``Store``, which Go declares in the method's own package.
+                owner = parent_lookup.get(caller)
+                if isinstance(owner, str) and owner:
+                    go_receiver = (owner, _directory_of(context_file))
             if go_receiver is not None:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
+            # A call at module level has the file as its caller, which has no
+            # language in the lookup: ``manager.request()`` there is still
+            # Python.
             class_backed = None if go_own else self._class_backed_candidates(
-                edge_extra, bare_name, caller_class, caller_language, context_file,
-                inheritance,
+                edge_extra, bare_name, caller_class,
+                caller_language or ("python" if context_file.endswith(".py") else ""),
+                context_file, inheritance,
             )
             ambiguity_supported: list[str] = []
             if go_own:
@@ -4770,6 +4892,16 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if edge_extra.get("shadowed_bare_call") == "definition":
+                    # A nested function or class hides the imported name, so
+                    # only a definition in the caller's own file fits (#1355).
+                    own_file = {
+                        qualified
+                        for qualified, candidate_file in candidates
+                        if candidate_file == context_file
+                    }
+                    supported = [q for q in supported if q in own_file]
+                    ambiguity_supported = []
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1
@@ -5920,22 +6052,26 @@ class GraphStore:
         return result
 
     def get_files_matching(self, pattern: str) -> list[str]:
-        """Return distinct ``file_path`` values ending with *pattern*.
+        """Return files matching *pattern* exactly or after a path separator.
 
         Paths are normalized to POSIX separators first. ``%`` and ``_`` in
         *pattern* are treated as literal characters, not SQL ``LIKE``
-        wildcards.
+        wildcards. A pattern that starts with ``/`` already starts at a
+        separator, so ``/tmp/repo/a.py`` still finds ``/private/tmp/repo/a.py``.
         """
         normalized = normalize_file_path(pattern)
+        if not normalized:
+            return []
         escaped = (
             normalized.replace("\\", "\\\\")
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
+        suffix = f"%{escaped}" if normalized.startswith("/") else f"%/{escaped}"
         rows = self._conn.execute(
             "SELECT DISTINCT file_path FROM nodes "
-            "WHERE file_path LIKE ? ESCAPE '\\'",
-            (f"%{escaped}",),
+            "WHERE file_path = ? COLLATE NOCASE OR file_path LIKE ? ESCAPE '\\'",
+            (normalized, suffix),
         ).fetchall()
         return [r["file_path"] for r in rows]
 
@@ -6261,6 +6397,23 @@ class GraphStore:
             ).fetchall()
             found.update(row["file_path"] for row in rows)
         return found
+
+    def has_jedi_calls_in(self, file_paths: Iterable[str]) -> bool:
+        """Return whether Jedi resolved a call made in one of *file_paths*."""
+        wanted = list(file_paths)
+        batch_size = 450
+        for i in range(0, len(wanted), batch_size):
+            batch = wanted[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            row = self._conn.execute(  # nosec B608
+                f"SELECT 1 FROM edges WHERE file_path IN ({placeholders}) "
+                "AND kind = 'CALLS' AND extra LIKE ? AND json_valid(extra) "
+                "AND json_extract(extra, '$.call_resolution') = ? LIMIT 1",
+                [*batch, "%jedi%", "jedi"],
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
 
     def has_edge_with_backslash_path(self) -> bool:
         """Return whether any edge's file path still holds a backslash (before #774)."""

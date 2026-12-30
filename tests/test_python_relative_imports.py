@@ -377,7 +377,7 @@ def _cpython_origin(directory: Path, name: str) -> str | None:
     namespace package (which has no file)."""
     spec = importlib.machinery.PathFinder.find_spec(name, [str(directory)])
     assert spec is not None, f"CPython finds no module {name} in {directory}"
-    return spec.origin
+    return _posix(Path(spec.origin)) if spec.origin is not None else None
 
 
 def test_package_beats_a_same_named_module_file(pkg):
