@@ -119,6 +119,8 @@ def _type_key(reference: str) -> str | None:
 
 
 def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> dict:
+    from .graph import _COLLISION_ENDPOINT_KEY, _bound_collision_extra
+
     conn = store._conn
     nodes = conn.execute("SELECT * FROM nodes WHERE language = 'csharp'").fetchall()
     files = {n["file_path"] for n in nodes}
@@ -365,6 +367,11 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if row["file_path"] not in files or not isinstance(raw, str):
                 continue
             candidates = targets(row, extra)
+            # A collision mark can outlive the declarations it named. This lookup
+            # checks arity, so drop the mark; a name that still collides is marked
+            # again when the store settles collisions (#1359).
+            if _COLLISION_ENDPOINT_KEY in extra:
+                extra = _bound_collision_extra(extra)
             target = candidates[0] if len(candidates) == 1 else raw
             for key in ("unresolved_targets", "scoped_resolved", "scoped_via"):
                 extra.pop(key, None)

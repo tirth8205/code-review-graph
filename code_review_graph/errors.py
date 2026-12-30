@@ -102,6 +102,16 @@ def is_lock_error(exc: BaseException) -> bool:
     )
 
 
+def is_damage_error(exc: BaseException) -> bool:
+    """True when SQLite's error code says the file itself is damaged.
+
+    The code, and not the message: damage to the search index is reported as
+    ``vtable constructor failed: nodes_fts``, which does not mention it.
+    """
+    code = getattr(exc, "sqlite_errorcode", None) or 0
+    return code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 __all__ = [
     "ChangeDiscoveryError",
     "CodeReviewGraphError",
@@ -110,5 +120,6 @@ __all__ = [
     "GraphRootMismatchError",
     "GraphStoreError",
     "WikiPathError",
+    "is_damage_error",
     "is_lock_error",
 ]

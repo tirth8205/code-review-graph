@@ -50,7 +50,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./a.b.c", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_extension_priority_ts_beats_js_for_dotted_stem(self, tmp_path, parser):
         """When both `x.entity.ts` and `x.entity.js` exist, `.ts` wins (probe order)."""
@@ -60,7 +60,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./x.entity", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dotted_stem_file_beats_same_named_directory_index(self, tmp_path, parser):
         """Node semantics: `outlet.entity.ts` file wins over `outlet.entity/index.ts`."""
@@ -70,7 +70,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./outlet.entity", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dotted_directory_still_resolves_to_index(self, tmp_path, parser):
         """A dotted *directory* import (`./styles.module/` layout) falls through
@@ -83,7 +83,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./styles.module", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_unicode_dotted_stem(self, tmp_path, parser):
         want = _touch(tmp_path, "café.entité.ts")
@@ -91,7 +91,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./café.entité", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_many_dots_stem(self, tmp_path, parser):
         want = _touch(tmp_path, "a.b.c.d.e.f.g.spec.ts")
@@ -99,7 +99,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./a.b.c.d.e.f.g.spec", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_vue_dotted_stem(self, tmp_path, parser):
         want = _touch(tmp_path, "modal.confirm.vue", "<template><div/></template>\n")
@@ -107,7 +107,7 @@ class TestDottedStemEdges:
         resolved = parser._resolve_module_to_file(
             "./modal.confirm", str(importer), "vue",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_unresolvable_dotted_stem_returns_none_not_truncated_decoy(
         self, tmp_path, parser,
@@ -132,7 +132,7 @@ class TestSpecifierShapes:
         resolved = parser._resolve_module_to_file(
             "..", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_current_directory_import_resolves_index(self, tmp_path, parser):
         want = _touch(tmp_path, "index.ts")
@@ -140,7 +140,7 @@ class TestSpecifierShapes:
         resolved = parser._resolve_module_to_file(
             ".", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_trailing_slash_directory_import(self, tmp_path, parser):
         want = _touch(tmp_path, "utils/index.ts")
@@ -148,7 +148,7 @@ class TestSpecifierShapes:
         resolved = parser._resolve_module_to_file(
             "./utils/", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_explicit_ts_extension_exact_match_wins(self, tmp_path, parser):
         """An import that already carries `.ts` and exists must short-circuit
@@ -159,7 +159,7 @@ class TestSpecifierShapes:
         resolved = parser._resolve_module_to_file(
             "./foo.ts", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
 
 class TestNodeNextFallback:
@@ -169,7 +169,7 @@ class TestNodeNextFallback:
         resolved = parser._resolve_module_to_file(
             "./comp.jsx", str(importer), "tsx",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_cjs_specifier_resolves_ts_source(self, tmp_path, parser):
         want = _touch(tmp_path, "legacy.ts")
@@ -177,7 +177,7 @@ class TestNodeNextFallback:
         resolved = parser._resolve_module_to_file(
             "./legacy.cjs", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_existing_js_file_beats_ts_substitution(self, tmp_path, parser):
         """`./foo.js` with a real `foo.js` on disk must return the JS file,
@@ -188,7 +188,7 @@ class TestNodeNextFallback:
         resolved = parser._resolve_module_to_file(
             "./foo.js", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dotted_stem_nodenext_specifier_resolves_ts_source(self, tmp_path, parser):
         """Both features at once: a compiled-NestJS NodeNext specifier
@@ -200,7 +200,7 @@ class TestNodeNextFallback:
         resolved = parser._resolve_module_to_file(
             "./user.service.js", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dotted_stem_ending_in_js_segment(self, tmp_path, parser):
         """`./foo.js` where only `foo.js.ts` exists: the append probe runs
@@ -211,7 +211,7 @@ class TestNodeNextFallback:
         resolved = parser._resolve_module_to_file(
             "./foo.js", str(importer), "typescript",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
 
 class TestDartEdges:
@@ -223,7 +223,7 @@ class TestDartEdges:
         resolved = parser._resolve_module_to_file(
             "./thing.model.g", str(importer), "dart",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dart_exact_extension_still_wins(self, tmp_path, parser):
         want = _touch(tmp_path, "thing.model.dart", "class T {}\n")
@@ -231,7 +231,7 @@ class TestDartEdges:
         resolved = parser._resolve_module_to_file(
             "./thing.model.dart", str(importer), "dart",
         )
-        assert resolved == str(want.resolve())
+        assert resolved == want.resolve().as_posix()
 
     def test_dart_unresolvable_returns_none(self, tmp_path, parser):
         _touch(tmp_path, "thing.dart", "class Decoy {}\n")
@@ -459,4 +459,4 @@ def test_native_module_source_precedes_legacy_ts_fallback(tmp_path, specifier, n
         str(caller),
         "typescript",
     )
-    assert resolved == str(native_source.resolve())
+    assert resolved == native_source.resolve().as_posix()
