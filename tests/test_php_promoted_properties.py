@@ -1,4 +1,4 @@
-"""Resolve calls through PHP constructor-promoted services (#851)."""
+"""Resolve calls through PHP constructor-promoted services (#851, PR #1389)."""
 
 from pathlib import Path
 
@@ -33,18 +33,32 @@ def _write(root, name, source):
     path.write_text(source, encoding="utf-8")
 
 
-def _build(root, code, caller=_CONTROLLER):
+def _build_files(root, files):
     (root / ".git").mkdir()
     _write(root, "composer.json", r'{"autoload":{"psr-4":{"App\\":"app/"}}}')
-    for path, ns in [(_BILLING, "Billing"), (_OTHER, "Other")]:
-        _write(root, path, rf"""<?php
-namespace App\{ns};
-class Service {{ public function charge() {{}} }}
-""")
-    _write(root, caller, code)
+    for path, code in files.items():
+        _write(root, path, code)
     store = GraphStore(root / ".code-review-graph" / "graph.db")
     assert not full_build(root, store)["errors"]
     return store
+
+
+def _build(root, code, caller=_CONTROLLER, billing=None):
+    files = {
+        path: rf"""<?php
+namespace App\{ns};
+class Service {{ public function charge() {{}} }}
+"""
+        for path, ns in [(_BILLING, "Billing"), (_OTHER, "Other")]
+    }
+    if billing is not None:
+        files[_BILLING] = billing
+    return _build_files(root, {**files, caller: code})
+
+
+def _callers(root, qualified_name):
+    result = query_graph("callers_of", qualified_name, repo_root=str(root))
+    return [r["name"] for r in result.get("results", [])]
 
 
 def _targets(store, root):
@@ -99,6 +113,9 @@ def test_promoted_property_in_a_test_keeps_tested_by_in_sync(tmp_path):
 def test_missing_service_cannot_be_replaced_by_another_import(tmp_path):
     with _build(tmp_path, _controller(r"private \Vendor\Service $billing")) as store:
         assert _targets(store, tmp_path) == [r"\Vendor\Service::charge"]
+        # A vendor type's method is not a project method of the same name.
+        for path in (_BILLING, _OTHER):
+            assert _callers(tmp_path, f"{(tmp_path / path).as_posix()}::Service.charge") == []
 
 
 def test_duplicate_and_removed_method_invalidate_an_unchanged_caller(tmp_path):
@@ -106,15 +123,92 @@ def test_duplicate_and_removed_method_invalidate_an_unchanged_caller(tmp_path):
         service = f"{(tmp_path / _BILLING).as_posix()}::Service.charge"
         original = (tmp_path / _BILLING).read_text(encoding="utf-8")
         duplicate = "copy/Service.php"
+        # When two classes share the name or the method is gone, the call keeps
+        # the plain name, so callers_of still finds it by name as before.
         for path, code, expected in [
-            (duplicate, original, r"\App\Billing\Service::charge"),
+            (duplicate, original, "charge"),
             (duplicate, "<?php class Other {}", service),
-            (_BILLING, original.replace("charge", "refund"), r"\App\Billing\Service::charge"),
+            (_BILLING, original.replace("charge", "refund"), "charge"),
             (_BILLING, original, service),
         ]:
             _write(tmp_path, path, code)
             assert not incremental_update(tmp_path, store, changed_files=[path])["errors"]
             assert _targets(store, tmp_path) == [expected]
+            if store.get_node(service) is not None:
+                assert _callers(tmp_path, service) == ["submit"]
+
+
+def test_method_from_a_parent_class_finds_its_caller(tmp_path):
+    """The repository shape: UserRepository only inherits find()."""
+    repos = "app/Repos"
+    base, user, post = (f"{repos}/{n}Repository.php" for n in ("Base", "User", "Post"))
+
+    def repository(name, body=""):
+        parent = "" if name == "Base" else " extends BaseRepository"
+        return f"<?php\nnamespace App\\Repos;\nclass {name}Repository{parent} {{ {body} }}\n"
+
+    find = "public function find($id) {}"
+    service = "app/Services/UserService.php"
+    files = {
+        base: repository("Base", find),
+        user: repository("User"),
+        post: repository("Post", find),
+        service: (
+            "<?php\nnamespace App\\Services;\nuse App\\Repos\\UserRepository;\n"
+            "class UserService {\n"
+            "    public function __construct(private readonly UserRepository $users) {}\n"
+            "    public function show($id) { return $this->users->find($id); }\n"
+            "}\n"
+        ),
+    }
+    with _build_files(tmp_path, files) as store:
+        def target():
+            caller = f"{(tmp_path / service).as_posix()}::UserService.show"
+            return [e.target_qualified for e in store.get_edges_by_source(caller)
+                    if e.kind == "CALLS"]
+
+        def qn(path, name):
+            return f"{(tmp_path / path).as_posix()}::{name}Repository.find"
+
+        assert target() == [qn(base, "Base")]
+        assert resolve_scoped_calls(store)["calls_resolved"] == 0
+        assert _callers(tmp_path, qn(base, "Base")) == ["show"]
+        assert _callers(tmp_path, qn(post, "Post")) == []
+
+        # The class gains its own find(), then loses it again.
+        for code, owner in [
+            (repository("User", find), (user, "User")),
+            (repository("User"), (base, "Base")),
+        ]:
+            _write(tmp_path, user, code)
+            assert not incremental_update(tmp_path, store, changed_files=[user])["errors"]
+            assert target() == [qn(*owner)]
+
+
+def test_trait_method_keeps_the_plain_name_and_its_caller(tmp_path):
+    trait = "app/Billing/Chargeable.php"
+    billing = "<?php\nnamespace App\\Billing;\nclass Service { use Chargeable; }\n"
+    with _build(tmp_path, _controller("private Payments $billing"), billing=billing) as store:
+        _write(tmp_path, trait, (
+            "<?php\nnamespace App\\Billing;\n"
+            "trait Chargeable { public function charge() {} }\n"
+        ))
+        assert not incremental_update(tmp_path, store, changed_files=[trait])["errors"]
+        assert _targets(store, tmp_path) == ["charge"]
+        assert _callers(tmp_path, f"{(tmp_path / trait).as_posix()}::Chargeable.charge") == [
+            "submit",
+        ]
+
+
+def test_class_in_a_file_with_two_namespaces_still_binds(tmp_path):
+    billing = (
+        "<?php\nnamespace App\\Billing { class Service { public function charge() {} } }\n"
+        "namespace App\\Extra { class Helper {} }\n"
+    )
+    with _build(tmp_path, _controller("private Payments $billing"), billing=billing) as store:
+        service = f"{(tmp_path / _BILLING).as_posix()}::Service.charge"
+        assert _targets(store, tmp_path) == [service]
+        assert _callers(tmp_path, service) == ["submit"]
 
 
 def test_only_the_first_call_in_a_chain_belongs_to_the_promoted_type():

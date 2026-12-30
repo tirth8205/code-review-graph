@@ -451,10 +451,13 @@ references, and Laravel Route and Eloquent edges when the source shows explicit 
 imports, model inheritance and receiver evidence. Static Laravel routes in `routes/*.php` give
 `Endpoint` nodes and controller `HANDLES` edges, including literal group prefixes.
 For a constructor parameter such as `private readonly Billing $billing`, the graph
-links `$this->billing->charge()` to the method on the declared class when its
-namespace and name identify one match. Nullable class types and `?->` work too.
-Union types and dynamic property names give no such evidence. Rebuild an older
-graph to pick up calls in unchanged files.
+links `$this->billing->charge()` to the method on the declared class, or to the
+parent class it gets the method from. Nullable class types and `?->` work too.
+When the graph cannot place the method, such as one from a trait, the call keeps
+its plain name and `callers_of` still finds it by name. A class from outside the
+project, such as a vendor type, is never linked to a project method of the same
+name. Union types and dynamic property names give no such evidence. Rebuild an
+older graph to pick up calls in unchanged files.
 
 Java projects get Spring dependency-injection call resolution, request endpoints and WebFlux
 routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP

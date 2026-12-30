@@ -13,6 +13,15 @@ When a local receiver was directly constructed (``$x = new Type(); $x->run()``),
 the parser stores the class as ``extra.receiver_scope`` and this pass uses that
 evidence to resolve the call without changing parse-only output (GitHub #745).
 
+A call through a constructor-promoted property (``$this->billing->charge()``)
+is written ``\\Ns\\Class::method`` from the declared type, and kept in
+``extra.php_promoted_target``. This pass binds it to that class's method, or to
+the ancestor method the class surely inherits. When the class is in the graph
+but nothing binds (a trait method, ``__call``, two classes of that name), the
+call goes back to the plain method name, so ``callers_of`` still finds it by
+name. Only a class outside the graph keeps the raw target, so a vendor type's
+method is never credited to a project method of the same name (GitHub #851).
+
 C# calls use the dedicated namespace-aware pass in ``csharp_resolver``.
 
 This module runs after the graph is built and rewrites the resolvable
@@ -57,7 +66,13 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from .constants import (
+    CLAIMED_ENDPOINT_KEY,
+    INHERITED_ENDPOINT_KEY,
+    INHERITED_THROUGH_KEY,
+)
 from .csharp_resolver import resolve_csharp_calls
+from .inheritance import InheritanceIndex
 
 if TYPE_CHECKING:
     from .graph import GraphStore
@@ -76,6 +91,23 @@ _METHOD_KINDS = ("Function", "Test", "Method")
 
 # PHP scope receivers (case-insensitive) that mean the enclosing class.
 _PHP_SELF_SCOPES = {"self", "static"}
+
+# Keys a promoted-property call drops each time it is placed again: this
+# pass's own binding, and what another pass left after an earlier binding.
+_PROMOTED_STALE_KEYS = frozenset({
+    "scoped_resolved",
+    "scoped_via",
+    INHERITED_THROUGH_KEY,
+    INHERITED_ENDPOINT_KEY,
+    CLAIMED_ENDPOINT_KEY,
+    "bare_call_target",
+    "ambiguous_targets",
+    "ambiguous_target_count",
+    "ambiguous_targets_truncated",
+    "unresolved_targets",
+    "unresolved_target_count",
+    "unresolved_targets_truncated",
+})
 
 # Separators that split an import target into path segments across languages
 # (PHP ``App\Mail\Mailer``, Rust ``crate::mail::Mailer``, resolved paths).
@@ -406,6 +438,52 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return php_namespace_backs(candidate_file, caller_file, scope)
         return False
 
+    # Read only when a promoted-property call needs them.
+    php_classes: Optional[dict[str, set[str]]] = None
+    inheritance: list[InheritanceIndex] = []
+
+    def php_classes_named(full_name: str) -> set[str]:
+        """The PHP class nodes whose namespace and name are *full_name*."""
+        nonlocal php_classes
+        if php_classes is None:
+            php_classes = {}
+            for row in conn.execute(
+                "SELECT qualified_name, name, file_path FROM nodes "
+                "WHERE kind = 'Class' AND language = 'php'"
+            ).fetchall():
+                for namespace in php_namespaces.get(row["file_path"]) or {""}:
+                    key = f"{namespace}\\{row['name']}" if namespace else row["name"]
+                    php_classes.setdefault(key.casefold(), set()).add(row["qualified_name"])
+        return php_classes.get(full_name.strip("\\").casefold(), set())
+
+    def promoted_binding(
+        raw: str, method: str, candidates: list[str],
+    ) -> tuple[str, Optional[str]]:
+        """Where a promoted-property call goes: (target, class it inherits through).
+
+        *candidates* are the methods whose class has the declared short name.
+        A target that is neither *raw* nor *method* is a method node.
+        """
+        owners = php_classes_named(raw.partition("::")[0])
+        if not owners:
+            # A class from outside the graph, such as a vendor type.
+            return raw, None
+        if len(owners) > 1:
+            return method, None
+        owner = next(iter(owners))
+        own = sorted({qn for qn in candidates if qn.rpartition(".")[0] == owner})
+        if len(own) == 1:
+            return own[0], None
+        if not own:
+            if not inheritance:
+                import_targets, _, raw_imports = store._import_evidence()
+                inheritance.append(InheritanceIndex(conn, import_targets, raw_imports))
+            inherited = inheritance[0].inherited_method(owner, method)
+            if inherited is not None:
+                return inherited, owner
+        # A trait method, ``__call`` or a missing method: keep the name.
+        return method, None
+
     calls_rows = []
     for start in range(0, len(scoped_file_list), 450):
         batch = scoped_file_list[start : start + 450]
@@ -464,15 +542,24 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         )
         if promoted:
             # The declaration already resolved use aliases and the caller's
-            # namespace. Only one method in that exact namespace can match.
-            namespace = resolution_target.partition("::")[0].strip("\\").rpartition("\\")[0]
-            expected = {namespace.casefold()} if namespace else set()
-            matches = [
-                qn for qn in candidates if php_namespaces.get(file_of[qn], set()) == expected
-            ]
-            new_target = matches[0] if len(matches) == 1 else resolution_target
-            if new_target == target:
+            # namespace, so the raw target names one class, or none in the graph.
+            new_target, through = promoted_binding(resolution_target, method, candidates)
+            bound = new_target not in (resolution_target, method)
+            if not bound and new_target == method and extra.get("bare_call_target") == method:
+                # The bare-name resolver has taken up the plain name.
                 continue
+            desired = {
+                key: value for key, value in extra.items()
+                if key not in _PROMOTED_STALE_KEYS
+            }
+            if bound:
+                desired["scoped_resolved"] = True
+                desired["scoped_via"] = "promoted_property"
+                if through is not None:
+                    desired[INHERITED_THROUGH_KEY] = through
+            if new_target == target and desired == extra:
+                continue
+            extra = desired
             via = "promoted_property"
         elif not candidates:
             continue
@@ -492,11 +579,12 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 continue
             via = "import"
 
-        if promoted and new_target == resolution_target:
-            extra.pop("scoped_resolved", None)
-            extra.pop("scoped_via", None)
-            tier = "EXTRACTED"
-            reverted += 1
+        if promoted:
+            tier = "INFERRED" if bound else "EXTRACTED"
+            if bound:
+                resolved += 1
+            else:
+                reverted += 1
         else:
             extra["scoped_resolved"] = True
             extra["scoped_via"] = via
