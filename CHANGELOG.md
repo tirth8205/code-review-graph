@@ -163,6 +163,12 @@
 - Changes to a PostgreSQL procedure with a dollar-quoted body now point to
   the right name even in `app."run.batch"`. Comments and strings inside the
   body that say `CREATE PROCEDURE` no longer add procedures to the graph.
+- A plain Python call inside a method, such as `sorted(xs)` in
+  `Report.sorted` or an imported `ip_address(...)` in `Peer.ip_address`, no
+  longer links to a method of the same name, so the method no longer seems to
+  call itself. Python never looks a bare name up in the class body from a
+  function. A function nested in the method, and a call written in the class
+  body, still link as before. (#1333)
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now

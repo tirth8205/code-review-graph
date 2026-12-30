@@ -40,6 +40,7 @@ from .constants import (
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
+    SKIPS_CLASS_SCOPE_KEY,
     home_folders,
     normalize_file_path,
     release_os_memory,
@@ -8761,6 +8762,60 @@ class CodeParser:
 
         is_cpp = any(node.language == "cpp" for node in nodes)
         is_go = any(node.language == "go" for node in nodes)
+        is_python = any(node.language == "python" for node in nodes)
+        # A plain name inside a Python function never finds a name in a class
+        # body: a method is reached through ``self.`` or ``cls.``. A function
+        # nested in a method also has the class as its parent, but it is a
+        # local of that method, so it stays a match. See: #1333
+        python_functions = [
+            node for node in nodes
+            if node.language == "python" and node.kind in ("Function", "Test")
+        ]
+        python_callers = {self._node_qualified(node) for node in python_functions}
+        python_class_scopes: set[str] = set()
+        for node in nodes:
+            if node.language == "python" and node.kind == "Class":
+                python_class_scopes.add(node.name)
+                if node.parent_name:
+                    python_class_scopes.add(f"{node.parent_name}.{node.name}")
+        python_in_class = {
+            self._node_qualified(node): node for node in nodes
+            if node.language == "python"
+            and node.kind in ("Function", "Test", "Class")
+            and node.parent_name in python_class_scopes
+        }
+        python_members: dict[str, bool] = {}
+
+        def python_class_member(qualified: str) -> bool:
+            """Is this defined straight in a class body, outside any function?"""
+            if qualified not in python_members:
+                member = python_in_class.get(qualified)
+                python_members[qualified] = member is not None and not any(
+                    function is not member
+                    and function.line_start <= member.line_start
+                    and member.line_end <= function.line_end
+                    for function in python_functions
+                )
+            return python_members[qualified]
+
+        def skip_python_class_members(
+            edge: EdgeInfo,
+            entries: list[tuple[str, Optional[str]]],
+        ) -> tuple[EdgeInfo, list[tuple[str, Optional[str]]]]:
+            """Drop the class members a plain call in a Python function cannot mean.
+
+            When that leaves no match in this file, mark the edge so the later
+            passes keep it away from methods too.
+            """
+            kept = [entry for entry in entries if not python_class_member(entry[0])]
+            if kept or len(kept) == len(entries):
+                return edge, kept
+            marked = EdgeInfo(
+                kind=edge.kind, source=edge.source, target=edge.target,
+                file_path=edge.file_path, line=edge.line,
+                extra={**edge.extra, SKIPS_CLASS_SCOPE_KEY: True},
+            )
+            return marked, kept
 
         def cpp_resolution_extra(
             extra: dict,
@@ -8861,6 +8916,13 @@ class CodeParser:
                 edge.extra.get("receiver_form") == "expression"
             )
             scope = source_scopes.get(edge.source)
+            python_plain = (
+                is_python
+                and not has_receiver
+                and edge.source in python_callers
+                and edge.kind in ("CALLS", "REFERENCES")
+                and "::" not in edge.target
+            )
             if (
                 scope in disambiguated_scopes
                 and edge.kind in ("CALLS", "REFERENCES")
@@ -8868,6 +8930,8 @@ class CodeParser:
                 and (not has_receiver or receiver in ("self", "this"))
             ):
                 entries = candidate_entries(edge.target, edge.kind)
+                if python_plain:
+                    edge, entries = skip_python_class_members(edge, entries)
                 local = [qualified for qualified, parent in entries if parent == scope]
                 if len(local) == 1:
                     edge = EdgeInfo(
@@ -9034,6 +9098,8 @@ class CodeParser:
                 and (not has_receiver or cpp_lexical_receiver)
             ):
                 entries = candidate_entries(edge.target, edge.kind)
+                if python_plain:
+                    edge, entries = skip_python_class_members(edge, entries)
                 candidates = [qualified for qualified, _ in entries]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)

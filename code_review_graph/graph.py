@@ -48,6 +48,7 @@ from .constants import (
     INHERITED_THROUGH_KEY,
     MAX_IMPACT_DEPTH,
     MAX_IMPACT_NODES,
+    SKIPS_CLASS_SCOPE_KEY,
     env_int,
     normalize_file_path,
     read_only_requested,
@@ -3767,6 +3768,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+            # A plain Python call in a function never means a method.
+            return not parent_name
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -4731,6 +4735,13 @@ class GraphStore:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
                     )
+                if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+                    # ``sorted(xs)`` inside ``Report.sorted`` calls the
+                    # builtin: a plain Python name never means a method.
+                    candidates = [
+                        candidate for candidate in candidates
+                        if not parent_lookup.get(candidate[0])
+                    ]
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
