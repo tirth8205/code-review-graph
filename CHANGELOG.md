@@ -372,6 +372,13 @@
   as default (`import * as ns`, `require`) is not taken for one of its
   functions. The parser epoch is now 2, so the next `update` parses every file
   again once (on a large graph, `status` asks for one `build`).
+- Three kinds of call now reach the right target. A plain name in a Python
+  method's default value, annotation or decorator, such as
+  `def m(self, value=scale(3))`, means the method or nested class above it in
+  the class body. A JavaScript or TypeScript `var` in a class's static block no
+  longer hides an import from the function around the class. And
+  `export { default as run } from "./handler"` no longer leads to a `run` of
+  `handler` that its unnamed default export is not.
 - On Windows, `watch` and `crg-daemon` no longer close a file that is not
   theirs after a watched folder is deleted. The folder's handle was closed
   twice, and Windows could give its number to another file in between, such as
