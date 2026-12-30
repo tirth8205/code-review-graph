@@ -970,3 +970,164 @@ def test_a_super_call_follows_the_parent_through_an_update(tmp_path):
     assert "unresolved_targets" not in gained["extra"]
     assert lost["target"] == "open"
     assert lost["extra"].get("unresolved_targets") == []
+
+
+def _calls_to(store: GraphStore, method: str) -> list[dict]:
+    return [
+        row for row in _calls(store)
+        if row["target"].rsplit(".", 1)[-1].rsplit("::", 1)[-1] == method
+    ]
+
+
+def test_a_super_call_in_a_java_anonymous_class_is_no_call_to_the_outer_parent(tmp_path):
+    """The parser files an anonymous class's methods under the outer class, so
+    ``super.toString()`` there is not ``Root.toString`` of ``Outer extends
+    Root``. It stays unresolved, and ``Root.run`` stays dead (#1373)."""
+    store = _build(tmp_path, {
+        "u/Root.java": (
+            "package u;\n"
+            "class Root {\n"
+            "  public String toString() { return \"r\"; }\n"
+            "  public void run() {}\n"
+            "}\n"
+        ),
+        "u/Outer.java": (
+            "package u;\n"
+            "import java.util.ArrayList;\n"
+            "class Outer extends Root {\n"
+            "  Object make() {\n"
+            "    return new ArrayList<String>() {\n"
+            "      public String toString() { return super.toString(); }\n"
+            "    };\n"
+            "  }\n"
+            "  Thread start() {\n"
+            "    return new Thread() {\n"
+            "      public void run() { super.run(); }\n"
+            "    };\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = [*_calls_to(store, "toString"), *_calls_to(store, "run")]
+        callers = query_graph("callers_of", f"{root}/u/Root.java::Root.toString", str(root))
+        dead = {node["qualified_name"] for node in find_dead_code(store)}
+    finally:
+        store.close()
+
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["tier"] == "UNRESOLVED", row
+        assert row["extra"].get("unresolved_targets") == [], row
+        assert "receiver" not in row["extra"], row
+    assert callers["results"] == []
+    assert f"{root}/u/Root.java::Root.run" in dead
+
+
+def test_a_super_call_in_a_ts_class_expression_or_object_literal_stays_unresolved(tmp_path):
+    """``super`` in a class expression means its own parent, ``Base``, and in
+    an object literal the object's prototype. The parser files both methods
+    under ``Outer``, so neither is ``Root.run`` (#1373)."""
+    store = _build(tmp_path, {
+        "root.ts": "export class Root {\n  run() { return 0; }\n}\n",
+        "base.ts": "export class Base {\n  run() { return 1; }\n}\n",
+        "outer.ts": (
+            "import { Root } from './root';\n"
+            "import { Base } from './base';\n"
+            "export class Outer extends Root {\n"
+            "  make() {\n"
+            "    return class extends Base {\n"
+            "      run() { return super.run(); }\n"
+            "    };\n"
+            "  }\n"
+            "  makeObject() {\n"
+            "    return { run() { return super.run(); } };\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = _calls_to(store, "run")
+        callers = query_graph("callers_of", f"{root}/root.ts::Root.run", str(root))
+    finally:
+        store.close()
+
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["target"] == "run", row
+        assert row["tier"] == "UNRESOLVED", row
+        assert row["extra"].get("unresolved_targets") == [], row
+    assert callers["results"] == []
+
+
+def test_a_super_call_in_a_named_class_inside_a_method_still_links(tmp_path):
+    """A class declared inside a method has a name, and the parser files its
+    methods under it, so its ``super`` still names its own parent (#1373)."""
+    store = _build(tmp_path, {
+        "u/Root.java": "package u;\nclass Root {\n  void run() {}\n}\n",
+        "u/Base.java": "package u;\nclass Base {\n  void run() {}\n}\n",
+        "u/Outer.java": (
+            "package u;\n"
+            "class Outer extends Root {\n"
+            "  void make() {\n"
+            "    class Local extends Base {\n"
+            "      void run() { super.run(); }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        ),
+        "root.ts": "export class Root {\n  run() { return 0; }\n}\n",
+        "base.ts": "export class Base {\n  run() { return 1; }\n}\n",
+        "outer.ts": (
+            "import { Root } from './root';\n"
+            "import { Base } from './base';\n"
+            "export class Outer extends Root {\n"
+            "  make() {\n"
+            "    class Local extends Base {\n"
+            "      run() { return super.run(); }\n"
+            "    }\n"
+            "    return new Local();\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        java_row = _call_from(store, "Outer.java::Outer.Local.run", "run")
+        ts_row = _call_from(store, "outer.ts::Outer.Local.run", "run")
+    finally:
+        store.close()
+
+    assert java_row["target"] == f"{root}/u/Base.java::Base.run"
+    assert ts_row["target"] == f"{root}/base.ts::Base.run"
+
+
+def test_a_javascript_super_call_keeps_its_same_file_match(tmp_path):
+    """The JavaScript parser writes no INHERITS edge, so the parent cannot be
+    found from ``super``. The call keeps its old same-file match, and the
+    parent class is not reported dead (#1373)."""
+    store = _build(tmp_path, {
+        "app.js": (
+            "class Base {\n"
+            "  render() { return 'b'; }\n"
+            "}\n"
+            "class Fancy extends Base {\n"
+            "  render() { return super.render() + '!'; }\n"
+            "}\n"
+            "module.exports = { Fancy };\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "app.js::Fancy.render", "render")
+        callers = query_graph("callers_of", f"{root}/app.js::Base.render", str(root))
+        dead = {node["qualified_name"] for node in find_dead_code(store)}
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/app.js::Base.render"
+    assert "unresolved_targets" not in row["extra"]
+    assert {r["name"] for r in callers["results"]} == {"render"}
+    assert f"{root}/app.js::Base" not in dead

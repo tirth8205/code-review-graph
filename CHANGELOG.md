@@ -210,8 +210,10 @@
   (#1369). In Java and TypeScript, `super.run()` used to link a method to
   itself, and in Python `super().run()` linked to nothing. When the parent is
   outside the graph, such as Java's `Object`, the call stays unresolved and is
-  never taken for a method of the same name. Run `build` to fix a graph you
-  already have.
+  never taken for a method of the same name. So does `super` in a Java
+  anonymous class, a TypeScript class expression or an object literal, since
+  the outer class's parent is not what it means. JavaScript keeps its old
+  same-file match. Run `build` to fix a graph you already have.
 
 ### Security
 

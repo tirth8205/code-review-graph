@@ -8691,6 +8691,11 @@ class CodeParser:
                 # here is not it. The graph-wide resolver finds the real one.
                 resolved.append(edge)
                 continue
+            if "unresolved_targets" in edge.extra:
+                # Already settled: nothing here answers it, such as ``super``
+                # in an anonymous class.
+                resolved.append(edge)
+                continue
             receiver = edge.extra.get("receiver")
             # A Python member call whose receiver is an expression rather than
             # a name (``os.environ.get(...)``) still has a receiver; the
@@ -18463,6 +18468,15 @@ class CodeParser:
                 )
                 if method_name:
                     call_name = method_name
+                if receiver == "super" and not self._super_names_parent(
+                    child, language,
+                ):
+                    # ``super`` in an anonymous class, a class expression or
+                    # an object literal. The parser files those methods under
+                    # the outer class, whose parent is the wrong answer, and
+                    # nothing here names the right one.
+                    receiver = None
+                    call_extra["unresolved_targets"] = []
                 if receiver:
                     call_extra["receiver"] = receiver
                     if (
@@ -18577,7 +18591,11 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
-            elif receiver_name or call_extra.get("receiver_form") == "expression":
+            elif (
+                receiver_name
+                or call_extra.get("receiver_form") == "expression"
+                or "unresolved_targets" in call_extra
+            ):
                 target = call_name
             else:
                 target = self._resolve_call_target(
@@ -18854,13 +18872,16 @@ class CodeParser:
             return None, None
 
         method = property_node.text.decode("utf-8", errors="replace")
-        if object_node.type in (
-            "identifier", "simple_identifier", "self", "this", "super",
-        ):
+        if object_node.type in ("identifier", "simple_identifier", "self", "this"):
             return (
                 object_node.text.decode("utf-8", errors="replace"),
                 method,
             )
+        if object_node.type == "super" and language in ("typescript", "tsx"):
+            # ``super.open()``. Not in JavaScript: its parser writes no
+            # INHERITS edge, so the parent could not be found, and the call
+            # keeps its old same-file match.
+            return "super", method
 
         if language == "python" and object_node.type == "call":
             super_fn = object_node.child_by_field_name("function")
@@ -20085,6 +20106,46 @@ class CodeParser:
             receiver_name = children[0].type
 
         return method_name, receiver_name
+
+    # Java: the bodies ``super`` looks out from, and the declarations that
+    # give a body a name. ``new Thread() { ... }`` and an enum constant's body
+    # have none.
+    _JAVA_CLASS_BODIES = frozenset({"class_body", "enum_body", "interface_body"})
+    _JAVA_NAMED_CLASSES = frozenset({
+        "class_declaration", "enum_declaration", "interface_declaration",
+        "record_declaration",
+    })
+    # TypeScript: the members ``super`` belongs to, and the declarations that
+    # give a class body a name. A class expression has none, and a method in
+    # an object literal is in no class body at all.
+    _TS_SUPER_MEMBERS = frozenset({
+        "class_static_block", "method_definition", "public_field_definition",
+    })
+    _TS_NAMED_CLASSES = frozenset({"abstract_class_declaration", "class_declaration"})
+
+    @classmethod
+    def _super_names_parent(cls, node, language: str) -> bool:
+        """Is ``super`` in this call the parent of a class with a name?
+
+        The parser files the methods of a Java anonymous class, a TypeScript
+        class expression and an object literal under the outer class. There
+        the outer class's parent is not what ``super`` means. Python's
+        ``super()`` is checked where it is read.
+        """
+        if language == "java":
+            scope = node.parent
+            while scope is not None and scope.type not in cls._JAVA_CLASS_BODIES:
+                scope = scope.parent
+            owner = scope.parent if scope is not None else None
+            return owner is not None and owner.type in cls._JAVA_NAMED_CLASSES
+        if language in ("typescript", "tsx"):
+            scope = node.parent
+            while scope is not None and scope.type not in cls._TS_SUPER_MEMBERS:
+                scope = scope.parent
+            body = scope.parent if scope is not None else None
+            owner = body.parent if body is not None and body.type == "class_body" else None
+            return owner is not None and owner.type in cls._TS_NAMED_CLASSES
+        return True
 
     @staticmethod
     def _java_this_field_call(node) -> bool:

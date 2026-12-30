@@ -643,9 +643,10 @@ _SELF_RECEIVERS = frozenset({"this", "$this", "self"})
 #: Receivers that start the lookup at the caller's parent.
 _SUPER_RECEIVERS = frozenset({"super", "base"})
 #: Languages whose parser writes the receiver ``super`` only for a call on the
-#: parent: ``super.run()`` in Java and JS/TS, ``super().run()`` in Python.
-#: Elsewhere ``super``, like ``base``, may be any variable's name.
-_SUPER_CALL_LANGUAGES = frozenset({"java", "javascript", "python", "tsx", "typescript"})
+#: parent: ``super.run()`` in Java and TS, ``super().run()`` in Python.
+#: Elsewhere ``super``, like ``base``, may be any variable's name. JavaScript
+#: is left out: its parser writes no INHERITS edge, so the parent is unknown.
+_SUPER_CALL_LANGUAGES = frozenset({"java", "python", "tsx", "typescript"})
 #: Languages whose parser records a receiver's declared type, so a receiver
 #: with none is truly unknown, and ``this`` is a keyword. PHP and JavaScript
 #: are left out: the parser reads no parameter types there, so ``$other`` in
