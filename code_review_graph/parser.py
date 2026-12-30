@@ -25692,16 +25692,22 @@ class CodeParser:
         inline_set = frozenset(inline)
 
         def spells(target: list[str]) -> bool:
-            def walk(at: int, matched: int) -> bool:
-                if matched == len(target):
-                    return all(idx in inline_set for idx in range(at, len(scopes)))
-                if at == len(scopes):
+            # One pass, keeping how many names are matched so far: the scopes
+            # come from the file, and backtracking over a repeated inline
+            # namespace name would take exponential time.
+            wanted = len(target)
+            matched = {0}
+            for at, part in enumerate(scopes):
+                step: set[int] = set()
+                for count in matched:
+                    if count < wanted and part == target[count]:
+                        step.add(count + 1)
+                    if at in inline_set:
+                        step.add(count)
+                if not step:
                     return False
-                if scopes[at] == target[matched] and walk(at + 1, matched + 1):
-                    return True
-                return at in inline_set and walk(at + 1, matched)
-
-            return walk(0, 0)
+                matched = step
+            return wanted in matched
 
         return next(
             (depth for depth in range(len(around), -1, -1) if spells(around[:depth])),

@@ -303,20 +303,26 @@ def _cpp_scope(node: GraphNode) -> _CppScope | None:
 def _cpp_spells(scope: _CppScope, names: list[str], whole: bool = True) -> bool:
     """Whether *scope*, with some of its inline namespaces skipped, spells *names*.
 
-    With *whole* false, *names* need only start it.
+    With *whole* false, *names* need only start it. The scope comes from repo
+    files, so this walks the parts once and keeps the set of how many names
+    are matched so far: no backtracking, however the names repeat.
     """
     parts = scope.parts
-
-    def walk(at: int, matched: int) -> bool:
-        if matched == len(names):
-            return not whole or all(index in scope.inline for index in range(at, len(parts)))
-        if at == len(parts):
-            return False
-        if parts[at] == names[matched] and walk(at + 1, matched + 1):
+    wanted = len(names)
+    matched = {0}
+    for at, part in enumerate(parts):
+        if not whole and wanted in matched:
             return True
-        return at in scope.inline and walk(at + 1, matched)
-
-    return walk(0, 0)
+        step: set[int] = set()
+        for count in matched:
+            if count < wanted and part == names[count]:
+                step.add(count + 1)
+            if at in scope.inline:
+                step.add(count)
+        if not step:
+            return False
+        matched = step
+    return wanted in matched
 
 
 def _cpp_placed(node: GraphNode) -> _CppScope | None:
@@ -343,15 +349,6 @@ def _cpp_deepest_match(
         ),
         None,
     )
-
-
-def _cpp_spellings(parts: tuple[str, ...], inline: frozenset[int]) -> set[tuple[str, ...]]:
-    """Every way to write *parts*, as each inline namespace may be left out."""
-    spellings: set[tuple[str, ...]] = {()}
-    for index, part in enumerate(parts):
-        longer = {spelling + (part,) for spelling in spellings}
-        spellings = longer | spellings if index in inline else longer
-    return spellings
 
 
 def cpp_base_matches(
@@ -463,8 +460,9 @@ def cpp_base_matches(
         if scopes is not None:
             declared = scopes.declared_in(first)
             if any(
-                tuple(around[:depth]) in declared
+                _cpp_spells(declared_scope, around[:depth])
                 for depth in range(len(around), nearest, -1)
+                for declared_scope in declared
             ):
                 return []
     leaf_prefix = base_prefix + written
@@ -662,7 +660,7 @@ class CppBaseScopes:
         self._includes: dict[str, list[str]] = {}
         self._facts: dict[str, _CppVisibleFacts] = {}
         self._declaring: dict[str, list[GraphNode]] = {}
-        self._declared_in: dict[str, frozenset[tuple[str, ...]]] = {}
+        self._declared_in: dict[str, frozenset[_CppScope]] = {}
 
     def declaring(self, name: str) -> list[GraphNode]:
         """``GraphStore.get_cpp_classes_declaring``, read once per name."""
@@ -672,26 +670,32 @@ class CppBaseScopes:
             self._declaring[name] = found
         return found
 
-    def declared_in(self, name: str) -> frozenset[tuple[str, ...]]:
-        """Each scope, as it may be written, that a C++ class shows declares *name*.
+    def declared_in(self, name: str) -> frozenset[_CppScope]:
+        """Each scope that a C++ class shows declares *name*.
 
         A class named *name* declares it in its own scope, and a class whose
         namespaces or classes include *name* shows the scope just outside that
-        part declares it.
+        part declares it. Scopes are kept as they are, not as every way to
+        write them: each inline namespace doubles those, and repo files
+        choose how many there are.
         """
         found = self._declared_in.get(name)
         if found is None:
-            spellings: set[tuple[str, ...]] = set()
+            declared: set[_CppScope] = set()
             for node in self.declaring(name):
                 node_scope = _cpp_placed(node)
                 if node_scope is None:
                     continue
                 if node.name == name:
-                    spellings |= _cpp_spellings(node_scope.parts, node_scope.inline)
+                    declared.add(_CppScope(node_scope.parts, node_scope.inline, False))
                 for index, part in enumerate(node_scope.parts):
                     if part == name:
-                        spellings |= _cpp_spellings(node_scope.parts[:index], node_scope.inline)
-            found = frozenset(spellings)
+                        declared.add(_CppScope(
+                            node_scope.parts[:index],
+                            frozenset(at for at in node_scope.inline if at < index),
+                            False,
+                        ))
+            found = frozenset(declared)
             self._declared_in[name] = found
         return found
 
