@@ -232,3 +232,6 @@ ci = [
     "types-networkx>=3.6",
     "xmlschema>=4.0,<5",
 ]
+# What builds this package, as [build-system] above says, so that uv.lock and
+# .github/constraints-minimum.txt pin it for CI. Users' builds are not held.
+build-system = ["hatchling>=1.29,<2"]

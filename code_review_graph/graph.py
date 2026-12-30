@@ -2547,6 +2547,11 @@ class GraphStore:
         *file_path* itself is never its own dependent. With
         *through_reexports* false, a file that only re-exports *file_path*
         (see ``IMPORT_REEXPORT_KEY``) is left out.
+
+        A call on a default export that has no name points at no node: it
+        keeps ``<file>::default`` under ``CLAIMED_ENDPOINT_KEY``. It counts
+        when that file is *file_path* or one that imports it, which may only
+        pass the default on.
         """
         norm_fp = normalize_file_path(file_path)
         # The file's own File node is named by its path, so the second
@@ -2570,8 +2575,19 @@ class GraphStore:
             "ON e.target_qualified = n.qualified_name "
             "WHERE n.file_path = ? "
             "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')"
-            + skip_reexports,
-            (file_path, norm_fp, *reexport_params, norm_fp, *reexport_params),
+            + skip_reexports +
+            " UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified = 'default' "
+            "AND e.kind IN ('CALLS', 'INHERITS', 'IMPLEMENTS') "
+            "AND json_valid(e.extra) AND json_extract(e.extra, ?) IN ("
+            "SELECT ? || '::default' UNION "
+            "SELECT i.file_path || '::default' FROM edges i INDEXED BY idx_edges_target_kind "
+            "WHERE i.target_qualified = ? AND i.kind = 'IMPORTS_FROM')",
+            (
+                file_path, norm_fp, *reexport_params, norm_fp, *reexport_params,
+                f"$.{CLAIMED_ENDPOINT_KEY}", norm_fp, norm_fp,
+            ),
         ).fetchall()
         dependents = {row[0] for row in rows}
         dependents.discard(file_path)
