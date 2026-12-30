@@ -269,6 +269,14 @@
   class, or another class imported as `App`, no longer pins the call on the
   result to `X` (#1304). Run `build` to drop the old edges from a graph you
   already have.
+- A Go call on a struct that embeds a standard-library type, such as
+  `s.Lock()` on a `struct { sync.Mutex }`, no longer links to an unrelated
+  repository method of the same name; it stays unresolved. A method that
+  comes from a repository type one level deeper, or through an alias, is
+  still found. A call on a method's own receiver now finds the receiver
+  type's methods in every file of its package. Files parsed before this
+  release are marked when they are next parsed; run `build` to mark them all
+  at once.
 
 ### Security
 
