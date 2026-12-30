@@ -282,7 +282,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install dependencies
         run: pip install -e ".[dev]"
-      - name: Run native daemon and resource-handle tests
+      - name: Run native daemon, resource-handle and language tests
         run: >-
           python -m pytest -n auto --dist loadfile --tb=short -q
           tests/test_windows_compat.py
@@ -292,12 +292,19 @@ jobs:
           tests/test_git_ignores_repo_programs.py
           tests/test_communities.py
           tests/test_context_history.py
+          tests/test_csharp_namespaces.py
+          tests/test_dbt_parser.py
           tests/test_flows.py
           tests/test_graph.py
+          tests/test_import_target_integrity.py
           tests/test_incremental.py
           tests/test_integration_v2.py
+          tests/test_js_module_resolution.py
           tests/test_migrations.py
+          tests/test_multilang.py
           tests/test_postprocessing.py
+          tests/test_python_relative_imports.py
+          tests/test_python_star_imports.py
           tests/test_refactor.py
           tests/test_search.py
           tests/test_tools.py

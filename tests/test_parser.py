@@ -706,6 +706,40 @@ class Plain:
         assert any("_validate_token" in t for t in call_targets)
         assert any("authenticate" in t for t in call_targets)
 
+    def test_python_bare_call_does_not_resolve_to_same_named_method(self, tmp_path):
+        """An unqualified call must not bind to a method that shares its name."""
+        source = tmp_path / "peer.py"
+        source.write_text(
+            "from ipaddress import ip_address\n"
+            "\n"
+            "\n"
+            "class Peer:\n"
+            "    host = '10.0.0.1'\n"
+            "\n"
+            "    def ip_address(self):\n"
+            "        return ip_address(self.host)\n"
+            "\n"
+            "\n"
+            "class Report:\n"
+            "    def sorted(self):\n"
+            "        return sorted([3, 1])\n",
+            encoding="utf-8",
+        )
+
+        _, edges = self.parser.parse_file(source)
+        calls = [e for e in edges if e.kind == "CALLS"]
+
+        peer_calls = [
+            e for e in calls
+            if e.source.endswith("::Peer.ip_address") and e.line == 8
+        ]
+        report_calls = [
+            e for e in calls
+            if e.source.endswith("::Report.sorted") and e.line == 13
+        ]
+        assert [e.target for e in peer_calls] == ["ip_address"]
+        assert [e.target for e in report_calls] == ["sorted"]
+
     def test_parse_typescript_file(self):
         nodes, edges = self.parser.parse_file(FIXTURES / "sample_typescript.ts")
 
