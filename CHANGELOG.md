@@ -244,6 +244,12 @@
   one directly are kept before those one step further away. Files parsed
   before this release get the edge when they are next parsed; run `build`
   to add it everywhere at once.
+- Python: when a method or class is written twice in the same block, the
+  later one now gives a call its return type, as Python does. So
+  `conn = self.make()` links `conn.urlopen(url)` to the class the later
+  `make` returns; before, the call stayed a bare `urlopen`. Two definitions
+  in the branches of an `if` or `try` still type nothing unless they agree.
+  Run `build` to pick this up in a graph you already have (#1297).
 - The `impact_accuracy` co-change mode now starts from a changed file the
   graph holds code for, not the first changed file by name. That file was
   often a changelog or a docs page with no nodes, so the commit scored 0
