@@ -166,9 +166,16 @@ def _vcs_unavailable(tool: str, exc: BaseException) -> ChangeDiscoveryError:
 #: ``color.ui=always`` puts color codes in the headers, ``diff.noprefix`` and
 #: ``diff.mnemonicPrefix`` change the ``a/`` and ``b/`` before each path, and
 #: ``diff.interHunkContext`` joins hunks, unchanged lines between them included.
+#: ``--relative`` writes paths from the graph's root, not from the top of the
+#: git repository, and leaves out files outside it: the root may be a subfolder.
+#: ``diff.indentHeuristic=false`` lets git slide a hunk that only adds or only
+#: removes a decorated function down onto the next one's decorator, which then
+#: marks that untouched function too.
 _PLAIN_DIFF_OPTIONS = (
+    "--relative",
     "--unified=0",
     "--inter-hunk-context=0",
+    "--indent-heuristic",
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
@@ -399,10 +406,9 @@ def _unquote_c_path(quoted: str) -> str:
 def _diff_header_path(rest: str, prefix: str = "b/") -> str | None:
     """Extract the path from the text after ``+++ `` (or ``--- ``).
 
-    Git writes the path three ways, and only the plainest one is a bare
-    ``b/path``: it appends a TAB when the path contains a space, and
-    C-quotes the whole ``"b/path"`` when it contains a non-ASCII or control
-    byte. Returns None for ``/dev/null``, the post-image of a deleted file
+    Git appends a TAB when the path contains a space, even when it also
+    C-quotes the whole ``"b/path"`` for a non-ASCII or control byte.
+    Returns None for ``/dev/null``, the post-image of a deleted file
     (and the pre-image of a new one). *prefix* is ``"a/"`` for ``--- ``.
     """
     rest = rest.rstrip("\r")
@@ -419,20 +425,13 @@ def _diff_header_path(rest: str, prefix: str = "b/") -> str | None:
     return None
 
 
-# The post-image header, in every spelling git writes it: a bare ``b/path``,
-# the same with the TAB git appends when the path contains a space, the
-# C-quoted ``"b/path"`` it uses when the path contains a non-ASCII or
-# control byte, and ``/dev/null`` for a deleted file. Anchored on those
-# three shapes so an added line that merely starts with "+++ " is not read
-# as a header.
+# Both plain and C-quoted paths can have a trailing TAB. Keep the anchors
+# so text after a closing quote cannot become part of the path.
 _POST_IMAGE_HEADER = re.compile(
-    r'^\+\+\+ (/dev/null|"b/(?:[^"\\]|\\.)*"|b/.*)$'
+    r'^\+\+\+ (/dev/null|"b/(?:[^"\\]|\\.)*"\t?|b/.*)$'
 )
-# The pre-image header, in the same spellings. A deleted line whose text
-# starts with "-- a/" also reads "--- a/...", so this one only counts when the
-# next line is a post-image header, which is how git always writes the pair.
 _PRE_IMAGE_HEADER = re.compile(
-    r'^--- (/dev/null|"a/(?:[^"\\]|\\.)*"|a/.*)$'
+    r'^--- (/dev/null|"a/(?:[^"\\]|\\.)*"\t?|a/.*)$'
 )
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -522,6 +521,14 @@ class DiffRanges(dict):
             {normalize_file_path(root_path / k) for k in self.additions_only},
         )
 
+    def restricted(self, keep: set[str]) -> DiffRanges:
+        """Only the files in *keep*, with their deletions and additions-only mark."""
+        return DiffRanges(
+            {k: v for k, v in self.items() if k in keep},
+            {k: v for k, v in self.deletions.items() if k in keep},
+            self.additions_only & keep,
+        )
+
 
 def _parse_unified_diff(diff_text: str) -> DiffRanges:
     """Parse unified diff output into file -> line-range mappings.
@@ -529,6 +536,11 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     Handles the ``@@ -old,count +new,count @@`` hunk header format. The
     result is a plain mapping of new-side ranges that also carries the old
     side of every pure-deletion hunk; see :class:`DiffRanges`.
+
+    In Git output a new file starts only at its ``diff --git`` line, so an
+    edited line that reads like a ``---`` or ``+++`` header stays with its
+    file. A plain unified diff has no such line, so its header pair alone
+    starts the next file.
     """
     ranges: dict[str, list[tuple[int, int]]] = {}
     deletions: dict[str, FileDeletions] = {}
@@ -540,21 +552,22 @@ def _parse_unified_diff(diff_text: str) -> DiffRanges:
     old_file: str | None = None
 
     lines = diff_text.splitlines()
+    git_diff = False
     for index, line in enumerate(lines):
-        file_match = _POST_IMAGE_HEADER.match(line)
-        if file_match:
-            current_file = _diff_header_path(file_match.group(1))
-            if index == 0 or not _PRE_IMAGE_HEADER.match(lines[index - 1]):
-                # No pre-image header for this file: its old side has the
-                # same path, not the previous file's.
-                old_file = current_file
+        # A hunk can itself contain what looks like a --- / +++ pair.
+        # Git marks each new file explicitly. Plain unified diffs need
+        # the header pair alone to switch files.
+        if line.startswith("diff --git "):
+            git_diff = True
+            current_file = None
             continue
-        pre_match = _PRE_IMAGE_HEADER.match(line)
-        if pre_match and index + 1 < len(lines) and _POST_IMAGE_HEADER.match(
-            lines[index + 1]
-        ):
-            old_file = _diff_header_path(pre_match.group(1), "a/")
-            continue
+        if not git_diff or current_file is None:
+            post = _POST_IMAGE_HEADER.match(line)
+            if post:
+                current_file = _diff_header_path(post.group(1))
+                pre = _PRE_IMAGE_HEADER.match(lines[index - 1]) if index else None
+                old_file = _diff_header_path(pre.group(1), "a/") if pre else current_file
+                continue
 
         hunk_match = _HUNK_HEADER.match(line)
         if not hunk_match or current_file is None:
@@ -777,6 +790,7 @@ def compute_file_churn_with_status(
                 "log",
                 f"--since={window_days}.days.ago",
                 f"--max-count={_CHURN_MAX_COMMITS}",
+                "--relative",
                 "--numstat",
                 "--no-renames",
                 "--format=",
@@ -814,6 +828,11 @@ def compute_file_churn_with_status(
 # ---------------------------------------------------------------------------
 # 3. map_changes_to_nodes
 # ---------------------------------------------------------------------------
+
+
+def _first_line(node: GraphNode | NodeInfo) -> int:
+    """The line a definition starts on, its decorators and attributes included."""
+    return (node.line_start or 0) - node.extra.get("lines_above", 0)
 
 
 def map_changes_to_nodes(
@@ -868,7 +887,7 @@ def map_changes_to_nodes(
                 continue
             # Check overlap with any changed range.
             for start, end in ranges:
-                if node.line_start <= end and node.line_end >= start:
+                if _first_line(node) <= end and node.line_end >= start:
                     result.append(node)
                     seen.add(node.qualified_name)
                     break
@@ -944,7 +963,8 @@ def _old_side_nodes(
         return None
     try:
         shown = run_git(
-            ["show", f"{base}:{old_path}"],
+            # "./": the path is relative to the graph's root, as in the diff.
+            ["show", f"{base}:./{old_path}"],
             capture_output=True,
             cwd=repo_root,
             timeout=_GIT_TIMEOUT,
@@ -1256,7 +1276,7 @@ def _review_pure_deletions(
                 and node.line_start is not None
                 and node.line_end is not None
                 and any(
-                    node.line_start <= hunk.anchor < node.line_end
+                    _first_line(node) <= hunk.anchor < node.line_end
                     for hunk in held.hunks
                 )
             )
@@ -1267,7 +1287,7 @@ def _review_pure_deletions(
         for qualified_name, info in old_side.nodes:
             hit = [
                 hunk for hunk in held.hunks
-                if info.line_start <= hunk.old_end
+                if _first_line(info) <= hunk.old_end
                 and info.line_end >= hunk.old_start
             ]
             if not hit:
@@ -1393,16 +1413,18 @@ _DATABRICKS_HEADER = b"# Databricks notebook source"
 
 
 def _blobs_at(repo_root: str, base: str, paths: list[str]) -> dict[str, bytes | None] | None:
-    """The bytes of each repository-relative path at *base*, from one git call.
+    """The bytes of each path at *base*, from one git call.
 
-    A path that held no file at *base* maps to None. None for the whole
+    The paths are relative to the graph's root, which may be a subfolder of
+    the git repository: "./" makes git read them from there, not from the
+    top. A path that held no file at *base* maps to None. None for the whole
     answer means git could not be asked, so nothing is known.
     """
     asked = [path for path in paths if "\n" not in path and "\r" not in path]
     if not asked or not _is_safe_git_ref(base):
         return None
     request = b"".join(
-        base.encode("utf-8") + b":" + os.fsencode(path) + b"\n" for path in asked
+        base.encode("utf-8") + b":./" + os.fsencode(path) + b"\n" for path in asked
     )
     try:
         result = run_git(
@@ -2035,7 +2057,8 @@ def analyze_changes(
 
     Args:
         store: The graph store.
-        changed_files: List of changed file paths.
+        changed_files: Files to review. With a repository root, only diff
+            ranges for these paths count toward the review.
         changed_ranges: Optional pre-parsed diff ranges. If not provided and
             ``repo_root`` is given, they are computed via the detected VCS
             (Git or SVN).
@@ -2112,6 +2135,19 @@ def analyze_changes(
         changed_files = [
             normalize_file_path(_root / fp) for fp in changed_files
         ]
+
+        # Both VCS paths supply a whole-tree diff. Only score edits and
+        # deletions in the requested files. Match relative keys as well,
+        # but keep them as supplied for callers with a relative-path graph.
+        if changed_ranges and changed_files:
+            selected = set(changed_files)
+            if not changed_ranges.keys() <= selected:
+                if not isinstance(changed_ranges, DiffRanges):
+                    changed_ranges = DiffRanges(changed_ranges)
+                changed_ranges = changed_ranges.restricted({
+                    p for p in changed_ranges
+                    if normalize_file_path(_root / p) in selected
+                })
 
     # Computed before the mapping: removed symbols are scored as it runs.
     churn_counts, churn_status = review_churn_counts(repo_root, include_churn)

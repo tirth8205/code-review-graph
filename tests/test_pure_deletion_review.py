@@ -380,6 +380,66 @@ def test_without_the_old_side_a_deletion_between_functions_marks_neither(
     assert _changed(within) == {"first"}
 
 
+def test_explicit_files_scope_both_edits_and_removals(make_repo):
+    from code_review_graph.tools.review import detect_changes_func
+
+    repo, store = make_repo({
+        "one.py": _functions(["gone", "kept"]),
+        "two.py": _functions(["other", "untouched"]),
+    })
+    (repo / "one.py").write_text(_functions(["kept"]), encoding="utf-8")
+    edited = _functions(["other", "untouched"]).replace("x + 1", "x + 9", 1)
+    (repo / "two.py").write_text(edited, encoding="utf-8")
+    incremental_update(repo, store, base="HEAD", changed_files=["one.py", "two.py"])
+
+    # The tool passes pre-parsed ranges. The opposite file must not be scored.
+    removal = detect_changes_func(
+        base="HEAD", repo_root=str(repo), changed_files=["one.py"],
+    )
+    assert _changed(removal) == set()
+    assert set(_removed(removal)) == {"gone"}
+
+    # Other callers let analyze_changes read the diff itself.
+    edit = analyze_changes(store, ["two.py"], repo_root=str(repo), base="HEAD")
+    assert _changed(edit) == {"other"}
+    assert not _removed(edit)
+
+
+def test_scoping_a_diff_keeps_the_marks_of_the_kept_files(make_repo, monkeypatch):
+    import code_review_graph.changes as changes
+    from code_review_graph.constants import normalize_file_path
+
+    diff = _parse_unified_diff(
+        "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n"
+        "@@ -2,2 +1,0 @@\n-a\n-b\n"
+        "diff --git a/two.py b/two.py\n--- a/two.py\n+++ b/two.py\n"
+        "@@ -3,0 +4 @@\n+c\n"
+        "diff --git a/three.py b/three.py\n--- a/three.py\n+++ b/three.py\n"
+        "@@ -1,0 +2 @@\n+d\n"
+    )
+    kept = diff.restricted({"one.py", "two.py"})
+    assert set(kept) == {"one.py", "two.py"}
+    assert set(kept.deletions) == {"one.py"}
+    assert kept.additions_only == {"two.py"}
+
+    # The doc lookup skips an added-lines-only file by its mark, so the
+    # scope filter in analyze_changes must not drop it.
+    repo, store = make_repo({"two.py": _functions(["other"]), "three.py": "x = 1\n"})
+    seen: list[changes.DiffRanges | None] = []
+
+    def spy(*args: object) -> list[tuple[str, str]]:
+        seen.append(args[-1])  # type: ignore[arg-type]
+        return []
+
+    monkeypatch.setattr(changes, "_symbols_gone_since_base", spy)
+    analyze_changes(
+        store, ["two.py"], changed_ranges=diff.remapped(repo), repo_root=str(repo),
+        base="HEAD",
+    )
+    assert seen and seen[0] is not None
+    assert seen[0].additions_only == {normalize_file_path(repo / "two.py")}
+
+
 def test_detect_changes_tool_reports_removed_symbols_in_both_modes(make_repo):
     from code_review_graph.tools.review import detect_changes_func
 
@@ -446,7 +506,10 @@ def test_removed_symbols_stay_inside_the_detect_changes_budget(make_repo):
     # ~120 tokens a row at the documented len/4 estimate, plus the repository
     # path five times over (it is in every qualified name), which is left out
     # here so the number does not depend on where pytest puts its temp dirs.
-    rows = json.dumps(worst["removed_symbols"]).replace(str(repo), "")
+    # Qualified names use forward slashes on Windows too. Escape non-ASCII
+    # paths the same way as the response before removing the quoted prefix.
+    prefix = json.dumps(repo.as_posix())[1:-1]
+    rows = json.dumps(worst["removed_symbols"]).replace(prefix, "")
     assert len(rows) // 4 < 25 * 150
 
 

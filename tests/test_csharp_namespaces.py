@@ -13,6 +13,11 @@ from code_review_graph.parser import CodeParser
 from code_review_graph.scoped_resolver import resolve_scoped_calls
 
 
+def _qn(path: Path, symbol: str) -> str:
+    """Graph identities use forward slashes on every host."""
+    return f"{path.as_posix()}::{symbol}"
+
+
 def _build(root: Path, files: dict[str, str]) -> GraphStore:
     store = GraphStore(root / ".code-review-graph" / "graph.db")
     parser = CodeParser(root)
@@ -264,7 +269,7 @@ def test_namespace_binding(source, caller, expected, tmp_path):
         assert len(calls) == 1
         extra = json.loads(calls[0]["extra"])
         if expected:
-            assert calls[0]["target_qualified"] == f"{tmp_path / 'Case.cs'}::{expected}"
+            assert calls[0]["target_qualified"] == _qn(tmp_path / "Case.cs", expected)
             assert "unresolved_targets" not in extra
         else:
             assert calls[0]["target_qualified"] == extra["csharp_raw_target"]
@@ -303,7 +308,8 @@ class Caller { void Go() { A.Outer.Inner.Run(); B.Outer.Inner.Run(); } }
         contains = store._conn.execute(
             "SELECT source_qualified, target_qualified FROM edges WHERE kind = 'CONTAINS'",
         ).fetchall()
-        assert (f"{tmp_path / 'Case.cs'}::A.Outer", f"{tmp_path / 'Case.cs'}::A.Outer.Inner") in [
+        case = tmp_path / "Case.cs"
+        assert (_qn(case, "A.Outer"), _qn(case, "A.Outer.Inner")) in [
             tuple(row) for row in contains
         ]
 
@@ -331,10 +337,10 @@ def test_initializers_keep_lexical_type_context(
     }) as store:
         calls = store._conn.execute(
             "SELECT * FROM edges WHERE kind = 'CALLS' AND source_qualified = ?",
-            (str(tmp_path / "Caller.cs"),),
+            ((tmp_path / "Caller.cs").as_posix(),),
         ).fetchall()
         assert len(calls) == 1
-        assert calls[0]["target_qualified"] == f"{tmp_path / expected_file}::{expected_name}"
+        assert calls[0]["target_qualified"] == _qn(tmp_path / expected_file, expected_name)
 
 
 @pytest.mark.parametrize("type_name", ["Service?", "global::Other.Service?", "Service<int>?"])
@@ -355,7 +361,7 @@ def test_nullable_receivers_keep_raw_spelling_and_generic_boundaries(tmp_path, t
             assert extra["receiver_type"] == type_name
             assert extra["csharp_raw_target"] == f"{type_name}::Run"
             expected = "Generic.cs" if "<" in type_name else "Service.cs"
-            assert call["target_qualified"] == f"{tmp_path / expected}::Other.Service.Run"
+            assert call["target_qualified"] == _qn(tmp_path / expected, "Other.Service.Run")
             assert "unresolved_targets" not in extra
 
 
@@ -375,7 +381,7 @@ def test_typed_receiver_evidence_and_test_mirrors_follow_each_call(tmp_path, sep
             call for call in _calls(store, "CallerTests.TestRun")
             if json.loads(call["extra"])["csharp_call_kind"] != "constructor"
         ]
-        expected = [f"{tmp_path / (ns + '.cs')}::{ns}.Service.Run" for ns in ("A", "B")]
+        expected = [_qn(tmp_path / f"{ns}.cs", f"{ns}.Service.Run") for ns in ("A", "B")]
         assert [call["target_qualified"] for call in calls] == expected
         mirrors = store._conn.execute(
             "SELECT source_qualified FROM edges WHERE kind = 'TESTED_BY' "
@@ -418,7 +424,7 @@ def test_partial_type_methods_keep_their_declaring_file(tmp_path, nested):
     }) as store:
         for caller in ("A.C.Inner.Go" if nested else "A.C.Go", "Consumer.Go"):
             assert _calls(store, caller)[0]["target_qualified"] == (
-                f"{tmp_path / 'Second.cs'}::A.C.Run"
+                _qn(tmp_path / "Second.cs", "A.C.Run")
             )
 
 
@@ -444,7 +450,7 @@ def test_generic_partial_lookup_preserves_declaring_arity(tmp_path, parameters, 
         expected_file = "Second.cs" if split else "First.cs"
         assert len(calls) == 2
         assert all(
-            call["target_qualified"] == f"{tmp_path / expected_file}::App.Box.Run"
+            call["target_qualified"] == _qn(tmp_path / expected_file, "App.Box.Run")
             for call in calls
         )
 
@@ -457,7 +463,7 @@ def test_nested_caller_uses_generic_partial_enclosing_type(tmp_path):
         "Plain.cs": "namespace App; partial class Box { public static void Run() {} }",
     }) as store:
         call, = _calls(store, "App.Box.Inner.Go")
-        assert call["target_qualified"] == f"{tmp_path / 'Second.cs'}::App.Box.Run"
+        assert call["target_qualified"] == _qn(tmp_path / "Second.cs", "App.Box.Run")
 
 
 def test_generic_reference_is_not_erased_to_a_non_generic_declaration(tmp_path):
@@ -469,7 +475,7 @@ def test_generic_reference_is_not_erased_to_a_non_generic_declaration(tmp_path):
         call = _calls(store, "C.Go")[0]
         # Arity selects the declaration the reference names; the separate
         # non-generic ``I`` stays out of reach, and the spelling is retained.
-        assert call["target_qualified"] == f"{tmp_path / 'Generic.cs'}::A.I.Run"
+        assert call["target_qualified"] == _qn(tmp_path / "Generic.cs", "A.I.Run")
         assert json.loads(call["extra"])["receiver_scope"] == "I<int>"
 
 
@@ -501,7 +507,7 @@ def test_file_scoped_namespace_and_typed_receiver(tmp_path, using):
         "Other.cs": "namespace Other; class Service { public void Run() {} }",
     }) as store:
         assert _calls(store, "Consumer.C.Go")[0]["target_qualified"] == (
-            f"{tmp_path / 'Other.cs'}::Other.Service.Run"
+            _qn(tmp_path / "Other.cs", "Other.Service.Run")
         )
 
 
@@ -680,11 +686,11 @@ def test_upgrade_retries_only_failed_files_and_bypasses_unchanged_hash(tmp_path,
             upgraded = incremental_update(tmp_path, store, changed_files=[])
             assert upgraded["identity_rebuild"]
             assert set(attempts) == {"Good.cs", "Bad.cs"}
-            run = store.get_node(f"{tmp_path / 'Good.cs'}::Good.C.Run")
+            run = store.get_node(_qn(tmp_path / "Good.cs", "Good.C.Run"))
             assert run is not None and run.extra["csharp_static"]
-            assert store.get_node(f"{tmp_path / 'Good.cs'}::C.Run") is None
+            assert store.get_node(_qn(tmp_path / "Good.cs", "C.Run")) is None
             call = store._conn.execute("SELECT * FROM edges WHERE kind = 'CALLS'").fetchone()
-            assert call["target_qualified"] == f"{tmp_path / 'Good.cs'}::Good.C.Run"
+            assert call["target_qualified"] == _qn(tmp_path / "Good.cs", "Good.C.Run")
             assert json.loads(call["extra"])["csharp_containing_type"] == "Good.C"
             attempts.clear()
             retried = incremental_update(tmp_path, store, changed_files=[])
@@ -693,8 +699,8 @@ def test_upgrade_retries_only_failed_files_and_bypasses_unchanged_hash(tmp_path,
         recovered = incremental_update(tmp_path, store, changed_files=[])
         assert recovered["files_updated"] == 1
         assert store.get_metadata("csharp_identity_pending_files") == "[]"
-        assert store.get_node(f"{tmp_path / 'Bad.cs'}::Bad.C.Run") is not None
-        assert store.get_node(f"{tmp_path / 'Bad.cs'}::C.Run") is None
+        assert store.get_node(_qn(tmp_path / "Bad.cs", "Bad.C.Run")) is not None
+        assert store.get_node(_qn(tmp_path / "Bad.cs", "C.Run")) is None
 
 
 def test_mixed_cpp_csharp_identity_retries_preserve_both_checkpoints(tmp_path):
@@ -759,7 +765,7 @@ def test_escaped_identifier_calls_bind_to_their_declaration(tmp_path, call):
         "namespace App { class C { void @Run() {} void Go() { " + call + " } } }"
     }) as store:
         found, = _calls(store, "App.C.Go")
-        assert found["target_qualified"] == f"{tmp_path / 'Case.cs'}::App.C.Run"
+        assert found["target_qualified"] == _qn(tmp_path / "Case.cs", "App.C.Run")
         assert "@" not in json.loads(found["extra"])["csharp_raw_target"]
 
 
@@ -791,7 +797,7 @@ def test_outward_lookup_still_reaches_an_enclosing_static_without_bases(tmp_path
     }) as store:
         # Outer's own base does not hide Outer.Run, which Outer declares.
         found, = _calls(store, "App.Outer.Inner.Go")
-        assert found["target_qualified"] == f"{tmp_path / 'Case.cs'}::App.Outer.Run"
+        assert found["target_qualified"] == _qn(tmp_path / "Case.cs", "App.Outer.Run")
 
 
 @pytest.mark.parametrize(("declaration", "expected"), [
@@ -810,7 +816,7 @@ def test_typed_receiver_resolves_its_type_where_the_field_is_declared(
         "void Go() { s.Run(); } } } }"
     }) as store:
         found, = _calls(store, "App.Outer.Inner.Go")
-        assert found["target_qualified"] == f"{tmp_path / 'Case.cs'}::{expected}"
+        assert found["target_qualified"] == _qn(tmp_path / "Case.cs", expected)
 
 
 def test_typed_receiver_declared_in_the_calling_type_still_uses_its_scope(tmp_path):
@@ -820,7 +826,7 @@ def test_typed_receiver_declared_in_the_calling_type_still_uses_its_scope(tmp_pa
         "void Go() { s.Run(); } } } }"
     }) as store:
         found, = _calls(store, "App.Outer.Inner.Go")
-        assert found["target_qualified"] == f"{tmp_path / 'Case.cs'}::App.Outer.Inner.Service.Run"
+        assert found["target_qualified"] == _qn(tmp_path / "Case.cs", "App.Outer.Inner.Service.Run")
 
 
 class _FailingConnection:
@@ -876,7 +882,7 @@ def test_interrupted_binding_pass_leaves_nothing_half_written(tmp_path, fragment
         assert [tuple(row) for row in after] == [tuple(row) for row in before]
         assert store.get_metadata("csharp_flows_dirty") is None
         resolve_scoped_calls(store, tmp_path)
-        target = f"{tmp_path / 'Other.cs'}::Other.Service.Run"
+        target = _qn(tmp_path / "Other.cs", "Other.Service.Run")
         assert target in {row[0] for row in store._conn.execute(
             "SELECT target_qualified FROM edges WHERE kind = 'CALLS'",
         )}
