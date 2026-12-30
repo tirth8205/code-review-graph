@@ -301,3 +301,53 @@ end
     assert not store._conn.in_transaction
     assert any(e.kind == "CALLS" for e in store.get_edges_by_target(target))
     assert any(e.kind == "TESTED_BY" for e in store.get_edges_by_source(target))
+
+
+def test_module_self_calls_link_in_the_file(tmp_path, store):
+    path = _write(tmp_path, "self.ex", """defmodule U do
+  def direct(x), do: __MODULE__.helper(x)
+  def piped(x), do: x |> __MODULE__.helper()
+  def hidden(x), do: __MODULE__.secret(x)
+  def helper(x), do: x
+  defp secret(x), do: x
+  defmodule Inner do
+    def go(x), do: __MODULE__.run(x)
+    def run(x), do: x
+  end
+end
+""")
+    _build(tmp_path, store)
+    helper = f"{path}::U.helper"
+    assert _calls(store, f"{path}::U.direct") == {helper}
+    assert _calls(store, f"{path}::U.piped") == {helper}
+    # A remote call cannot reach a private function, so it stays unlinked.
+    assert _calls(store, f"{path}::U.hidden") == {"U.secret"}
+    assert _calls(store, f"{path}::U.Inner.go") == {f"{path}::U.Inner.run"}
+
+
+def test_forget_keeps_links_to_other_modules(tmp_path, store):
+    from code_review_graph.forget import forget_files
+
+    money = _write(tmp_path, "lib/money.ex", MONEY)
+    tax = _write(tmp_path, "lib/tax.ex", "defmodule Shop.Tax do\n  def calc(x), do: x\nend\n")
+    user = _write(tmp_path, "lib/user.ex", """defmodule User do
+  alias Shop.{Money, Tax}
+  def go(x), do: {Money.round(x), Tax.calc(x)}
+end
+""")
+    _build(tmp_path, store)
+    go = f"{user}::User.go"
+    calc = f"{tax}::Shop.Tax.calc"
+    assert _calls(store, go) == {f"{money}::Shop.Money.round", calc}
+
+    def check():
+        assert _calls(store, go) == {"Shop.Money.round", calc}
+        imports = {e.target_qualified for e in store.get_edges_by_source(user)
+                   if e.kind == "IMPORTS_FROM"}
+        assert imports == {"Shop.Money", tax}
+        assert store.get_impact_radius([tax], max_depth=1)["impacted_files"] == [user]
+
+    forget_files(store, tmp_path, [money])
+    check()
+    assert not incremental_update(tmp_path, store, changed_files=[])["errors"]
+    check()

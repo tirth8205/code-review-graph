@@ -13898,8 +13898,16 @@ class CodeParser:
         extra: dict = {}
         if dotted:
             left = node.children[0].child_by_field_name("left")
+            module = None
             if left and left.type == "alias":
                 module = self._elixir_expand(left.text.decode("utf-8", errors="replace"), aliases)
+            elif (
+                left and left.type == "identifier" and left.text == b"__MODULE__"
+                and enclosing_class
+            ):
+                # ``__MODULE__.fun(x)`` calls a public function of this module.
+                module = enclosing_class
+            if module:
                 target = f"{module}.{ident}"
                 parent = node.parent
                 op = parent.child_by_field_name("operator") if parent else None
