@@ -487,3 +487,336 @@ def test_ambiguous_and_not_found_exit_codes_pass_through(code, tmp_path):
     )
 
     assert result.returncode == code, result.stderr
+
+
+# --- Every command, and what it is turned into -------------------------------
+
+#: What is typed, and the CLI arguments it must become (``--repo`` goes last).
+FORWARDED = [
+    (["status"], ["status", "--json"]),
+    (["search", "save"], ["search", "save", "--limit", "20"]),
+    (
+        ["search", "save", "--limit", "5", "--kind", "Class"],
+        ["search", "save", "--kind", "Class", "--limit", "5"],
+    ),
+    (["query", "file_summary", "app.py"], ["query", "file_summary", "app.py"]),
+    (
+        ["impact"],
+        ["impact", "--depth", "2", "--max-results", "500", "--base", "HEAD~1"],
+    ),
+    (
+        ["impact", "--files", "a.py", "b.py", "--depth", "1", "--max-results", "9",
+         "--base", "main"],
+        ["impact", "--files", "a.py", "b.py", "--depth", "1", "--max-results", "9",
+         "--base", "main"],
+    ),
+    (["detect-changes"], ["detect-changes", "--base", "HEAD~1"]),
+    (
+        ["detect-changes", "--verify", "--churn", "--brief", "--base", "main"],
+        ["detect-changes", "--base", "main", "--brief", "--churn", "--verify"],
+    ),
+    (["architecture"], ["architecture", "--detail-level", "minimal"]),
+    (
+        ["architecture", "--detail-level", "standard"],
+        ["architecture", "--detail-level", "standard"],
+    ),
+    (["flows"], ["flows", "--sort", "criticality", "--limit", "50"]),
+    (
+        ["flows", "--sort", "name", "--limit", "3", "--kind", "Test"],
+        ["flows", "--sort", "name", "--limit", "3", "--kind", "Test"],
+    ),
+    (["flow", "--id", "7"], ["flow", "--id", "7"]),
+    (["flow", "--name", "main", "--source"], ["flow", "--name", "main", "--source"]),
+    (["communities"], ["communities", "--sort", "size", "--min-size", "0"]),
+    (
+        ["communities", "--sort", "cohesion", "--min-size", "4"],
+        ["communities", "--sort", "cohesion", "--min-size", "4"],
+    ),
+    (["community", "--id", "2"], ["community", "--id", "2"]),
+    (["community", "--name", "db", "--members"], ["community", "--name", "db", "--members"]),
+    (["large-functions"], ["large-functions", "--min-lines", "50", "--limit", "50"]),
+    (
+        ["large-functions", "--min-lines", "80", "--limit", "4", "--kind", "Test",
+         "--path", "src/"],
+        ["large-functions", "--min-lines", "80", "--limit", "4", "--kind", "Test",
+         "--path", "src/"],
+    ),
+    (
+        ["refactor", "rename", "--old-name", "save", "--new-name", "store"],
+        ["refactor", "rename", "--old-name", "save", "--new-name", "store"],
+    ),
+    (
+        ["refactor", "dead_code", "--kind", "Function", "--path", "src/"],
+        ["refactor", "dead_code", "--kind", "Function", "--path", "src/"],
+    ),
+    (["refactor", "suggest"], ["refactor", "suggest"]),
+]
+
+
+def _commands(parser: argparse.ArgumentParser) -> set[str]:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return set(action.choices)
+    raise AssertionError("no subcommands")
+
+
+def test_the_table_of_forwarded_commands_leaves_none_out():
+    wrapper = _load_wrapper()
+
+    assert {typed[0] for typed, _ in FORWARDED} == wrapper.READ_ONLY_COMMANDS
+    assert _commands(wrapper._build_parser()) == wrapper.READ_ONLY_COMMANDS
+
+
+@pytest.mark.parametrize(
+    ("typed", "forwarded"), FORWARDED, ids=[" ".join(typed) for typed, _ in FORWARDED],
+)
+def test_each_command_means_the_same_to_the_cli(typed, forwarded, tmp_path):
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args(typed)
+
+    command = wrapper._command_args(args, tmp_path)
+
+    assert command == [*forwarded, "--repo", str(tmp_path)]
+    # The real CLI reads each value back as it was typed. None was left out.
+    asked = {name: value for name, value in vars(args).items() if value is not None}
+    understood = vars(cli.build_parser().parse_args(command))
+    assert {name: understood[name] for name in asked} == asked
+
+
+# --- Running the wrapper in this process -------------------------------------
+
+
+@pytest.fixture
+def wrapped(tmp_path, monkeypatch, capsys):
+    """Run ``main`` as if typed: its exit code and what it wrote to stderr."""
+    wrapper = _load_wrapper()
+
+    def run(*argv: str) -> tuple[int, str]:
+        monkeypatch.setattr(sys, "argv", [str(WRAPPER), *argv])
+        try:
+            code = wrapper.main()
+        except SystemExit as stop:
+            code = stop.code
+        return code, capsys.readouterr().err
+
+    run.module = wrapper
+    return run
+
+
+@pytest.fixture
+def recorder(tmp_path, monkeypatch):
+    """A stand-in CLI that writes down how it was started, and the note it writes."""
+    note = tmp_path / "started.json"
+    program = tmp_path / "bin" / "code-review-graph"
+    program.parent.mkdir()
+    program.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "with open(os.environ['STARTED'], 'w') as out:\n"
+        "    json.dump({'argv': sys.argv, 'cwd': os.getcwd(),\n"
+        "               'read_only': os.environ.get('CRG_READ_ONLY')}, out)\n",
+        encoding="utf-8",
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("STARTED", str(note))
+    monkeypatch.delenv("CRG_BIN", raising=False)
+    monkeypatch.delenv("CRG_READ_ONLY", raising=False)
+    return program, note
+
+
+def _repo(path: Path, marker: str = ".git") -> Path:
+    (path / marker).mkdir(parents=True)
+    return path.resolve()
+
+
+#: Commands the wrapper knows, asked for in a way it must refuse.
+REFUSED = [
+    [],
+    ["query", "delete", "save"],
+    ["query", "callers_of"],
+    ["query", "path_to", "save"],
+    ["query", "callers_of", "save", "--depth", "two"],
+    ["search"],
+    ["search", "save", "--detail-level", "full"],
+    ["search", "save", "--limit", "many"],
+    ["search", "save", "--kind", "DocSection"],
+    ["impact", "--files"],
+    ["detect-changes", "--details", "all"],
+    ["architecture", "--detail-level", "terse"],
+    ["flows", "--sort", "size"],
+    ["flow"],
+    ["flow", "--id", "1", "--name", "main"],
+    ["communities", "--sort", "criticality"],
+    ["community"],
+    ["community", "--id", "1", "--name", "db"],
+    ["large-functions", "--kind", "Type"],
+    ["refactor"],
+    ["refactor", "apply"],
+    ["status", "--data-dir", "elsewhere"],
+]
+
+
+@pytest.mark.parametrize("argv", REFUSED, ids=" ".join)
+def test_a_wrong_argument_stops_before_the_cli_runs(argv, wrapped, recorder, tmp_path, monkeypatch):
+    program, note = recorder
+    monkeypatch.setenv("CRG_BIN", str(program))
+    monkeypatch.chdir(_repo(tmp_path / "repo"))
+
+    code, err = wrapped(*argv)
+
+    assert code == 2
+    assert "error:" in err
+    assert not note.exists()
+
+
+def test_every_command_that_is_not_read_only_is_refused(wrapped, recorder, tmp_path, monkeypatch):
+    program, note = recorder
+    monkeypatch.setenv("CRG_BIN", str(program))
+    monkeypatch.chdir(_repo(tmp_path / "repo"))
+    others = _commands(cli.build_parser()) - wrapped.module.READ_ONLY_COMMANDS
+
+    assert {"build", "update", "install", "uninstall", "forget", "embed", "wiki"} <= others
+    for command in sorted(others):
+        code, err = wrapped(command)
+        assert (code, f"invalid choice: '{command}'" in err) == (2, True)
+    assert not note.exists()
+
+
+def test_a_command_off_the_read_only_list_is_refused_a_second_time(
+    wrapped, recorder, tmp_path, monkeypatch,
+):
+    """Adding a command to the parser alone does not let it run."""
+    program, note = recorder
+    monkeypatch.setenv("CRG_BIN", str(program))
+    monkeypatch.setattr(wrapped.module, "READ_ONLY_COMMANDS", {"search"})
+
+    assert wrapped("status", "--repo", str(_repo(tmp_path / "repo"))) == (
+        2, "Unsupported command: status\n",
+    )
+    assert not note.exists()
+
+
+# --- Which program runs, and how ---------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a script through its shebang")
+def test_the_cli_starts_read_only_in_the_repository_root(
+    wrapped, recorder, tmp_path, monkeypatch,
+):
+    program, note = recorder
+    repo = _repo(tmp_path / "repo")
+    monkeypatch.setenv("CRG_BIN", f"  {program}  ")
+
+    assert wrapped("status", "--repo", str(repo)) == (0, "")
+
+    assert json.loads(note.read_text()) == {
+        "argv": [str(program), "status", "--json", "--repo", str(repo)],
+        "cwd": str(repo),
+        "read_only": "1",
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a script through its shebang")
+@pytest.mark.parametrize("override", [None, "", "   "])
+def test_without_crg_bin_the_program_on_path_runs(
+    override, wrapped, recorder, tmp_path, monkeypatch,
+):
+    program, note = recorder
+    monkeypatch.setenv("PATH", str(program.parent))
+    if override is not None:
+        monkeypatch.setenv("CRG_BIN", override)
+
+    assert wrapped("status", "--repo", str(_repo(tmp_path / "repo"))) == (0, "")
+
+    assert json.loads(note.read_text())["argv"][0] == str(program)
+
+
+def test_crg_bin_wins_over_the_program_on_path(recorder, monkeypatch):
+    program, _ = recorder
+    monkeypatch.setenv("PATH", str(program.parent))
+    monkeypatch.setenv("CRG_BIN", "/opt/other crg")
+
+    assert _load_wrapper()._crg_command() == ["/opt/other crg"]
+
+
+def test_no_program_at_all_says_what_to_do(wrapped, recorder, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing-here"))
+
+    assert wrapped("status", "--repo", str(_repo(tmp_path / "repo"))) == (
+        127,
+        "CRG fallback unavailable: code-review-graph is not on PATH; "
+        "install it or set CRG_BIN to its executable\n",
+    )
+
+
+def test_a_crg_bin_that_has_gone_is_reported_not_raised(wrapped, recorder, tmp_path, monkeypatch):
+    gone = tmp_path / "gone"
+    monkeypatch.setenv("CRG_BIN", str(gone))
+
+    code, err = wrapped("status", "--repo", str(_repo(tmp_path / "repo")))
+
+    assert code == 127
+    assert err.startswith("CRG fallback unavailable: ")
+    assert "Traceback" not in err
+
+
+# --- Finding the repository --------------------------------------------------
+
+
+@pytest.mark.parametrize("marker", [".git", ".svn", ".code-review-graph"])
+def test_the_nearest_marked_folder_is_the_repository(marker, tmp_path):
+    """A project inside another one keeps its own graph."""
+    _repo(tmp_path / "outer")
+    inner = _repo(tmp_path / "outer" / "inner", marker)
+    deep = inner / "pkg" / "sub"
+    deep.mkdir(parents=True)
+
+    assert _load_wrapper()._resolve_repo(str(deep)) == inner
+
+
+def test_a_tilde_in_repo_is_the_home_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    repo = _repo(tmp_path / "work")
+
+    assert _load_wrapper()._resolve_repo("~/work") == repo
+
+
+def test_without_repo_git_finds_the_root_from_a_folder_below_it(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    deep = repo / "pkg" / "sub"
+    deep.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=60)
+    monkeypatch.chdir(deep)
+
+    assert _load_wrapper()._resolve_repo(None) == repo.resolve()
+
+
+def test_a_repo_folder_that_is_not_there_is_reported(wrapped, recorder, tmp_path):
+    missing = tmp_path.resolve() / "missing"
+
+    assert wrapped("status", "--repo", str(missing)) == (
+        127, f"CRG fallback unavailable: Repository directory does not exist: {missing}\n",
+    )
+
+
+def test_outside_a_repository_it_asks_for_repo(wrapped, recorder, tmp_path, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve()))
+    monkeypatch.chdir(plain)
+
+    assert wrapped("status") == (
+        127,
+        "CRG fallback unavailable: Current directory is not inside a Git repository; "
+        "pass --repo\n",
+    )
+
+
+def test_without_git_it_says_the_root_cannot_be_found(wrapped, recorder, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing-here"))
+    monkeypatch.chdir(_repo(tmp_path / "repo"))
+
+    assert wrapped("status") == (
+        127, "CRG fallback unavailable: Could not resolve the repository root with Git\n",
+    )
