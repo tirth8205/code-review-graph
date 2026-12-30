@@ -187,7 +187,10 @@
   variable that has the same name as an imported or file-level function no
   longer links to that function (#1355). The call stays unresolved. When a
   nested function or class of that name hides it, the call links to the
-  nested one. Files take this up when they next change, or on a full build.
+  nested one. When a nested function imports the name itself, the call links
+  to the import. In JavaScript and TypeScript, a default value such as
+  `value = skip()` calls the parameter `skip`, not an import of that name.
+  Files take this up when they next change, or on a full build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
@@ -336,7 +339,11 @@
   because its parser had only 5 seconds to load. It has 20 now, and the warning
   names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
   still cannot be loaded, `update` keeps what the graph holds for the changed
-  files and reports them, instead of removing them from the graph. `watch`
+  files and reports them, instead of removing them from the graph. That holds
+  too when the file still gave a part result: a SQL file, or a Vue, Svelte or
+  notebook file whose script or cell grammar did not load. A file whose own
+  grammars loaded is still stored when only a file it imports cannot be read.
+  `watch`
   logs such a file and keeps running, and later updates do not try it again
   only because it failed.
 - `detect-changes` and the review tools now count a decorator, attribute or
@@ -354,7 +361,8 @@
   the call went to `handler.ts::run`, which either does not exist or is another
   export. `export { createHandler as default }`, `export { default } from` and
   `export { default as run } from` are followed as well. A default export
-  without a name, such as `export default () => 1`, stays unresolved.
+  without a name, such as `export default () => 1`, stays unresolved, even when
+  the module also exports a function with the importing file's name.
   `export *` never passes on a default export, and a module object exported
   as default (`import * as ns`, `require`) is not taken for one of its
   functions. The parser epoch is now 2, so the next `update` parses every file
