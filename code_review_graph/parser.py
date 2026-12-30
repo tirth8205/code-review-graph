@@ -17737,6 +17737,11 @@ class CodeParser:
         docstring = self._get_docstring_summary(child, language)
         if docstring:
             extra["docstring"] = docstring
+        if (
+            language in ("java", "python", "tsx", "typescript")
+            and self._has_non_plain_base(child, language)
+        ):
+            extra["non_plain_base"] = True
 
         node = NodeInfo(
             kind="Class",
@@ -17774,6 +17779,10 @@ class CodeParser:
             inheritance_extra = {}
             if language == "java" and import_map is not None:
                 inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
+            elif import_map is not None and language in ("python", "tsx", "typescript"):
+                orig_name = import_map.get(f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{base}")
+                if orig_name:
+                    inheritance_extra["imported_name"] = orig_name
             edges.append(EdgeInfo(
                 kind="INHERITS",
                 source=self._qualify(
@@ -25877,6 +25886,60 @@ class CodeParser:
                 if child.type == "->" and i + 1 < len(node.children):
                     return node.children[i + 1].text.decode("utf-8", errors="replace")
         return None
+
+    @staticmethod
+    def _has_non_plain_base(node, language: str) -> bool:
+        """Whether a class declares a superclass expression that is not a plain name.
+
+        Examples: TypeScript ``extends b.Base`` or ``extends withLog(Base)``,
+        Java ``extends p.Base``, or Python ``class C(mod.Base):`` / ``class C(make()):``.
+        """
+        if language in ("typescript", "tsx"):
+            clauses = []
+            for child in node.children:
+                if child.type == "class_heritage":
+                    clauses.extend(child.children)
+                else:
+                    clauses.append(child)
+            for clause in clauses:
+                if clause.type != "extends_clause":
+                    continue
+                for sub in clause.children:
+                    if not sub.is_named or sub.type == "type_arguments":
+                        continue
+                    if sub.type in ("identifier", "type_identifier"):
+                        continue
+                    if sub.type == "generic_type" and any(
+                        part.type == "type_identifier" for part in sub.children
+                    ):
+                        continue
+                    return True
+            return False
+        if language == "java":
+            for child in node.children:
+                if child.type != "superclass":
+                    continue
+                for sub in child.children:
+                    if not sub.is_named:
+                        continue
+                    if sub.type == "type_identifier":
+                        continue
+                    if sub.type == "generic_type" and any(
+                        part.type == "type_identifier" for part in sub.children
+                    ):
+                        continue
+                    return True
+            return False
+        if language == "python":
+            for child in node.children:
+                if child.type != "argument_list":
+                    continue
+                for arg in child.children:
+                    if not arg.is_named or arg.type in ("identifier", "keyword_argument"):
+                        continue
+                    return True
+            return False
+        return False
 
     def _get_bases(self, node, language: str, source: bytes) -> list[str]:
         """Extract base classes / implemented interfaces."""

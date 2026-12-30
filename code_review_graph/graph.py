@@ -3497,8 +3497,12 @@ class GraphStore:
         inherited = inheritance.inherited_method(owner, bare_name)
         if inherited is not None:
             return [inherited], owner
-        if _is_super_call(edge_extra, caller_language):
-            # The parent is outside the graph, such as Java's ``Object``. No
+        if (
+            _is_super_call(edge_extra, caller_language)
+            and inheritance.parent_chain_ends_outside_graph(owner)
+        ):
+            # The parent chain ends outside the graph (implicit ``Object`` or
+            # an unknown plain parent name matching no class in the graph). No
             # method here answers, not even the override itself.
             return [], None
         if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
@@ -4681,9 +4685,9 @@ class GraphStore:
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
-                # ``super.clone()`` with the parent outside the graph: record
-                # that nothing here answers it, so ``callers_of`` does not
-                # offer a same-named method in its place.
+                # ``super.clone()`` whose parent chain ends outside the graph:
+                # record that nothing here answers it, so ``callers_of`` does
+                # not offer a same-named method in its place.
                 super_settled = not supported and _is_super_call(
                     edge_extra, caller_language,
                 )

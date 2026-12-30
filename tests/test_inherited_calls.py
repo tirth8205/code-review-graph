@@ -1131,3 +1131,115 @@ def test_a_javascript_super_call_keeps_its_same_file_match(tmp_path):
     assert "unresolved_targets" not in row["extra"]
     assert {r["name"] for r in callers["results"]} == {"render"}
     assert f"{root}/app.js::Base" not in dead
+
+
+def test_super_call_keeps_fallback_when_ts_extends_is_not_a_plain_name(tmp_path):
+    """``extends b.Base`` (namespace import) and ``extends withLog(Base)``
+    (mixin) are not plain parent names, so ``super.other()`` must not be
+    settled as empty: import evidence still links to ``Base.other``,
+    ``callers_of`` finds the caller, and ``Base`` is not reported dead (#1373)."""
+    for label, child_source in (
+        (
+            "namespace",
+            "import * as b from './base';\n\n"
+            "export class C extends b.Base {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+        (
+            "mixin",
+            "import { Base, withLog } from './base';\n\n"
+            "export class C extends withLog(Base) {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+        (
+            "renamed",
+            "import { Base as B } from './base';\n\n"
+            "export class C extends B {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+    ):
+        case_root = (tmp_path / label).resolve()
+        store = _build(case_root, {
+            "base.ts": (
+                "export class Base {\n"
+                "  other() { return 1; }\n"
+                "}\n"
+                "export function withLog<T>(cls: T): T { return cls; }\n"
+            ),
+            "c.ts": child_source,
+        })
+        try:
+            row = _call_from(store, "c.ts::C.run", "other")
+            callers = query_graph(
+                "callers_of", f"{case_root}/base.ts::Base.other", str(case_root),
+            )
+            dead = {node["qualified_name"] for node in find_dead_code(store)}
+        finally:
+            store.close()
+
+        assert row["target"] == f"{case_root}/base.ts::Base.other", (label, row)
+        assert "unresolved_targets" not in row["extra"], (label, row)
+        assert {r["name"] for r in callers["results"]} == {"run"}, (label, callers)
+        assert f"{case_root}/base.ts::Base" not in dead, (label, dead)
+
+
+def test_super_call_keeps_fallback_for_ts_barrel_and_java_wildcard_parent(tmp_path):
+    """When an unknown parent's short name matches a class in the graph — such
+    as a TypeScript barrel re-export or a Java ``import p.*;`` — ``super`` must
+    not be settled as empty: ``callers_of`` still finds the caller and the
+    parent class is not reported dead (#1373)."""
+    ts_root = (tmp_path / "ts_barrel").resolve()
+    ts_store = _build(ts_root, {
+        "models/base.ts": "export class Base {\n  other() { return 1; }\n}\n",
+        "models/index.ts": "export * from './base';\n",
+        "c.ts": (
+            "import { Base } from './models';\n\n"
+            "export class C extends Base {\n"
+            "  run() { return super.other(); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        ts_row = _call_from(ts_store, "c.ts::C.run", "other")
+        ts_callers = query_graph(
+            "callers_of", f"{ts_root}/models/base.ts::Base.other", str(ts_root),
+        )
+        ts_dead = {node["qualified_name"] for node in find_dead_code(ts_store)}
+    finally:
+        ts_store.close()
+
+    assert "unresolved_targets" not in ts_row["extra"], ts_row
+    assert {r["name"] for r in ts_callers["results"]} == {"run"}, ts_callers
+    assert f"{ts_root}/models/base.ts::Base" not in ts_dead
+
+    java_root = (tmp_path / "java_wildcard").resolve()
+    java_store = _build(java_root, {
+        "p/Base.java": (
+            "package p;\n"
+            "public class Base {\n"
+            "  public int other() { return 1; }\n"
+            "}\n"
+        ),
+        "q/C.java": (
+            "package q;\n"
+            "import p.*;\n"
+            "public class C extends Base {\n"
+            "  public int run() { return super.other(); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        java_row = _call_from(java_store, "q/C.java::C.run", "other")
+        java_callers = query_graph(
+            "callers_of", f"{java_root}/p/Base.java::Base.other", str(java_root),
+        )
+        java_dead = {node["qualified_name"] for node in find_dead_code(java_store)}
+    finally:
+        java_store.close()
+
+    assert "unresolved_targets" not in java_row["extra"], java_row
+    assert {r["name"] for r in java_callers["results"]} == {"run"}, java_callers
+    assert f"{java_root}/p/Base.java::Base" not in java_dead

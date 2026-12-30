@@ -208,12 +208,18 @@
   A commit with no such file is marked `no_seed` and counted, never scored.
 - A call to the parent's method through `super` links to the parent's method
   (#1369). In Java and TypeScript, `super.run()` used to link a method to
-  itself, and in Python `super().run()` linked to nothing. When the parent is
-  outside the graph, such as Java's `Object`, the call stays unresolved and is
-  never taken for a method of the same name. So does `super` in a Java
-  anonymous class, a TypeScript class expression or an object literal, since
-  the outer class's parent is not what it means. JavaScript keeps its old
-  same-file match. Run `build` to fix a graph you already have.
+  itself, and in Python `super().run()` linked to nothing. When the parent
+  chain is known to end outside the graph — no parent (such as Java's `Object`)
+  or an unknown plain parent name that matches no class in the graph (such as
+  `Error` or `Exception`) — the call stays unresolved and is never taken for a
+  method of the same name. When an unknown parent name matches a class in the
+  graph or the `extends` clause is not a plain name (such as `extends b.Base`,
+  a renamed import, a barrel re-export, Java `import p.*`, or a mixin), the
+  call keeps the usual import and `callers_of` fallback. So does `super` in a
+  Java anonymous class, a TypeScript class expression or an object literal
+  stay unresolved with no candidates, since the outer class's parent is not
+  what it means. JavaScript keeps its old same-file match. Run `build` to fix a
+  graph you already have.
 
 ### Security
 
