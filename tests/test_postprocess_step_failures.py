@@ -252,6 +252,26 @@ def test_an_sqlite_error_is_reported_and_stops_no_other_step(
     assert repo.derived() == healthy
 
 
+@pytest.mark.parametrize("step", [
+    pytest.param(step, id=name, marks=() if name in ("signatures", "search") else (
+        pytest.mark.xfail(
+            strict=True, raises=AssertionError,
+            reason="after an SQLite error the next update says 'ok' and does not do the "
+            "lost step again; only `postprocess` or `build` does",
+        )
+    ))
+    for name, step in STEPS.items()
+])
+def test_the_next_update_repairs_a_step_lost_to_an_sqlite_error(
+    repo, monkeypatch, tmp_path, step,
+):
+    with monkeypatch.context() as patch:
+        _break(patch, step, "build", DISK_ERROR)
+        assert repo.build()["status"] == "partial"
+    repo.update()
+    assert repo.derived() == repo.healthy(monkeypatch, tmp_path)
+
+
 @ALL_STEPS
 @MODES
 def test_a_step_that_lost_the_write_lock_is_done_by_the_next_update(
