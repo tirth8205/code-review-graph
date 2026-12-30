@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .constants import crg_home, env_float, python_cli_args, release_os_memory
+from .watch_observer import make_observer
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +426,141 @@ def save_config(config: DaemonConfig, path: Path | None = None) -> None:
     logger.info("Config saved to %s", config_path)
 
 
+# ``add`` and ``remove`` edit the file itself rather than rewriting it from
+# :func:`load_config`, which leaves out every repo it cannot watch right now
+# (a drive that isn't mounted, a duplicate alias). Rewriting from that view
+# deleted those repos for good, along with the user's comments.
+_REPOS_HEADER = re.compile(r"\s*\[\[\s*repos\s*\]\]\s*(#.*)?\s*")
+
+
+def _is_blank_or_comment(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _repos_table_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """Line ranges ``[start, end)`` of each ``[[repos]]`` table, in file order.
+
+    A table runs from the comment lines right above its header to the next
+    table header, less the comments right above that one, which belong to
+    the next table. Blank lines after the table go with it.
+    """
+    spans: list[tuple[int, int]] = []
+    for header, line in enumerate(lines):
+        if not _REPOS_HEADER.fullmatch(line):
+            continue
+        start = header
+        while start > 0 and lines[start - 1].lstrip().startswith("#"):
+            start -= 1
+        end = header + 1
+        while end < len(lines) and not lines[end].lstrip().startswith("["):
+            end += 1
+        trailing = end
+        while trailing > header + 1 and _is_blank_or_comment(lines[trailing - 1]):
+            trailing -= 1
+        while trailing < end and not lines[trailing].strip():
+            trailing += 1
+        spans.append((start, trailing))
+    return spans
+
+
+def _entry_identity(entry: Any) -> tuple[Path, str] | None:
+    """The resolved path of a raw ``[[repos]]`` entry and the name it goes by.
+
+    The name is the one :func:`load_config` would give it: its alias, or its
+    folder's name when the alias is missing or can't name a log file.
+    Entries with no path give None.
+    """
+    path = entry.get("path") if isinstance(entry, dict) else None
+    if not path:
+        return None
+    entry_path = Path(str(path)).expanduser().resolve()
+    name = entry.get("alias") or entry_path.name
+    try:
+        check_alias(name)
+    except ValueError:
+        name = entry_path.name
+    return entry_path, str(name)
+
+
+def _file_repo_entries(config_path: Path) -> list[tuple[Path, str]]:
+    """Path and name of every ``[[repos]]`` entry in *config_path*, skipped ones too."""
+    if not config_path.exists():
+        return []
+    with open(config_path, "rb") as fh:
+        entries = tomllib.load(fh).get("repos", [])
+    if not isinstance(entries, list):
+        return []
+    found = [_entry_identity(entry) for entry in entries]
+    return [item for item in found if item is not None]
+
+
+def repo_entry_count(config_path: Path | None = None) -> int:
+    """How many repos *config_path* lists, counting the ones the daemon skips."""
+    return len(_file_repo_entries(config_path or default_config_path()))
+
+
+def _edit_repo_entries(
+    config_path: Path,
+    keep: Callable[[Any], bool] = lambda entry: True,
+    add: WatchRepo | None = None,
+) -> bool:
+    """Drop the ``[[repos]]`` entries *keep* rejects and append *add*.
+
+    Everything else in the file is kept as written. If the file is laid out
+    so that it can't be edited line by line (an inline ``repos = [...]``
+    array, say), it is rewritten instead, still with every entry it had.
+    Returns False, and leaves the file alone, when there is nothing to do.
+    """
+    text = config_path.read_text(encoding="utf-8")
+    raw = tomllib.loads(text)
+    entries: list[Any] = raw.get("repos", [])
+    drop = [i for i, entry in enumerate(entries) if not keep(entry)]
+    if not drop and add is None:
+        return False
+    expected = [entry for i, entry in enumerate(entries) if i not in drop]
+    if add is not None:
+        expected.append({"path": add.path, "alias": add.alias})
+
+    lines = text.splitlines(keepends=True)
+    spans = _repos_table_spans(lines)
+    if len(spans) == len(entries):
+        for i in reversed(drop):
+            del lines[spans[i][0] : spans[i][1]]
+        # One newline at the end, not the blank lines a dropped last table leaves.
+        edited = "".join(lines).rstrip("\n")
+        edited = edited + "\n" if edited.strip() else ""
+        if add is not None:
+            if edited:
+                edited += "\n"
+            edited += f"[[repos]]\npath = {_toml_str(add.path)}\nalias = {_toml_str(add.alias)}\n"
+        try:
+            parsed = tomllib.loads(edited)
+        except tomllib.TOMLDecodeError:
+            parsed = None
+        if parsed is not None and {**parsed, "repos": parsed.get("repos", [])} == {
+            **raw,
+            "repos": expected,
+        }:
+            config_path.write_text(edited, encoding="utf-8")
+            logger.info("Config saved to %s", config_path)
+            return True
+
+    logger.warning(
+        "Could not edit %s line by line, so it was written out again; "
+        "its comments and any settings the daemon does not use are gone",
+        config_path,
+    )
+    config = load_config(config_path)
+    config.repos = [
+        WatchRepo(path=str(entry.get("path", "")), alias=str(entry.get("alias", "")))
+        for entry in expected
+        if isinstance(entry, dict) and entry.get("path")
+    ]
+    save_config(config, config_path)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Convenience helpers (used by CLI commands)
 # ---------------------------------------------------------------------------
@@ -474,8 +611,22 @@ def add_repo_to_config(
         if existing.alias == effective_alias:
             raise ValueError(f"Alias '{effective_alias}' is already in use by {existing.path}")
 
-    config.repos.append(WatchRepo(path=str(resolved), alias=effective_alias))
-    save_config(config, config_path)
+    # The same checks against the repos the daemon skips today, such as one on
+    # a drive that isn't mounted: they come back when it is.
+    target = config_path or default_config_path()
+    for entry_path, name in _file_repo_entries(target):
+        if entry_path == resolved:
+            logger.warning("Repo %s is already in %s — skipping", resolved, target)
+            return config
+        if name == effective_alias:
+            raise ValueError(f"Alias '{effective_alias}' is already in use by {entry_path}")
+
+    new_repo = WatchRepo(path=str(resolved), alias=effective_alias)
+    config.repos.append(new_repo)
+    if target.exists():
+        _edit_repo_entries(target, add=new_repo)
+    else:
+        save_config(config, target)
     return config
 
 
@@ -493,18 +644,30 @@ def remove_repo_from_config(
         The updated :class:`DaemonConfig`.
     """
     config = load_config(config_path)
+    target = config_path or default_config_path()
     resolved = str(Path(path_or_alias).expanduser().resolve())
 
-    original_count = len(config.repos)
+    removed = {r.path for r in config.repos if r.path == resolved or r.alias == path_or_alias}
     config.repos = [r for r in config.repos if r.path != resolved and r.alias != path_or_alias]
 
-    if len(config.repos) == original_count:
+    # Entries are matched by path or by the name load_config gives them, so a
+    # repo the daemon skips today (its folder is gone, or its drive isn't
+    # mounted) can be removed too. When a watched repo matches, only its own
+    # entries go, not a skipped one that shares its name.
+    def keep(entry: Any) -> bool:
+        found = _entry_identity(entry)
+        if found is None:
+            return True
+        entry_path, name = found
+        if removed and str(entry_path) not in removed:
+            return True
+        return str(entry_path) != resolved and name != path_or_alias
+
+    if not target.exists() or not _edit_repo_entries(target, keep=keep):
         logger.warning(
             "No repo matching '%s' found in config — nothing removed",
             path_or_alias,
         )
-    else:
-        save_config(config, config_path)
 
     return config
 
@@ -1130,7 +1293,6 @@ class ConfigWatcher:
         """Begin watching the config file for modifications."""
         try:
             from watchdog.events import FileSystemEventHandler
-            from watchdog.observers import Observer
 
             watcher = self
 
@@ -1140,7 +1302,7 @@ class ConfigWatcher:
                         watcher._on_config_changed()
 
             handler = _Handler()
-            self._observer = Observer()
+            self._observer = make_observer()
             self._observer.schedule(
                 handler,
                 str(self._config_path.parent),

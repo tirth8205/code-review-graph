@@ -53,6 +53,7 @@ from .build_summary import (
 )
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
+    INTERFACE_KEY,
     discovery_timeout,
     env_float,
     env_int,
@@ -68,7 +69,7 @@ from .errors import (
     GraphStoreError,
 )
 from .git_runner import run_git
-from .graph import GraphStore
+from .graph import GraphNode, GraphStore
 from .locking import WriteLock, write_lock_path
 from .pending_updates import (
     PendingBatch,
@@ -76,6 +77,7 @@ from .pending_updates import (
     is_pending_note,
     record_pending_update,
 )
+from .watch_observer import make_observer
 
 if TYPE_CHECKING:
     from .parser import CodeParser
@@ -99,6 +101,8 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _MAX_PARSE_WORKERS = env_int("CRG_PARSE_WORKERS", min(os.cpu_count() or 4, 8))
+# With fewer files than this, starting parse workers costs more than it saves.
+_SERIAL_PARSE_BELOW = 8
 
 # Set only while the in-process FastMCP server is using stdio transport.
 # This is deliberately separate from ``sys.stdin.isatty()``: CI, cron, and
@@ -386,6 +390,19 @@ _REMOVED_FILES_KEY = "removed_files"
 # ignored folder does not slow every later update.
 _KEPT_OUT_FILES_KEY = "removed_files_kept_out"
 _KEPT_OUT_RULES_KEY = "removed_files_rules"
+# An update reports a file like this as failed, so that it keeps its rows.
+_GRAMMAR_NOT_LOADED = "its tree-sitter grammar could not be loaded"
+
+
+def _grammar_failed(parser: Any, path: Path, source: bytes) -> bool:
+    """Whether a grammar *parser*'s last parse of *path* needed did not load.
+
+    Asked straight after that parse, in the process that ran it: a pool
+    worker on spawn has its own probe results, and the parent never probes
+    some grammars at all.
+    """
+    check = getattr(parser, "grammar_failed_to_load", None)
+    return callable(check) and check(path, source) is True
 
 
 def _load_pending_paths(store: GraphStore, key: str) -> set[str]:
@@ -893,11 +910,22 @@ def find_svn_root(start: Path | None = None) -> Optional[Path]:
     return candidate
 
 
+def _enclosing_home(start: Path) -> Path | None:
+    try:
+        home = Path.home().resolve()
+        return home if home in start.resolve().parents else None
+    except (OSError, RuntimeError):
+        return None
+
+
 def find_repo_root(
     start: Path | None = None,
     stop_at: Path | None = None,
 ) -> Optional[Path]:
     """Walk up from ``start`` to find the nearest ``.git`` directory or SVN working copy root.
+
+    When starting below the user's home, do not include home in the Git
+    search. A dotfiles repo there is not the repository for every project.
 
     Args:
         start: Starting directory.  Defaults to ``Path.cwd()``.
@@ -916,14 +944,19 @@ def find_repo_root(
         set) or the filesystem root (when ``stop_at is None``) contains one.
     """
     current = start or Path.cwd()
-    while current != current.parent:
+    home = _enclosing_home(current)
+    while True:
+        if home is not None and current.resolve() == home:
+            if stop_at == current:
+                return None
+            break
         if (current / ".git").exists():
             return current
+        if current == current.parent:
+            break
         if stop_at is not None and current == stop_at:
             return None
         current = current.parent
-    if (current / ".git").exists():
-        return current
     # No Git root found — try SVN
     return find_svn_root(start)
 
@@ -931,8 +964,12 @@ def find_repo_root(
 def detect_vcs(root: Path) -> str:
     """Return the nearest Git or SVN working copy containing *root*."""
     current = root
+    home = _enclosing_home(current)
+    search_git = True
     while True:
-        if (current / ".git").exists():
+        if home is not None and current.resolve() == home:
+            search_git = False
+        if search_git and (current / ".git").exists():
             return "git"
         if (current / ".svn").exists():
             return "svn"
@@ -2494,7 +2531,7 @@ def _inventory_candidates(
     # Prefer Git's tracked-file inventory, augmented with untracked files so
     # a full build and an incremental update see the same source tree.
     vcs = detect_vcs(repo_root)
-    tracked = get_all_tracked_files(repo_root, recurse_submodules)
+    tracked = get_all_tracked_files(repo_root, recurse_submodules) if vcs != "none" else []
     if vcs == "git":
         candidates = list(dict.fromkeys([*tracked, *_get_untracked_files(repo_root)]))
     else:
@@ -3584,8 +3621,12 @@ def _parse_single_file(
         size = len(raw)
         fhash = hashlib.sha256(raw).hexdigest()
         nodes, edges = parser.parse_bytes(abs_path, raw)
+        # The hash and what the parse found come back with this error: a full
+        # build still stores them, as it always has, and an update keeps the
+        # old rows if there are any.
+        error = _GRAMMAR_NOT_LOADED if _grammar_failed(parser, abs_path, raw) else None
         return _parsed_file(
-            (rel_path, nodes, edges, None, fhash), parse_clock() - started, size,
+            (rel_path, nodes, edges, error, fhash), parse_clock() - started, size,
         )
     except Exception as e:
         return _parsed_file(
@@ -3718,7 +3759,7 @@ def full_build(
 
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
 
-    if use_serial or file_count < 8:
+    if use_serial or file_count < _SERIAL_PARSE_BELOW:
         # Serial fallback (for debugging or tiny repos)
         for i, rel_path in enumerate(files, 1):
             full_path = repo_root / rel_path
@@ -3779,6 +3820,10 @@ def full_build(
                 for i, item in enumerate(results, 1):
                     rel_path, nodes, edges, error, fhash = item
                     profile.record_result(item)
+                    if error == _GRAMMAR_NOT_LOADED:
+                        # The probe has warned once for the language; one
+                        # error per file would flood a large repository.
+                        error = None
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -3816,7 +3861,7 @@ def full_build(
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
     store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-        error["file"] for error in errors if error["file"].endswith(".cs")
+        error["file"] for error in errors if _has_extension(error["file"], ".cs")
     )))
     # Post-processing cannot redo these, so they run while the marker still
     # says in progress: a process killed here gets a full rebuild.
@@ -3900,6 +3945,42 @@ def _relative_update_input(repo_root: Path, path: str) -> str:
         return candidate.relative_to(repo_root).as_posix()
     except ValueError:
         return path
+
+
+def _same_interface(
+    parser: CodeParser,
+    path: Path,
+    rel_path: str,
+    stored: list[GraphNode],
+    parsed_early: dict[str, tuple[list, list, str, float, int]],
+) -> bool:
+    """Whether an edited file still looks the same to the files that import it.
+
+    The parse that answers this is left in *parsed_early*, with its hash, its
+    duration and the size of the file, so the file is not parsed twice.
+    """
+    before = next(
+        (node.extra.get(INTERFACE_KEY) for node in stored if node.kind == "File"), None,
+    )
+    if before is None or path.is_symlink() or not path.is_file():
+        return False
+    started = parse_clock()
+    try:
+        source = path.read_bytes()
+        nodes, edges = parser.parse_bytes(path, source)
+    except Exception as exc:
+        # The update parses the file again and reports the error.
+        logger.debug("Could not compare the interface of %s: %s", rel_path, exc)
+        return False
+    if _grammar_failed(parser, path, source):
+        # Left to the update's own parse, which reports the file as failed so
+        # that it keeps its rows.
+        return False
+    parsed_early[rel_path] = (
+        nodes, edges, hashlib.sha256(source).hexdigest(),
+        parse_clock() - started, len(source),
+    )
+    return bool(nodes) and nodes[0].extra.get(INTERFACE_KEY) == before
 
 
 def incremental_update(
@@ -4196,6 +4277,13 @@ def incremental_update(
 
     # Find dependent files (files that import from changed files)
     dependent_files: set[str] = set(dependents_pending)
+    # Parsed here to see whether their importers are affected, and reused below.
+    # A larger batch is left to the parse workers.
+    few_changes = len(changed_files) < _SERIAL_PARSE_BELOW
+    # Jedi follows what a function returns into its body, so with it on, the
+    # importers of an edited Python file are always parsed again.
+    jedi_on = _enrichment_skip_reason(enrich) is None
+    parsed_early: dict[str, tuple[list, list, str, float, int]] = {}
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
         # Duplicate watch notifications do not invalidate dependents. A real
@@ -4204,6 +4292,7 @@ def incremental_update(
         # A path with no rows has no stored hash to compare, and may be a large
         # file the graph never indexes, so it is not read here.
         existing = store.get_nodes_by_file(full_path)
+        same_interface = False
         # A nested-scope upgrade renames this file's members, so whoever
         # resolved a call to the old names must be re-resolved too. So may a
         # pending file's: this parser can name its members differently.
@@ -4217,7 +4306,22 @@ def incremental_update(
                     continue
             except (OSError, PermissionError):
                 pass
+            same_interface = (
+                few_changes
+                and not (jedi_on and rel_path.endswith(".py"))
+                and full_path not in stale_files
+                and not _should_ignore(rel_path, ignore_patterns)
+                and _same_interface(
+                    parser, repo_root / rel_path, rel_path, existing, parsed_early,
+                )
+            )
         deps = find_dependents(store, full_path)
+        # An edit inside a function changes nothing its importers read, so the
+        # edges they have stay right. Not a call Jedi resolved, though: Jedi
+        # reads function bodies, and that edge may now be wrong even when Jedi
+        # is off in this update. Parsing the importer again drops it.
+        if same_interface and not store.has_jedi_calls_in(deps):
+            continue
         for d in deps:
             # Convert back to relative path if needed
             try:
@@ -4370,12 +4474,31 @@ def incremental_update(
         flow_node_ids.update(capture_flow_node_ids(store, file_paths))
         store.store_file_nodes_edges(str(repo_root / rel_path), nodes, edges, fhash)
 
+    def keeps_old_rows(rel_path: str, nodes: list) -> bool:
+        """Whether a parse that lost a grammar leaves the file as it is.
+
+        A part result would replace the full rows. A file with no rows is
+        stored with what the parse found, as a full build does.
+        """
+        return not nodes or bool(store.get_nodes_by_file(str(repo_root / rel_path)))
+
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
     profile = ParseProfile()
 
-    if use_serial or len(to_parse) < 8:
-        for rel_path in to_parse:
+    for rel_path in [path for path in to_parse if path in parsed_early]:
+        nodes, edges, fhash, seconds, size = parsed_early[rel_path]
+        profile.record(rel_path, seconds, size)
+        store_parsed(rel_path, nodes, edges, fhash)
+        remaining_identity.discard(rel_path)
+        parsed_files += 1
+        total_nodes += len(nodes)
+        total_edges += len(edges)
+    # ``to_parse`` stays whole: the parser record below needs every file stored.
+    still_to_parse = [path for path in to_parse if path not in parsed_early]
+
+    if use_serial or len(still_to_parse) < _SERIAL_PARSE_BELOW:
+        for rel_path in still_to_parse:
             abs_path = repo_root / rel_path
             started = parse_clock()
             size = 0
@@ -4384,6 +4507,10 @@ def incremental_update(
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
+                if _grammar_failed(parser, abs_path, source) and keeps_old_rows(
+                    rel_path, nodes,
+                ):
+                    raise RuntimeError(_GRAMMAR_NOT_LOADED)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
                 continue
@@ -4405,8 +4532,8 @@ def incremental_update(
             total_edges += len(edges)
     else:
         # See full-build comment above for executor kind rationale.
-        _prewarm_parser_probes(parser, to_parse)
-        args_list = [(rel_path, str(repo_root)) for rel_path in to_parse]
+        _prewarm_parser_probes(parser, still_to_parse)
+        args_list = [(rel_path, str(repo_root)) for rel_path in still_to_parse]
         with _parse_executor(_MAX_PARSE_WORKERS) as executor:
             with closing(_bounded_parse_results(
                 executor,
@@ -4416,6 +4543,8 @@ def incremental_update(
                 for item in results:
                     rel_path, nodes, edges, error, fhash = item
                     profile.record_result(item)
+                    if error == _GRAMMAR_NOT_LOADED and not keeps_old_rows(rel_path, nodes):
+                        error = None
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -4426,7 +4555,12 @@ def incremental_update(
                     total_nodes += len(nodes)
                     total_edges += len(edges)
 
-    failed_dependents = dependent_files & {error["file"] for error in errors}
+    # A file whose grammar did not load keeps its rows but is not retried:
+    # that would wait on the same probe in every later run, up to the whole
+    # load limit. A build parses it again once the grammar loads.
+    failed_dependents = dependent_files & {
+        error["file"] for error in errors if error["error"] != _GRAMMAR_NOT_LOADED
+    }
     if failed_dependents != dependents_pending:
         store.set_metadata(_DEPENDENTS_PENDING_KEY, json.dumps(sorted(failed_dependents)))
     error_files = {Path(error["file"]).as_posix() for error in errors}
@@ -4498,10 +4632,18 @@ def incremental_update(
         )
     if java_record_upgrade:
         store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
-    if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
+    if csharp_upgrade or pending_csharp or any(
+        _has_extension(p, ".cs") for p in all_files
+    ):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
+        # A file whose grammar did not load stays listed only if it was listed
+        # already, so its upgrade is not marked done. Listed for that alone, it
+        # would wait on the same probe in every later update.
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-            error["file"] for error in errors if error["file"].endswith(".cs")
+            error["file"] for error in errors
+            if _has_extension(error["file"], ".cs") and (
+                error["error"] != _GRAMMAR_NOT_LOADED or error["file"] in pending_csharp
+            )
         )))
     if identity_pending is not None and remaining_identity != identity_pending:
         _store_cpp_identity_pending(store, remaining_identity)
@@ -4513,12 +4655,12 @@ def incremental_update(
     # Only re-run language-specific resolvers when the graph actually changed
     # and the relevant language files were involved.
     python_changed = has_graph_changes and any(
-        path.endswith(".py") for path in candidate_paths
+        _has_extension(path, ".py") for path in candidate_paths
     )
     python_stats = _run_python_resolver(store) if python_changed else None
 
     rescript_changed = has_graph_changes and any(
-        rp.endswith((".res", ".resi")) for rp in all_files
+        _has_extension(rp, ".res", ".resi") for rp in all_files
     )
     rescript_stats = (
         _run_rescript_resolver(store) if rescript_changed else None
@@ -4528,7 +4670,7 @@ def incremental_update(
     # that only surfaces through reconciliation still clears derived state
     # (e.g. virtual Spring Event nodes — issue #474).
     spring_changed = has_graph_changes and any(
-        path.endswith(".java") for path in candidate_paths
+        _has_extension(path, ".java") for path in candidate_paths
     )
     spring_stats = _run_spring_resolver(store) if spring_changed else None
     aop_stats = _run_aop_resolver(store) if spring_changed else None
@@ -4537,17 +4679,17 @@ def incremental_update(
     )
     temporal_stats = _run_temporal_resolver(store) if spring_changed else None
     hcl_changed = has_graph_changes and any(
-        rp.endswith((".tf", ".hcl")) for rp in all_files
+        _has_extension(rp, ".tf", ".hcl") for rp in all_files
     )
     hcl_stats = _run_hcl_resolver(store) if hcl_changed else None
     if has_graph_changes and any(
-        path.lower().endswith((".yaml", ".yml")) for path in candidate_paths
+        _has_extension(path, ".yaml", ".yml") for path in candidate_paths
     ):
         _run_helm_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
     scoped_changed = any(
-        (has_graph_changes and rp.endswith((".php", ".rs", ".cs")))
+        (has_graph_changes and _has_extension(rp, ".php", ".rs", ".cs"))
         or _is_csharp_project(rp)
         for rp in candidate_paths
     )
@@ -4707,8 +4849,21 @@ class _WatchDebouncer(threading.Thread):
 
 
 def _raise_watch_update_errors(result: dict, context: str) -> None:
-    """Fail the watch boundary when an incremental update reports errors."""
-    errors = result.get("errors") or []
+    """Fail the watch boundary when an incremental update reports errors.
+
+    A file whose grammar did not load is only logged. It keeps any rows, and
+    the cause is outside the repository, so stopping would only stop the
+    watcher again on every start until the grammar loads.
+    """
+    errors = []
+    for error in result.get("errors") or []:
+        if error.get("error") == _GRAMMAR_NOT_LOADED:
+            logger.warning(
+                "%s: %s, so any graph rows were kept", error.get("file", "unknown"),
+                _GRAMMAR_NOT_LOADED,
+            )
+        else:
+            errors.append(error)
     if not errors:
         return
     details = "; ".join(
@@ -5608,9 +5763,17 @@ class _WatchSupervisor:
             pass
 
 
+def _has_extension(path: str, *extensions: str) -> bool:
+    """Does *path* have one of *extensions*, in upper or lower case?
+
+    ``CodeParser.detect_language`` ignores case, so ``Item.CS`` is C# too (#1358).
+    """
+    return path.lower().endswith(extensions)
+
+
 def _is_csharp_project(relative_path: str) -> bool:
     """A ``.csproj`` decides C# project ownership, so it rebinds calls (#964)."""
-    return relative_path.lower().endswith(".csproj")
+    return _has_extension(relative_path, ".csproj")
 
 
 def _event_only_touches(event: Any, target: Path) -> bool:
@@ -6306,7 +6469,6 @@ def watch(
             stops running.
     """
     from watchdog.events import DirCreatedEvent, DirDeletedEvent
-    from watchdog.observers import Observer
 
     # One boundary, once: ``--repo .`` reaches here relative, and every path
     # comparison below — stored file paths, watch keys, event paths — assumes
@@ -6329,7 +6491,7 @@ def watch(
     # stalled for the whole build.
     supervisor.report_health(observer_alive=True, phase="initial-build", force=True)
 
-    observer = Observer()
+    observer = make_observer()
     supervisor.attach(observer)
     handler = _create_watch_handler(
         repo_root, store, on_files_updated, supervisor.request_replan,

@@ -50,6 +50,11 @@ A function, method or constructor.
 | signature | Signature text computed by post-processing and indexed by `nodes_fts` (added in v2) |
 | is_test | 1 for test functions |
 
+`extra.lines_above`, on a Class or Function, counts the lines above `line_start` that belong to
+the definition: Python decorators, Rust attributes, TypeScript decorators, Dart annotations or a
+C++ `template <...>` header. Change reviews count those lines as part of the node. `line_start`
+stays on the definition itself, as rename and edges use it.
+
 An XSLT template or `xsl:function` is a Function node too, named by its `name` or written as
 `match=para mode=toc`. `extra.dynamic_apply_count` counts the `xsl:apply-templates` in it
 that gave no edge, because neither a `select` step nor a `mode` narrows the choice.

@@ -399,13 +399,13 @@ def _handle_add(args: argparse.Namespace) -> None:
 
 def _handle_remove(args: argparse.Namespace) -> None:
     """Remove a repository from the daemon config."""
-    from .daemon import is_daemon_running, load_config, remove_repo_from_config
+    from .daemon import is_daemon_running, remove_repo_from_config, repo_entry_count
 
-    config_before = load_config()
-    count_before = len(config_before.repos)
-
-    config_after = remove_repo_from_config(args.path_or_alias)
-    count_after = len(config_after.repos)
+    # Count the entries in the file, not the repos the daemon watches, so a
+    # repo it skips today (its folder is gone, say) can be removed too.
+    count_before = repo_entry_count()
+    remove_repo_from_config(args.path_or_alias)
+    count_after = repo_entry_count()
 
     if count_before == count_after:
         print(f"No repository matching '{args.path_or_alias}' found in config.")

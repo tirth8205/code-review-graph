@@ -30,8 +30,8 @@ language server.
   stores nodes and edges in one SQLite file (`.code-review-graph/graph.db`), and
   answers queries across more than 35 languages plus notebooks from one process,
   including cross-language edges.
-- It persists. `update` re-parses only changed files and their dependents;
-  hooks and `watch` keep it current between sessions.
+- It persists. `update` re-parses only changed files, and their dependents when
+  the edit is one they can see; hooks and `watch` keep it current between sessions.
 - Review-oriented relationships: `tests_for`, execution flows, communities and
   risk-scored change analysis, which LSP does not model.
 
@@ -201,7 +201,10 @@ more than a 3,000-file repository you touch once.
 **Monorepos.** One graph per repository root. Commands find the root by walking
 up to the nearest `.git`, and in git repositories only tracked files and
 untracked files git does not ignore are indexed, so gitignored build output is
-skipped. Use `.code-review-graphignore` to exclude other paths (`vendor/**`,
+skipped. A `.git` in your home folder (a dotfiles repository) is skipped for
+the folders below it: commands there use the folder you are in, and the hooks
+leave the home repository alone. Run from home itself, or pass `--repo ~`, to
+use it. Use `.code-review-graphignore` to exclude other paths (`vendor/**`,
 generated code), or pass `--repo <path>` to point a command at a specific
 directory. Imports between npm, yarn and pnpm workspace packages resolve to the
 package's source files, so `importers_of` and the impact radius cross package
