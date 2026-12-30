@@ -134,6 +134,10 @@
 
 ### Fixed
 
+- In a repository with ReScript files, imports and calls in other languages
+  no longer point at a `.res` file of the same name. A Python `import Config`
+  or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
+  once to drop links of this kind already in your graph.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now

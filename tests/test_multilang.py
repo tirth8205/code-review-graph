@@ -3871,6 +3871,55 @@ class TestRescriptCrossModuleResolver:
         assert second["calls_resolved"] == 0
         assert second["imports_resolved"] == 0
 
+    def test_does_not_rewrite_non_rescript_imports_or_calls(self, tmp_path):
+        from code_review_graph.graph import GraphStore
+        from code_review_graph.incremental import full_build
+
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "Config.res").write_text("let load = () => 1\n")
+        (tmp_path / "app.py").write_text(
+            "import Config\n"
+            "def main():\n"
+            "    return Config.load()\n"
+        )
+        (tmp_path / "web.ts").write_text(
+            "import { load } from 'Config';\n"
+            "export function run() { return Config.load(); }\n"
+        )
+        (tmp_path / "Main.java").write_text(
+            "import Config.Settings;\n"
+            "class Main { void run() { Config.load(); } }\n"
+        )
+        # Julia keeps the dotted call target `Config.load`, so this file pins
+        # the CALLS half: without the guard it is bound to Config.res::load.
+        (tmp_path / "app.jl").write_text(
+            "function main()\n"
+            "    return Config.load()\n"
+            "end\n"
+        )
+
+        store = GraphStore(tmp_path / "graph.db")
+        self._stores.append(store)
+        result = full_build(tmp_path, store)
+        stats = result["rescript_resolution"]
+        assert stats["imports_resolved"] == 0
+        assert stats["calls_resolved"] == 0
+
+        cur = store._conn.cursor()
+        julia_calls = cur.execute(
+            "SELECT target_qualified FROM edges "
+            "WHERE kind = 'CALLS' AND file_path LIKE '%app.jl'"
+        ).fetchall()
+        assert [r[0] for r in julia_calls] == ["Config.load"]
+
+        hijacked = cur.execute(
+            "SELECT kind, file_path, target_qualified FROM edges "
+            "WHERE file_path NOT LIKE '%.res' AND file_path NOT LIKE '%.resi' "
+            "AND target_qualified LIKE '%Config.res%'"
+        ).fetchall()
+        assert hijacked == []
+
+
 class TestNixParsing:
     """Flake-aware Nix parser — see the Nix language-support epic."""
 
