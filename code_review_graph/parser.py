@@ -24762,14 +24762,27 @@ class CodeParser:
                 stack.extend(cur.children)
 
     @staticmethod
+    def _collect_py_import_names(stmt, out: set[str]) -> None:
+        """Add the names one Python ``import`` or ``from ... import`` binds."""
+        for sub in stmt.children_by_field_name("name"):
+            if sub.type == "aliased_import":
+                sub = sub.child_by_field_name("alias")
+            elif sub.type == "dotted_name" and sub.children:
+                # ``import a.b`` binds ``a``.
+                sub = sub.children[0]
+            if sub is not None and sub.type == "identifier":
+                out.add(sub.text.decode("utf-8", errors="replace"))
+
+    @staticmethod
     def _py_scope_local_bindings(
         body, values: set[str], defs: set[str], globals_: set[str],
+        imports: set[str],
     ) -> None:
-        """Add what a Python function body binds: values, definitions, globals.
+        """Add what a Python function body binds: values, definitions,
+        globals and imports.
 
         Nested functions, classes, lambdas and comprehensions are scopes of
-        their own, so only their names count here. Imports inside the body
-        are left to the import table.
+        their own, so only their names count here.
         """
         if body is None:
             return
@@ -24780,8 +24793,6 @@ class CodeParser:
             "dictionary_comprehension",
             "generator_expression",
             "lambda",
-            "import_statement",
-            "import_from_statement",
         }
         while stack:
             cur = stack.pop()
@@ -24792,6 +24803,9 @@ class CodeParser:
                     defs.add(name_node.text.decode("utf-8", errors="replace"))
                 continue
             if ctype in skip_types:
+                continue
+            if ctype in ("import_statement", "import_from_statement"):
+                CodeParser._collect_py_import_names(cur, imports)
                 continue
             if ctype == "global_statement":
                 for sub in cur.children:
@@ -24814,9 +24828,10 @@ class CodeParser:
 
     @staticmethod
     def _py_scope_bindings(scope, cache: dict) -> tuple[
-        frozenset[str], frozenset[str], frozenset[str],
+        frozenset[str], frozenset[str], frozenset[str], frozenset[str],
     ]:
-        """``(values, definitions, globals)`` one Python scope binds, cached."""
+        """``(values, definitions, globals, imports)`` one Python scope binds,
+        cached."""
         key = ("python", scope.type, scope.start_byte, scope.end_byte)
         cached = cache.get(key)
         if cached is not None:
@@ -24824,12 +24839,13 @@ class CodeParser:
         values: set[str] = set()
         defs: set[str] = set()
         globals_: set[str] = set()
+        imports: set[str] = set()
         if scope.type == "function_definition":
             CodeParser._collect_py_pattern_names(
                 scope.child_by_field_name("parameters"), values,
             )
             CodeParser._py_scope_local_bindings(
-                scope.child_by_field_name("body"), values, defs, globals_,
+                scope.child_by_field_name("body"), values, defs, globals_, imports,
             )
         elif scope.type == "lambda":
             CodeParser._collect_py_pattern_names(
@@ -24841,7 +24857,9 @@ class CodeParser:
                     CodeParser._collect_py_pattern_names(
                         sub.child_by_field_name("left"), values,
                     )
-        result = (frozenset(values), frozenset(defs), frozenset(globals_))
+        result = (
+            frozenset(values), frozenset(defs), frozenset(globals_), frozenset(imports),
+        )
         cache[key] = result
         return result
 
@@ -24875,13 +24893,19 @@ class CodeParser:
                 body = cur.child_by_field_name("body")
                 in_scope = body is not None and child.id == body.id
             if in_scope:
-                values, defs, globals_ = CodeParser._py_scope_bindings(cur, cache)
+                values, defs, globals_, imports = CodeParser._py_scope_bindings(
+                    cur, cache,
+                )
                 if name in globals_:
                     return None
                 if name in values:
                     return _SHADOW_VALUE
                 if name in defs:
                     return _SHADOW_DEFINITION
+                if name in imports:
+                    # The scope's own import binds the name, so an outer
+                    # binding does not reach the call; the import does.
+                    return None
             child = cur
             cur = cur.parent
         return None
