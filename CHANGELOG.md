@@ -141,6 +141,9 @@
 
 ### Fixed
 
+- When you delete an untracked file, `update` rechecks its importers. Calls
+  that now resolve to another file, such as `service/index.ts` after you
+  delete `service.ts`, used to disappear until the next `build`.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
