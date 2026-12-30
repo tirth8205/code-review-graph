@@ -62,6 +62,9 @@ def isolated_crg_home(tmp_path_factory, monkeypatch):
     # the developer's real patch layer. Pin it here, exactly as the Hermes
     # variable above.
     monkeypatch.setenv("DSH_HOME", str(tmp_path_factory.mktemp("dsh-home")))
+    # AtomCode's ``~/.atomcode`` follows the home below; clear an override that
+    # would point back at the developer's real config.
+    monkeypatch.delenv("ATOMCODE_HOME", raising=False)
     # The OpenCode plugin and MiMo config follow ``XDG_CONFIG_HOME`` over a
     # patched ``Path.home()``, so a developer's own setting must not leak in.
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)

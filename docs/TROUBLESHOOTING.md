@@ -221,7 +221,7 @@ Both. The pieces are scoped differently:
 | Python package | User | Installed once with `pip`, `pipx` or `uvx` |
 | Graph database | Project | `.code-review-graph/graph.db` in each repository (or `--data-dir` / `CRG_DATA_DIR`) |
 | Install record | Project | `.code-review-graph/install-manifest.json`, the files `install` wrote in the repository |
-| MCP server config | Project or user, by platform | Project files such as `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json`; user files for Codex, Windsurf, Zed, Continue, Antigravity, Qwen Code, GitHub Copilot CLI, Hermes Agent and DeepSeek Harness. Most entries carry `cwd=<project>`; OpenCode and MiMo Code pass `--repo`; Hermes Agent and DeepSeek Harness pin no repo |
+| MCP server config | Project or user, by platform | Project files such as `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json`; user files for Codex, Windsurf, Zed, Continue, Antigravity, Qwen Code, GitHub Copilot CLI, Hermes Agent, DeepSeek Harness and AtomCode. Most entries carry `cwd=<project>`; OpenCode and MiMo Code pass `--repo`; Hermes Agent, DeepSeek Harness and AtomCode pin no repo |
 | Multi-repo registry | User | `~/.code-review-graph/registry.json` (or under `$CRG_HOME`) |
 
 Install the package once, then run

@@ -18,7 +18,8 @@ Claude Code is one supported client among several.
 │  ├── Claude Code, CodeBuddy Code                             │
 │  ├── Cursor, Windsurf, Zed, Continue, Antigravity            │
 │  ├── Gemini CLI, MiMo Code, Qwen, Qoder, Kiro, OpenCode      │
-│  └── Copilot, Copilot CLI, Hermes Agent, DeepSeek Harness    │
+│  ├── Copilot, Copilot CLI, Hermes Agent, DeepSeek Harness    │
+│  └── AtomCode                                                │
 │          │                        │                          │
 │          ▼                        ▼                          │
 │  ┌────────────────────────────────────────────┐              │

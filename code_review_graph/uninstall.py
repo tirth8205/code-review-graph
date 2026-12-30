@@ -673,6 +673,7 @@ def _without_our_servers(data: dict[str, Any]) -> dict[str, Any]:
     keys = {str(spec["key"]) for spec in skills.PLATFORMS.values()}
     for spec in skills.PLATFORMS.values():
         keys.update(str(item) for item in spec.get("legacy_keys", ()))
+        keys.update(str(item) for item in spec.get("key_aliases", ()))
     cleaned = dict(data)
     for key in keys & set(cleaned):
         container = cleaned[key]
@@ -1255,6 +1256,10 @@ def _scope_for_config(
     dsh_home = _absolute(skills._dsh_home())
     if _is_lexical_child(path, dsh_home):
         return "user", dsh_home
+    # And ``ATOMCODE_HOME`` can move AtomCode's config out of home.
+    atomcode_home = _absolute(skills._atomcode_home())
+    if _is_lexical_child(path, atomcode_home):
+        return "user", atomcode_home
     for boundary in extra_user_boundaries:
         if _is_lexical_child(path, boundary):
             return "user", boundary
@@ -1312,8 +1317,12 @@ def _process_platform_configs(
             config_scope, boundary = destination
             if config_scope != scope:
                 continue
-            legacy_keys = tuple(str(item) for item in spec.get("legacy_keys", ()))
-            for entry_key in (key, *legacy_keys):
+            other_keys = tuple(
+                str(item)
+                for field in ("legacy_keys", "key_aliases")
+                for item in spec.get(field, ())
+            )
+            for entry_key in (key, *other_keys):
                 identity = (path, entry_key, format_name)
                 if identity in seen:
                     continue

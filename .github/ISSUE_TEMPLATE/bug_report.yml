@@ -60,6 +60,7 @@ body:
         - copilot-cli
         - hermes
         - dsh
+        - atomcode
         - codebuddy
         - none (CLI or GitHub Action only)
         - other (describe in "Additional context")

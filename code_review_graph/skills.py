@@ -248,6 +248,16 @@ def _dsh_config_path() -> Path:
     return _dsh_home() / "cordis.patch.yml"
 
 
+def _atomcode_home() -> Path:
+    """Return AtomCode's home, as AtomCode resolves it.
+
+    ``ATOMCODE_HOME`` wins unless it is empty, and is used exactly as written;
+    otherwise ``~/.atomcode`` on every platform.
+    """
+    override = os.environ.get("ATOMCODE_HOME")
+    return Path(override) if override else Path.home() / ".atomcode"
+
+
 def _opencode_config_paths(repo_root: Path) -> tuple[Path, Path]:
     """Return both OpenCode project configs. OpenCode loads each one."""
     return repo_root / "opencode.jsonc", repo_root / "opencode.json"
@@ -446,6 +456,17 @@ PLATFORMS: dict[str, dict[str, Any]] = {
         "format": "dsh-patch",
         "needs_type": False,
     },
+    "atomcode": {
+        "name": "AtomCode",
+        "config_path": lambda root: _atomcode_home() / "mcp.json",
+        "key": "mcpServers",
+        # AtomCode reads "servers" as another name for "mcpServers" and rejects
+        # a file that has both, so install keeps the name the file already uses.
+        "key_aliases": ("servers",),
+        "detect": lambda: bool(shutil.which("atomcode")) or _atomcode_home().exists(),
+        "format": "object",
+        "needs_type": False,
+    },
     "codebuddy": {
         "name": "CodeBuddy Code",
         "config_path": lambda root: root / ".mcp.json",
@@ -580,7 +601,7 @@ def _build_server_entry(
         return {"type": "local", "command": local_command}
 
     entry: dict[str, Any] = {"command": command, "args": args}
-    if key in ("hermes", "dsh"):
+    if key in ("hermes", "dsh", "atomcode"):
         # No repo is pinned here, deliberately. Hermes Agent is a long-lived
         # assistant that moves between projects, and its stdio schema has no
         # ``cwd``, so a baked-in ``--repo`` would silently answer every
@@ -589,7 +610,8 @@ def _build_server_entry(
         # fails loudly instead of returning another project's graph. DSH's
         # home-level patch layer applies to every profile and workspace, so
         # the same holds there; the server starts in the folder DSH was
-        # started from.
+        # started from. AtomCode's user-level file applies to every project
+        # too: it ignores ``cwd`` and starts the server in the session's folder.
         return entry
     # Include cwd so the MCP server can find the graph database
     if repo_root is not None:
@@ -1406,6 +1428,19 @@ def _install_platform_configs(
                           f"data loss. Please add the MCP config manually.")
                     continue
                 existing = parsed
+
+        names_in_use = [
+            name for name in (server_key, *plat.get("key_aliases", ())) if name in existing
+        ]
+        if len(names_in_use) > 1:
+            print(
+                f"  {plat['name']}: {config_path} has both {names_in_use[0]!r} and "
+                f"{names_in_use[1]!r}, which {plat['name']} rejects — left unchanged. "
+                f"Please merge them into {server_key!r} and run install again."
+            )
+            continue
+        if names_in_use:
+            server_key = names_in_use[0]
 
         expected_container = list if plat["format"] == "array" else dict
         if server_key in existing and not isinstance(
@@ -3628,7 +3663,9 @@ def inject_claude_md(repo_root: Path) -> str:
 # Used to filter writes when the user passes --platform <X>: only files
 # whose owner set includes the target (or "all") are written.
 _PLATFORM_INSTRUCTION_FILES: dict[str, tuple[str, ...]] = {
-    "AGENTS.md": ("cursor", "opencode", "mimo", "antigravity", "codex", "hermes", "dsh"),
+    "AGENTS.md": (
+        "cursor", "opencode", "mimo", "antigravity", "codex", "hermes", "dsh", "atomcode",
+    ),
     "GEMINI.md": ("antigravity", "gemini-cli"),
     ".cursorrules": ("cursor",),
     ".windsurfrules": ("windsurf",),
