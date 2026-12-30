@@ -138,6 +138,61 @@ def test_duplicate_and_removed_method_invalidate_an_unchanged_caller(tmp_path):
                 assert _callers(tmp_path, service) == ["submit"]
 
 
+@pytest.mark.parametrize(("declaration", "relation", "implementations"), [
+    ("interface Service { public function charge(); }", "implements", ["Stripe", "Paypal"]),
+    ("interface Service { public function charge(); }", "implements", ["Stripe"]),
+    ("abstract class Service { abstract public function charge(); }", "extends", ["Stripe"]),
+])
+def test_promoted_contract_keeps_callers_for_implementations(
+    tmp_path, declaration, relation, implementations,
+):
+    prefix = "<?php\nnamespace App\\Billing;\n"
+    files = {
+        _BILLING: prefix + declaration,
+        _CONTROLLER: _controller("private Payments $billing"),
+    }
+    for name in implementations:
+        files[f"app/Billing/{name}.php"] = (
+            prefix + f"class {name} {relation} Service {{ public function charge() {{}} }}"
+        )
+    with _build_files(tmp_path, files) as store:
+        for name in implementations:
+            path = (tmp_path / f"app/Billing/{name}.php").as_posix()
+            assert _callers(tmp_path, f"{path}::{name}.charge") == ["submit"]
+        assert _targets(store, tmp_path) == ["charge"]
+
+
+def test_inherited_abstract_method_keeps_callers_for_implementations(tmp_path):
+    prefix = "<?php\nnamespace App\\Billing;\n"
+    files = {
+        "app/Billing/Base.php": (
+            prefix + "abstract class Base { abstract public function charge(); }"
+        ),
+        _BILLING: prefix + "abstract class Service extends Base {}",
+        "app/Billing/Stripe.php": (
+            prefix + "class Stripe extends Service { public function charge() {} }"
+        ),
+        _CONTROLLER: _controller("private Payments $billing"),
+    }
+    with _build_files(tmp_path, files) as store:
+        path = (tmp_path / "app/Billing/Stripe.php").as_posix()
+        assert _callers(tmp_path, f"{path}::Stripe.charge") == ["submit"]
+        assert _targets(store, tmp_path) == ["charge"]
+
+
+def test_promoted_method_switches_between_abstract_and_concrete_on_update(tmp_path):
+    prefix = "<?php\nnamespace App\\Billing;\nabstract class Service "
+    concrete = prefix + "{ public function charge() {} }"
+    abstract = prefix + "{ abstract public function charge(); }"
+    owner = f"{(tmp_path / _BILLING).as_posix()}::Service.charge"
+    with _build(tmp_path, _controller("private Payments $billing"), billing=concrete) as store:
+        assert _targets(store, tmp_path) == [owner]
+        for source, expected in [(abstract, "charge"), (concrete, owner)]:
+            _write(tmp_path, _BILLING, source)
+            assert not incremental_update(tmp_path, store, changed_files=[_BILLING])["errors"]
+            assert _targets(store, tmp_path) == [expected]
+
+
 def test_method_from_a_parent_class_finds_its_caller(tmp_path):
     """The repository shape: UserRepository only inherits find()."""
     repos = "app/Repos"

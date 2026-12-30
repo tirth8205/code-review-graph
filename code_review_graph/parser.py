@@ -18013,6 +18013,10 @@ class CodeParser:
             method_extra["julia_module_qualifier"] = julia_qualifier
         if child.type == "abstract_method_signature":
             method_extra["abstract"] = True
+        if language == "php" and child.type == "method_declaration" and any(
+            part.type == "abstract_modifier" for part in child.children
+        ):
+            method_extra["php_abstract"] = True
         if language == "java" and deco_list:
             endpoint_count = self._emit_spring_endpoint_nodes(
                 child,

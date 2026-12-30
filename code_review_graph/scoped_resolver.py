@@ -17,7 +17,7 @@ A call through a constructor-promoted property (``$this->billing->charge()``)
 is written ``\\Ns\\Class::method`` from the declared type, and kept in
 ``extra.php_promoted_target``. This pass binds it to that class's method, or to
 the ancestor method the class surely inherits. When the class is in the graph
-but nothing binds (a trait method, ``__call``, two classes of that name), the
+but nothing binds (an interface, abstract or trait method, ``__call``), the
 call goes back to the plain method name, so ``callers_of`` still finds it by
 name. Only a class outside the graph keeps the raw target, so a vendor type's
 method is never credited to a project method of the same name (GitHub #851).
@@ -294,16 +294,21 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
     # keys are case-folded for PHP only (Rust identifiers are case-sensitive).
     # ------------------------------------------------------------------
     method_map: dict[tuple[str, str, str], list[str]] = {}
+    php_abstract_methods: set[str] = set()
     file_of: dict[str, str] = {}
     kind_placeholders = ",".join("?" for _ in _METHOD_KINDS)
     for row in conn.execute(
-        "SELECT name, parent_name, qualified_name, file_path, language FROM nodes "
+        "SELECT name, parent_name, qualified_name, file_path, language, "
+        "CASE WHEN language = 'php' AND json_valid(extra) "
+        "THEN json_extract(extra, '$.php_abstract') END AS php_abstract FROM nodes "
         f"WHERE kind IN ({kind_placeholders}) "  # nosec B608
         f"AND language IN ({lang_placeholders}) "  # nosec B608
         "AND parent_name IS NOT NULL",
         (*_METHOD_KINDS, *_SCOPED_LANGUAGES),
     ).fetchall():
         lang = row["language"]
+        if row["php_abstract"]:
+            php_abstract_methods.add(row["qualified_name"])
         key = (lang, _fold(row["parent_name"], lang), _fold(row["name"], lang))
         method_map.setdefault(key, []).append(row["qualified_name"])
         file_of[row["qualified_name"]] = row["file_path"]
@@ -440,6 +445,7 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
 
     # Read only when a promoted-property call needs them.
     php_classes: Optional[dict[str, set[str]]] = None
+    php_interfaces: set[str] = set()
     inheritance: list[InheritanceIndex] = []
 
     def php_classes_named(full_name: str) -> set[str]:
@@ -448,9 +454,13 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         if php_classes is None:
             php_classes = {}
             for row in conn.execute(
-                "SELECT qualified_name, name, file_path FROM nodes "
+                "SELECT qualified_name, name, file_path, "
+                "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.php_kind') END "
+                "AS php_kind FROM nodes "
                 "WHERE kind = 'Class' AND language = 'php'"
             ).fetchall():
+                if row["php_kind"] == "interface":
+                    php_interfaces.add(row["qualified_name"])
                 for namespace in php_namespaces.get(row["file_path"]) or {""}:
                     key = f"{namespace}\\{row['name']}" if namespace else row["name"]
                     php_classes.setdefault(key.casefold(), set()).add(row["qualified_name"])
@@ -471,17 +481,20 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         if len(owners) > 1:
             return method, None
         owner = next(iter(owners))
+        # Binding to a contract hides the caller from every implementation.
+        if owner in php_interfaces:
+            return method, None
         own = sorted({qn for qn in candidates if qn.rpartition(".")[0] == owner})
-        if len(own) == 1:
+        if len(own) == 1 and own[0] not in php_abstract_methods:
             return own[0], None
         if not own:
             if not inheritance:
                 import_targets, _, raw_imports = store._import_evidence()
                 inheritance.append(InheritanceIndex(conn, import_targets, raw_imports))
             inherited = inheritance[0].inherited_method(owner, method)
-            if inherited is not None:
+            if inherited is not None and inherited not in php_abstract_methods:
                 return inherited, owner
-        # A trait method, ``__call`` or a missing method: keep the name.
+        # An abstract or trait method, ``__call`` or a missing method: keep the name.
         return method, None
 
     calls_rows = []

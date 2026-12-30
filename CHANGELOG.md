@@ -78,7 +78,9 @@
   hints now send "what breaks if X changes" to `targets`.
 - PHP calls through constructor-promoted properties now appear in `callers_of`
   when the declared type identifies a single method in the project, including
-  one the class gets from a parent. A call on a vendor type no longer counts as
+  one the class gets from a parent. Calls through interfaces and abstract
+  methods remain visible by name on each implementation.
+  A call on a vendor type no longer counts as
   a call to a project method of the same name. Rebuild an existing graph to pick
   up calls in unchanged files (#851).
 - A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
