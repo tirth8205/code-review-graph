@@ -151,6 +151,11 @@
 - Change reviews now keep edits with the right file when Git quotes a name
   with a space, such as `café menu.py`, or when edited lines look like Git
   diff headers.
+- Python calls on a value typed `None | Pool`, `Union[Pool, None]` or
+  `t.Union[Pool, None]` now link to `Pool`, for a parameter, a local, a field
+  or a return value alike. A union of two classes, such as `Pool | Spare`, no
+  longer links to the first one. Run `build` once to fix a graph already
+  stored (#1303).
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now

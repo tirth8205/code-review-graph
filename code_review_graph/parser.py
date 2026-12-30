@@ -9521,7 +9521,7 @@ class CodeParser:
                     None,
                 )
             type_node = node.child_by_field_name("type")
-            self._store_typed_binding(result, name_node, type_node)
+            self._store_typed_binding(result, name_node, type_node, python=True)
 
         elif language == "kotlin" and node.type in (
             "class_parameter", "parameter", "variable_declaration",
@@ -9721,6 +9721,7 @@ class CodeParser:
     @classmethod
     def _store_typed_binding(
         cls, result: dict[str, str], name_node, type_node, *, csharp: bool = False,
+        python: bool = False,
     ) -> None:
         if name_node is None:
             return
@@ -9732,9 +9733,10 @@ class CodeParser:
         if type_node is None:
             return
         name = name_node.text.decode("utf-8", errors="replace")
-        type_name = cls._base_type_name(
-            type_node.text.decode("utf-8", errors="replace"),
-        )
+        annotation = type_node.text.decode("utf-8", errors="replace")
+        if python:
+            annotation = cls._python_single_type(annotation)
+        type_name = cls._base_type_name(annotation)
         if name and type_name:
             result[name] = type_name
 
@@ -10904,16 +10906,15 @@ class CodeParser:
         none. A type variable or type alias is no class, whether this file
         makes it or imports it, so it has none either.
         """
+        annotation = self._python_single_type(annotation)
         if not annotation:
+            # No annotation, or ``A | B``, which names no one class.
             return ("unknown", "")
         type_name = self._base_type_name(annotation)
         if not type_name:
             return ("builtin", "")
-        if (
-            type_name in _PY_OPAQUE_RETURN_NAMES
-            or self._python_annotation_is_union(annotation)
-        ):
-            # ``Any``, ``object``, ``Self`` and ``A | B`` name no one class: no evidence,
+        if type_name in _PY_OPAQUE_RETURN_NAMES:
+            # ``Any``, ``object`` and ``Self`` name no one class: no evidence,
             # so a constructor elsewhere still types the name.
             return "unknown", ""
         type_path = self._base_type_path(annotation) or type_name
@@ -11116,6 +11117,9 @@ class CodeParser:
             )
             if annotation is None:
                 return None
+            annotation = self._python_single_type(annotation)
+            if not annotation:
+                return "unknown", ""
             type_name = self._base_type_name(annotation)
             # An annotation the type reader rejects names a builtin or a
             # container: still evidence, just not a class.
@@ -11178,9 +11182,10 @@ class CodeParser:
         if annotation is not None:
             element = self._python_annotation_at_path(annotation, path)
             if element is not None:
-                type_name = self._base_type_name(element)
-                if type_name and self._python_annotation_is_union(element):
+                element = self._python_single_type(element)
+                if not element:
                     return "unknown", ""
+                type_name = self._base_type_name(element)
                 return ("class", type_name) if type_name else ("builtin", "")
             return "unknown", ""
         method = (
@@ -11426,32 +11431,45 @@ class CodeParser:
         return [element for element in elements if element]
 
     @staticmethod
-    def _python_annotation_is_union(annotation: str) -> bool:
-        """Whether *annotation* is ``A | B``: two or more types besides None.
+    def _python_single_type(annotation: str) -> str:
+        """Keep the sole non-None member of a Python union, or no type.
 
-        Such a value may be either one, so it names no one class.
-        ``A | None`` is just ``A``.
+        The text is read inside brackets, so a union split over lines in a
+        parameter list still parses. ``Union`` and ``Optional`` count under
+        any module name (``typing.Union``, ``t.Optional``).
         """
-        current = annotation.strip()
-        if len(current) >= 2 and current[0] in "\"'" and current[-1] == current[0]:
-            current = current[1:-1]
-        members: list[str] = []
-        depth = 0
-        start = 0
-        for position, character in enumerate(current):
-            if character in "[({":
-                depth += 1
-            elif character in "])}":
-                depth -= 1
-            elif character == "|" and depth == 0:
-                members.append(current[start:position])
-                start = position + 1
-        members.append(current[start:])
-        others = [
-            member for member in (part.strip().strip("\"'").strip() for part in members)
-            if member and member != "None"
-        ]
-        return len(others) > 1
+        if "|" not in annotation and "Union" not in annotation:
+            return annotation
+        if len(annotation) > 4096:
+            return ""
+
+        def parse(text: str) -> ast.expr:
+            return ast.parse(f"(\n{text.strip()}\n)", mode="eval").body
+
+        try:
+            pending = [parse(annotation)]
+            members: set[str] = set()
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.Constant):
+                    if node.value is None:
+                        continue
+                    if isinstance(node.value, str):
+                        pending.append(parse(node.value))
+                        continue
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                    pending.extend((node.left, node.right))
+                    continue
+                if isinstance(node, ast.Subscript):
+                    wrapper = ast.unparse(node.value).rsplit(".", 1)[-1]
+                    if wrapper in ("Union", "Optional"):
+                        part = node.slice
+                        pending.extend(part.elts if isinstance(part, ast.Tuple) else [part])
+                        continue
+                members.add(ast.unparse(node))
+            return members.pop() if len(members) == 1 else ""
+        except (SyntaxError, ValueError, RecursionError):
+            return ""
 
     def _python_module_return_annotations(
         self, module_file: str,
