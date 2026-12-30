@@ -98,7 +98,9 @@ def _read_page(path: Path, root: Path) -> str | None:
                 return None
             return fh.read()
     except OSError as exc:
-        logger.debug("wiki: cannot read %s: %s", path, exc)
+        # The page name comes from the caller, so neither it nor the error
+        # text (which repeats the path) goes into the log.
+        logger.debug("wiki: cannot read a page: %s", exc.strerror or type(exc).__name__)
         return None
 
 

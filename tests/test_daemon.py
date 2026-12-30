@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -281,6 +283,166 @@ class TestConfigParsing:
         original = load_config(sample_config_file)
         updated = remove_repo_from_config("nonexistent", config_path=sample_config_file)
         assert len(updated.repos) == len(original.repos)
+
+    @staticmethod
+    def _config_with_offline_repo(tmp_path):
+        """watch.toml with comments, a live repo and one on an unmounted drive."""
+        for name in ("repo-a", "repo-b"):
+            (tmp_path / name / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        config.write_text(
+            "# my watch list\n"
+            "[daemon]\n"
+            "poll_interval = 5   # slower polling\n"
+            "\n"
+            "# work repo\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "repo-a").as_posix()}"\n'
+            'alias = "alpha"\n'
+            "\n"
+            "# external drive, often unmounted\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "offline").as_posix()}"\n'
+            'alias = "mono"\n',
+            encoding="utf-8",
+        )
+        return config
+
+    def test_add_repo_keeps_unloaded_entries_and_comments(self, tmp_path):
+        """add only appends; a repo the daemon skips today stays in the file."""
+        config = self._config_with_offline_repo(tmp_path)
+        before = config.read_text(encoding="utf-8")
+
+        cfg = add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+
+        assert [r.alias for r in cfg.repos] == ["alpha", "repo-b"]
+        after = config.read_text(encoding="utf-8")
+        assert after.startswith(before)
+        assert [r["alias"] for r in tomllib.loads(after)["repos"]] == ["alpha", "mono", "repo-b"]
+
+    def test_remove_repo_keeps_unloaded_entries_and_comments(self, tmp_path):
+        """remove deletes only its own [[repos]] table and the comment above it."""
+        config = self._config_with_offline_repo(tmp_path)
+
+        cfg = remove_repo_from_config("alpha", config_path=config)
+
+        assert cfg.repos == []
+        assert config.read_text(encoding="utf-8") == (
+            "# my watch list\n"
+            "[daemon]\n"
+            "poll_interval = 5   # slower polling\n"
+            "\n"
+            "# external drive, often unmounted\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "offline").as_posix()}"\n'
+            'alias = "mono"\n'
+        )
+
+    def test_add_repo_refuses_alias_of_a_skipped_repo(self, tmp_path):
+        """A repo the daemon skips today still owns its alias."""
+        config = self._config_with_offline_repo(tmp_path)
+        before = config.read_text(encoding="utf-8")
+
+        with pytest.raises(ValueError, match="'mono' is already in use"):
+            add_repo_to_config(str(tmp_path / "repo-b"), alias="mono", config_path=config)
+
+        assert config.read_text(encoding="utf-8") == before
+
+    def test_add_repo_already_listed_but_skipped_is_not_added_twice(self, tmp_path):
+        """A repo skipped for a clashing alias is not written a second time."""
+        for name in ("repo-a", "repo-b"):
+            (tmp_path / name / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        config.write_text(
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "repo-a").as_posix()}"\n'
+            'alias = "same"\n'
+            "\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "repo-b").as_posix()}"\n'
+            'alias = "same"\n',
+            encoding="utf-8",
+        )
+        before = config.read_text(encoding="utf-8")
+
+        add_repo_to_config(str(tmp_path / "repo-b"), alias="other", config_path=config)
+
+        assert config.read_text(encoding="utf-8") == before
+
+    @pytest.mark.parametrize("by_path", [False, True])
+    def test_remove_repo_the_daemon_skips(self, tmp_path, by_path):
+        """A repo on a drive that isn't mounted can be removed by alias or path."""
+        config = self._config_with_offline_repo(tmp_path)
+        target = str(tmp_path / "offline") if by_path else "mono"
+
+        cfg = remove_repo_from_config(target, config_path=config)
+
+        assert [r.alias for r in cfg.repos] == ["alpha"]
+        after = config.read_text(encoding="utf-8")
+        assert [r["alias"] for r in tomllib.loads(after)["repos"]] == ["alpha"]
+        assert "# work repo" in after
+        assert "external drive" not in after
+
+    def test_remove_watched_repo_keeps_skipped_repo_with_same_alias(self, tmp_path):
+        """Removing the watched 'mono' leaves a skipped entry of that name alone."""
+        (tmp_path / "repo-a" / ".git").mkdir(parents=True)
+        offline = (tmp_path / "offline").as_posix()
+        config = tmp_path / "watch.toml"
+        config.write_text(
+            "[[repos]]\n"
+            f'path = "{offline}"\n'
+            'alias = "mono"\n'
+            "\n"
+            "[[repos]]\n"
+            f'path = "{(tmp_path / "repo-a").as_posix()}"\n'
+            'alias = "mono"\n',
+            encoding="utf-8",
+        )
+
+        remove_repo_from_config("mono", config_path=config)
+
+        repos = tomllib.loads(config.read_text(encoding="utf-8"))["repos"]
+        assert repos == [{"path": offline, "alias": "mono"}]
+
+    def test_rewrite_of_inline_repos_array_logs_warning(self, tmp_path, caplog):
+        """Falling back to a full rewrite says the comments are gone."""
+        (tmp_path / "repo-b" / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        offline = (tmp_path / "offline").as_posix()
+        config.write_text(
+            f'# mine\nrepos = [{{path = "{offline}", alias = "mono"}}]\n', encoding="utf-8"
+        )
+
+        with caplog.at_level(logging.WARNING, logger="code_review_graph.daemon"):
+            add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+
+        assert "comments" in caplog.text
+        assert "# mine" not in config.read_text(encoding="utf-8")
+
+    def test_in_place_edit_logs_no_warning(self, tmp_path, caplog):
+        """An edit that keeps the file as written does not warn."""
+        config = self._config_with_offline_repo(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger="code_review_graph.daemon"):
+            add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+            remove_repo_from_config("repo-b", config_path=config)
+
+        assert "comments" not in caplog.text
+
+    def test_add_repo_to_inline_repos_array_keeps_entries(self, tmp_path):
+        """A layout that can't be edited in place is rewritten without losing repos."""
+        (tmp_path / "repo-b" / ".git").mkdir(parents=True)
+        config = tmp_path / "watch.toml"
+        offline = (tmp_path / "offline").as_posix()
+        config.write_text(f'repos = [{{path = "{offline}", alias = "mono"}}]\n', encoding="utf-8")
+
+        add_repo_to_config(str(tmp_path / "repo-b"), config_path=config)
+
+        repos = tomllib.loads(config.read_text(encoding="utf-8"))["repos"]
+        assert [(r["path"], r["alias"]) for r in repos] == [
+            (offline, "mono"),
+            (str((tmp_path / "repo-b").resolve()), "repo-b"),
+        ]
 
 
 # ===========================================================================
@@ -1202,18 +1364,14 @@ class TestDaemonCLI:
         args = MagicMock()
         args.path_or_alias = "some-alias"
 
-        repo = WatchRepo(path="/tmp/r", alias="some-alias")
-        cfg_before = DaemonConfig(repos=[repo])
-        cfg_after = DaemonConfig(repos=[])
-
         with (
             patch(
-                "code_review_graph.daemon.load_config",
-                return_value=cfg_before,
+                "code_review_graph.daemon.repo_entry_count",
+                side_effect=[1, 0],
             ),
             patch(
                 "code_review_graph.daemon.remove_repo_from_config",
-                return_value=cfg_after,
+                return_value=DaemonConfig(repos=[]),
             ),
             patch(
                 "code_review_graph.daemon.is_daemon_running",
@@ -1224,6 +1382,43 @@ class TestDaemonCLI:
             _handle_remove(args)
             printed = " ".join(str(c) for c in mock_print.call_args_list)
             assert "some-alias" in printed
+
+    def test_handle_remove_removes_a_repo_the_daemon_skips(self, tmp_path, monkeypatch):
+        """A repo whose folder is gone can be removed, and the CLI says so."""
+        from code_review_graph.daemon_cli import _handle_remove
+
+        monkeypatch.setenv("CRG_HOME", str(tmp_path))
+        config = tmp_path / "watch.toml"
+        gone = (tmp_path / "gone").as_posix()
+        config.write_text(f'[[repos]]\npath = "{gone}"\nalias = "old"\n', encoding="utf-8")
+        args = MagicMock()
+        args.path_or_alias = "old"
+
+        with (
+            patch("code_review_graph.daemon.is_daemon_running", return_value=False),
+            patch("builtins.print") as mock_print,
+        ):
+            _handle_remove(args)
+
+        assert "Removed repository: old" in str(mock_print.call_args_list)
+        assert tomllib.loads(config.read_text(encoding="utf-8")).get("repos", []) == []
+
+    def test_handle_remove_no_match_exits_1(self, tmp_path, monkeypatch):
+        """A name that matches no entry leaves the file alone and exits 1."""
+        from code_review_graph.daemon_cli import _handle_remove
+
+        monkeypatch.setenv("CRG_HOME", str(tmp_path))
+        config = tmp_path / "watch.toml"
+        text = f'# keep me\n[[repos]]\npath = "{(tmp_path / "gone").as_posix()}"\n'
+        config.write_text(text, encoding="utf-8")
+        args = MagicMock()
+        args.path_or_alias = "nope"
+
+        with patch("builtins.print"), pytest.raises(SystemExit) as exc_info:
+            _handle_remove(args)
+
+        assert exc_info.value.code == 1
+        assert config.read_text(encoding="utf-8") == text
 
     def test_handle_stop_not_running(self):
         """_handle_stop exits when daemon is not running."""

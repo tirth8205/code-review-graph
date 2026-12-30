@@ -133,7 +133,7 @@ def test_full_build_links_dbt_models_by_ref(tmp_path: Path) -> None:
         model_names = {n.name for n in store.get_nodes_by_kind(["Class"])}
         assert {"stg_orders", "fct_orders"} <= model_names
 
-        fct_file = str(models / "fct_orders.sql")
+        fct_file = (models / "fct_orders.sql").as_posix()
         targets = {
             e.target_qualified
             for e in store.get_edges_by_source(fct_file)
