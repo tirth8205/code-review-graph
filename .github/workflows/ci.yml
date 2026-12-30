@@ -340,7 +340,7 @@ jobs:
           python-version: "3.12"
           packages: "-e .[dev]"
       - name: Run end-to-end MCP client tests
-        run: pytest -m e2e -q
+        run: pytest -m e2e -q --durations=5
 
   minimum-dependencies:
     name: Minimum declared dependencies (${{ matrix.python-version }})
@@ -409,6 +409,7 @@ jobs:
       - name: Run native daemon, resource-handle and language tests
         run: >-
           python -m pytest -n auto --dist loadfile --tb=short -q --durations=15
+          --timeout=600
           tests/test_windows_compat.py
           tests/test_daemon.py
           tests/test_daemon_logs_stay_in_log_dir.py

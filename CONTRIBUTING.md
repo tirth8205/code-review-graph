@@ -28,7 +28,7 @@ uv run pytest tests/test_parser.py -v                                           
 
 CI runs the suite on Python 3.11, 3.12 and 3.13 and fails below 89% line coverage, child processes included. The 3.13 run also has the `enrichment` and `communities` extras.
 
-Your shell cannot change a result: before any test runs, `tests/conftest.py` clears API keys and every `CRG_` setting except the test switches it lists. A test that takes over five minutes is stopped, and an expected failure that passes turns the run red.
+Your shell cannot change a result: before any test runs, `tests/conftest.py` clears API keys and every `CRG_` setting except the test switches it lists. A test that takes over five minutes is stopped (longer for the suites that build a whole repository), and an expected failure that passes turns the run red.
 
 ### Suites the ordinary run leaves out
 

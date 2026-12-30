@@ -191,9 +191,9 @@ addopts = "--strict-markers"
 # An expected failure that passes turns the run red, so a fixed bug cannot sit
 # behind its marker.
 xfail_strict = true
-# No test may hang a run. A suite that needs longer passes --timeout itself. On
-# Windows a stopped test takes its worker with it, so the run says only that the
-# worker "crashed while running" the test.
+# No test may hang a run. tests/conftest.py gives the suites that build a whole
+# repository longer. On Windows a stopped test takes its worker with it, so the
+# run says only that the worker "crashed while running" the test.
 timeout = 300
 # Each suite below that the ordinary run leaves out has a job of its own in
 # CI; tests/test_every_opt_in_suite_runs_in_ci.py fails if one has none.

@@ -86,3 +86,41 @@ def test_each_gated_marker_is_used_by_a_suite(marker):
         for path in CONFTEST.parent.glob("test_*.py")
     )
     assert used, f"no test module uses the gated marker {marker!r}"
+
+
+@pytest.mark.parametrize(
+    ("marker", "limit"),
+    [
+        ("corpus", 1000),
+        ("determinism", 1000),
+        ("e2e", 1000),
+        ("packaging", 1000),
+        ("upgrade", 1000),
+        ("surface", None),
+    ],
+)
+def test_only_whole_repository_suites_get_the_longer_limit(request, marker, limit):
+    """One build of this repository outlasted five minutes on a Windows machine."""
+    hook = request.config.pluginmanager.get_plugin(str(CONFTEST))
+    item = pytest.Function.from_parent(
+        request.node.parent, name="sample", callobj=lambda: None,
+    )
+    item.add_marker(marker)
+
+    hook.pytest_collection_modifyitems(request.config, [item])
+
+    found = item.get_closest_marker("timeout")
+    assert (found.args[0] if found else None) == limit
+
+
+def test_a_limit_set_on_the_test_itself_wins(request):
+    hook = request.config.pluginmanager.get_plugin(str(CONFTEST))
+    item = pytest.Function.from_parent(
+        request.node.parent, name="sample", callobj=lambda: None,
+    )
+    item.add_marker("e2e")
+    item.add_marker(pytest.mark.timeout(5))
+
+    hook.pytest_collection_modifyitems(request.config, [item])
+
+    assert [mark.args for mark in item.iter_markers("timeout")] == [(5,)]

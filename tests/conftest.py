@@ -178,8 +178,20 @@ def pytest_configure(config):
         importlib.import_module(f"code_review_graph.tools.{info.name}")
 
 
+# Suites that build a whole repository or install packages inside one test. A
+# slow Windows machine needs over five minutes for one such build, and two of
+# them give a child process 900 seconds, so their limit has to be above that.
+_WHOLE_REPOSITORY_SUITES = ("corpus", "determinism", "e2e", "packaging", "upgrade")
+_WHOLE_REPOSITORY_TIMEOUT = 1000
+
+
 def pytest_collection_modifyitems(config, items):
     """Skip opt-in suites unless the run explicitly selects their marker."""
+    for item in items:
+        if item.get_closest_marker("timeout") is None and any(
+            item.get_closest_marker(name) for name in _WHOLE_REPOSITORY_SUITES
+        ):
+            item.add_marker(pytest.mark.timeout(_WHOLE_REPOSITORY_TIMEOUT))
     expression = config.getoption("-m", default="") or ""
     gated = set()
     for name in _OPT_IN_MARKERS:
