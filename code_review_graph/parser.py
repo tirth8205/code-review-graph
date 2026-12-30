@@ -25000,6 +25000,20 @@ class CodeParser:
         return result
 
     @staticmethod
+    def _js_param_names(scope, cache: dict) -> frozenset[str]:
+        """The names one JS/TS function's parameter list binds, cached."""
+        key = ("javascript-parameters", scope.start_byte, scope.end_byte)
+        cached = cache.get(key)
+        if cached is None:
+            names: set[str] = set()
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("parameters"), names,
+            )
+            cached = frozenset(names)
+            cache[key] = cached
+        return cached
+
+    @staticmethod
     def _js_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
         """How the nearest JS/TS scope that binds *name* binds it, if any."""
         child = node
@@ -25019,6 +25033,15 @@ class CodeParser:
             if ctype in _JS_SHADOW_FUNCTION_TYPES:
                 body = cur.child_by_field_name("body")
                 in_scope = body is not None and child.id == body.id
+                params = cur.child_by_field_name("parameters")
+                if (
+                    params is not None
+                    and child.id == params.id
+                    and name in CodeParser._js_param_names(cur, cache)
+                ):
+                    # A default value runs where the parameters are bound,
+                    # before the body's own declarations exist.
+                    return _SHADOW_VALUE
             if in_scope:
                 values, defs = CodeParser._js_scope_bindings(cur, cache)
                 if name in values:
