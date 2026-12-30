@@ -74,14 +74,14 @@ The `minimum-dependencies` job installs every direct dependency at the lowest ve
 
 ## What CI Checks on a Pull Request
 
-Every job installs the versions in `uv.lock`, so a new release of a dependency cannot turn your pull request red. If you change dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock` too; `lint` fails if the two disagree.
+Every job but `minimum-dependencies` (see above) installs the versions in `uv.lock`, so a new release of a dependency cannot turn your pull request red. If you change dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock` too; `lint` fails if the two disagree.
 
 `ci-result` waits for every job that must pass and is red if one of them failed or was cancelled. The browser tests and the Windows leg of `e2e` only report. A new job needs a time limit and a place under `ci-result`; `tests/test_ci_result_covers_every_job.py` fails otherwise.
 
 Two jobs look only at what a pull request into `staging` changes:
 
-- `changed-lines` fails when the tests run under 85% of the changed package lines **and** miss more than ten of them. The job summary lists each missed line.
-- `test-proof` runs the changed test files three times in random order (once if more than 15 changed) and fails if any run does. It prints each seed, so you can repeat one: `uv run --with pytest-randomly python scripts/test_proof.py order --base "$(git merge-base origin/staging HEAD)" --seed N`. Then it runs them on the code from before your change and lists each file where nothing failed. That part only reports, but for a bug fix such a file does not show the bug.
+- `changed-lines` fails when the tests run under 85% of the changed package lines **and** miss more than ten of them. The job summary lists each missed line. It also fails if the coverage report leaves a changed file out.
+- `test-proof` runs the changed test files three times in random order (once if more than 15 changed) and fails if any run does. The job summary counts the tests that skipped, as this shows nothing about them. It prints each seed, so you can repeat one: `uv run --with pytest-randomly python scripts/test_proof.py order --base "$(git merge-base origin/staging HEAD)" --seed N`. Then it runs them on the code from before your change and lists each file where nothing failed. That part only reports, but for a bug fix such a file does not show the bug.
 
 ## Standards
 

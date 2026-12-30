@@ -99,6 +99,32 @@ def test_only_the_windows_e2e_leg_may_fail_quietly() -> None:
     assert steps == ["test-proof: Run the changed tests on the old code (reports only)"]
 
 
+def test_no_command_hides_its_failure() -> None:
+    """A line such as ``pytest || true`` is green whatever the tests say."""
+    forgiving = [
+        f"{name}: {line.strip()}"
+        for name, job in _jobs().items()
+        for step in job["steps"]
+        for line in step.get("run", "").splitlines()
+        if "||" in line or "set +e" in line
+    ]
+    assert forgiving == [
+        "viz-browser: || echo \"::warning::Ubuntu packages for Chromium did not install; "
+        "using the image's own\""
+    ]
+
+
+def test_the_coverage_floor_never_drops() -> None:
+    (command,) = [
+        step["run"] for step in _jobs()["test"]["steps"] if "--cov" in step.get("run", "")
+    ]
+    words = command.split()
+    assert "--cov=code_review_graph" in words
+    (floor,) = [word for word in words if word.startswith("--cov-fail-under")]
+    # Raise this number with the one in ci.yml. Never lower it.
+    assert int(floor.removeprefix("--cov-fail-under=")) >= 89
+
+
 def test_every_job_works_on_a_fork() -> None:
     """A fork's pull request gets a read-only token and no secrets."""
     assert _workflow()["permissions"] == {"contents": "read"}

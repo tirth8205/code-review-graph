@@ -109,10 +109,10 @@ uv run code-review-graph --help             # full command list
 - security: bandit with the exemptions in `pyproject.toml`.
 - schema-sync: `LATEST_VERSION` in `migrations.py` must equal `SUPPORTED_SCHEMA_VERSION` in the VS Code extension.
 - test: pytest on Python 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite, child processes included, and must be at least 89%. The 3.13 leg adds the `enrichment` and `communities` extras and the longer fuzz and property runs.
-- opt-in-suites: `-m "cli_surface or platform_lifecycle or exports or surface or action_e2e"`, then `-m concurrency`. `tests/test_every_opt_in_suite_runs_in_ci.py` fails if a marker has no job.
+- opt-in-suites: `-m "cli_surface or platform_lifecycle or exports or surface or action_e2e"`, then `-m concurrency`. `tests/test_every_opt_in_suite_runs_in_ci.py` fails if a marker has no job that runs on every pull request; only `corpus` is left to the promotion gate.
 - release-checks: the upgrade, packaging and determinism suites through `scripts/promotion_gate.py`.
-- changed-lines (PRs into `staging`): `scripts/changed_lines.py` fails when under 85% of the changed package lines ran and more than ten did not.
-- test-proof (PRs into `staging`): `scripts/test_proof.py` runs the changed test files in random order, which blocks, then on the old code, which only reports.
+- changed-lines (PRs into `staging`): `scripts/changed_lines.py` fails when under 85% of the changed package lines ran and more than ten did not, or when the coverage report leaves a changed file out.
+- test-proof (PRs into `staging`): `scripts/test_proof.py` runs the changed test files in random order, which blocks, and says how many skipped, then on the old code, which only reports.
 - vscode: lint, test and compile of the extension on Node 22.
 - viz-browser: the browser tests (`-m browser`, needs the `browser-test` extra). Only reports.
 - e2e: the real MCP client tests (`-m e2e`) on Linux, macOS and Windows. The Windows leg only reports.

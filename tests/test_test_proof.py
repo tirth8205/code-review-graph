@@ -127,6 +127,34 @@ def test_a_test_that_fails_only_now_and_then_fails(repo: Path) -> None:
     assert "repeat it with --seed 12\n" in result.stdout
 
 
+def test_the_summary_says_which_tests_did_not_run(repo: Path) -> None:
+    """A suite with a job of its own skips here, and a skip is not a pass."""
+    _commit(repo, {
+        "tests/test_gated.py": (
+            "import pytest\n"
+            "@pytest.mark.parametrize('n', range(3))\n"
+            "def test_gated(n):\n    if n:\n        pytest.skip('has its own job')\n"
+        ),
+        "tests/test_page.py": (
+            "import pytest\n@pytest.mark.browser\ndef test_page():\n    assert True\n"
+        ),
+        "tests/test_runs.py": (
+            "import pytest\ndef test_runs():\n    assert True\n"
+            "@pytest.mark.xfail(strict=True)\ndef test_known_bug():\n    assert False\n"
+        ),
+    })
+    result = _proof(repo, "order", "--seed", "11")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(repo) == (
+        "## Changed tests in random order\n\n"
+        "3 changed test file(s). Seeds: 11 (pass).\n\n"
+        "2 of 5 tests skipped, so this says nothing about them:\n\n"
+        "- `tests/test_gated.py`: 2 of 3 skipped\n\n"
+        "Left out here; these have a job of their own:\n\n"
+        "- `tests/test_page.py`\n"
+    )
+
+
 @pytest.mark.parametrize(("files", "runs"), [(1, 3), (15, 3), (16, 1)])
 def test_changed_files_run_three_times_and_a_large_batch_once(
     repo: Path, files: int, runs: int

@@ -6,7 +6,8 @@ The ``test-proof`` job in ``.github/workflows/ci.yml`` calls this twice:
 ``order``
     Runs the changed test files three times, in a random order each time (once
     when more than 15 files changed). A test that needs another one to run
-    first, or that passes only now and then, fails here. This part blocks.
+    first, or that passes only now and then, fails here. This part blocks. It
+    also says which tests did not run, as a skipped test shows nothing.
 
 ``old-code``
     Puts back the package and the scripts as they were before the change, runs
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -79,6 +81,25 @@ def pytest_command(tests: list[str], workers: str, *extra: str) -> list[str]:
     ]
 
 
+def junit(report: Path) -> list[str]:
+    """Return the options that make pytest write *report*, with the file of each test."""
+    return [f"--junitxml={report}", "-o", "junit_family=xunit1"]
+
+
+def cases(report: Path, tests: list[str]) -> Iterator[tuple[str, ElementTree.Element]]:
+    """Yield each test in pytest's JUnit *report* with its file, for the files in *tests*."""
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (FileNotFoundError, ElementTree.ParseError) as exc:
+        raise CheckError(f"pytest left no report to read: {exc}") from exc
+    for case in root.iter("testcase"):
+        # A file that does not import has no "file"; its name is the module.
+        path = case.get("file") or (case.get("name") or "").replace(".", "/") + ".py"
+        path = path.replace("\\", "/")
+        if path in tests:
+            yield path, case
+
+
 def add_summary(path: Path | None, text: str) -> None:
     print(text)
     if path:
@@ -86,13 +107,19 @@ def add_summary(path: Path | None, text: str) -> None:
             summary.write(text + "\n")
 
 
-def random_order(repo: Path, tests: list[str], seeds: list[int], workers: str) -> list[int]:
-    """Run *tests* once per seed and return the seeds that failed."""
+def random_order(
+    repo: Path, tests: list[str], seeds: list[int], workers: str, report: Path
+) -> list[int]:
+    """Run *tests* once per seed and return the seeds that failed.
+
+    *report* is left holding pytest's JUnit report of the last run.
+    """
     failed: list[int] = []
     for seed in seeds:
         print(f"\nrandom order, seed {seed}", flush=True)
         command = pytest_command(
-            tests, workers, "-p", "randomly", f"--randomly-seed={seed}", "--tb=short"
+            tests, workers, "-p", "randomly", f"--randomly-seed={seed}", "--tb=short",
+            *junit(report),
         )
         code = subprocess.run(command, cwd=repo, check=False).returncode
         if code not in (0, 1, NO_TESTS):
@@ -104,6 +131,31 @@ def random_order(repo: Path, tests: list[str], seeds: list[int], workers: str) -
     return failed
 
 
+def not_run(report: Path, tests: list[str]) -> str:
+    """Say which of *tests* skipped or were left out, or nothing if all of them ran."""
+    total: Counter[str] = Counter()
+    skipped: Counter[str] = Counter()
+    for path, case in cases(report, tests):
+        total[path] += 1
+        skip = case.find("skipped")
+        # A test that is expected to fail did run, but stands here as skipped.
+        if skip is not None and skip.get("type") != "pytest.xfail":
+            skipped[path] += 1
+    text = ""
+    if skipped:
+        text += (
+            f"\n\n{skipped.total()} of {total.total()} tests skipped, "
+            "so this says nothing about them:\n"
+        )
+        for path in sorted(skipped):
+            text += f"\n- `{path}`: {skipped[path]} of {total[path]} skipped"
+    left_out = [path for path in tests if not total[path]]
+    if left_out:
+        text += "\n\nLeft out here; these have a job of their own:\n"
+        text += "".join(f"\n- `{path}`" for path in left_out)
+    return text
+
+
 def order(repo: Path, args: argparse.Namespace) -> int:
     tests = changed_tests(repo, args.base)
     title = "## Changed tests in random order\n\n"
@@ -112,9 +164,14 @@ def order(repo: Path, args: argparse.Namespace) -> int:
         return 0
     runs = RUNS if len(tests) <= MANY_FILES else 1
     seeds = args.seed or [random.SystemRandom().randrange(1, 2**31) for _ in range(runs)]
-    failed = random_order(repo, tests, seeds, args.workers)
+    with tempfile.TemporaryDirectory(prefix="crg-test-proof-") as scratch:
+        report = Path(scratch) / "junit.xml"
+        failed = random_order(repo, tests, seeds, args.workers, report)
+        skips = not_run(report, tests) if report.is_file() else ""
     shown = ", ".join(f"{seed} ({'fail' if seed in failed else 'pass'})" for seed in seeds)
-    add_summary(args.summary, f"{title}{len(tests)} changed test file(s). Seeds: {shown}.")
+    add_summary(
+        args.summary, f"{title}{len(tests)} changed test file(s). Seeds: {shown}.{skips}"
+    )
     if failed:
         print(
             f"::error::a changed test fails in random order; repeat it with --seed {failed[0]}"
@@ -134,17 +191,8 @@ def swap_code(repo: Path, out: str, commit: str) -> None:
 
 def file_results(report: Path, tests: list[str]) -> dict[str, str]:
     """Return what happened to each test file, from pytest's JUnit report."""
-    try:
-        root = ElementTree.parse(report).getroot()
-    except (FileNotFoundError, ElementTree.ParseError) as exc:
-        raise CheckError(f"pytest left no report to read: {exc}") from exc
     counts: dict[str, Counter[str]] = {path: Counter() for path in tests}
-    for case in root.iter("testcase"):
-        # A file that does not import has no "file"; its name is the module.
-        path = case.get("file") or (case.get("name") or "").replace(".", "/") + ".py"
-        path = path.replace("\\", "/")
-        if path not in counts:
-            continue
+    for path, case in cases(report, tests):
         if case.find("failure") is not None or case.find("error") is not None:
             counts[path][FAILS] += 1
         elif case.find("skipped") is None:
@@ -165,7 +213,7 @@ def run_on_old_code(repo: Path, tests: list[str], base: str, workers: str) -> di
             swap_code(repo, "HEAD", base)
             command = pytest_command(
                 tests, workers, "-p", "no:randomly", "--tb=no", "--continue-on-collection-errors",
-                f"--junitxml={report}", "-o", "junit_family=xunit1",
+                *junit(report),
             )
             subprocess.run(command, cwd=repo, check=False)
         finally:
