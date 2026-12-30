@@ -30,12 +30,17 @@ _clock = time.perf_counter if sys.platform == "win32" else time.thread_time
 
 def assert_time_grows_with_size(
     work: Callable[[Input], Answer], small: Input, large: Input, *, times: int,
+    reset: Callable[[Input], object] | None = None,
 ) -> tuple[Answer, Answer]:
     """Fail when *large*, *times* the size of *small*, takes far more than *times* as long.
 
     The limit is halfway, on a log scale, between growth in line with the size
     and growth with its square. Each input runs three times and the best time
     counts. Returns the two answers, so that the caller can check them too.
+
+    Work that changes its input finds less to do on the next run, and the best
+    time would hide the first. *reset* puts the input back before each run and
+    is not timed. Every run must give the same answer.
     """
     best = [float("inf"), float("inf")]
     answers: list[Answer] = []
@@ -44,12 +49,19 @@ def assert_time_grows_with_size(
     # A collection walks every object the test run holds, not only this work's.
     gc.disable()
     try:
-        for _ in range(RUNS):
-            answers = []
+        for run in range(1, RUNS + 1):
             for index, given in enumerate((small, large)):
+                if reset is not None:
+                    reset(given)
                 started = _clock()
-                answers.append(work(given))
+                answer = work(given)
                 best[index] = min(best[index], _clock() - started)
+                if run == 1:
+                    answers.append(answer)
+                assert answer == answers[index], (
+                    f"run {run} gave another answer than run 1: "
+                    "put the input back with reset, so that each run does the same work"
+                )
     finally:
         if collecting:
             gc.enable()

@@ -251,7 +251,8 @@ _LINES_READ = MAX_SECTION_CHARS // MAX_LINE_CHARS
         id="huge line of comment openers",
     ),
     pytest.param(
-        lambda n: "# x\n" + ("<!--" * 250 * n + "\n") * 240, 1, "x",
+        # The closing lines let each line of openers be read, not only the first.
+        lambda n: "# x\n" + ("<!--" * 250 * n + "\n-->\n") * 40, 1, "x",
         id="lines of comment openers",
     ),
     pytest.param(
@@ -1270,7 +1271,13 @@ def test_time_to_link_same_named_symbols_grows_with_their_number(tmp_path, monke
         for count in (_SAME_NAMED // 8, _SAME_NAMED)
     )
     with small, large:
-        answers = assert_time_grows_with_size(link_doc_sections, small, large, times=8)
+        written = assert_time_grows_with_size(
+            link_doc_sections, small, large, times=8,
+            # So that each run writes every link again.
+            reset=lambda store: store._conn.execute("DELETE FROM edges"),
+        )
+        # The links are there now, so this times the search without the writes.
+        kept = assert_time_grows_with_size(link_doc_sections, small, large, times=8)
         targets = {
             row[0] for row in large._conn.execute(
                 "SELECT target_qualified FROM edges WHERE kind = 'REFERENCES'"
@@ -1278,8 +1285,11 @@ def test_time_to_link_same_named_symbols_grows_with_their_number(tmp_path, monke
         }
 
     names = [_SAME_NAMED // 16 * MAX_CITES_PER_SECTION, _SAME_NAMED // 2 * MAX_CITES_PER_SECTION]
-    assert [stats["cites"] for stats in answers] == names
-    assert [stats["links"] for stats in answers] == names
+    for answers in (written, kept):
+        assert [stats["cites"] for stats in answers] == names
+        assert [stats["links"] for stats in answers] == names
+    assert [stats["added"] for stats in written] == names
+    assert [stats["added"] for stats in kept] == [0, 0]
     assert targets == {_same_named(index) for index in range(_SAME_NAMED)}
 
 
