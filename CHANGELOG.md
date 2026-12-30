@@ -160,6 +160,9 @@
   first page of matches. A test that matches every word still ranks above a
   function that matches only some of them, and a search that asks for tests
   still gets them first (#419).
+- Changes to a PostgreSQL procedure with a dollar-quoted body now point to
+  the right name even in `app."run.batch"`. Comments and strings inside the
+  body that say `CREATE PROCEDURE` no longer add procedures to the graph.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
