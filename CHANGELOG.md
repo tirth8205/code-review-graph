@@ -153,8 +153,9 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
-- Go calls on fields and chained results such as `req.Header.Set` no longer
-  pick a same-named method solely because its package is imported.
+- Go calls such as `req.Header.Set` on a chain rooted in an external type
+  no longer pick an unrelated imported method. Run `build` to refresh
+  existing graphs (#1294).
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the

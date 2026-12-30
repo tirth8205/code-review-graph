@@ -25080,10 +25080,9 @@ class CodeParser:
         reads. ``None`` when nothing is known, or when two calls with the
         same key disagree.
 
-        A type from outside the repository (the standard library, a module
-        that is not vendored) gets nothing, and neither does an unqualified
-        name in a file with a dot import. A function with no such call among
-        *edges* is not read.
+        An imported type outside the indexed packages only marks chains
+        rooted at that value. Unqualified names with a dot import stay
+        unknown. A function with no such call among *edges* is not read.
         """
         found: dict[tuple[int, str, str], Optional[dict[str, str]]] = {}
         call_lines = sorted({edge.line for edge in edges if self._go_stampable(edge)})
@@ -25105,6 +25104,7 @@ class CodeParser:
         # bound since. Copying the table for each scope instead made a file
         # with many package-level names slow.
         env: dict[str, Optional[dict[str, str]]] = {}
+        external_type = {"go_chain_root": "external"}
         undo: list[tuple[str, bool, Optional[dict[str, str]]]] = []
 
         def assign(name: str, binding: Optional[dict[str, str]]) -> None:
@@ -25146,6 +25146,8 @@ class CodeParser:
                 directory: Optional[str] = own_dir
             else:
                 directory = package_dir(qualifier)
+                if directory is None and qualifiers.get(qualifier):
+                    return external_type
             if directory is None:
                 return None
             return {
@@ -25262,12 +25264,37 @@ class CodeParser:
                         for name in self._go_bound_names(parameter, "name"):
                             assign(name, binding)
 
+        def external_chain(call) -> bool:
+            # Follow only the receiver. In getClient(cfg.URL).Do()
+            # the selector inside the argument says nothing about the result.
+            function = call.child_by_field_name("function")
+            node = function.child_by_field_name("operand") if function is not None else None
+            chained = False
+            while node is not None:
+                if node.type == "selector_expression":
+                    chained = True
+                    node = node.child_by_field_name("operand")
+                elif node.type == "call_expression":
+                    node = node.child_by_field_name("function")
+                elif node.type == "parenthesized_expression" and node.named_child_count == 1:
+                    node = node.named_children[0]
+                elif node.type == "identifier" and chained:
+                    name = node.text.decode("utf-8", errors="replace")
+                    return env.get(name) is external_type
+                else:
+                    break
+            return False
+
         def record(call) -> None:
             receiver, method = self._get_member_call_receiver_method(call, "go")
             if not receiver or not method:
                 return
             key = (call.start_point[0] + 1, receiver, method)
             binding = env.get(receiver)
+            if binding is external_type:
+                binding = None
+            elif binding is None and external_chain(call):
+                binding = external_type
             if key in found and found[key] != binding:
                 binding = None
             found[key] = binding
