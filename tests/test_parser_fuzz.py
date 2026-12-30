@@ -15,6 +15,8 @@ The default run is short and always the same. Three settings make it longer:
 
 When an input fails, fix the parser and add the input to ``_ONCE_FAILED``. A
 crash may be a security hole, so report it as ``SECURITY.md`` asks first.
+
+Added in #1413.
 """
 
 from __future__ import annotations

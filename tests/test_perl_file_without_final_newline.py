@@ -3,7 +3,7 @@
 After a bare word, the Perl grammar skips a comment by looking for its line
 break. With no final newline there is none, so it looked for ever: ``x#`` alone
 stopped a build, and Python cannot stop a grammar. Every call that could hang
-again runs in a child process with a time limit.
+again runs in a child process with a time limit. See: #1413
 """
 
 from __future__ import annotations
