@@ -137,6 +137,7 @@
 - A file that was deleted, or left out by an ignore rule, and then put back
   unchanged is in the graph again after the next `update`, with the calls to
   it. It used to stay out until it was edited or the graph was rebuilt (#1371).
+  Without Git, a deleted file has to be back by the next `update`.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now

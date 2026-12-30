@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 
+from code_review_graph import incremental
 from code_review_graph.forget import forget_files
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import (
@@ -66,6 +67,10 @@ def _calls(store):
 
 def _recorded(store):
     return json.loads(store.get_metadata(_REMOVED_FILES_KEY) or "[]")
+
+
+def _kept_out(store):
+    return json.loads(store.get_metadata("removed_files_kept_out") or "[]")
 
 
 def test_restored_file_and_its_callers_return(repo, store):
@@ -191,3 +196,138 @@ def test_watch_batch_records_without_reading_the_whole_graph(repo, store, monkey
     assert _recorded(store) == []
     monkeypatch.undo()
     assert _files(repo, store) == {"main.py", "util.py"}
+
+
+def _count_listed_work(store, monkeypatch, listed):
+    """Collect every *listed* path that is looked up in the graph or checked on disk."""
+    touched = []
+    lookup, keep = store.get_nodes_by_file, incremental._keep_candidate
+
+    def counted_lookup(path):
+        touched.extend(name for name in listed if str(path).endswith(f"/{name}"))
+        return lookup(path)
+
+    def counted_keep(root, rel_path, *args, **kwargs):
+        touched.extend({rel_path} & listed)
+        return keep(root, rel_path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get_nodes_by_file", counted_lookup)
+    monkeypatch.setattr(incremental, "_keep_candidate", counted_keep)
+    return touched
+
+
+def test_long_list_costs_later_updates_nothing(repo, store, monkeypatch):
+    """A big folder an ignore rule keeps out must not slow every later update."""
+    names = {f"third_party/m{number}.py" for number in range(60)}
+    (repo / "third_party").mkdir()
+    for name in names:
+        (repo / name).write_text("def f():\n    return 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "vendor")
+    _update(repo, store)
+    ignore = repo / ".code-review-graphignore"
+    ignore.write_text("third_party/**\n")
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py", "util.py"}
+
+    # Still on the list a watch batch reads, as no plain update ran since.
+    touched = _count_listed_work(store, monkeypatch, names)
+    (repo / "main.py").write_text(MAIN + "\n\nA = 1\n")
+    batch = incremental_update(repo, store, changed_files=["main.py"], reconcile_stale=False)
+    assert batch["files_updated"] == 1
+    assert touched == []
+
+    _update(repo, store)
+    touched.clear()
+    (repo / "main.py").write_text(MAIN + "\n\nA = 2\n")
+    assert _update(repo, store)["files_updated"] == 1
+    assert touched == []
+
+    ignore.unlink()
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py", "util.py"} | names
+    assert _recorded(store) == _kept_out(store) == []
+
+
+def test_list_from_before_the_rules_were_stored(repo, store):
+    """A graph with a list and no hash of the rules has every entry checked once."""
+    ignore = repo / ".code-review-graphignore"
+    ignore.write_text("util.py\n")
+    _update(repo, store)
+    assert _recorded(store) == ["util.py"]
+    assert store.get_metadata("removed_files_rules") is None
+
+    _update(repo, store)
+    assert (_recorded(store), _kept_out(store)) == ([], ["util.py"])
+
+    ignore.unlink()
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py", "util.py"}
+
+
+@pytest.mark.parametrize("marker", [None, ".svn"])
+def test_list_shrinks_without_git(tmp_path, marker):
+    """No diff will tell that a deletion is final, so a file still gone at the
+    next update leaves the list. One back by then, or kept out by a rule, returns."""
+    root = (tmp_path / "plain").resolve()
+    root.mkdir()
+    if marker:
+        (root / marker).mkdir()
+    for name in ("main.py", "util.py", "gone.py"):
+        (root / name).write_text(f"def {name[:-3]}():\n    return 1\n")
+    with GraphStore(get_db_path(root)) as graph:
+        full_build(root, graph)
+        (root / "gone.py").unlink()
+        incremental_update(root, graph)
+        assert _recorded(graph) == ["gone.py"]
+        (root / "gone.py").write_text("def gone():\n    return 1\n")
+        incremental_update(root, graph)
+        assert _files(root, graph) == {"main.py", "util.py", "gone.py"}
+
+        (root / "gone.py").unlink()
+        ignore = root / ".code-review-graphignore"
+        ignore.write_text("util.py\n")
+        for _ in range(3):
+            incremental_update(root, graph)
+        assert (_recorded(graph), _kept_out(graph)) == ([], ["util.py"])
+
+        ignore.unlink()
+        incremental_update(root, graph)
+        assert _files(root, graph) == {"main.py", "util.py"}
+
+
+def test_file_git_leaves_out_is_not_kept_on_the_list(repo, store):
+    """Git shows such a file as untracked or added once it counts again."""
+    _untrack_util(repo, store, ignore=True)
+    (repo / "util.py").write_text(UTIL)
+    _update(repo, store)
+    assert _recorded(store) == _kept_out(store) == []
+
+    (repo / ".gitignore").write_text(".code-review-graph/\n")
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py", "util.py"}
+
+
+def test_file_returns_when_its_language_does(repo, store):
+    """languages.toml decides what is parsed too, so a change to it is a rule change."""
+    config = repo / ".code-review-graph" / "languages.toml"
+    config.write_text(
+        '[languages.erlang]\nextensions = [".erl"]\ngrammar = "erlang"\n'
+        'function_node_types = ["function_clause"]\n'
+    )
+    (repo / "tool.erl").write_text("start() -> ok.\n")
+    _git(repo, "add", "tool.erl")
+    _git(repo, "commit", "-qm", "erlang")
+    _update(repo, store)
+    assert "tool.erl" in _files(repo, store)
+
+    text = config.read_text()
+    config.unlink()
+    _update(repo, store)
+    _update(repo, store)
+    assert "tool.erl" not in _files(repo, store)
+    assert (_recorded(store), _kept_out(store)) == ([], ["tool.erl"])
+
+    config.write_text(text)
+    _update(repo, store)
+    assert "tool.erl" in _files(repo, store)

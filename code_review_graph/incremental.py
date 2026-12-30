@@ -381,6 +381,11 @@ _DEPENDENTS_PENDING_KEY = "dependents_reparse_pending"
 # Files an update dropped that may come back unchanged, which no diff against
 # the last synced commit shows (#1371).
 _REMOVED_FILES_KEY = "removed_files"
+# Those of them that an ignore rule or a missing parser keeps out, and a hash of
+# the rules that did. They are read again only when the rules change, so a big
+# ignored folder does not slow every later update.
+_KEPT_OUT_FILES_KEY = "removed_files_kept_out"
+_KEPT_OUT_RULES_KEY = "removed_files_rules"
 
 
 def _load_pending_paths(store: GraphStore, key: str) -> set[str]:
@@ -3226,29 +3231,87 @@ _MAX_DEPENDENT_HOPS = env_int("CRG_DEPENDENT_HOPS", 2)
 _MAX_DEPENDENT_FILES = 500
 
 
+def _keep_out_rules(ignore_patterns: list[str], parser: CodeParser) -> str:
+    """Hash what decides, from its path alone, whether a file is left out."""
+    # Sorted, as the nested output scan lists folders in no fixed order.
+    rules = [sorted(set(ignore_patterns)), sorted(parser._extension_map.items()),
+             parser._doc_links]
+    return hashlib.sha256(json.dumps(rules).encode()).hexdigest()
+
+
 def _removed_files_back(
     repo_root: Path,
     store: GraphStore,
-    removed: set[str],
     ignore_patterns: list[str],
     parser: CodeParser,
     vcs: str,
+    still_listed: set[str] | None,
 ) -> list[str]:
-    """Return the *removed* files that a build would take again.
+    """Return the dropped files that a build would take again, and prune the rest.
 
     Under Git that is only a file Git tracks, or lists as untracked and not
     ignored, that install did not write. When Git cannot say, none is taken
     now; they stay on the list for a later update.
+
+    A file its path alone keeps out moves to a second list, read again only
+    when those rules change. Any other file stays only while it could come back
+    unseen. *still_listed* holds the changes since the last synced commit: a
+    file not in it is as that commit has it, so a diff will show its return.
+    ``None`` under Git means that is not known, and all stay. Without Git no
+    diff will ever tell, so a file still gone at this update is let go.
     """
-    back = sorted(
-        rel_path for rel_path in removed
-        # The link check first: it reads no file.
-        if not _outside_or_below_symlink(repo_root, rel_path)
-        and _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
-    )
-    if not back or vcs != "git":
-        return back
-    return files_git_would_take(repo_root, store, back) or []
+    listed = _load_pending_paths(store, _REMOVED_FILES_KEY)
+    rules = _keep_out_rules(ignore_patterns, parser)
+    rules_changed = store.get_metadata(_KEPT_OUT_RULES_KEY) != rules
+    removed = set(listed)
+    if rules_changed:
+        removed |= _load_pending_paths(store, _KEPT_OUT_FILES_KEY)
+    if not removed:
+        return []
+
+    kept_out: set[str] = set()
+    on_disk: set[str] = set()
+    back: list[str] = []
+    for rel_path in sorted(removed):
+        full_path = repo_root / rel_path
+        # The link check comes before anything that reads the file.
+        if (
+            not os.path.isfile(full_path)
+            or os.path.islink(full_path)
+            or _outside_or_below_symlink(repo_root, rel_path)
+        ):
+            continue
+        on_disk.add(rel_path)
+        # A file with no suffix is judged by its first line, which can change.
+        if _should_ignore(rel_path, ignore_patterns) or (
+            full_path.suffix and parser.detect_language(full_path) is None
+        ):
+            kept_out.add(rel_path)
+        elif _keep_candidate(repo_root, rel_path, ignore_patterns, parser):
+            back.append(rel_path)
+
+    waiting = removed - kept_out
+    if vcs != "git":
+        waiting &= on_disk
+    else:
+        taken = files_git_would_take(repo_root, store, back) if back else []
+        if still_listed is not None:
+            waiting &= still_listed | set(back if taken is None else taken)
+        back = taken or []
+
+    # Written now, as an update that finds no change returns early. A file that
+    # is back stays listed until the graph holds it.
+    changes: dict[str, str] = {}
+    if rules_changed or kept_out:
+        if not rules_changed:
+            kept_out |= _load_pending_paths(store, _KEPT_OUT_FILES_KEY)
+        changes[_KEPT_OUT_FILES_KEY] = json.dumps(sorted(kept_out))
+        changes[_KEPT_OUT_RULES_KEY] = rules
+    if waiting != listed:
+        changes[_REMOVED_FILES_KEY] = json.dumps(sorted(waiting))
+    if changes:
+        store.set_metadata_many(changes)
+    return back
 
 
 def _record_removed_files(
@@ -3256,36 +3319,30 @@ def _record_removed_files(
     store: GraphStore,
     recorded: set[str],
     to_remove: list[str],
-    still_listed: set[str] | None,
+    parsed: list[str],
 ) -> None:
     """Record the files this update drops, so a later one can add them back.
 
     Call it after parsing and before the removal. Only files the graph holds
     are added, so one that ``forget`` dropped is not brought back. A recorded
-    file leaves the list once the graph holds it again, or when it is gone
-    from disk and not in *still_listed*, the changes since the last synced
-    commit: that commit no longer has it, so a diff will show its return.
-    ``None`` skips that second check.
+    file leaves the list once the graph holds it again, which only a file
+    among *parsed* can newly do.
 
-    Only the paths in question are looked up, so a watch batch stays in
-    step with its events rather than reading the whole graph.
+    So only the paths in question are looked up: a watch batch stays in step
+    with its events, however long the list is.
     """
-    if not recorded and not to_remove:
+    returned = recorded & {Path(path).as_posix() for path in parsed}
+    if not returned and not to_remove:
         return
     asked = {normalize_file_path(path) for path in to_remove} | {
-        normalize_file_path(repo_root / rel_path) for rel_path in recorded
+        normalize_file_path(repo_root / rel_path) for rel_path in returned
     }
     held = store.get_files_with_edges(asked)
     held.update(path for path in asked - held if store.get_nodes_by_file(path))
     dropped = {normalize_file_path(path) for path in to_remove} & held
-    keep = {
-        rel_path for rel_path in recorded
-        if normalize_file_path(repo_root / rel_path) not in held
-        and (
-            still_listed is None
-            or rel_path in still_listed
-            or (repo_root / rel_path).is_file()
-        )
+    keep = recorded - {
+        rel_path for rel_path in returned
+        if normalize_file_path(repo_root / rel_path) in held
     }
     for path in dropped:
         try:
@@ -3753,6 +3810,7 @@ def full_build(
     store.set_metadata(_NESTED_SCOPE_METADATA_KEY, NESTED_SCOPE_IDENTITY_VERSION)
     store.set_metadata(_NESTED_SCOPE_PENDING_KEY, "[]")
     store.set_metadata(_REMOVED_FILES_KEY, "[]")
+    store.set_metadata(_KEPT_OUT_FILES_KEY, "[]")
     store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
     # Record the attempted C# format and retry only failed files. Holding the
     # entire version gate open for one bad file repeats a full build (#944).
@@ -4054,13 +4112,14 @@ def incremental_update(
             repo_root,
             store,
         )
-    removed_before = _load_pending_paths(store, _REMOVED_FILES_KEY)
     removed_back = (
         _removed_files_back(
-            repo_root, store, removed_before, ignore_patterns, parser, vcs,
+            repo_root, store, ignore_patterns, parser, vcs,
+            still_listed=set(changed_files) if authoritative_git_sync else None,
         )
         if reconcile_stale else []
     )
+    removed_before = _load_pending_paths(store, _REMOVED_FILES_KEY)
     if followed_dirs is None:
         followed_dirs = _load_followed_dirs(store) if follow else {}
     if not follow:
@@ -4389,8 +4448,7 @@ def incremental_update(
     removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
     _record_removed_files(
-        repo_root, store, removed_before, to_remove,
-        still_listed=asked_about if authoritative_git_sync else None,
+        repo_root, store, removed_before, to_remove, [*to_parse, *removed_back],
     )
     if to_remove:
         remove_paths = expand_changed_file_paths(
