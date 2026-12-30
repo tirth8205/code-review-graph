@@ -1858,6 +1858,11 @@ def _rename_edits(
         if CLAIMED_ENDPOINT_KEY not in edge.extra
         or store.receiver_evidence_admits(edge.extra, node)
     ]
+    if language in _JS_SCRIPT_HOSTS:
+        # Another file reaches a component's function only by importing it,
+        # and the scan follows imports. A bare call elsewhere is a global
+        # such as ``open`` or a same-named auto-import.
+        bare_edges = [edge for edge in bare_edges if edge.file_path == node.file_path]
     bare_files = {edge.file_path for edge in bare_edges}
     python_sites = (
         _python_rename_sites(store, node, sources, bare_files)

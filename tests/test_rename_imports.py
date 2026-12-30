@@ -1097,6 +1097,71 @@ class TestVueComponents:
         ]
         assert _read(root, "utils/when.ts") == package_use
 
+    @pytest.mark.parametrize("name", ["open", "confirm"])
+    def test_function_in_a_component_leaves_global_calls_alone(self, tmp_path, name):
+        ts_use = f"export function go() {{ return {name}('Leave?') }}\n"
+        js_use = f"export function go2() {{ return {name}('Leave?') }}\n"
+        root = _repo(tmp_path, {
+            "comps/Dialog.vue": (
+                '<script setup lang="ts">\n'
+                f"function {name}(msg: string) {{ return msg }}\n"
+                f"const ok = {name}('x')\n"
+                "</script>\n"
+            ),
+            "src/api.ts": ts_use,
+            "src/legacy.js": js_use,
+        })
+        preview = _rename(root, f"comps/Dialog.vue::{name}", "renamed")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"Dialog.vue"}
+        _apply(root, preview)
+        assert _read(root, "comps/Dialog.vue").splitlines()[1:3] == [
+            "function renamed(msg: string) { return msg }",
+            "const ok = renamed('x')",
+        ]
+        assert _read(root, "src/api.ts") == ts_use
+        assert _read(root, "src/legacy.js") == js_use
+
+    def test_options_api_method_leaves_global_calls_alone(self, tmp_path):
+        js_use = "export function go(url) { return open(url, '_blank') }\n"
+        root = _repo(tmp_path, {
+            "comps/Modal.vue": (
+                "<script>\n"
+                "export default {\n"
+                "  methods: {\n"
+                "    open() { this.shown = true },\n"
+                "  },\n"
+                "}\n"
+                "</script>\n"
+            ),
+            "src/links.js": js_use,
+        })
+        preview = _rename(root, "comps/Modal.vue::open", "show")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"Modal.vue"}
+        _apply(root, preview)
+        assert _read(root, "src/links.js") == js_use
+
+    def test_exported_component_function_is_renamed_where_imported(self, tmp_path):
+        root = _repo(tmp_path, {
+            "comps/Comp.vue": (
+                '<script lang="ts">\n'
+                "export function helper(x: number) { return x }\n"
+                "</script>\n"
+                '<script setup lang="ts">\n'
+                "const v = helper(1)\n"
+                "</script>\n"
+            ),
+            "src/use.ts": (
+                "import { helper } from '../comps/Comp.vue'\n"
+                "export const s = helper(2)\n"
+            ),
+        })
+        _rename_and_apply(root, "helper", "aid")
+        assert _read(root, "src/use.ts") == (
+            "import { aid } from '../comps/Comp.vue'\n"
+            "export const s = aid(2)\n"
+        )
+        assert "helper" not in _read(root, "comps/Comp.vue")
+
 
 class TestOtherLanguagesStillRename:
     """Languages without import handling keep their definition and calls,

@@ -211,7 +211,9 @@
   auto-imported composable. The caller is marked `unresolved`, as only the
   name matches. A rename now reads a Vue file's `<script>` blocks, so it
   renames the import there too and leaves alone a call to a same-named
-  function from a package.
+  function from a package. Renaming a function in a Vue component edits only
+  that component and the files that import it, never a global call such as
+  `open` or `confirm` in another file.
 
 ### Security
 
