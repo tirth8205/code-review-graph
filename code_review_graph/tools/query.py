@@ -23,6 +23,7 @@ from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..embeddings import EmbeddingStore
 from ..errors import ChangeDiscoveryError
+from ..go_bindings import GO_BARE_CALL_KEY
 from ..graph import (
     IMPACT_RESOLUTIONS,
     QUERY_RESOLUTIONS,
@@ -1654,6 +1655,17 @@ def _caller_hops(
         node.name,
         language=node.language or None,
     ):
+        # A Go platform variant is a possible caller, not an exact
+        # binding. The graph has already checked its package.
+        if (
+            node.language == "go"
+            and e.extra.get("go_platform_alternatives")
+            and node.qualified_name in e.extra.get("ambiguous_targets", ())
+        ):
+            caller = lookup_node(e.source_qualified)
+            if caller and e.source_qualified not in seen_sources:
+                hops.append((e.source_qualified, node_to_dict(caller), e, False, caller))
+            continue
         # A C++ overload set deliberately keeps the target bare. Its
         # candidates support disambiguation, but do not prove that any one
         # exact overload was called.
@@ -1992,6 +2004,8 @@ def query_graph(
                 node_cache[qualified] = store.get_node(qualified)
             return node_cache[qualified]
 
+        go_call_sites: set[tuple[str, str, str, int, bool]] = set()
+
         def add_call_site(
             key: str, result: dict[str, Any], edge: GraphEdge, certain: bool,
         ) -> None:
@@ -2002,6 +2016,14 @@ def query_graph(
                 return
             if resolution == RESOLUTION_UNRESOLVED and certain:
                 return
+            if edge.extra.get(GO_BARE_CALL_KEY):
+                site = (
+                    edge.source_qualified, edge.target_qualified,
+                    edge.file_path, edge.line, certain,
+                )
+                if site in go_call_sites:
+                    return
+                go_call_sites.add(site)
             call_sites.append((key, _attach_call_site(result, edge), edge))
 
         # For callers_of, skip common builtins early (bare names only)

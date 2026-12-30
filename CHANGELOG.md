@@ -153,6 +153,13 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- Go call queries find bare calls to package-level functions in sibling files
+  of the same package when the name has one eligible declaration and is not
+  shadowed. Dot imports of a local module, even one with no dot in its name,
+  are followed too. A function declared once per platform file (such as
+  `init_linux.go` and `init_windows.go`) lists its callers as possible ones.
+  A call to a function in the same file always links to it. The first
+  `update` after upgrading parses Go files again once.
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
