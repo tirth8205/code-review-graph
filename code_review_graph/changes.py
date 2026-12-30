@@ -522,6 +522,14 @@ class DiffRanges(dict):
             {normalize_file_path(root_path / k) for k in self.additions_only},
         )
 
+    def restricted(self, keep: set[str]) -> DiffRanges:
+        """Only the files in *keep*, with their deletions and additions-only mark."""
+        return DiffRanges(
+            {k: v for k, v in self.items() if k in keep},
+            {k: v for k, v in self.deletions.items() if k in keep},
+            self.additions_only & keep,
+        )
+
 
 def _parse_unified_diff(diff_text: str) -> DiffRanges:
     """Parse unified diff output into file -> line-range mappings.
@@ -2035,7 +2043,8 @@ def analyze_changes(
 
     Args:
         store: The graph store.
-        changed_files: List of changed file paths.
+        changed_files: Files to review. With a repository root, only diff
+            ranges for these paths count toward the review.
         changed_ranges: Optional pre-parsed diff ranges. If not provided and
             ``repo_root`` is given, they are computed via the detected VCS
             (Git or SVN).
@@ -2112,6 +2121,19 @@ def analyze_changes(
         changed_files = [
             normalize_file_path(_root / fp) for fp in changed_files
         ]
+
+        # Both VCS paths supply a whole-tree diff. Only score edits and
+        # deletions in the requested files. Match relative keys as well,
+        # but keep them as supplied for callers with a relative-path graph.
+        if changed_ranges and changed_files:
+            selected = set(changed_files)
+            if not changed_ranges.keys() <= selected:
+                if not isinstance(changed_ranges, DiffRanges):
+                    changed_ranges = DiffRanges(changed_ranges)
+                changed_ranges = changed_ranges.restricted({
+                    p for p in changed_ranges
+                    if normalize_file_path(_root / p) in selected
+                })
 
     # Computed before the mapping: removed symbols are scored as it runs.
     churn_counts, churn_status = review_churn_counts(repo_root, include_churn)

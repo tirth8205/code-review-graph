@@ -145,6 +145,9 @@
   a new build does. Removing `Box` no longer links the call to `Box<T>` with
   confidence 1.0, and removing `Box<T>` or swapping the two gives the same
   link and confidence as a new build.
+- With an explicit `changed_files` list, `detect_changes_tool` and
+  `get_minimal_context_tool` no longer score edits and deletions from other
+  files in the same working tree.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
