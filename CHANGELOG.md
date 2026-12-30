@@ -156,6 +156,10 @@
   or a return value alike. A union of two classes, such as `Pool | Spare`, no
   longer links to the first one. Run `build` once to fix a graph already
   stored (#1303).
+- Search no longer loses a function when tests that share its name fill the
+  first page of matches. A test that matches every word still ranks above a
+  function that matches only some of them, and a search that asks for tests
+  still gets them first (#419).
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
