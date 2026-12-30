@@ -101,6 +101,48 @@ def test_file_returns_when_its_ignore_rule_goes(repo, store):
     assert _files(repo, store) == {"main.py", "util.py"}
 
 
+def _untrack_util(repo, store, ignore=False):
+    """Take util.py out of Git and update, so the graph drops and records it."""
+    _git(repo, "rm", "-q", "util.py")
+    if ignore:
+        with open(repo / ".gitignore", "a") as fh:
+            fh.write("util.py\n")
+        _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "untrack util")
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py"}
+    assert _recorded(store) == ["util.py"]
+
+
+def test_file_back_but_ignored_by_git_stays_out(repo, store):
+    """A full build leaves out a file Git ignores, so an update must too."""
+    _untrack_util(repo, store, ignore=True)
+    (repo / "util.py").write_text(UTIL)
+
+    _update(repo, store)
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py"}
+
+    full_build(repo, store)
+    assert _files(repo, store) == {"main.py"}
+
+
+def test_file_back_from_install_stays_out(repo, store):
+    """A full build leaves out an untracked file install wrote, so an update must too."""
+    _untrack_util(repo, store)
+    (repo / "util.py").write_text(UTIL)
+    (repo / ".code-review-graph" / "install-manifest.json").write_text(
+        json.dumps({"version": 1, "files": ["util.py"]})
+    )
+
+    _update(repo, store)
+    _update(repo, store)
+    assert _files(repo, store) == {"main.py"}
+
+    full_build(repo, store)
+    assert _files(repo, store) == {"main.py"}
+
+
 def test_committed_deletion_leaves_the_record(repo, store):
     (repo / "util.py").unlink()
     _update(repo, store)

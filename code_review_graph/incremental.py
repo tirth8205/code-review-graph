@@ -3228,17 +3228,27 @@ _MAX_DEPENDENT_FILES = 500
 
 def _removed_files_back(
     repo_root: Path,
+    store: GraphStore,
     removed: set[str],
     ignore_patterns: list[str],
     parser: CodeParser,
+    vcs: str,
 ) -> list[str]:
-    """Return the *removed* files that a build would take again."""
-    return sorted(
+    """Return the *removed* files that a build would take again.
+
+    Under Git that is only a file Git tracks, or lists as untracked and not
+    ignored, that install did not write. When Git cannot say, none is taken
+    now; they stay on the list for a later update.
+    """
+    back = sorted(
         rel_path for rel_path in removed
         # The link check first: it reads no file.
         if not _outside_or_below_symlink(repo_root, rel_path)
         and _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
     )
+    if not back or vcs != "git":
+        return back
+    return files_git_would_take(repo_root, store, back) or []
 
 
 def _record_removed_files(
@@ -4046,7 +4056,9 @@ def incremental_update(
         )
     removed_before = _load_pending_paths(store, _REMOVED_FILES_KEY)
     removed_back = (
-        _removed_files_back(repo_root, removed_before, ignore_patterns, parser)
+        _removed_files_back(
+            repo_root, store, removed_before, ignore_patterns, parser, vcs,
+        )
         if reconcile_stale else []
     )
     if followed_dirs is None:
