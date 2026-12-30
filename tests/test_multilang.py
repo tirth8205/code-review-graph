@@ -6,6 +6,7 @@ import pytest
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import CodeParser
+from code_review_graph.refactor import find_dead_code
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1393,6 +1394,58 @@ class TestRubyParsing:
         }
         assert any(t.endswith("UserRepository.save") for t in create_user_targets)
         assert any(t.endswith("new") for t in create_user_targets)
+
+    def test_finds_setter_and_operator_methods(self, tmp_path):
+        """``def total=(v)`` and ``def [](key)`` are methods, and own their calls."""
+        path = tmp_path / "order.rb"
+        path.write_text(
+            "class Order\n"
+            "  def total=(value)\n"
+            "    @total = round_up(value)\n"
+            "  end\n"
+            "  def [](key)\n"
+            "    lookup(key)\n"
+            "  end\n"
+            "  def ==(other)\n"
+            "    same?(other)\n"
+            "  end\n"
+            "  def self.currency=(code)\n"
+            "    check(code)\n"
+            "  end\n"
+            "end\n"
+        )
+        nodes, edges = self.parser.parse_file(path)
+
+        methods = {n.name for n in nodes if n.kind == "Function"}
+        assert methods == {"total=", "[]", "==", "currency="}
+        calls = {
+            (e.source.split("::")[-1], e.target) for e in edges if e.kind == "CALLS"
+        }
+        assert calls == {
+            ("Order.total=", "round_up"),
+            ("Order.[]", "lookup"),
+            ("Order.==", "same?"),
+            ("Order.currency=", "check"),
+        }
+
+    def test_setters_and_operators_are_not_dead_code(self, tmp_path):
+        """No call names them: ``order.total = 5`` and ``a == b`` run them."""
+        store = GraphStore(tmp_path / "graph.db")
+        try:
+            path = tmp_path / "order.rb"
+            path.write_text(
+                "class Order\n"
+                "  def total=(value)\n    @total = value\n  end\n"
+                "  def [](key)\n    key\n  end\n"
+                "  def ==(other)\n    true\n  end\n"
+                "  def leftover\n    1\n  end\n"
+                "end\n"
+            )
+            nodes, edges = self.parser.parse_file(path)
+            store.store_file_nodes_edges(str(path), nodes, edges)
+            assert [d["name"] for d in find_dead_code(store, kind="Function")] == ["leftover"]
+        finally:
+            store.close()
 
     def test_compact_namespace_class_is_indexed(self, tmp_path):
         """``class Foo::Bar`` must emit a Class node, like ``module Foo`` + ``class Bar``.

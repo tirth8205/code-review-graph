@@ -192,6 +192,9 @@
   and a repository can ship that file in `.code-review-graph`. The command now
   logs a warning and puts a plain lock file in its place, so the lock still
   works.
+- Ruby setters and operators (`def total=(value)`, `def [](key)`,
+  `def ==(other)`) are in the graph. They were left out, and the calls inside
+  them were counted as calls by the file.
 - A bare method call in a Java or Swift class, or a Swift `self.` call, no
   longer links to an unrelated method declared earlier in the same file. It
   still finds a Java default method, a Swift protocol extension method and a

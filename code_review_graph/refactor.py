@@ -2209,6 +2209,13 @@ def find_dead_code(
         if node.name.startswith("__") and node.name.endswith("__"):
             continue
 
+        # Skip Ruby setters and operators -- `order.total = 5`, `a == b` and
+        # `cart[key]` run them without a CALLS edge that names them.
+        if node.language == "ruby" and (
+            node.name.endswith("=") or not re.match(r"[^\W\d]", node.name)
+        ):
+            continue
+
         # Skip JS/TS/Java constructors -- invoked via `new ClassName()`, which
         # creates a CALLS edge to the class, not to `constructor`.
         if node.name == "constructor" and node.parent_name:
