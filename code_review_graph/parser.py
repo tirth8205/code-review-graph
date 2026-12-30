@@ -16711,7 +16711,10 @@ class CodeParser:
         func_node = None
         rest: list = []
         for sub in child.children:
-            if sub.type == "property_identifier" and prop_name is None:
+            if (
+                sub.type in ("property_identifier", "private_property_identifier")
+                and prop_name is None
+            ):
                 prop_name = sub.text.decode("utf-8", errors="replace")
             elif sub.type in self._JS_FUNC_VALUE_TYPES and func_node is None:
                 func_node = sub
@@ -25775,10 +25778,13 @@ class CodeParser:
         # Most built-in languages use a 'name' child.
         # field_identifier covers C++ class member function names inside
         # function_declarator (e.g. virtual std::string get_name() = 0).
+        # private_property_identifier is a JS/TS ``#method``; the ``#`` stays in
+        # the name, because ``#run`` and ``run`` are two members of one class.
         for child in node.children:
             if child.type in (
                 "identifier", "name", "type_identifier", "property_identifier",
                 "simple_identifier", "constant", "field_identifier",
+                "private_property_identifier",
             ):
                 return child.text.decode("utf-8", errors="replace")
         # For Go type declarations, look for type_spec
