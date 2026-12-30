@@ -17,6 +17,8 @@ import pytest
 
 from code_review_graph.http_origin_guard import (
     LoopbackOriginGuard,
+    is_loopback_bind,
+    is_loopback_host,
     loopback_origin_allowed,
     normalize_allowed_host,
     split_host_port,
@@ -93,6 +95,18 @@ class TestHostAndPort:
     @pytest.mark.parametrize("value", ["localhost]:80", "localhost]", "local[host:80", "[::1"])
     def test_a_stray_bracket_is_refused(self, value: str) -> None:
         assert split_host_port(value) == REFUSED
+
+    @pytest.mark.parametrize("value", ["[::1x", "x::1]", "[::1", "::1]"])
+    def test_half_a_pair_of_brackets_is_not_taken_off(self, value: str) -> None:
+        assert not is_loopback_host(value)
+        with pytest.raises(ValueError, match="allowed host"):
+            normalize_allowed_host(value)
+
+    @pytest.mark.parametrize("value", ["127.0.0.1 ", " 127.0.0.1", "localhost\n", "::1\t"])
+    def test_an_address_with_space_round_it_is_not_a_local_bind(self, value: str) -> None:
+        """The server would bind the value as it is, not the address inside it."""
+        assert not is_loopback_bind(value)
+        assert is_loopback_bind(value.strip())
 
     @pytest.mark.parametrize("value", ["::1", "localhost::80", "localhost:80:80", ":80", ""])
     def test_a_second_colon_or_no_name_is_refused(self, value: str) -> None:
