@@ -392,8 +392,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         vendor class or another crate's type of the same name may be meant.
         """
         candidate_file = file_of.get(candidate, "")
-        if candidate_file == caller_file:
-            return True
         if (
             language == "php"
             and "\\" in scope.strip("\\")
@@ -403,6 +401,8 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             # ``Illuminate\Contracts\Config\Repository``, is not a class of the
             # same short name declared elsewhere, whatever the imports say (#850).
             return False
+        if candidate_file == caller_file:
+            return True
         if disambiguate([candidate], caller_file, class_name, language) is not None:
             return True
         folded = _fold(class_name, language)
@@ -448,6 +448,9 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             and receiver_scope
         ):
             resolution_target = f"{receiver_scope}::{target}"
+            # Persist the cleanup only when the scoped receiver binds below.
+            for stale in _UNBOUND_KEYS:
+                extra.pop(stale, None)
         elif not _is_unresolved_scoped_target(target):
             continue
 
@@ -469,16 +472,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         if not candidates:
             continue
 
-        if language == "php" and isinstance(receiver_scope, str) and "\\" in receiver_scope:
-            # An import of Other\Post cannot override M\Post when M names
-            # a different namespace. Restrict the short-name matches first.
-            candidates = [
-                candidate for candidate in candidates
-                if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
-            ]
-            if not candidates:
-                continue
-
         if len(candidates) == 1:
             new_target = candidates[0]
             via = "single_match"
@@ -488,6 +481,15 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             ):
                 continue
         else:
+            if language == "php" and isinstance(receiver_scope, str) and "\\" in receiver_scope:
+                # An import of Other\Post cannot override M\Post when M names
+                # a different namespace. Restrict the short-name matches first.
+                candidates = [
+                    candidate for candidate in candidates
+                    if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
+                ]
+                if not candidates:
+                    continue
             new_target = disambiguate(
                 candidates, row["file_path"], class_name, language
             )
@@ -505,8 +507,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if new_target is None:
                 continue
 
-        for stale in _UNBOUND_KEYS:
-            extra.pop(stale, None)
         extra["scoped_resolved"] = True
         extra["scoped_via"] = via
         serialized_extra = json.dumps(extra)

@@ -190,6 +190,11 @@ class InheritanceIndex:
         """The method *class_name* declares itself, if any."""
         return self._methods.get((class_name, method))
 
+    def is_shared_name(self, name: str, language: str) -> bool:
+        """Do two or more classes in *language* carry this short name?"""
+        short = name.rpartition(".")[2]
+        return sum(self._classes[c][2] == language for c in self._by_name.get(short, [])) > 1
+
     def resolve_type(
         self, raw: str, context_file: str, language: str,
     ) -> Optional[str]:

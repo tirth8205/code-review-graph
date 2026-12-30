@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..constants import crg_home
+from ..constants import crg_home, home_folders
 from ..git_runner import enclosing_bare_git_dir, run_git
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import find_project_root, get_db_path
@@ -223,43 +223,6 @@ def _same_folder(a: Path, a_stat: os.stat_result | None, b: Path) -> bool:
     return a_stat is not None and _same_file(a_stat, _stat(b))
 
 
-def _home_folders() -> list[Path]:
-    """The home folders of the account running crg, resolved.
-
-    ``HOME`` (``USERPROFILE`` on Windows) comes first. Whatever started crg
-    can change it, so the account's own home counts too: the one in the
-    account database on POSIX, ``HOMEDRIVE`` plus ``HOMEPATH`` on Windows.
-    """
-    spellings: list[str] = []
-    try:
-        spellings.append(str(Path.home()))
-    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
-        pass
-    if os.name == "nt":
-        drive = os.environ.get("HOMEDRIVE", "")
-        rest = os.environ.get("HOMEPATH", "")
-        if drive and rest:
-            spellings.append(drive + rest)
-    else:
-        try:
-            import pwd
-
-            spellings.append(pwd.getpwuid(os.getuid()).pw_dir)
-        except (AttributeError, ImportError, KeyError, OSError):  # no entry for this user id
-            pass
-    homes: list[Path] = []
-    for spelling in spellings:
-        if not spelling:
-            continue
-        try:
-            home = Path(spelling).expanduser().resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if all(_path_key(home) != _path_key(seen) for seen in homes):
-            homes.append(home)
-    return homes
-
-
 def _holds_home(resolved: Path, target: os.stat_result | None, home: Path) -> bool:
     """Whether *resolved* is a folder above *home*, however either is spelt.
 
@@ -301,7 +264,7 @@ def _broad_root_reason(resolved: Path) -> str | None:
     Each is matched by what it is on disk, not only by how it is spelt.
     """
     target = _stat(resolved)
-    homes = _home_folders()
+    homes = home_folders()
     for home in homes:
         if _same_folder(resolved, target, home):
             return "is your home folder"

@@ -515,6 +515,12 @@ def _legacy_repo_hook_commands(repo_root: Path) -> set[str]:
             skills._PATH_HOOK_PROGRAM, skills._legacy_session_status_body
         )
     )
+    # v2.4.0.1 named the repository with ``git rev-parse --show-toplevel``.
+    path_copy.add(
+        skills._claude_session_hook_command(
+            skills._PATH_HOOK_PROGRAM, skills._v2401_session_status_body
+        )
+    )
     # v2.3.7 - v2.3.9 resolved the repository from the session's directory,
     # which #311 replaced with the edited file's repository.
     from_cwd = (

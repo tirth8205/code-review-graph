@@ -656,6 +656,16 @@ _IMPORTS = (
 
 _BOTH_TOKENS = ["config/config.go::Config.Token", "fake/fake.go::Stub.Token"]
 
+_LOCK = (
+    "package lock\n\ntype Mutex struct{}\n\nfunc (m *Mutex) Lock() {}\n\n"
+    "func (m *Mutex) Reset() {}\n"
+)
+
+_LOCK_IMPORTS = (
+    'package store\n\nimport (\n\t"sync"\n\n\t"example.com/demo/lock"\n)\n\n'
+    "var _ = lock.Mutex{}\n\nvar _ sync.Locker\n\n"
+)
+
 
 class TestWhatTheGraphCannotSee:
     """A declared type whose methods the graph does not hold in full.
@@ -766,44 +776,62 @@ class TestWhatTheGraphCannotSee:
         result = query_graph("callers_of", f"{git}/client.go::Client.Remotes", str(tmp_path))
         assert "List" not in {node["name"] for node in result["results"]}
 
-    def test_embedded_type_from_outside_is_not_a_same_named_repo_type(self, tmp_path):
+    @pytest.mark.parametrize("body", [
+        # The file declares another ``Lock`` too, on an unrelated type.
+        "type guard struct{}\n\nfunc (g *guard) Lock() {}\n\n"
+        "type Store struct {\n\tsync.Mutex\n}\n\nfunc Save(s *Store) {\n\ts.Lock()\n}\n",
+        "type Store struct {\n\t*sync.RWMutex\n}\n\nfunc Save(s *Store) {\n\ts.Lock()\n}\n",
+        "type inner struct {\n\tsync.Mutex\n}\n\n"
+        "type Store struct {\n\tinner\n}\n\nfunc Save(s *Store) {\n\ts.Lock()\n}\n",
+        # A call on the method's own receiver.
+        "type Store struct {\n\tsync.Mutex\n}\n\nfunc (s *Store) Save() {\n\ts.Lock()\n}\n",
+    ], ids=["mutex", "pointer-rwmutex", "nested", "own-receiver"])
+    def test_embedded_type_from_outside_is_not_a_same_named_repo_type(self, tmp_path, body):
         # ``sync.Mutex`` is not the repository's ``lock.Mutex``, though the
-        # file imports ``lock`` too. Nothing says which ``Lock`` runs.
+        # file imports ``lock`` too. No repository method can run. See: #1292
         _write(tmp_path, {
             "go.mod": _GO_MOD,
-            "lock/lock.go": (
-                "package lock\n\ntype Mutex struct{}\n\nfunc (m *Mutex) Lock() {}\n"
-            ),
-            "store/store.go": (
-                "package store\n"
-                "\n"
-                "import (\n"
-                '\t"sync"\n'
-                "\n"
-                '\t"example.com/demo/lock"\n'
-                ")\n"
-                "\n"
-                "var _ = lock.Mutex{}\n"
-                "\n"
-                "type guard struct{}\n"
-                "\n"
-                "func (g *guard) Lock() {}\n"
-                "\n"
-                "type Store struct {\n"
-                "\tsync.Mutex\n"
-                "}\n"
-                "\n"
-                "func Save(s *Store) {\n"
-                "\ts.Lock()\n"
-                "}\n"
-            ),
+            "lock/lock.go": _LOCK,
+            "store/store.go": _LOCK_IMPORTS + body,
         })
         with _store(tmp_path) as store:
             _build(tmp_path, store)
-            _undecided(
-                _call(store, tmp_path, "store.go::Save", "Lock"),
-                "Lock", ["lock/lock.go::Mutex.Lock", "store/store.go::guard.Lock"],
-            )
+            edge = _call(store, tmp_path, "Save", "Lock")
+            assert edge["target"] == "Lock", edge
+            assert edge["extra"].get("unresolved_targets") == [], edge
+
+    @pytest.mark.parametrize(("body", "more", "method", "target"), [
+        # ``sync.Mutex`` has no ``Reset``, so Go goes one level deeper.
+        (
+            "type inner struct {\n\tlock.Mutex\n}\n\n"
+            "type Store struct {\n\tsync.Mutex\n\tinner\n}\n\n"
+            "func Save(s *Store) {\n\ts.Reset()\n}\n",
+            "", "Reset", "lock/lock.go::Mutex.Reset",
+        ),
+        # An alias has no type node, but it is still the repository's type.
+        (
+            "type M = lock.Mutex\n\ntype Store struct {\n\tM\n}\n\n"
+            "func Save(s *Store) {\n\ts.Lock()\n}\n",
+            "", "Lock", "lock/lock.go::Mutex.Lock",
+        ),
+        # The receiver's own method, declared in another file of its package.
+        (
+            "type Store struct{}\n\nfunc (s *Store) Save() {\n\ts.Reset()\n}\n",
+            "func (s *Store) Reset() {}\n", "Reset", "store/more.go::Store.Reset",
+        ),
+    ], ids=["deeper-than-mutex", "alias", "own-receiver-other-file"])
+    def test_repo_method_next_to_an_outside_embedding_is_kept(
+        self, tmp_path, body, more, method, target,
+    ):
+        _write(tmp_path, {
+            "go.mod": _GO_MOD,
+            "lock/lock.go": _LOCK,
+            "store/store.go": _LOCK_IMPORTS + body,
+            "store/more.go": "package store\n\n" + more,
+        })
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(_call(store, tmp_path, "Save", method), target)
 
     @pytest.mark.parametrize("caller", [
         "func Run(s *web.S) {\n\ts.Ping()\n}\n",
