@@ -1913,9 +1913,10 @@ def _get_svn_changed_files(
                 return []
             files = []
             for line in result.stdout.splitlines():
-                # Format: "M       path/to/file"  (first char is status)
-                if len(line) >= 2 and line[0] in ("M", "A", "D"):
-                    files.append(line[1:].strip())
+                # Format: "MM      path/to/file"  (the file, its properties,
+                # six spaces). A blank first column is a property change only.
+                if len(line) > 8 and line[0] in ("M", "A", "D"):
+                    files.append(line[8:].strip())
             return files
         else:
             result = subprocess.run(
@@ -2326,6 +2327,8 @@ def files_hold_commits(
 def get_all_tracked_files(
     repo_root: Path,
     recurse_submodules: bool | None = None,
+    *,
+    require_vcs: bool = False,
 ) -> list[str]:
     """Get all files tracked by git or svn.
 
@@ -2336,6 +2339,8 @@ def get_all_tracked_files(
             included.  When *None* (default), falls back to the
             ``CRG_RECURSE_SUBMODULES`` environment variable.
             (Ignored for SVN working copies.)
+        require_vcs: Raise :class:`~code_review_graph.errors.ChangeDiscoveryError`
+            when Git gives no answer, instead of returning ``[]``.
     """
     if detect_vcs(repo_root) == "svn":
         return _get_svn_all_tracked_files(repo_root)
@@ -2362,8 +2367,14 @@ def get_all_tracked_files(
             cwd=str(repo_root),
             timeout=_GIT_TIMEOUT,
         )
+        if require_vcs and result.returncode != 0:
+            raise ChangeDiscoveryError(
+                f"git ls-files failed while listing tracked files (rc={result.returncode})"
+            )
         return [f for f in result.stdout.split("\0") if f]
-    except (FileNotFoundError, subprocess.TimeoutExpired, UnicodeDecodeError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        if require_vcs:
+            raise _vcs_unavailable("git", exc) from exc
         return []
 
 
@@ -3160,6 +3171,43 @@ def _reconcile_stale_files(
         restore_csharp_references(store, stale_files)
         store.remove_files_permanently(stale_files, stored_paths=True)
     return stale_files
+
+
+def _files_git_leaves_out(
+    repo_root: Path,
+    files: Iterable[str],
+    recurse_submodules: bool | None = None,
+) -> set[str]:
+    """The *files* (relative paths, on disk) that a build would not take from Git.
+
+    A build asks Git for its files: an ignored file that Git does not track is
+    not part of the project, though it is still on disk. Git is asked once for
+    all the files, and the slower look for untracked files is made only when
+    its index does not hold every one.
+
+    Nothing is left out when Git gives no answer, or lists nothing at all (a
+    build then walks the folder). A file in a submodule stays: whoever built
+    the graph may have asked for submodules, and an update cannot tell.
+    """
+    if detect_vcs(repo_root) != "git":
+        return set()
+    try:
+        tracked = set(get_all_tracked_files(repo_root, recurse_submodules, require_vcs=True))
+        left = set(files) - tracked
+        if not left:
+            return left
+        untracked = _get_untracked_files(repo_root, require_vcs=True)
+    except ChangeDiscoveryError as exc:
+        logger.warning("Leaving no file out of the graph: %s", exc)
+        return set()
+    listed = tracked.union(untracked)
+    if not listed:
+        return set()
+    # Git lists a submodule, or a link to a folder, as one path.
+    return {
+        path for path in left - listed
+        if not any(str(folder) in listed for folder in PurePosixPath(path).parents)
+    }
 
 
 def _assert_graph_matches_root(repo_root: Path, store: GraphStore) -> None:
@@ -4061,6 +4109,24 @@ def incremental_update(
             repo_root,
             store,
         )
+    # Files on disk that are not part of the project: those in the graph leave
+    # it, and those a diff goes on listing (until the removal is committed) are
+    # not put back.
+    left_out: set[str] = set()
+    left_out_stored: list[str] = []
+    if reconcile_stale:
+        prefix = normalize_file_path(repo_root).rstrip("/") + "/"
+        in_graph = {
+            path.removeprefix(prefix): path
+            for path in (known_text or set()) - _load_followed_files(store)
+            if path.startswith(prefix)
+        }
+        left_out = _files_git_leaves_out(
+            repo_root,
+            [*in_graph, *(path for path in changed_files if os.path.isfile(repo_root / path))],
+            recurse_submodules,
+        )
+        left_out_stored = sorted(in_graph[path] for path in left_out & in_graph.keys())
     if followed_dirs is None:
         followed_dirs = _load_followed_dirs(store) if follow else {}
     if not follow:
@@ -4077,7 +4143,7 @@ def incremental_update(
                 for p in [
                     *changed_files, *content_mismatches,
                     *sorted(pending_csharp), *sorted(pending_nested), *followed_new,
-                    *sorted(pending_parser),
+                    *sorted(pending_parser), *left_out_stored,
                 ]
             ]
         )
@@ -4095,8 +4161,8 @@ def incremental_update(
         if reconcile_stale
         else []
     )
-    if followed_gone:
-        stale_files = sorted(set(stale_files) | set(followed_gone))
+    if followed_gone or left_out_stored:
+        stale_files = sorted({*stale_files, *followed_gone, *left_out_stored})
 
     # A changed tsconfig, jsconfig, package.json or pnpm-workspace.yaml can
     # send an unchanged file's imports elsewhere, so the files under its reach
@@ -4152,6 +4218,8 @@ def incremental_update(
         # A path with no rows has no stored hash to compare, and may be a large
         # file the graph never indexes, so it is not read here.
         existing = store.get_nodes_by_file(full_path)
+        if rel_path in left_out and not existing:
+            continue
         same_interface = False
         # A nested-scope upgrade renames this file's members, so whoever
         # resolved a call to the old names must be re-resolved too. So may a
@@ -4162,7 +4230,7 @@ def incremental_update(
                 if current_hash is None:
                     current_hash = hashlib.sha256((repo_root / rel_path).read_bytes()).hexdigest()
                     current_hashes[normalize_file_path(rel_path)] = current_hash
-                if existing[0].file_hash == current_hash:
+                if existing[0].file_hash == current_hash and rel_path not in left_out:
                     continue
             except (OSError, PermissionError):
                 pass
@@ -4227,6 +4295,10 @@ def incremental_update(
                         "file": rel_path,
                         "error": "Identity migration pending for ignored file",
                     })
+            continue
+        if rel_path in left_out:
+            # The rows it may have go with the stale files.
+            remaining_identity.discard(rel_path)
             continue
         abs_path = repo_root / rel_path
         if (
@@ -4342,6 +4414,18 @@ def incremental_update(
         """
         return not nodes or bool(store.get_nodes_by_file(str(repo_root / rel_path)))
 
+    def remove_stored(paths: list[str]) -> int:
+        remove_paths = expand_changed_file_paths(store, paths, repo_root=repo_root)
+        cleared_entry_qns.update(clear_flows_for_files(store, remove_paths))
+        # Return incoming C# calls to their raw references while the deleted
+        # declarations can still be joined, so a recreated type binds again.
+        restore_csharp_references(store, paths)
+        return store.remove_files_permanently(paths, stored_paths=True)
+
+    # Before any parse: these files are still on disk, so an importer parsed
+    # again names them, and a later removal would take that new edge along.
+    removed_files = remove_stored(left_out_stored) if left_out_stored else 0
+
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
     profile = ParseProfile()
@@ -4439,19 +4523,9 @@ def incremental_update(
     if config_scope.record is not None:
         js_config_scope.save_record(store, config_scope.record)
 
-    removed_files = 0
     to_remove = sorted(set(missing_paths) | set(stale_files))
     if to_remove:
-        remove_paths = expand_changed_file_paths(
-            store, to_remove, repo_root=repo_root,
-        )
-        cleared_entry_qns |= clear_flows_for_files(store, remove_paths)
-        # Return incoming C# calls to their raw references while the deleted
-        # declarations can still be joined, so a recreated type binds again.
-        restore_csharp_references(store, to_remove)
-        removed_files = store.remove_files_permanently(
-            to_remove, stored_paths=True,
-        )
+        removed_files += remove_stored(to_remove)
     if listed_pending or failed_parser:
         # A file whose whole rows were just stored comes off both lists. A
         # forced file that failed again joins the failed list. A file with no
