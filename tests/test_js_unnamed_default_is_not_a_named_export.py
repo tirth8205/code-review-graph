@@ -5,7 +5,12 @@ default. When that export has no name (``export default () => 1``), the call
 must not land on a different ``run`` the module also has: the importer chose
 the name, and it says nothing about the default export.
 
-From review of promotion PR #1403.
+The same holds when another module passes the default on, as with
+``export { default as run } from "./handler"``. A default that may well be the
+named function (``export default memo(run)``, ``module.exports = run``) still
+reaches it, also through such a module.
+
+From the first and second review of promotion PR #1403.
 """
 
 from pathlib import Path
@@ -13,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
 
@@ -146,3 +151,167 @@ def test_a_default_that_may_be_the_named_function_still_reaches_it(
     _write(tmp_path, {**files, "app.tsx": importer})
 
     assert _calls(tmp_path, "app.tsx") == [target]
+
+
+ANONYMOUS = "export function run() { return 0; }\nexport default () => 1;\n"
+NAMED_IMPORT = 'import { run } from "./index";\n'
+DEFAULT_IMPORT = 'import run from "./index";\n'
+
+
+def _calls_through(root: Path, files: dict[str, str], importer: str) -> list[str]:
+    _write(root, {**files, "app.ts": f"{importer}export function start() {{ return run(); }}\n"})
+    return _calls(root, "app.ts")
+
+
+@pytest.mark.parametrize(
+    ("index", "importer", "target"),
+    [
+        pytest.param(
+            'export { default as run } from "./handler";\n',
+            NAMED_IMPORT, "handler.ts::default", id="default under a name",
+        ),
+        pytest.param(
+            'export * from "./again";\n',
+            NAMED_IMPORT, "handler.ts::default", id="through a second module",
+        ),
+        pytest.param(
+            'export { default as run } from "./both";\n',
+            NAMED_IMPORT, "both.ts::default", id="default passed on twice",
+        ),
+        pytest.param(
+            'export { default } from "./handler";\nexport * from "./handler";\n',
+            DEFAULT_IMPORT, "index.ts::default", id="default",
+        ),
+        pytest.param(
+            'export { default as default } from "./handler";\nexport * from "./handler";\n',
+            DEFAULT_IMPORT, "index.ts::default", id="default as default",
+        ),
+        pytest.param(
+            'import run from "./handler";\nexport * from "./handler";\nexport default run;\n',
+            DEFAULT_IMPORT, "handler.ts::default", id="imported, then exported",
+        ),
+        pytest.param(
+            'export * as default from "./handler";\nexport function run() { return 2; }\n',
+            DEFAULT_IMPORT, "index.ts::default", id="whole module as default",
+        ),
+        pytest.param(
+            'export * as run from "./handler";\n',
+            NAMED_IMPORT, "index.ts::run", id="whole module under a name",
+        ),
+    ],
+)
+def test_a_re_exported_default_does_not_reach_a_named_export(tmp_path, index, importer, target):
+    files = {
+        "handler.ts": ANONYMOUS,
+        "again.ts": 'export { default as run } from "./handler";\n',
+        "both.ts": 'export { default } from "./handler";\nexport * from "./handler";\n',
+        "index.ts": index,
+    }
+
+    assert _calls_through(tmp_path, files, importer) == [target]
+
+
+@pytest.mark.parametrize(
+    ("name", "handler"),
+    [
+        pytest.param(
+            "handler.ts", "export function run() { return 0; }\nexport default memo(run);\n",
+            id="wrapped",
+        ),
+        pytest.param(
+            "handler.js", "function run() { return 0; }\nmodule.exports = run;\n", id="CommonJS",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("index", "importer"),
+    [
+        pytest.param(
+            'export { default as run } from "./handler";\n', NAMED_IMPORT, id="under a name",
+        ),
+        pytest.param(
+            'export { default } from "./handler";\nexport * from "./handler";\n',
+            DEFAULT_IMPORT, id="as the default",
+        ),
+        pytest.param(
+            'import run from "./handler";\nexport default run;\n',
+            DEFAULT_IMPORT, id="imported, then exported",
+        ),
+    ],
+)
+def test_a_re_exported_default_that_may_be_the_named_function_reaches_it(
+    tmp_path, name, handler, index, importer,
+):
+    files = {name: handler, "index.ts": index}
+
+    assert _calls_through(tmp_path, files, importer) == [f"{name}::run"]
+
+
+def test_a_re_exported_default_without_a_namesake_keeps_the_name_it_is_given(tmp_path):
+    files = {
+        "handler.ts": "export default () => 1;\n",
+        "index.ts": 'export { default as run } from "./handler";\n',
+    }
+
+    assert _calls_through(tmp_path, files, NAMED_IMPORT) == ["handler.ts::run"]
+
+
+def test_modules_that_pass_a_default_round_in_a_circle_end(tmp_path):
+    files = {
+        "index.ts": 'export { default as run } from "./other";\n',
+        "other.ts": 'export { run } from "./index";\nexport default () => 1;\n',
+    }
+    assert _calls_through(tmp_path, files, NAMED_IMPORT) == ["other.ts::default"]
+
+    files = {
+        "index.ts": 'export { default } from "./other";\nexport function run() { return 0; }\n',
+        "other.ts": 'export { default } from "./index";\n',
+    }
+    assert _calls_through(tmp_path, files, DEFAULT_IMPORT) == ["index.ts::run"]
+
+
+@pytest.mark.parametrize(
+    ("index", "importer"),
+    [
+        pytest.param(
+            'export { default as run } from "./handler";\n', NAMED_IMPORT, id="under a name",
+        ),
+        pytest.param(
+            'export { default } from "./handler";\nexport * from "./handler";\n',
+            DEFAULT_IMPORT, id="as the default",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("default", "target"),
+    [
+        pytest.param("export default memo(run);\n", "run", id="wrapped"),
+        pytest.param("export default function make() {}\n", "make", id="named"),
+    ],
+)
+def test_an_update_links_the_call_once_the_default_can_be_followed(
+    tmp_path, monkeypatch, index, importer, default, target,
+):
+    # Until then the call points at no node, so no edge ties its file to the handler.
+    monkeypatch.setenv("CRG_SERIAL_PARSE", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    start = "export function start() { return run(); }\n"
+    _write(repo, {"handler.ts": ANONYMOUS, "index.ts": index, "app.ts": importer + start})
+
+    def calls() -> list[str]:
+        source = f"{(repo / 'app.ts').resolve().as_posix()}::start"
+        return [e.target_qualified for e in store.get_edges_by_source(source) if e.kind == "CALLS"]
+
+    with GraphStore(tmp_path / "graph.db") as store:
+        full_build(repo, store)
+        assert calls() == ["default"]
+
+        _write(repo, {"handler.ts": ANONYMOUS.replace("export default () => 1;\n", default)})
+        incremental_update(repo, store, changed_files=["handler.ts"])
+        assert calls() == [f"{(repo / 'handler.ts').resolve().as_posix()}::{target}"]
+
+        _write(repo, {"handler.ts": ANONYMOUS})
+        incremental_update(repo, store, changed_files=["handler.ts"])
+        assert calls() == ["default"]
