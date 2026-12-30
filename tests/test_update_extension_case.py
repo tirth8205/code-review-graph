@@ -53,7 +53,8 @@ def test_a_new_file_with_an_uppercase_extension_is_linked_as_after_a_build(
         (tmp_path / added).write_text(added_source, encoding="utf-8")
         incremental_update(tmp_path, store, changed_files=[added])
         updated = _edges(store)
-        assert f"{tmp_path / added}::{target}" in {
+        # Stored identities use forward slashes on every OS.
+        assert f"{(tmp_path / added).as_posix()}::{target}" in {
             edge[2] for edge in updated if edge[0] in ("CALLS", "REFERENCES")
         }
         full_build(tmp_path, store)
@@ -71,4 +72,4 @@ def test_a_failed_file_with_an_uppercase_extension_is_retried(tmp_path, monkeypa
             assert json.loads(store.get_metadata("csharp_identity_pending_files")) == ["Bad.CS"]
         incremental_update(tmp_path, store, changed_files=[])
         assert store.get_metadata("csharp_identity_pending_files") == "[]"
-        assert store.get_node(f"{tmp_path / 'Bad.CS'}::C.Run") is not None
+        assert store.get_node(f"{(tmp_path / 'Bad.CS').as_posix()}::C.Run") is not None
