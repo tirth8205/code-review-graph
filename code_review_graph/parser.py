@@ -4916,7 +4916,15 @@ class CodeParser:
             edges.extend(python_property_read_edges)
 
         # Resolve bare call targets to qualified names using same-file definitions
-        edges = self._resolve_call_targets(nodes, edges, file_path_str)
+        edges = self._resolve_call_targets(
+            nodes, edges, file_path_str,
+            java_static_imports=(
+                self._java_static_imports(
+                    tree.root_node, import_map.get(_JAVA_PACKAGE_KEY, ""),
+                )
+                if language == "java" else None
+            ),
+        )
 
         if language == "java":
             edges = self._qualify_java_same_package_constructors(
@@ -8809,11 +8817,56 @@ class CodeParser:
             line=line_start,
         ))
 
+    @staticmethod
+    def _java_static_imports(
+        root, package: str,
+    ) -> tuple[dict[str, Optional[str]], tuple[str, ...]]:
+        """What a Java file's ``import static`` lines bring in by bare name.
+
+        The first part maps each member named on its own to the type it comes
+        from, written as in this file (``Outer.Helpers``), or None when that
+        type is in another package. The second part lists the types in this
+        package whose members ``import static ...*`` brings in.
+        """
+        members: dict[str, Optional[str]] = {}
+        on_demand: list[str] = []
+        for child in root.children:
+            if child.type != "import_declaration" or not any(
+                part.type == "static" for part in child.children
+            ):
+                continue
+            path = next(
+                (
+                    "".join(part.text.decode("utf-8", errors="replace").split())
+                    for part in child.children
+                    if part.type in ("scoped_identifier", "identifier")
+                ),
+                "",
+            )
+            wildcard = any(part.type == "asterisk" for part in child.children)
+            owner_path = path if wildcard else path.rpartition(".")[0]
+            if not owner_path:
+                continue
+            if not package:
+                local: Optional[str] = owner_path
+            elif owner_path.startswith(f"{package}."):
+                local = owner_path[len(package) + 1:]
+            else:
+                local = None
+            if wildcard:
+                if local:
+                    on_demand.append(local)
+            elif members.get(path.rpartition(".")[2]) is None:
+                members[path.rpartition(".")[2]] = local
+        return members, tuple(on_demand)
+
     def _resolve_call_targets(
         self,
         nodes: list[NodeInfo],
         edges: list[EdgeInfo],
         file_path: str,
+        *,
+        java_static_imports: Optional[tuple[dict[str, Optional[str]], tuple[str, ...]]] = None,
     ) -> list[EdgeInfo]:
         """Resolve bare call targets to qualified names using same-file definitions.
 
@@ -8823,6 +8876,8 @@ class CodeParser:
         ``callers_of`` / ``callees_of`` queries produce correct results.
 
         External calls (names not defined in this file) remain bare.
+        ``java_static_imports`` is what ``_java_static_imports`` read from a
+        Java file.
         """
         if any(node.language == "julia" for node in nodes):
             return self._resolve_julia_call_targets(
@@ -8968,6 +9023,55 @@ class CodeParser:
                 return callable_symbols.get(target) or entries
             return entries
 
+        # For bare Java and Swift calls (#1376): the types this file declares,
+        # and for each one the types in this file it extends, implements or
+        # conforms to, interfaces and protocols included. A parent name is
+        # looked up from the child's outer types outwards, then on its own.
+        own_prefix = self._qualify("", file_path, None)
+        own_types = {
+            qualified[len(own_prefix):]
+            for qualified in (
+                self._node_qualified(node) for node in nodes if node.kind == "Class"
+            )
+            if qualified.startswith(own_prefix)
+        }
+        subclasses: set[str] = set()
+        own_parents: dict[str, list[str]] = {}
+        for inherits in edges:
+            if inherits.kind != "INHERITS":
+                continue
+            subclasses.add(inherits.source)
+            if not inherits.source.startswith(own_prefix):
+                continue
+            child_type = inherits.source[len(own_prefix):]
+            parent_name = inherits.target
+            for stop in ("<", "(", "["):
+                parent_name = parent_name.split(stop, 1)[0]
+            parent_name = parent_name.strip().removeprefix(own_prefix)
+            outer = child_type.rsplit(".", 1)[0] if "." in child_type else None
+            while outer and f"{outer}.{parent_name}" not in own_types:
+                outer = outer.rsplit(".", 1)[0] if "." in outer else None
+            parent_type = f"{outer}.{parent_name}" if outer else parent_name
+            if parent_type in own_types and parent_type != child_type:
+                own_parents.setdefault(child_type, []).append(parent_type)
+
+        def declaring_type(start: str, declared: set[Optional[str]]) -> Optional[str]:
+            """*start*, or else the first type in this file it inherits from, that
+            declares the method; parents are tried in the order they are written.
+            """
+            stack = [start]
+            seen: set[str] = set()
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                if current in declared:
+                    return current
+                stack.extend(reversed(own_parents.get(current, ())))
+            return None
+
+        static_members, static_on_demand = java_static_imports or ({}, ())
         resolved: list[EdgeInfo] = []
         for edge in edges:
             if (
@@ -8997,6 +9101,7 @@ class CodeParser:
                 and edge.kind in ("CALLS", "REFERENCES")
                 and "::" not in edge.target
             )
+            unqualified = edge.extra.pop("unqualified_method", False)
             if (
                 scope in disambiguated_scopes
                 and edge.kind in ("CALLS", "REFERENCES")
@@ -9175,6 +9280,59 @@ class CodeParser:
                 if python_plain:
                     edge, entries = skip_python_class_members(edge, entries)
                 candidates = [qualified for qualified, _ in entries]
+                methods = callable_symbols.get(edge.target, []) if unqualified else []
+                if methods and scope:
+                    # A bare Java or Swift call means a method of the enclosing
+                    # type or an outer one, declared there or inherited. At each
+                    # level, nearest first, the type itself wins, then the first
+                    # type in this file it inherits from that declares the
+                    # method: a Java default method or a Swift protocol
+                    # extension counts. An inner class that extends a library
+                    # class still calls its outer class's method that way.
+                    # Next a Java static import of a type in this file. Last,
+                    # the nearest type with a parent takes it, as for
+                    # this.run(), and the graph pass follows INHERITS (#1376),
+                    # unless a single static import names the method.
+                    declared = {parent for _, parent in methods}
+                    levels: list[str] = []
+                    level: Optional[str] = scope
+                    while level:
+                        levels.append(level)
+                        level = level.rsplit(".", 1)[0] if "." in level else None
+                    owner = next(
+                        (
+                            found for found in (
+                                declaring_type(lvl, declared) for lvl in levels
+                            )
+                            if found is not None
+                        ),
+                        None,
+                    )
+                    imported: tuple[Optional[str], ...] = (
+                        (static_members[edge.target],)
+                        if edge.target in static_members else static_on_demand
+                    )
+                    if owner is None:
+                        owner = next(
+                            (
+                                found for found in (
+                                    declaring_type(source, declared)
+                                    for source in imported if source is not None
+                                )
+                                if found is not None
+                            ),
+                            None,
+                        )
+                    if owner is None and edge.target not in static_members:
+                        owner = next(
+                            (
+                                lvl for lvl in levels
+                                if self._qualify(lvl, file_path, None) in subclasses
+                            ),
+                            None,
+                        )
+                    if owner is not None:
+                        candidates = [self._qualify(edge.target, file_path, owner)]
                 if is_cpp and entries:
                     source_scope = source_scopes.get(edge.source)
                     preferred_scopes: list[Optional[str]] = []
@@ -18798,6 +18956,31 @@ class CodeParser:
             # uses this evidence during parsing, and the Spring DI resolver
             # consumes the same metadata for Java injected fields.
             call_extra: dict = {}
+            # A missing receiver name alone does not prove an unqualified call:
+            # an expression like factory().run() may have lost its receiver too.
+            # Swift's self.save() keeps no receiver, so it is read like save().
+            swift_callee = (
+                child.children[0]
+                if language == "swift" and child.type == "call_expression"
+                and child.children
+                else None
+            )
+            if enclosing_class and (
+                (language == "java" and child.type == "method_invocation"
+                 and child.child_by_field_name("object") is None)
+                or (
+                    swift_callee is not None
+                    and (
+                        swift_callee.type == "simple_identifier"
+                        or (
+                            swift_callee.type == "navigation_expression"
+                            and len(swift_callee.children) == 2
+                            and swift_callee.children[0].type == "self_expression"
+                        )
+                    )
+                )
+            ):
+                call_extra["unqualified_method"] = True
             if language in ("javascript", "typescript", "tsx"):
                 member_call = self._get_js_member_call_name(child)
                 if member_call:

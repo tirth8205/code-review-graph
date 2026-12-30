@@ -312,6 +312,197 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
     assert direct["target"] == f"{root}/src/owner/Pet.java::Pet.addVisit"
 
 
+def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
+    store = _build(tmp_path, {
+        "Use.java": (
+            "package p;\n"
+            "import static p.Util.ping;\n"
+            "class Util { static void ping() {} }\n"
+            "class Use { void run() { ping(); } }\n"
+            "class Decoy { void signal() {} }\n"
+            "class Outer {\n"
+            "    void signal() {}\n"
+            "    class Inner { void relay() { signal(); } }\n"
+            "}\n"
+            "class Json { String write() { return \"json\"; } }\n"
+            "class Sink {\n"
+            "    String all() { return write(); }\n"
+            "    String write() { return \"sink\"; }\n"
+            "    String other(Json j) { return j.write(); }\n"
+            "    String expr() { return new Json().write(); }\n"
+            "}\n"
+            "class Tee extends Sink { String both() { return write(); } }\n"
+        ),
+    })
+    try:
+        for caller in ("Sink.all", "Tee.both"):
+            assert _call_from(store, caller, "write")["target"].endswith("::Sink.write")
+        assert _call_from(store, "Sink.other", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Sink.expr", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Use.run", "ping")["target"].endswith("::Util.ping")
+        assert _call_from(store, "Outer.Inner.relay", "signal")["target"].endswith("::Outer.signal")
+    finally:
+        store.close()
+
+
+def test_java_inner_class_with_a_parent_still_calls_the_outer_method(tmp_path):
+    # An inner class that extends a library class (AsyncTask, a Swing adapter)
+    # or a base in this file still calls its outer class's method by name.
+    store = _build(tmp_path, {
+        "a/Act.java": (
+            "package a;\n"
+            "import android.os.AsyncTask;\n"
+            "class Decoy { void updateUi() {} }\n"
+            "class Base { void other() {} }\n"
+            "class Act {\n"
+            "    void updateUi() {}\n"
+            "    class Task extends AsyncTask { void work() { updateUi(); } }\n"
+            "    class Step extends Base { void work() { updateUi(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("Act.Task.work", "Act.Step.work"):
+            assert _call_from(store, caller, "updateUi")["target"].endswith("::Act.updateUi")
+    finally:
+        store.close()
+
+
+def test_swift_bare_call_uses_the_enclosing_type(tmp_path):
+    store = _build(tmp_path, {
+        "main.swift": (
+            "class Doc { func save() -> String { return \"doc\" } }\n"
+            "class Img {\n"
+            "    func done() -> String { return save() }\n"
+            "    func save() -> String { return \"img\" }\n"
+            "    func info() -> String { return label() }\n"
+            "}\n"
+            "class Icon: Img {\n"
+            "    func render() -> String { return save() }\n"
+            "    func subInfo() -> String { return label() }\n"
+            "}\n"
+            "func label() -> String { return \"label\" }\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "Img.done", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Icon.render", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Img.info", "label")["target"].endswith("::label")
+        assert _call_from(store, "Icon.subInfo", "label")["target"].endswith("::label")
+    finally:
+        store.close()
+
+
+def test_java_bare_call_reaches_an_interface_default_method(tmp_path):
+    # The graph pass does not walk into interfaces, so the parser must pick
+    # the default method itself. A bare call to a method the outer class gets
+    # from a parent in this file finds it too.
+    store = _build(tmp_path, {
+        "p/S.java": (
+            "package p;\n"
+            "import javax.swing.AbstractAction;\n"
+            "class Decoy { void greet() {} void ping() {} }\n"
+            "interface P { default void greet() {} }\n"
+            "class S implements P { void run() { greet(); } }\n"
+            "class Outer {\n"
+            "    interface Q<T> { default void greet() {} }\n"
+            "    static class Base {}\n"
+            "    class Kid extends Base implements Q<String> { void run() { greet(); } }\n"
+            "}\n"
+            "class Root { void ping() {} }\n"
+            "class Mid extends Root {\n"
+            "    class Act extends AbstractAction { void go() { ping(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "S.run", "greet")["target"].endswith("::P.greet")
+        assert _call_from(store, "Outer.Kid.run", "greet")["target"].endswith(
+            "::Outer.Q.greet",
+        )
+        assert _call_from(store, "Mid.Act.go", "ping")["target"].endswith("::Root.ping")
+    finally:
+        store.close()
+
+
+def test_swift_bare_call_reaches_a_protocol_extension(tmp_path):
+    store = _build(tmp_path, {
+        "main.swift": (
+            "class Decoy { func greet() {} }\n"
+            "protocol P { }\n"
+            "extension P { func greet() {} }\n"
+            "struct S: P {\n"
+            "    func run() { greet() }\n"
+            "    func viaSelf() { self.greet() }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("S.run", "S.viaSelf"):
+            assert _call_from(store, caller, "greet")["target"].endswith("::P.greet")
+    finally:
+        store.close()
+
+
+def test_java_static_import_wins_in_a_class_with_a_parent(tmp_path):
+    # A parent, in this file or not, must not take a statically imported call.
+    store = _build(tmp_path, {
+        "p/Use.java": (
+            "package p;\n"
+            "import static p.Util.ping;\n"
+            "import android.app.Activity;\n"
+            "class Decoy { void ping() {} }\n"
+            "class Util { static void ping() {} }\n"
+            "class Base { void other() {} }\n"
+            "class Use extends Base { void run() { ping(); } }\n"
+            "class Job implements Runnable { public void run() { ping(); } }\n"
+            "class Screen extends Activity { void run() { ping(); } }\n"
+        ),
+        "p/Star.java": (
+            "package p;\n"
+            "import static p.Tools.*;\n"
+            "class Decoy2 { void ping() {} }\n"
+            "class Tools { static void ping() {} }\n"
+            "class Base2 {}\n"
+            "class Star extends Base2 { void run() { ping(); } }\n"
+        ),
+        "p/Outer.java": (
+            "package p;\n"
+            "import static p.Outer.Helpers.ping;\n"
+            "class Decoy3 { void ping() {} }\n"
+            "class Outer {\n"
+            "    static class Helpers { static void ping() {} }\n"
+            "    static class Base3 {}\n"
+            "    class Kid extends Base3 { void run() { ping(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("Use.run", "Job.run", "Screen.run"):
+            assert _call_from(store, caller, "ping")["target"].endswith("Use.java::Util.ping")
+        assert _call_from(store, "Star.run", "ping")["target"].endswith("::Tools.ping")
+        assert _call_from(store, "Outer.Kid.run", "ping")["target"].endswith(
+            "::Outer.Helpers.ping",
+        )
+    finally:
+        store.close()
+
+
+def test_java_static_imports_read_from_the_file():
+    parser = CodeParser()
+    tree = parser._get_parser("java").parse(
+        b"package p;\n"
+        b"import static p.Util.ping;\n"
+        b"import static p.Outer.Helpers.*;\n"
+        b"import static java.util.Objects.requireNonNull;\n"
+        b"import static org.junit.Assert.*;\n"
+        b"import p.Other;\n"
+    )
+    members, on_demand = parser._java_static_imports(tree.root_node, "p")
+    assert members == {"ping": "Util", "requireNonNull": None}
+    assert on_demand == ("Outer.Helpers",)
+
+
 def test_java_this_call_reaches_the_ancestor(tmp_path):
     store = _build(tmp_path, {
         **JAVA_MODEL,
