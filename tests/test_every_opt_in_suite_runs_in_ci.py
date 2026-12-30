@@ -39,9 +39,9 @@ def _commands(folder: Path) -> Iterator[tuple[str, str]]:
         if not _runs_by_itself(workflow):
             continue
         for name, job in workflow["jobs"].items():
-            if "workflow_dispatch" in str(job.get("if", "")):
-                continue
             for step in job.get("steps", []):
+                if "workflow_dispatch" in f"{job.get('if')} {step.get('if')}":
+                    continue
                 for line in step.get("run", "").splitlines():
                     if "pytest" in line or "promotion_gate.py run" in line:
                         yield f"{path.name}: {name}", line
@@ -91,7 +91,7 @@ def test_each_marker_is_listed_once() -> None:
 
 
 def test_a_suite_that_only_a_person_can_start_does_not_count(tmp_path: Path) -> None:
-    """The three ways a suite can look covered and not be."""
+    """The four ways a suite can look covered and not be."""
     job = "    runs-on: x\n    steps:\n      - run: pytest -m {}\n"
     (tmp_path / "manual.yml").write_text(
         "on:\n  workflow_dispatch:\njobs:\n  a:\n" + job.format("corpus"), encoding="utf-8"
@@ -100,14 +100,16 @@ def test_a_suite_that_only_a_person_can_start_does_not_count(tmp_path: Path) -> 
         "on:\n  pull_request:\n  workflow_dispatch:\njobs:\n"
         "  b:\n    if: github.event_name == 'workflow_dispatch'\n" + job.format("upgrade")
         + "  c:\n" + job.format('"not browser"')
-        + "  d:\n" + job.format('"exports or surface"'),
+        + "  d:\n" + job.format('"exports or surface"')
+        + "  e:\n" + job.format("concurrency")
+        + "        if: github.event_name == 'workflow_dispatch'\n",
         encoding="utf-8",
     )
     found = {name: _jobs_that_ask_for(name, tmp_path) for name in (
-        "corpus", "upgrade", "e2e", "browser", "exports", "surface",
+        "corpus", "upgrade", "e2e", "browser", "concurrency", "exports", "surface",
     )}
     assert found == {
-        "corpus": [], "upgrade": [], "e2e": [], "browser": [],
+        "corpus": [], "upgrade": [], "e2e": [], "browser": [], "concurrency": [],
         "exports": ["gated.yml: d"], "surface": ["gated.yml: d"],
     }
 

@@ -70,6 +70,21 @@ def test_no_other_job_can_skip_itself() -> None:
     assert conditions == ONLY_SOMETIMES
 
 
+def test_no_other_step_can_skip_itself() -> None:
+    """``!cancelled()`` runs a step more often. Any other condition can hide one."""
+    conditions = {
+        f"{name}: {step.get('name')}": step["if"]
+        for name, job in _jobs().items()
+        for step in job["steps"]
+        if step.get("if", "${{ !cancelled() }}") != "${{ !cancelled() }}"
+    }
+    assert conditions == {
+        "test: Ask for the extras and the longer checks": "matrix.python-version == '3.13'",
+        "test: Keep the coverage report for the changed-lines job":
+            "matrix.python-version == '3.13'",
+    }
+
+
 def test_only_the_windows_e2e_leg_may_fail_quietly() -> None:
     jobs = _jobs()
     quiet = {name: job["continue-on-error"] for name, job in jobs.items()
