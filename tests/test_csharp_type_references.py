@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from tree_sitter_language_pack import get_language
 
+from code_review_graph.csharp_resolver import _base_last_name
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import (
     CSHARP_IDENTITY_VERSION,
@@ -21,6 +22,7 @@ from code_review_graph.incremental import (
 )
 from code_review_graph.parser import (
     _CSHARP_GENERIC_DECLARATIONS,
+    _CSHARP_MAX_TYPE_NAME_BYTES,
     _CSHARP_TYPE_SLOTS,
     _CSHARP_TYPE_WRAPPERS,
     CodeParser,
@@ -194,6 +196,19 @@ def test_type_parameters_of_the_enclosing_class_and_method_are_skipped():
         "class Box<T, U> { T Get<V>(V v, List<T> l, Box<T, U> g, Order o) => default; "
         "U Value; }"
     ) == [("Box.Get", "Box<T,U>"), ("Box.Get", "List<T>"), ("Box.Get", "Order")]
+
+
+def test_deep_generic_nesting_stores_only_the_short_names_inside_it(tmp_path):
+    # Each level is a name holding all the text inside it. Storing every one
+    # grew the graph with the square of the file: 12 KB of C# gave 115 MB.
+    def refs(depth: int) -> list[tuple[str, str]]:
+        return _parse_refs("class C { " + "A<" * depth + "Order" + ">" * depth + " F; }")
+
+    deep = refs(4000)
+    assert deep == refs(1000)
+    assert ("C", "Order") in deep and ("C", "A<Order>") in deep
+    assert all(len(target) <= _CSHARP_MAX_TYPE_NAME_BYTES for _, target in deep)
+    assert len(deep) <= _CSHARP_MAX_TYPE_NAME_BYTES // 3
 
 
 def test_variance_modifiers_do_not_hide_a_type_parameter():
@@ -482,6 +497,15 @@ def test_type_shadowed_by_an_enclosing_type_binds_to_the_nearest(tmp_path):
     # Two interface branches offer the name.
     ("interface Root { class Item {} } interface Left : Root {} interface Other { class Item {} }",
      "interface D : Left, Other { Item I { get; } }"),
+    # The base is the last name, past the type arguments of a containing type.
+    ("class Outer<T> { public class Inner { public class Item {} } }",
+     "class D : Outer<int>.Inner { Item I; }"),
+    ("class Outer<T> { public class Inner { public class Item {} } }",
+     "class D : global::Lib.Outer<Lib.Outer<int>>.Inner { Item I; }"),
+    # An alias counts as the type it names.
+    ("class Base { public class Item {} }", "using B = Lib.Base; class D : B { Item I; }"),
+    ("class Outer<T> { public class Inner { public class Item {} } }",
+     "using B = Lib.Outer<int>.Inner; class D : B { Item I; }"),
 ])
 def test_a_name_a_base_may_declare_stays_unresolved(tmp_path, bases, use):
     _write(tmp_path, {
@@ -490,6 +514,31 @@ def test_a_name_a_base_may_declare_stays_unresolved(tmp_path, bases, use):
         "Use.cs": f"using Lib; {use}",
     })
     assert [target for _, target in _build(tmp_path)] == ["Item"]
+
+
+def test_a_base_named_by_a_global_alias_in_another_file_stays_unresolved(tmp_path):
+    _write(tmp_path, {
+        "Item.cs": "public class Item {}",
+        "Bases.cs": "namespace Lib { public class Base { public class Item {} } }",
+        "Usings.cs": "global using B = Lib.Base;",
+        "Use.cs": "class D : B { Item I; }",
+    })
+    assert _build(tmp_path) == [("Use.cs::D", "Item")]
+
+
+@pytest.mark.parametrize(("target", "name"), [
+    ("Base", "Base"),
+    ("Lib.Base<int>", "Base"),
+    ("X::Base", "Base"),
+    ("global::Lib.Base", "Base"),
+    ("Outer<int>.Inner", "Inner"),
+    ("Lib.Outer<Lib.Base>.Inner<T>", "Inner"),
+    ("X::Outer<A.B>.Inner", "Inner"),
+    ("Base<int", None),
+    ("", None),
+])
+def test_a_base_is_matched_by_its_last_name(target, name):
+    assert _base_last_name(target) == name
 
 
 def test_a_partial_type_counts_a_base_list_on_any_part(tmp_path):
@@ -521,6 +570,8 @@ def test_a_base_from_either_body_of_a_reopened_namespace_stays_unresolved(tmp_pa
     # A type that is no base of ``D`` nests an ``Item``.
     "class D : Base, System.IDisposable { Item I; } class Other { public class Item {} }",
     "interface IFace {} class D : IFace { Item I; } class Other { public class Item {} }",
+    # An alias of a type outside the repository declares nothing either.
+    "using E = System.Exception; class D : E { Item I; } class Other { public class Item {} }",
 ])
 def test_a_name_no_base_can_declare_still_binds(tmp_path, use):
     _write(tmp_path, {"Item.cs": "public class Item {} public class Base {}", "Use.cs": use})
@@ -651,6 +702,32 @@ def test_rename_edits_the_type_and_not_a_member_that_shares_its_name(tmp_path):
         ("Ship.cs", 5, 21),
         ("Status.cs", 1, 30),
     ]
+
+
+def test_rename_of_a_method_edits_an_override_and_an_overload_on_a_call_line(tmp_path):
+    from code_review_graph.refactor import apply_refactor, rename_preview
+
+    _write(tmp_path, {
+        "Repo.cs": (
+            "namespace App {\n"
+            "public class Repo {\n"
+            "  public virtual void Save(int x) {}\n"
+            "  public void Save() => Save(0);\n"
+            "}\n"
+            "public class Cached : Repo {\n"
+            "  public override void Save(int x) { base.Save(x); }\n"
+            "}\n"
+            "}\n"
+        ),
+    })
+    with _store(tmp_path) as store:
+        full_build(tmp_path, store)
+        preview = rename_preview(store, "App.Repo.Save", "Store")
+    assert preview is not None
+    assert apply_refactor(preview["refactor_id"], tmp_path)["status"] == "ok"
+    text = (tmp_path / "Repo.cs").read_text(encoding="utf-8")
+    assert "public void Store() => Store(0);" in text
+    assert "public override void Store(int x) { base.Store(x); }" in text
 
 
 def test_a_file_that_only_uses_a_type_is_in_the_impact_radius(tmp_path):

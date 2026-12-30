@@ -104,9 +104,10 @@ _DEF_SEARCH_LINES = 20
 _PY_SUFFIXES = (".py", ".pyi", ".pyw")
 _PY_MODULE_ENDINGS = (".py", ".pyi", ".pyw", "/__init__.py", "/__init__.pyi")
 _JS_FAMILY = frozenset({"javascript", "typescript", "tsx"})
-# C# declarations whose ``name`` is a new member, variable or parameter. Away
-# from the definition that name is never the symbol renamed, however it is
-# spelled: in ``public Status Status { get; set; }`` only the type is.
+# C# declarations whose ``name`` is a new member, variable or parameter. When a
+# type is renamed, that name away from the definition is never the type, however
+# it is spelled: in ``public Status Status { get; set; }`` only the type is. A
+# member rename keeps them: ``override void Save() { base.Save(); }`` renames both.
 _CSHARP_NAMED_MEMBERS = frozenset({
     "property_declaration", "variable_declarator", "parameter", "method_declaration",
     "event_declaration", "local_function_statement", "enum_member_declaration",
@@ -1557,6 +1558,7 @@ def _lexical_sites(
     name: str,
     new_name: str,
     mode: str = "any",
+    csharp_type: bool = False,
 ) -> list[_Occurrence]:
     """The name as a code token on each of *lines* (line -> site).
 
@@ -1568,7 +1570,9 @@ def _lexical_sites(
     ``"bare"`` only the plain name. In a file that is not Python, a line
     where no token spells the name falls back to the first whole-word
     match outside comments and strings, so a grammar that hides embedded
-    code (a Vue template, a notebook) still gets its edit.
+    code (a Vue template, a notebook) still gets its edit. *csharp_type*
+    says the name is a C# type's: away from its definition, a C# member,
+    variable or parameter that is declared with the same name is left alone.
     """
     found: list[_Occurrence] = []
     tokened: set[int] = set()
@@ -1589,7 +1593,9 @@ def _lexical_sites(
                     found.append((line, col, site, None))
     else:
         tree = sources.tree(path)
-        csharp = tree is not None and sources.language(path) == "csharp"
+        skip_members = (
+            csharp_type and tree is not None and sources.language(path) == "csharp"
+        )
         if tree is not None and lines:
             wanted = name.encode("utf-8")
             stack = [tree.root_node]
@@ -1612,7 +1618,7 @@ def _lexical_sites(
                 if mode == "bare" and kind == "property_identifier":
                     continue  # ``x.name`` or a ``name:`` key, not the binding
                 if (
-                    csharp and lines[site_line] != "definition"
+                    skip_members and lines[site_line] != "definition"
                     and current.parent is not None
                     and current.parent.type in _CSHARP_NAMED_MEMBERS
                     and _ts_same(current.parent.child_by_field_name("name"), current)
@@ -1892,7 +1898,9 @@ def _rename_edits(
             sites = {ln: kind for ln, kind in sites.items() if ln != node.line_start}
         skip = kept.get(path, set())
         file_occurrences.extend(
-            occ for occ in _lexical_sites(sources, source, sites, name, new_name, mode)
+            occ for occ in _lexical_sites(
+                sources, source, sites, name, new_name, mode, csharp_type=node.kind == "Class",
+            )
             if (occ[0], occ[1]) not in skip
         )
 

@@ -1657,6 +1657,12 @@ _CSHARP_TYPE_WRAPPERS = frozenset({
     "array_type", "nullable_type", "ref_type", "pointer_type", "scoped_type",
 })
 
+# A C# type name longer than this, in source bytes, gets no edge of its own.
+# Each nested generic is a name holding all the text inside it, so deep nesting
+# would store text that grows with the square of the file. The shorter names
+# inside a long one still get theirs.
+_CSHARP_MAX_TYPE_NAME_BYTES = 256
+
 _FUNCTION_TYPES: dict[str, list[str]] = {
     "python": ["function_definition"],
     # JS/TS/TSX: omit ``arrow_function`` here — arrow functions are anonymous
@@ -20331,7 +20337,8 @@ class CodeParser:
         file is usually not this one, and a name alone cannot say which
         namespace it means.
         Predefined types, ``dynamic`` and the enclosing type parameters name no
-        declaration, so they are dropped here.
+        declaration, so they are dropped here. So is a name over
+        ``_CSHARP_MAX_TYPE_NAME_BYTES`` long, though not the names inside it.
         """
         if declaration.type in ("parameter", "parameter_list"):
             # A lambda's typed parameters are local code, not a signature.
@@ -20378,6 +20385,8 @@ class CodeParser:
         scopes = _csharp_namespace_context(declaration)
         seen: set[tuple[str, int]] = set()
         for named in names:
+            if named.end_byte - named.start_byte > _CSHARP_MAX_TYPE_NAME_BYTES:
+                continue
             raw = _csharp_name(named)
             line = named.start_point[0] + 1
             # ``@dynamic`` is an ordinary name, so the filter reads the source text.

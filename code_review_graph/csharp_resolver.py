@@ -82,6 +82,19 @@ def _split(text: str, separator: str) -> list[str] | None:
     return parts
 
 
+def _base_last_name(target: str) -> str | None:
+    """The last name a base list entry spells, or ``None`` if it cannot be read.
+
+    The name is read past any type arguments: ``Lib.Base<int>`` and ``X::Base``
+    give ``Base``, and ``Outer<int>.Inner`` gives ``Inner``.
+    """
+    segments = _split(target, ".")
+    if segments is None:
+        return None
+    name = segments[-1].partition("<")[0].rpartition("::")[2].strip()
+    return name if name.isidentifier() else None
+
+
 def _arity(arguments: str) -> int | None:
     """Return how many type arguments *arguments* supplies, ``<`` excluded."""
     if not arguments.endswith(">"):
@@ -191,26 +204,81 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
     # Types with a base list. Inherited members are not modelled, so a type
     # that may inherit the called name ends outward lookup unresolved.
     base_rows = conn.execute(
-        "SELECT DISTINCT e.source_qualified, e.target_qualified FROM edges e "
+        "SELECT DISTINCT e.source_qualified, e.target_qualified, n.file_path FROM edges e "
         "JOIN nodes n ON n.qualified_name = e.source_qualified "
         "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
     ).fetchall()
     based = {row[0] for row in base_rows}
-    # Each base's last name, by path, so a base list on any part or arity of a
-    # type counts: ``Lib.Base<int>`` gives ``Base``.
+
+    imports: dict[tuple[str, int], list[tuple[str, dict]]] = {}
+    global_imports: dict[str, list[tuple[str, dict]]] = {}
+    # What each using alias names, in any scope of a file or, for a global one,
+    # of a project: only base lists read these.
+    file_aliases: dict[str, dict[str, set[str]]] = {}
+    project_aliases: dict[str, dict[str, set[str]]] = {}
+    csharp_files_sql = "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'csharp'"
+    for row in conn.execute(
+        f"SELECT * FROM edges WHERE kind = 'IMPORTS_FROM' AND file_path IN ({csharp_files_sql})",
+    ):
+        extra = _extra(row["extra"])
+        scopes = extra.get("csharp_scopes")
+        if row["file_path"] not in files or not scopes:
+            continue
+        directive = (row["target_qualified"], extra)
+        scope = scopes[0][1]
+        alias = extra.get("csharp_alias")
+        if extra.get("csharp_global") and scope == -1:
+            # Ambiguous project ownership never exports a using to other files.
+            key = projects[row["file_path"]] or row["file_path"]
+            global_imports.setdefault(key, []).append(directive)
+            aliases_here = project_aliases.setdefault(key, {})
+        else:
+            imports.setdefault((row["file_path"], scope), []).append(directive)
+            aliases_here = file_aliases.setdefault(row["file_path"], {})
+        if isinstance(alias, str):
+            aliases_here.setdefault(alias, set()).add(row["target_qualified"])
+
+    def base_names(target: str, file: str) -> set[str | None]:
+        """The last names a base of a type in *file* may have; ``None`` if unreadable.
+
+        A lone name may be a using alias, so the last name of what the alias
+        names counts too: with ``using B = Lib.Base;``, a base ``B`` gives ``B``
+        and ``Base``.
+        """
+        aliases = (
+            file_aliases.get(file, {}),
+            project_aliases.get(projects.get(file) or file, {}),
+        )
+        found: set[str | None] = set()
+        seen: set[str] = set()
+        pending = [target]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            name = _base_last_name(current)
+            found.add(name)
+            if name is not None and name == current:
+                for known in aliases:
+                    pending.extend(known.get(name, ()))
+        return found
+
+    # Each base's last names, by path, so a base list on any part or arity of a
+    # type counts.
     node_paths = {n["qualified_name"]: _join(n["parent_name"] or "", n["name"]) for n in nodes}
-    bases_by_path: dict[str, set[str]] = {}
-    for source, target in base_rows:
+    bases_by_path: dict[str, set[str | None]] = {}
+    for source, target, file in base_rows:
         if source in node_paths:
-            base = target.partition("<")[0].rpartition("::")[2].rpartition(".")[2]
-            bases_by_path.setdefault(node_paths[source], set()).add(base)
+            bases_by_path.setdefault(node_paths[source], set()).update(base_names(target, file))
     inherited: dict[str, frozenset[str]] = {}
 
     def inherited_nested(path: str) -> frozenset[str]:
         """Names of the nested types the bases of the type at *path* may declare.
 
         Bases are followed to any depth. A base matches every type of its last
-        name, in any namespace and of any arity, so one it may mean counts.
+        name, in any namespace and of any arity, so one it may mean counts. A
+        base that cannot be read may be any type, so it may declare any name.
         """
         if path not in inherited:
             found: set[str] = set()
@@ -218,6 +286,9 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             pending = [path]
             while pending:
                 for base in bases_by_path.get(pending.pop(), ()):
+                    if base is None:
+                        found.update(nested_names)
+                        continue
                     for base_path in paths_by_name.get(base, ()):
                         if base_path in seen:
                             continue
@@ -229,25 +300,6 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                             pending.append(base_path)
             inherited[path] = frozenset(found)
         return inherited[path]
-
-    imports: dict[tuple[str, int], list[tuple[str, dict]]] = {}
-    global_imports: dict[str, list[tuple[str, dict]]] = {}
-    csharp_files_sql = "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'csharp'"
-    for row in conn.execute(
-        f"SELECT * FROM edges WHERE kind = 'IMPORTS_FROM' AND file_path IN ({csharp_files_sql})",
-    ):
-        extra = _extra(row["extra"])
-        scopes = extra.get("csharp_scopes")
-        if row["file_path"] not in files or not scopes:
-            continue
-        directive = (row["target_qualified"], extra)
-        scope = scopes[0][1]
-        if extra.get("csharp_global") and scope == -1:
-            # Ambiguous project ownership never exports a using to other files.
-            key = projects[row["file_path"]] or row["file_path"]
-            global_imports.setdefault(key, []).append(directive)
-        else:
-            imports.setdefault((row["file_path"], scope), []).append(directive)
 
     def import_target(raw: str, extra: dict) -> str | None:
         absolute = raw.startswith("global::")
