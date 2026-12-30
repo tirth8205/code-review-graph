@@ -8861,14 +8861,19 @@ class CodeParser:
         """
         leaf = ref.child_by_field_name("name") or ref
         start, end = leaf.start_byte, leaf.end_byte
-        # A doubled quote can split the reference between an identifier
-        # and an immediately adjacent ERROR node in tree-sitter-sql.
-        if source[end - 1:end + 1] == b'""':
-            sibling = ref.next_sibling
-            if sibling and sibling.type == "ERROR" and sibling.start_byte == end:
+        # tree-sitter-sql can split a quoted name between the reference and an
+        # ERROR node right after it: at a doubled quote ("a""b", `a``b`), or
+        # where a dot inside backticks meets a keyword (`my.table`).
+        sibling = ref.next_sibling
+        if sibling and sibling.type == "ERROR" and sibling.start_byte == end:
+            if source[end - 1:end + 1] in (b'""', b'``'):
                 end = sibling.end_byte
+            elif source.count(b"`", ref.start_byte, end) % 2:
+                # The reference stops inside a backtick name, so its leaf is
+                # only the tail of that name.
+                start, end = ref.start_byte, sibling.end_byte
         raw = source[start:end].decode("utf-8", errors="replace")
-        if leaf.type == "identifier" and not raw.startswith(('"', "`")):
+        if leaf.type == "identifier" and end == leaf.end_byte and raw[:1] not in ('"', "`"):
             return raw
         pos = 0
         while part := self._SQL_DDL_PART.match(raw, pos):

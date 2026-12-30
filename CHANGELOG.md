@@ -181,7 +181,8 @@
   The edit and session hooks leave that repository alone there too, unless
   the session started in the home folder itself. The Claude Code session hook
   now runs `status` with no `--repo`, so it reports the folder's own graph;
-  run `install` again to get the new hook.
+  run `install` again to get the new hook. `serve --multi-worktree` started
+  there stops with an error, unless `--repo` or `CRG_REPO_ROOT` names the root.
 - In Python, JavaScript and TypeScript, a call on a parameter or local
   variable that has the same name as an imported or file-level function no
   longer links to that function (#1355). The call stays unresolved. When a
@@ -226,7 +227,8 @@
   keep their old values.
 - SQL tables, views and functions keep dots and escaped quotes inside a quoted
   name. Tables named `"sale.total"` and `"refund.total"` in the same file no
-  longer collapse into one graph node (#744).
+  longer collapse into one graph node (#744). Tables quoted with backticks do
+  the same, so `` `my.table` `` is no longer stored as `table`.
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
 - An empty impact report now warns when unresolved calls match a changed
