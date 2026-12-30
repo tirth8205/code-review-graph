@@ -4314,6 +4314,11 @@ def incremental_update(
         *stale_files,
     })
     doc_symbols_before = _doc_link_symbols(store, doc_scope_paths)
+    php_funcs_before: set[tuple[str, str]] = set()
+    if any(_has_extension(rp, ".php") for rp in lifecycle_inputs):
+        from .scoped_resolver import php_container_function_keys
+
+        php_funcs_before = php_container_function_keys(store)
     cleared_entry_qns: set[str] = set()
     flow_node_ids: dict[int, str] = {}
 
@@ -4545,6 +4550,53 @@ def incremental_update(
         _run_helm_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
+    if php_funcs_before:
+        from .scoped_resolver import php_container_function_keys
+
+        removed_php_funcs = php_funcs_before - php_container_function_keys(store)
+        if removed_php_funcs:
+            removed_names = {name for _, name in removed_php_funcs}
+            already_reparsed = {normalize_file_path(p) for p in reparsed_paths}
+            php_files = [
+                row["file_path"]
+                for row in store._conn.execute(
+                    "SELECT DISTINCT file_path FROM nodes "
+                    "WHERE kind = 'File' AND language = 'php'",
+                ).fetchall()
+                if normalize_file_path(row["file_path"]) not in already_reparsed
+            ]
+            refresh_files: set[str] = set()
+            for start in range(0, len(php_files), 450):
+                batch = php_files[start : start + 450]
+                placeholders = ",".join("?" for _ in batch)
+                for row in store._conn.execute(
+                    "SELECT DISTINCT file_path, target_qualified FROM edges "
+                    f"WHERE kind = 'CALLS' AND file_path IN ({placeholders})",  # nosec B608
+                    batch,
+                ).fetchall():
+                    tail = (
+                        row["target_qualified"]
+                        .rsplit("::", 1)[-1]
+                        .rsplit("\\", 1)[-1]
+                        .casefold()
+                    )
+                    if tail in removed_names:
+                        refresh_files.add(row["file_path"])
+            for php_path in sorted(refresh_files):
+                abs_path = Path(php_path)
+                if not abs_path.is_absolute():
+                    abs_path = repo_root / abs_path
+                try:
+                    source = abs_path.read_bytes()
+                    _nodes, edges = parser.parse_bytes(abs_path, source)
+                except (OSError, PermissionError):
+                    continue
+                except Exception as e:
+                    logger.warning("Error re-parsing %s: %s", php_path, e)
+                    continue
+                _relink_edges(edges, repo_root, followed_dirs)
+                store.store_file_edges(str(abs_path), edges)
+                has_graph_changes = True
     scoped_changed = any(
         (has_graph_changes and _has_extension(rp, ".php", ".rs", ".cs"))
         or _is_csharp_project(rp)

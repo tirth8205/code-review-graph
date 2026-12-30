@@ -319,6 +319,14 @@
   class, or another class imported as `App`, no longer pins the call on the
   result to `X` (#1304). Run `build` to drop the old edges from a graph you
   already have.
+- PHP: `app(X::class)`, `resolve(X::class)` and `app()->make(X::class)` (or
+  `makeWith`) no longer count as Laravel container lookups when a `use function`
+  import or a free `function app()` / `function resolve()` defined in the
+  repository (in the same file or another file in the same or global
+  namespace) shadows Laravel's helper (#1304). Class methods and functions in
+  unrelated namespaces still do not shadow the helpers, and deleting the helper
+  during `update` restores the container links. Run `build` to update graphs
+  that already hold shadowed edges.
 - A Go call on a struct that embeds a standard-library type, such as
   `s.Lock()` on a `struct { sync.Mutex }`, no longer links to an unrelated
   repository method of the same name; it stays unresolved. A method that
