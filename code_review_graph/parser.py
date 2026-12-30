@@ -25473,6 +25473,12 @@ class CodeParser:
                 if child.type == "identifier":
                     return child.text.decode("utf-8", errors="replace")
             return None
+        # Ruby: ``def total=(v)``, ``def [](key)`` and ``def ==(other)`` have a
+        # ``setter`` or ``operator`` node for a name, not an identifier.
+        if language == "ruby" and kind == "function":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                return name_node.text.decode("utf-8", errors="replace")
         # Solidity: constructor and receive/fallback have no identifier child
         if language == "solidity":
             if node.type == "constructor_definition":
