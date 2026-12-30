@@ -258,6 +258,10 @@
 - Python: a receiver typed with the built-in `type[Pool]` now links its calls
   to `Pool`, as `Type[Pool]` already did, also when quoted, with `| None` or
   inside `Optional[...]` (#1302).
+- Calls on typed receivers now keep letters from any script in the class
+  name, with their accents and vowel signs. A parameter typed `Café` used to
+  reach methods on `Caf`. A Java parameter typed `com.acme.other.Élan` now
+  reaches that package's `Élan`, not the one beside the caller.
 
 ### Security
 

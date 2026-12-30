@@ -13,6 +13,80 @@ def _calls_from(edges, source_suffix: str) -> list[str]:
     ]
 
 
+def test_python_typed_receivers_keep_unicode_class_names(tmp_path: Path) -> None:
+    source = tmp_path / "names.py"
+    source.write_text(
+        "class Caf:\n    def work(self): ...\n\n"
+        "class Café:\n    def work(self): ...\n\n"
+        "class 连接池:\n    def work(self): ...\n\n"
+        "def use(value: Café):\n    value.work()\n\n"
+        "def call(value: 连接池):\n    value.work()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(source)
+
+    path = source.resolve().as_posix()
+    assert _calls_from(edges, "::use") == [f"{path}::Café.work"]
+    assert _calls_from(edges, "::call") == [f"{path}::连接池.work"]
+
+
+def test_python_typed_receivers_keep_combining_marks(tmp_path: Path) -> None:
+    # ``é`` written as ``e`` and an accent, and a Hindi name with vowel signs:
+    # the marks belong to the name, so ``Cafe`` and ``स`` must not win.
+    decomposed = "Café"
+    source = tmp_path / "marks.py"
+    source.write_text(
+        "class Cafe:\n    def work(self): ...\n\n"
+        f"class {decomposed}:\n    def work(self): ...\n\n"
+        "class स:\n    def work(self): ...\n\n"
+        "class संग्रह:\n    def work(self): ...\n\n"
+        f"def use(value: {decomposed}):\n    value.work()\n\n"
+        "def call(value: संग्रह):\n    value.work()\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(source)
+
+    path = source.resolve().as_posix()
+    assert _calls_from(edges, "::use") == [f"{path}::{decomposed}.work"]
+    assert _calls_from(edges, "::call") == [f"{path}::संग्रह.work"]
+
+
+def test_java_package_qualified_unicode_type_is_not_the_same_package_class(
+    tmp_path: Path,
+) -> None:
+    # ``com.acme.other.Élan`` names the other package's class; the one beside
+    # the caller has the same short name and must not stand in for it.
+    java = tmp_path / "src" / "main" / "java" / "com" / "acme"
+    for package in ("shop", "other"):
+        (java / package).mkdir(parents=True)
+        for name in ("Élan", "连接池"):
+            (java / package / f"{name}.java").write_text(
+                f"package com.acme.{package};\n"
+                f"public class {name} {{\n  public int work() {{ return 1; }}\n}}\n",
+                encoding="utf-8",
+            )
+    consumer = java / "shop" / "Use.java"
+    consumer.write_text(
+        "package com.acme.shop;\n"
+        "class Use {\n"
+        "  void accented(com.acme.other.Élan value) { value.work(); }\n"
+        "  void chinese(com.acme.other.连接池 value) { value.work(); }\n"
+        "  void local(Élan value) { value.work(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    _, edges = CodeParser(repo_root=tmp_path).parse_file(consumer)
+
+    other = (java / "other").resolve().as_posix()
+    shop = (java / "shop").resolve().as_posix()
+    assert _calls_from(edges, "Use.accented") == [f"{other}/Élan.java::Élan.work"]
+    assert _calls_from(edges, "Use.chinese") == [f"{other}/连接池.java::连接池.work"]
+    assert _calls_from(edges, "Use.local") == [f"{shop}/Élan.java::Élan.work"]
+
+
 def test_python_imported_class_and_typed_receivers_resolve(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
     pkg.mkdir()
