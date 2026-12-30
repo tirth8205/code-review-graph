@@ -141,6 +141,10 @@
 - A path given to a review matches only whole parts of a stored path, so
   `core.py` no longer picks up `score.py`. An empty path is listed as
   unmatched instead of counting every file as changed.
+- When `Box` and `Box<T>` share a C# file, `update` now links `new Box()` as
+  a new build does. Removing `Box` no longer links the call to `Box<T>` with
+  confidence 1.0, and removing `Box<T>` or swapping the two gives the same
+  link and confidence as a new build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
