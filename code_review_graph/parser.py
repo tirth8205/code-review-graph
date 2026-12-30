@@ -8509,6 +8509,36 @@ class CodeParser:
         for child in node.children:
             self._walk_sql_tree(child, source, file_path_str, nodes, edges)
 
+    _SQL_DDL_PART = re.compile(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|\w[\w$#]*')
+    _SQL_DDL_DOT = re.compile(r"\s*\.\s*")
+
+    def _sql_ddl_name(self, ref, source: bytes) -> str:
+        """Keep the last identifier in a table, view or function declaration.
+
+        Dots inside a quoted name are literal. Schema qualifiers are omitted.
+        """
+        leaf = ref.child_by_field_name("name") or ref
+        start, end = leaf.start_byte, leaf.end_byte
+        # A doubled quote can split the reference between an identifier
+        # and an immediately adjacent ERROR node in tree-sitter-sql.
+        if source[end - 1:end + 1] == b'""':
+            sibling = ref.next_sibling
+            if sibling and sibling.type == "ERROR" and sibling.start_byte == end:
+                end = sibling.end_byte
+        raw = source[start:end].decode("utf-8", errors="replace")
+        if leaf.type == "identifier" and not raw.startswith(('"', "`")):
+            return raw
+        pos = 0
+        while part := self._SQL_DDL_PART.match(raw, pos):
+            dot = self._SQL_DDL_DOT.match(raw, part.end())
+            if not dot:
+                name = part.group()
+                if name[0] in ('"', "`"):
+                    return name[1:-1].replace(name[0] * 2, name[0])
+                return name
+            pos = dot.end()
+        return raw.rsplit(".", 1)[-1].strip('`"')
+
     def _extract_sql_ddl(
         self,
         node,
@@ -8526,18 +8556,13 @@ class CodeParser:
         name: Optional[str] = None
         for child in node.children:
             if child.type in ("identifier", "object_reference", "dotted_name"):
-                raw = source[child.start_byte: child.end_byte].decode("utf-8", errors="replace")
-                # Strip schema prefix (schema.name → name)
-                name = raw.strip("`\"").split(".")[-1]
+                name = self._sql_ddl_name(child, source)
                 break
             # Some grammars nest: relation > object_reference > identifier
             if child.type == "relation":
                 for gc in child.children:
                     if gc.type in ("object_reference", "identifier"):
-                        raw = source[gc.start_byte: gc.end_byte].decode(
-                            "utf-8", errors="replace",
-                        )
-                        name = raw.strip("`\"").split(".")[-1]
+                        name = self._sql_ddl_name(gc, source)
                         break
                 if name:
                     break

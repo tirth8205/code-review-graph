@@ -175,6 +175,9 @@
   fastapi, its 1,484 Markdown files are now indexed, which put its file and
   node counts out of band. Both baselines are re-recorded; the time budgets
   keep their old values.
+- SQL tables, views and functions keep dots and escaped quotes inside a quoted
+  name. Tables named `"sale.total"` and `"refund.total"` in the same file no
+  longer collapse into one graph node (#744).
 - A rename preview that finds nothing now says whether the graph is empty, out
   of date or has no such name, as graph queries already did (#1329).
 - An empty impact report now warns when unresolved calls match a changed
