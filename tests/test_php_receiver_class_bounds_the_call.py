@@ -1,10 +1,14 @@
 """A PHP call on ``new A()`` or ``app(A::class)`` can only reach a method of ``A``.
 
 That is ``A``'s own method, or the one ``A`` inherits. A same-named method of
-another class that the file imports is no answer (#1290). When no method of
-``A`` fits, the call is recorded as unresolved, so ``callers_of`` does not
-list it under every method of that name. ``new self()``, ``new static()`` and
-``new parent()`` name the caller's own class or its parent. From PR #1315.
+another class that the file imports is no answer (#1290). When no class ``A``
+in the graph can be meant, the call is recorded as unresolved, so
+``callers_of`` does not list it under every method of that name. When ``A`` is
+in the graph but neither has nor inherits the method, a trait ``A`` uses may
+hold it, so the call is not marked and ``callers_of`` still lists it. Files
+with no namespace share the global one, and PHP class names ignore case.
+``new self()``, ``new static()`` and ``new parent()`` name the caller's own
+class or its parent. From PR #1315.
 """
 
 from __future__ import annotations
@@ -110,6 +114,9 @@ def _call_extra(tmp_path: Path, source: str) -> tuple[str, dict]:
     "return (new static())->helper();",
     "return (new self)->helper();",
     "return (new parent())->helper();",
+    # PHP class names ignore case.
+    "return (new child())->helper();",
+    "return app(CHILD::class)->helper();",
 ])
 def test_a_named_class_reaches_the_method_it_inherits(tmp_path: Path, body: str) -> None:
     _build(tmp_path, {
@@ -176,3 +183,161 @@ def test_adding_the_named_class_later_binds_the_call(tmp_path: Path, namespace: 
     assert target == f"{tmp_path.as_posix()}/app/Models/Missing.php::Missing.helper"
     assert "unresolved_targets" not in extra
     assert _callers(tmp_path, "app/Support/Other.php::Other.helper") == set()
+
+
+def test_a_class_without_the_method_takes_no_other_class_method(tmp_path: Path) -> None:
+    # ``Plain`` is in the graph with no ``helper``. ``Base`` and ``Other`` are
+    # imported and have one, but neither is ``Plain``'s.
+    _build(tmp_path, {
+        "app/Support/Base.php": _BASE,
+        "app/Support/Other.php": _OTHER,
+        "app/Models/Plain.php": "<?php\nnamespace App\\Models;\n\nclass Plain\n{\n}\n",
+        "app/Models/Child.php": _child("return (new Plain())->helper();"),
+    })
+
+    target, extra = _call_extra(tmp_path, "app/Models/Child.php::Child.run")
+    assert target == "helper"
+    assert "unresolved_targets" not in extra
+
+
+_SLUGGABLE = (
+    "<?php\n"
+    "namespace App\\Traits;\n"
+    "\n"
+    "trait Sluggable\n"
+    "{\n"
+    "    public function slugify(): string\n"
+    "    {\n"
+    "        return 's';\n"
+    "    }\n"
+    "}\n"
+)
+
+_POST = (
+    "<?php\n"
+    "namespace App\\Models;\n"
+    "\n"
+    "use App\\Traits\\Sluggable;\n"
+    "\n"
+    "class Post\n"
+    "{\n"
+    "    use Sluggable;\n"
+    "}\n"
+)
+
+_TRAIT_CALLS = [
+    "return (new Post())->slugify();",
+    "return app(Post::class)->slugify();",
+    "$p = new Post(); return $p->slugify();",
+]
+
+
+def _post_caller(body: str, *, import_trait: bool) -> str:
+    return (
+        "<?php\n"
+        "namespace App\\Http;\n"
+        "\n"
+        "use App\\Models\\Post;\n"
+        + ("use App\\Traits\\Sluggable;\n" if import_trait else "")
+        + "\n"
+        "class Caller\n"
+        "{\n"
+        "    public function run(): string\n"
+        "    {\n"
+        f"        {body}\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+@pytest.mark.parametrize("body", _TRAIT_CALLS)
+def test_a_method_from_a_trait_is_not_marked_unresolved(tmp_path: Path, body: str) -> None:
+    # The graph keeps no record of ``use Sluggable;``, so ``Post`` seems to
+    # have no ``slugify``. The trait may hold it, so the call keeps no mark
+    # and ``callers_of`` still lists it.
+    _build(tmp_path, {
+        "app/Traits/Sluggable.php": _SLUGGABLE,
+        "app/Models/Post.php": _POST,
+        "app/Http/Caller.php": _post_caller(body, import_trait=False),
+    })
+
+    target, extra = _call_extra(tmp_path, "app/Http/Caller.php::Caller.run")
+    assert target == "slugify"
+    assert "unresolved_targets" not in extra
+    assert _callers(tmp_path, "app/Traits/Sluggable.php::Sluggable.slugify") == {"run"}
+
+
+@pytest.mark.parametrize("body", _TRAIT_CALLS)
+def test_a_trait_the_file_imports_answers_the_call(tmp_path: Path, body: str) -> None:
+    _build(tmp_path, {
+        "app/Traits/Sluggable.php": _SLUGGABLE,
+        "app/Models/Post.php": _POST,
+        "app/Http/Caller.php": _post_caller(body, import_trait=True),
+    })
+
+    target, extra = _call_extra(tmp_path, "app/Http/Caller.php::Caller.run")
+    assert target == f"{tmp_path.as_posix()}/app/Traits/Sluggable.php::Sluggable.slugify"
+    assert "unresolved_targets" not in extra
+    assert _callers(tmp_path, "app/Traits/Sluggable.php::Sluggable.slugify") == {"run"}
+
+
+def _global_caller(body: str, head: str = "") -> str:
+    return (
+        "<?php\n"
+        f"{head}"
+        "class Caller\n"
+        "{\n"
+        "    public function run(): int\n"
+        "    {\n"
+        f"        {body}\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _global_class(name: str, *, extends: str = "", returns: int = 0) -> str:
+    method = (
+        "    public function helper(): int\n"
+        "    {\n"
+        f"        return {returns};\n"
+        "    }\n"
+        if returns else ""
+    )
+    parent = f" extends {extends}" if extends else ""
+    return f"<?php\nclass {name}{parent}\n{{\n{method}}}\n"
+
+
+@pytest.mark.parametrize("head", ["", "require_once __DIR__ . '/Child.php';\n"])
+@pytest.mark.parametrize("body", [
+    "return (new Child())->helper();",
+    "$c = new Child(); return $c->helper();",
+])
+def test_files_with_no_namespace_share_the_global_one(
+    tmp_path: Path, head: str, body: str,
+) -> None:
+    _build(tmp_path, {
+        "lib/Base.php": _global_class("Base", returns=1),
+        "lib/Child.php": _global_class("Child", extends="Base"),
+        "lib/Caller.php": _global_caller(body, head),
+    })
+
+    target, extra = _call_extra(tmp_path, "lib/Caller.php::Caller.run")
+    assert target == f"{tmp_path.as_posix()}/lib/Base.php::Base.helper"
+    assert "unresolved_targets" not in extra
+    assert _callers(tmp_path, "lib/Base.php::Base.helper") == {"run"}
+
+
+def test_two_classes_of_that_name_leave_the_call_unmarked(tmp_path: Path) -> None:
+    # Two global ``Child`` classes: the file does not say which, so the call
+    # is neither bound nor marked, and ``callers_of`` lists it under each.
+    _build(tmp_path, {
+        "lib/Child.php": _global_class("Child", returns=2),
+        "legacy/Child.php": _global_class("Child", returns=3),
+        "lib/Caller.php": _global_caller("return (new Child())->helper();"),
+    })
+
+    target, extra = _call_extra(tmp_path, "lib/Caller.php::Caller.run")
+    assert target == "helper"
+    assert "unresolved_targets" not in extra
+    assert _callers(tmp_path, "lib/Child.php::Child.helper") == {"run"}
+    assert _callers(tmp_path, "legacy/Child.php::Child.helper") == {"run"}

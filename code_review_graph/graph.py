@@ -867,10 +867,10 @@ def _php_receiver_scope(
     return scope if isinstance(scope, str) and scope.strip("\\") else None
 
 
-def _php_receiver_class(
+def _php_receiver_classes(
     scope: str, context_file: str, inheritance: InheritanceIndex,
-) -> Optional[str]:
-    """The one class node a PHP receiver scope names, else None.
+) -> list[str]:
+    """Every class node a PHP receiver scope can name; empty when none can.
 
     The parser writes an imported name in full and drops a leading ``\\``, so
     a scope with a namespace is tried as a full name first, then from the
@@ -878,10 +878,18 @@ def _php_receiver_class(
     """
     name = scope.strip("\\")
     if "\\" in name:
-        found = inheritance.resolve_type(f"\\{name}", context_file, "php")
-        if found is not None:
+        found = inheritance.type_candidates(f"\\{name}", context_file, "php")
+        if found:
             return found
-    return inheritance.resolve_type(name, context_file, "php")
+    return inheritance.type_candidates(name, context_file, "php")
+
+
+def _is_php_class_receiver(php_scope: Optional[str]) -> bool:
+    """Does the scope name a class itself, not ``self``, ``static`` or ``parent``?"""
+    return (
+        php_scope is not None
+        and php_scope.strip("\\").casefold() not in _PHP_CALLER_SCOPES
+    )
 
 
 def _same_owner(parent_name: Optional[str], owner: str) -> bool:
@@ -3483,10 +3491,14 @@ class GraphStore:
         ``super.run()`` its parent. See: #984
 
         PHP's ``new A()`` and ``app(A::class)`` name ``A`` the same way: an
-        import of another class with that method is no answer. See: #1290
+        import of another class with that method is no answer. When no class
+        ``A`` in the graph can be meant, ``A`` is from outside it (a vendor
+        class), so no method nearby is. See: #1290
 
         None when the receiver says nothing about a class, so the usual file
-        and import evidence applies.
+        and import evidence applies. Also None when ``A`` is in the graph but
+        neither has nor inherits the method, or two classes ``A`` fit: a trait
+        ``A`` uses may hold it, and the parser keeps no record of ``use T;``.
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
@@ -3499,11 +3511,14 @@ class GraphStore:
                 owner = caller_class
                 receiver = _PHP_CALLER_SCOPES[keyword]
             else:
-                owner = _php_receiver_class(php_scope, context_file, inheritance)
-                if owner is None:
-                    # Outside the graph, or no class of that name where the
-                    # call is. Either way not a same-named method nearby.
+                classes = _php_receiver_classes(php_scope, context_file, inheritance)
+                if not classes:
+                    # No class of that name where the call is: it comes from
+                    # outside the graph, so a same-named method nearby is not it.
                     return [], None
+                if len(classes) > 1:
+                    return None
+                owner = classes[0]
         elif edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
             receiver_type = edge_extra.get("receiver_type")
             owner = (
@@ -3541,7 +3556,11 @@ class GraphStore:
         inherited = inheritance.inherited_method(owner, bare_name)
         if inherited is not None:
             return [inherited], owner
-        if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
+        if (
+            receiver in _SELF_RECEIVERS
+            or receiver in _SUPER_RECEIVERS
+            or php_scope is not None
+        ):
             # A trait, or a parent the graph cannot name, may hold it; leave
             # the call to the usual evidence, as before.
             return None
@@ -4644,6 +4663,12 @@ class GraphStore:
                 go_results[key] = type_name
             return go_results[key]
 
+        def php_trait_method(qualified: str) -> bool:
+            """Is *qualified* a method of a PHP trait?"""
+            return bool(parent_lookup.get(qualified)) and inheritance.is_php_trait(
+                qualified.rpartition(".")[0],
+            )
+
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
@@ -4712,6 +4737,7 @@ class GraphStore:
             )
             ambiguity_supported: list[str] = []
             class_settled = False
+            php_scope = _php_receiver_scope(edge_extra, caller_language, context_file)
             if go_own:
                 supported = go_own
                 inherited_through = None
@@ -4720,11 +4746,10 @@ class GraphStore:
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
-                # PHP ``app(A::class)->run()`` with no ``A.run`` to be found:
-                # record that, or ``callers_of`` lists it under every ``run``.
-                class_settled = not supported and _php_receiver_scope(
-                    edge_extra, caller_language, context_file,
-                ) is not None
+                # PHP ``app(A::class)->run()`` with ``A`` from outside the
+                # graph: record that, or ``callers_of`` lists it under every
+                # ``run``.
+                class_settled = not supported and php_scope is not None
             else:
                 inherited_through = None
                 imported_files = import_targets.get(context_file, set())
@@ -4804,6 +4829,14 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if _is_php_class_receiver(php_scope):
+                    # ``new A()`` where ``A`` neither has nor inherits the
+                    # method, or two classes ``A`` fit. A trait ``A`` uses
+                    # may hold it; another class's method cannot. See: #1290
+                    supported = [q for q in supported if php_trait_method(q)]
+                    ambiguity_supported = [
+                        q for q in ambiguity_supported if php_trait_method(q)
+                    ]
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1

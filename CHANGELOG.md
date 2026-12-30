@@ -196,11 +196,16 @@
   inherits. When the file does not import `A`, the `A` in the caller's
   namespace is meant, even if another namespace also has an `A`. Before, the
   call could go to the same-named method of another class the file imports,
-  such as `B::run`, and give a test of `A` to `B`. When no method of `A` is
-  found, the call is unresolved, and `callers_of` no longer lists it under
-  every method of that name. `new self()`, `new static()` and `new parent()`
-  look in the caller's own class or its parent. Run `build` to pick this up
-  (#1290).
+  such as `B::run`, and give a test of `A` to `B`. When no class `A` in the
+  graph can be meant (a vendor class, say), the call is unresolved, and
+  `callers_of` no longer lists it under every method of that name. When `A`
+  is in the graph but neither has nor inherits the method, a trait `A` uses
+  may hold it, so the call can still go to a trait method the file can see,
+  and `callers_of` lists it as before; a method of another class is never
+  picked. In a file with no namespace, `A` is the `A` from another such
+  file, and `new a()` finds class `A`, as PHP names ignore case.
+  `new self()`, `new static()` and `new parent()` look in the caller's own
+  class or its parent. Run `build` to pick this up (#1290).
 - A JS or TS file that only re-exports (`export { x } from "./x"`,
   `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
   `import` has. `importers_of` lists such a barrel. An update that changes
