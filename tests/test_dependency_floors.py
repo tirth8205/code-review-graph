@@ -231,11 +231,13 @@ def test_every_pull_request_job_installs_locked_versions() -> None:
     """A new release of a dependency must not turn an open pull request red."""
     installs = _pull_request_installs()
     assert [where for where, _ in installs] == [
+        "ci.yml: release-checks",
         "ci.yml: minimum-dependencies",
         "action.yml: action",
     ]
-    assert "-c .github/constraints-minimum.txt" in installs[0][1]
-    assert '-c "${CONSTRAINTS}"' in installs[1][1]
+    assert '-c "$CONSTRAINTS"' in installs[0][1]
+    assert "-c .github/constraints-minimum.txt" in installs[1][1]
+    assert '-c "${CONSTRAINTS}"' in installs[2][1]
     setup = SETUP_ACTION.read_text(encoding="utf-8")
     assert "uv export --frozen" in setup
 

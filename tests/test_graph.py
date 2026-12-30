@@ -298,6 +298,8 @@ class TestGraphStore:
             )
             for index in range(16_384)
         ]
+        # One transaction: a commit per row took over five minutes on Windows.
+        self.store._conn.execute("BEGIN")
         self.store._conn.executemany(
             "INSERT INTO nodes "
             "(kind, name, qualified_name, file_path, line_start, line_end, language, "

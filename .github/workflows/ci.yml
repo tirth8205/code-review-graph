@@ -221,6 +221,15 @@ jobs:
           --check determinism
           --out "$RUNNER_TEMP/gate/determinism.json"
           -- -m determinism -q -rxX --tb=short
+      # The run above groups by file. This one test needs igraph, and another
+      # needs it to be missing, so it comes last.
+      - name: Check that the groups made with igraph hold still too
+        if: ${{ !cancelled() }}
+        env:
+          CONSTRAINTS: ${{ steps.setup.outputs.constraints }}
+        run: |
+          python -I -m pip install -e ".[communities]" -c "$CONSTRAINTS"
+          pytest tests/test_determinism.py -m determinism -k leiden_seed -q -rs --tb=short
 
   # Feature pull requests only. A promotion brings in changes that each passed
   # this on their own.
@@ -399,7 +408,7 @@ jobs:
           packages: "-e .[dev]"
       - name: Run native daemon, resource-handle and language tests
         run: >-
-          python -m pytest -n auto --dist loadfile --tb=short -q
+          python -m pytest -n auto --dist loadfile --tb=short -q --durations=15
           tests/test_windows_compat.py
           tests/test_daemon.py
           tests/test_daemon_logs_stay_in_log_dir.py
