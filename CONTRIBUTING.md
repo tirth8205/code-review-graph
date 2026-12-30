@@ -81,7 +81,7 @@ Every job installs the versions in `uv.lock`, so a new release of a dependency c
 Two jobs look only at what a pull request into `staging` changes:
 
 - `changed-lines` fails when the tests run under 85% of the changed package lines **and** miss more than ten of them. The job summary lists each missed line.
-- `test-proof` runs the changed test files three times in random order (once if more than 15 changed) and fails if any run does. It prints each seed, so you can repeat one: `uv run --with pytest-randomly python scripts/test_proof.py order --base origin/staging --seed N`. Then it runs them on the code from before your change and lists each file where nothing failed. That part only reports, but for a bug fix such a file does not show the bug.
+- `test-proof` runs the changed test files three times in random order (once if more than 15 changed) and fails if any run does. It prints each seed, so you can repeat one: `uv run --with pytest-randomly python scripts/test_proof.py order --base "$(git merge-base origin/staging HEAD)" --seed N`. Then it runs them on the code from before your change and lists each file where nothing failed. That part only reports, but for a bug fix such a file does not show the bug.
 
 ## Standards
 
