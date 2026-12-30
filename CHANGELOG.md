@@ -235,6 +235,11 @@
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
 
+### Internal
+
+- The C# test case for `global::GenericBase<int>` now compiles: the class is
+  no longer declared inside a namespace, which `global::` does not look in.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
