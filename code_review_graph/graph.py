@@ -5889,22 +5889,26 @@ class GraphStore:
         return result
 
     def get_files_matching(self, pattern: str) -> list[str]:
-        """Return distinct ``file_path`` values ending with *pattern*.
+        """Return files matching *pattern* exactly or after a path separator.
 
         Paths are normalized to POSIX separators first. ``%`` and ``_`` in
         *pattern* are treated as literal characters, not SQL ``LIKE``
-        wildcards.
+        wildcards. A pattern that starts with ``/`` already starts at a
+        separator, so ``/tmp/repo/a.py`` still finds ``/private/tmp/repo/a.py``.
         """
         normalized = normalize_file_path(pattern)
+        if not normalized:
+            return []
         escaped = (
             normalized.replace("\\", "\\\\")
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
+        suffix = f"%{escaped}" if normalized.startswith("/") else f"%/{escaped}"
         rows = self._conn.execute(
             "SELECT DISTINCT file_path FROM nodes "
-            "WHERE file_path LIKE ? ESCAPE '\\'",
-            (f"%{escaped}",),
+            "WHERE file_path = ? COLLATE NOCASE OR file_path LIKE ? ESCAPE '\\'",
+            (normalized, suffix),
         ).fetchall()
         return [r["file_path"] for r in rows]
 
