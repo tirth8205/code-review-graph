@@ -288,6 +288,11 @@
   the inner `.gitignore`, exports, saved notes and the install record are
   never written through a link either. A folder you chose with `--data-dir`
   or `CRG_DATA_DIR` may still be a link, but the files in it may not.
+- `serve --http` refuses a request that sends more than one `Host` or
+  `Origin` header. Before, the last copy won, so a foreign `Origin` followed
+  by a localhost one got through. A port written with digits that are not
+  ASCII, such as `²`, is now refused, where it used to crash the check in
+  `serve --http` and `visualize --serve`.
 
 ### Internal
 
