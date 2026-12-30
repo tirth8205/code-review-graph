@@ -277,6 +277,40 @@ func (b (Box[T])) Parenthesized() {}
         }
 
 
+    def test_calls_with_explicit_type_arguments(self, tmp_path):
+        """``Load[Config](p)`` parses as a conversion or an index, but is a call."""
+        def calls(line):
+            path = tmp_path / "generic.go"
+            path.write_text(
+                "package p\n"
+                "func Load[T any](p string) T { var z T; return z }\n"
+                f"func use(i int, name string) {{ {line} }}\n"
+            )
+            _, edges = self.parser.parse_file(path)
+            return [
+                (e.target.split("::")[-1], e.extra.get("receiver"))
+                for e in edges if e.kind == "CALLS"
+            ]
+
+        for call in (
+            'Load[Config]("a")', 'Load[int]("a")', 'Load[*config]("a")',
+            'Load[[]string]("a")', "Load[int]()", "Load[cfg.Item]()",
+            'Load[int]("a", 1)', 'Load[int, string]("a", 1)',
+        ):
+            assert calls(call) == [("Load", None)], call
+        for call in (
+            "slices.Collect[int](seq)", "slices.Collect[int](seq, 1)",
+            "slices.Collect[int, string](seq, 1)", "slices.Collect[Item]()",
+        ):
+            assert calls(call) == [("Collect", "slices")], call
+        # An element of a slice or map, or a conversion, names no function.
+        for other in (
+            "handlers[i](1)", "handlers[name]()", "handlers[0](1, 2)",
+            "s.hooks[i]()", '_ = []byte("a")', "_ = map[string]int(nil)",
+        ):
+            assert calls(other) == [], other
+
+
 class TestRustParsing:
     def setup_method(self):
         self.parser = CodeParser()

@@ -192,6 +192,9 @@
   and a repository can ship that file in `.code-review-graph`. The command now
   logs a warning and puts a plain lock file in its place, so the lock still
   works.
+- A Go call with explicit type arguments, such as `Load[Config](path)` or
+  `slices.Collect[int](seq)`, is recorded as a call. Most forms were left out,
+  so `callers_of` missed them and the function could be listed as dead code.
 - A bare method call in a Java or Swift class, or a Swift `self.` call, no
   longer links to an unrelated method declared earlier in the same file. It
   still finds a Java default method, a Swift protocol extension method and a
