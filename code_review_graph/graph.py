@@ -4744,11 +4744,18 @@ class GraphStore:
                             pkg for path in import_targets.get(context_file, set())
                             if (pkg := go_files.get(path)) is not None and pkg[0] in directories
                         }
+                        # An external test package is built against its own
+                        # package with that package's _test.go files, so it
+                        # sees helpers such as those in export_test.go.
+                        caller_dir = (
+                            PurePosixPath(context_file).parent.as_posix()
+                            if context_file.endswith("_test.go") else None
+                        )
                         declarations = [
                             (path, can_call)
                             for imported_package in sorted(imported_packages)
                             for path, can_call in go_packages[imported_package].get(bare_name, ())
-                            if not path.endswith("_test.go")
+                            if not path.endswith("_test.go") or imported_package[0] == caller_dir
                         ]
                 candidates = [
                     (f"{path}::{bare_name}", path)

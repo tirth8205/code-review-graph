@@ -619,6 +619,33 @@ def test_go_std_module_dot_import_from_its_external_test(tmp_path):
     }
 
 
+def test_go_external_test_dot_import_sees_its_own_package_test_helpers(tmp_path):
+    # Go builds an external test against its package with that package's
+    # _test.go files, so export_test.go helpers are in scope. A package in
+    # another folder never sees them.
+    _fixture(tmp_path, {
+        "demo.go": "package demo\nfunc Real() {}\n",
+        "export_test.go": "package demo\nfunc Exported() { Real() }\n",
+        "demo_test.go": (
+            'package demo_test\nimport (\n"testing"\n. "example.com/demo"\n)\n'
+            "func TestX(t *testing.T) { Exported(); Real() }\n"
+        ),
+        "other/other_test.go": (
+            'package other_test\nimport (\n"testing"\n. "example.com/demo"\n)\n'
+            "func TestOther(t *testing.T) { Exported(); Real() }\n"
+        ),
+    })
+    _build(tmp_path)
+
+    exported = _qualified(tmp_path, "export_test.go", "Exported")
+    real = _qualified(tmp_path, "demo.go", "Real")
+    assert set(_call_targets(tmp_path, "TestX")) == {exported, real}
+    assert set(_call_targets(tmp_path, "TestOther")) == {"Exported", real}
+    assert {row["name"] for row in _query(tmp_path, "callers_of", exported)["results"]} == {
+        "TestX",
+    }
+
+
 def test_go_stdlib_dot_import_does_not_infer_a_local_directory(tmp_path):
     _fixture(tmp_path, {
         "math/math.go": "package math\nfunc Shared() {}\n",
