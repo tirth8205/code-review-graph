@@ -134,6 +134,10 @@
 
 ### Fixed
 
+- In C#, TypeScript and JavaScript, `this.output.Write()` now goes by the
+  type of the field `output`, even where a parameter or a local of the same
+  name hides it. It was linked to the parameter's or local's class. The next
+  `update` reads every file again to fix links in a graph you already have.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
