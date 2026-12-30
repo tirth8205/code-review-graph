@@ -9,6 +9,8 @@ when it does that and when it must not:
   root itself. Naming a plain folder inside the home repository is not naming
   the home, so it is refused too, and children are not told the root was named.
 * Naming the home repository itself serves it.
+* Naming a linked worktree of a home kept in Git does not let a request reach
+  the home checkout, and only the named root's child is trusted.
 * A real repository below home is still served.
 * A repository above home is refused just like one at home.
 """
@@ -101,3 +103,42 @@ def test_a_repository_above_home_is_refused(tmp_path, monkeypatch):
     monkeypatch.chdir(home / "project")
     with pytest.raises(MultiWorktreeError, match="--repo"):
         WorktreeAuthorizer(None)
+
+
+def _commit(repo: Path) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T",
+         "commit", "-q", "--allow-empty", "-m", "base"],
+        check=True, capture_output=True,
+    )
+
+
+def test_a_named_worktree_of_a_git_home_cannot_reach_the_home(git_home, monkeypatch):
+    _commit(git_home)
+    worktree = git_home / "wt"
+    subprocess.run(
+        ["git", "-C", str(git_home), "worktree", "add", "-q", str(worktree)],
+        check=True, capture_output=True,
+    )
+    authorizer = WorktreeAuthorizer(str(worktree))
+    assert authorizer.root_named
+    assert authorizer.trusts(worktree.resolve())
+    with pytest.raises(MultiWorktreeError, match="home directory"):
+        authorizer.authorize(str(git_home))
+    assert not authorizer.trusts(git_home)
+
+
+def test_only_the_named_root_child_is_trusted(tmp_path, monkeypatch):
+    project = _git_repo(tmp_path / "project")
+    _commit(project)
+    other = tmp_path / "other"
+    subprocess.run(
+        ["git", "-C", str(project), "worktree", "add", "-q", str(other)],
+        check=True, capture_output=True,
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "elsewhere")
+    monkeypatch.delenv("CRG_REPO_ROOT", raising=False)
+    authorizer = WorktreeAuthorizer(str(project))
+    assert authorizer.trusts(project)
+    assert authorizer.authorize(str(other)) == other.resolve()
+    assert not authorizer.trusts(other.resolve())
