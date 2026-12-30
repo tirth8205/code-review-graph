@@ -192,6 +192,39 @@ def test_this_in_an_object_method_or_static_block_is_not_the_instance(tmp_path):
     assert _getter_calls(tmp_path, source) == []
 
 
+def test_this_is_the_nearest_class_around_it(tmp_path):
+    # Each read is matched to the class around it while the walk goes down,
+    # not by climbing back up from the read.
+    source = (
+        "export class Clock {\n"
+        "  get now() { return 1; }\n"
+        "  read = () => this.now;\n"
+        "  static make = () => this.now;\n"
+        "  build() {\n"
+        "    class Inner {\n"
+        "      get soon() { return 2; }\n"
+        "      show() { return this.soon + this.now; }\n"
+        "    }\n"
+        "    const Anon = class { get now() { return 3; } run() { return this.now; } };\n"
+        "    return [Inner, Anon, this.now];\n"
+        "  }\n"
+        "}\n"
+    )
+    path = tmp_path / "use.ts"
+    path.write_text(source, encoding="utf-8")
+    _, edges = CodeParser(tmp_path).parse_file(path)
+    root = tmp_path.resolve().as_posix() + "/"
+    assert sorted(
+        (e.line, e.target.replace(root, ""))
+        for e in edges
+        if e.kind == "CALLS" and e.extra.get("js_getter_read")
+    ) == [
+        (3, "use.ts::Clock.now"),
+        (8, "use.ts::Inner.soon"),
+        (11, "use.ts::Clock.now"),
+    ]
+
+
 def test_clear_caches_forgets_getters_of_other_files(tmp_path):
     from code_review_graph import parser as parser_module
 
