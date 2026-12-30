@@ -299,6 +299,11 @@
 - The C# test case for `global::GenericBase<int>` now compiles: the class is
   no longer declared inside a namespace, which `global::` does not look in.
 
+### Internal
+
+- Windows CI now runs the C# namespace, dbt, multi-language and import tests.
+  Their assertions use the graph's forward-slash paths on every platform.
+
 ## [2.4.0.1] - 2026-12-15
 
 A new `doctor` command shows every copy of code-review-graph you have, which
