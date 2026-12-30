@@ -195,9 +195,9 @@ def test_no_import_target_escapes_the_repository_root(built_repo):
 
     root = repo.resolve()
     escape_lines = {
-        (str((root / "app" / "escape.py").resolve()), 1),
-        (str((root / "app" / "escape.py").resolve()), 2),
-        (str((root / "app" / "sub" / "escape.py").resolve()), 1),
+        ((root / "app" / "escape.py").resolve().as_posix(), 1),
+        ((root / "app" / "escape.py").resolve().as_posix(), 2),
+        ((root / "app" / "sub" / "escape.py").resolve().as_posix(), 1),
     }
     seen_escape_lines = set()
     for row in rows:

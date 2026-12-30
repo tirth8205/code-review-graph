@@ -666,11 +666,13 @@ def empty_impact_confidence(
     language: str | None = None,
     *,
     subject: str = "changed files",
+    unresolved_call_sites: int = 0,
 ) -> str | None:
     """Return the marker for an empty ``get_impact_radius`` blast radius.
 
     *subject* names what the radius started from: ``"changed files"``, or
-    ``"targets"`` when it started from symbols.
+    ``"targets"`` when it started from symbols. Unresolved sites match a seed
+    by name only. They can weaken a zero without proving a dependency.
     """
     try:
         if not resolved_files:
@@ -684,6 +686,13 @@ def empty_impact_confidence(
         gap = gap_note(language, IMPACT_PATTERN)
         if gap:
             return _bounded(gap)
+
+        if unresolved_call_sites:
+            sites = "site matches" if unresolved_call_sites == 1 else "sites match"
+            return _bounded(
+                f"{unresolved_call_sites} unresolved call {sites} a symbol by name only. "
+                "This 0 may be incomplete."
+            )
 
         if current:
             return _bounded(
