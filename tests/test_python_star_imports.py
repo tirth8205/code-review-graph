@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.parser import CodeParser
 
 
@@ -109,7 +111,12 @@ def test_star_import_does_not_follow_symlink_outside_repository(
         encoding="utf-8",
     )
     linked_caller = repo / "caller.py"
-    linked_caller.symlink_to(outside_caller)
+    try:
+        linked_caller.symlink_to(outside_caller)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows requires symlink privileges to create the test fixture")
 
     outside_reads = 0
     original_read_bytes = Path.read_bytes
