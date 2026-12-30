@@ -208,6 +208,57 @@ end
     }
 
 
+def test_ruby_new_uses_a_local_binding_before_the_constructor(tmp_path):
+    """A bare new can be a parameter or local, even on the right of an assignment."""
+    with _build(tmp_path, {"widget.rb": """\
+class Other
+  def save; end
+end
+class Widget
+  def save; end
+  def self.build; item = new; item.save; end
+  def self.local; new = Other.new; item = new; item.save; end
+  def self.argument(new); item = new; item.save; end
+  def self.keyword(new:); new.save; end
+  def self.explicit(new); new().save; end
+end
+"""}) as store:
+        calls = {
+            row["source"].split("::")[-1]: row["target"].split("::")[-1]
+            for row in _edges(store) if row["target"].endswith("save")
+        }
+
+    assert calls == {
+        "Widget.build": "Widget.save",
+        "Widget.local": "Other.save",
+        "Widget.argument": "save",
+        "Widget.keyword": "save",
+        "Widget.explicit": "Widget.save",
+    }
+    callers = query_graph("callers_of", "Widget.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {"build", "explicit"}
+
+
+def test_ruby_a_class_named_classmethods_keeps_its_instance_methods(tmp_path):
+    with _build(tmp_path, {"outer.rb": """\
+module Outer
+  class ClassMethods
+    def save; end
+    def self.run; self.new.save; end
+    def self.build; item = new; item.save; end
+  end
+  def save; end
+end
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["target"].endswith("save")
+        ]
+
+    assert targets == ["Outer.ClassMethods.save", "Outer.ClassMethods.save"]
+    assert query_graph("callers_of", "Outer.save", str(tmp_path))["results"] == []
+
+
 def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):
     """The parameter is an Img. An array cannot call the only local append (#1377)."""
     with _build(tmp_path, {"main.swift": """\
@@ -255,6 +306,71 @@ func chained(_ job: Job) { job.task.resume() }
     }
 
 
+def test_swift_inner_bindings_hide_the_outer_receiver_only_in_their_scope(tmp_path):
+    with _build(tmp_path, {"main.swift": """\
+class Img { func save() {} }
+class Queue { func save() {} }
+func render(_ image: Queue, _ images: [Img]) {
+    images.forEach { (image: Img) in image.save() }
+    let action = { [image = Img()] in image.save() }
+    image.save()
+}
+func loop(_ image: Queue, _ images: [Img]) {
+    for image in images { image.save() }
+    for (_, image) in images.enumerated() { image.save() }
+    image.save()
+}
+func choose(_ image: Queue, _ alt: Img?) {
+    if let image = alt { image.save() } else { image.save() }
+    guard let image = alt else { image.save(); return }
+    image.save()
+}
+func unknown(_ image: Queue) {
+    load { image in image.save() }
+    if let image = lookup() { image.save() }
+    for image in fetch() { image.save() }
+}
+"""}) as store:
+        calls = [
+            (row["source"].split("::")[-1], row["target"].split("::")[-1])
+            for row in _edges(store) if row["target"].endswith("save")
+        ]
+
+    assert calls == [
+        ("render", "Img.save"), ("render", "Img.save"), ("render", "Queue.save"),
+        ("loop", "Img.save"), ("loop", "save"), ("loop", "Queue.save"),
+        ("choose", "Img.save"), ("choose", "Queue.save"),
+        ("choose", "Queue.save"), ("choose", "Img.save"),
+        ("unknown", "save"), ("unknown", "save"), ("unknown", "save"),
+    ]
+    callers = query_graph("callers_of", "Queue.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {"render", "loop", "choose"}
+
+
+def test_swift_each_property_uses_its_own_type_and_initializer(tmp_path):
+    with _build(tmp_path, {"main.swift": """\
+class Img { func save() {} }
+class Queue { func save() {} }
+func mixed(_ x: Queue) {
+    let x = Img(), y: Queue = Queue(), z: Img? = nil, result = x.save()
+    x.save(); y.save(); z?.save()
+}
+class Job {
+    let first = Queue(), second: Img = Img()
+    func run() { first.save(); second.save() }
+}
+"""}) as store:
+        calls = [
+            (row["extra"]["receiver"], row["target"].split("::")[-1])
+            for row in _edges(store) if row["target"].endswith("save")
+        ]
+
+    assert calls == [
+        ("x", "Img.save"), ("x", "Img.save"), ("y", "Queue.save"), ("z", "Img.save"),
+        ("first", "Queue.save"), ("second", "Img.save"),
+    ]
+
+
 def test_swift_type_from_another_file_of_the_module_keeps_its_callers(tmp_path):
     """``Img.make()`` and ``Img().save()`` need no import for an Img in another file (#1381)."""
     with _build(tmp_path, {
@@ -276,6 +392,8 @@ func boot() {
     let a = Img.make()
     Img().save()
 }
+func local() { let i = Img(); i.save() }
+func typed(_ i: Img) { i.save() }
 """,
         "Tests/AppTests/ImgTests.swift": """\
 import XCTest
@@ -298,12 +416,12 @@ final class ImgTests: XCTestCase {
     make = query_graph("callers_of", "Img.make", str(tmp_path))
     assert {row["name"] for row in make["results"]} == {"boot", "testMake", "again"}
     save = query_graph("callers_of", "Img.save", str(tmp_path))
-    assert {row["name"] for row in save["results"]} == {"boot", "testSave"}
+    assert {row["name"] for row in save["results"]} == {"boot", "testSave", "local", "typed"}
     assert query_graph("callers_of", "Queue.make", str(tmp_path))["results"] == []
     assert query_graph("callers_of", "Queue.save", str(tmp_path))["results"] == []
 
 
-CARGO ='[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
+CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 
 def test_rust_external_scoped_call_stays_what_the_source_wrote(tmp_path):

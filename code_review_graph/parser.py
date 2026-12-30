@@ -9103,7 +9103,7 @@ class CodeParser:
         block_types = {
             "java": {"block"},
             "kotlin": {"statements"},
-            "swift": {"statements"},
+            "swift": {"statements", "lambda_literal"},
             "javascript": {"statement_block"},
             "typescript": {"statement_block"},
             "tsx": {"statement_block"},
@@ -9190,6 +9190,47 @@ class CodeParser:
                 # ``foreach ($xs as $k => $v)`` sets ``$k`` and ``$v`` again.
                 for name in self._php_foreach_variables(node):
                     bindings.pop(name, None)
+
+            if language == "swift" and node.type in (
+                "property_declaration", "capture_list_item", "if_statement",
+                "while_statement", "guard_statement",
+            ):
+                # Each initializer sees earlier declarations, but not its own
+                # binding. Only the success path can see a conditional binding.
+                conditional = node.type in ("if_statement", "while_statement", "guard_statement")
+                scoped = dict(bindings) if conditional else bindings
+                for children, pattern, annotation, value in self._swift_binding_groups(node):
+                    branch = bindings if children[0].type == "else" else scoped
+                    for child in children:
+                        walk(child, branch, class_fields, depth + 1)
+                    # A shorthand "if let x" or "[weak x]" keeps x's type.
+                    if pattern is not None and (
+                        node.type == "property_declaration" or annotation or value
+                    ):
+                        bound = self._swift_binding_type(annotation, value, scoped)
+                        self._swift_bind_pattern(scoped, pattern, bound)
+                if node.type == "guard_statement":
+                    bindings.update(scoped)
+                return
+
+            if language == "swift" and node.type == "for_statement":
+                item = node.child_by_field_name("item")
+                collection = node.child_by_field_name("collection")
+                scoped = dict(bindings)
+                for child in node.named_children:
+                    walk(child, scoped, class_fields, depth + 1)
+                    if child == collection and item is not None:
+                        annotation = next((
+                            c for c in node.named_children if c.type == "type_annotation"
+                        ), None)
+                        bound = self._swift_binding_type(annotation, None, bindings)
+                        if annotation is None and child.type == "simple_identifier":
+                            source = child.text.decode("utf-8", errors="replace")
+                            array = bindings.get(source, "")
+                            if array.startswith("Array<"):
+                                bound = array.removeprefix("Array<").removesuffix(">")
+                        self._swift_bind_pattern(scoped, item, bound)
+                return
 
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
@@ -9352,6 +9393,12 @@ class CodeParser:
                     if name is not None and name.text == b"constructor":
                         fields.update(self._collect_ts_parameter_properties(node))
                 return
+            if language == "swift" and node.type == "property_declaration":
+                for _, pattern, annotation, value in self._swift_binding_groups(node):
+                    if pattern is not None:
+                        bound = self._swift_binding_type(annotation, value, fields)
+                        self._swift_bind_pattern(fields, pattern, bound)
+                return
             fields.update(self._typed_bindings_from_node(node, language))
             for child in node.children:
                 visit(child, depth + 1)
@@ -9425,6 +9472,78 @@ class CodeParser:
         visit(constructor_node)
         return bindings
 
+    @staticmethod
+    def _swift_binding_groups(node) -> Iterator[tuple[list, Any, Any, Any]]:
+        """Split declarations and conditions at their own commas, before the body.
+
+        Swift gives a single property_declaration a sequence of patterns,
+        annotations and values. Looking up the first field of each kind can
+        pair one variable with the next variable's annotation.
+        """
+        children = node.children
+        start = 0
+        name = annotation = value = None
+        for index, child in enumerate(children):
+            if child.type in (",", "{", "else") and index > start:
+                yield children[start:index], name, annotation, value
+                if child.type == "else":
+                    yield children[index:], None, None, None
+                    return
+                start = index
+                name = annotation = value = None
+            field_name = node.field_name_for_child(index)
+            if field_name in ("name", "bound_identifier"):
+                name = child
+            elif child.type == "type_annotation":
+                annotation = child
+            elif field_name == "value" or (field_name == "condition" and name is not None):
+                value = child
+        if start < len(children):
+            yield children[start:], name, annotation, value
+
+    @staticmethod
+    def _swift_bind_pattern(bindings: dict[str, str], pattern, type_name: str) -> None:
+        """A tuple hides each of its names without giving them the whole value's type."""
+        pending = [pattern]
+        while pending:
+            part = pending.pop()
+            nested = [child for child in part.named_children if child.type == "pattern"]
+            if nested:
+                pending.extend(nested)
+                type_name = ""
+            elif part.type == "simple_identifier" or (
+                part.named_child_count == 1 and part.named_child(0).type == "simple_identifier"
+            ):
+                bindings[part.text.decode("utf-8", errors="replace")] = type_name
+
+    @classmethod
+    def _swift_binding_type(cls, annotation, value, bindings: dict[str, str]) -> str:
+        """Keep unknown bindings too, so they hide an outer name."""
+        if annotation is None:
+            if value is not None and value.type == "simple_identifier":
+                return bindings.get(value.text.decode("utf-8", errors="replace"), "")
+            return cls._swift_constructor_name(value) or ""
+        if annotation.type == "type_annotation":
+            annotation = annotation.child_by_field_name("name")
+        if annotation is not None and annotation.type == "optional_type":
+            annotation = annotation.child_by_field_name("wrapped")
+        if annotation is None:
+            return ""
+        # Keep the element for a for-in loop. Array itself is excluded from
+        # receiver lookup, so a call on [Img] can never become one on Img.
+        if annotation.type == "array_type":
+            element = annotation.child_by_field_name("name")
+            if element is not None and element.type == "user_type":
+                item = cls._swift_binding_type(element, None, bindings)
+                return f"Array<{item}>" if item else ""
+            return ""
+        if annotation.type != "user_type" or any(c.type == "." for c in annotation.children):
+            return ""
+        text = annotation.text.decode("utf-8", errors="replace")
+        if re.fullmatch(r"Array<\w+>", text):
+            return text
+        return cls._base_type_name(text) or ""
+
     def _typed_bindings_from_node(
         self,
         node,
@@ -9466,31 +9585,18 @@ class CodeParser:
             )
             self._store_typed_binding(result, name_node, type_node)
 
-        elif language == "swift" and node.type in ("parameter", "property_declaration"):
+        elif language == "swift" and node.type in ("parameter", "lambda_parameter"):
             # In ``_ i: Img`` the grammar calls both i and Img "name". The
             # external argument label is a different field. Keep the local
             # name even for an unknown type so it hides any outer binding.
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = name_node.text.decode("utf-8", errors="replace")
-                result[name] = ""
                 type_node = next((
                     child for child in node.named_children
-                    if child.type in ("user_type", "optional_type", "type_annotation")
+                    if child.type in ("user_type", "optional_type", "array_type")
                 ), None)
-                if type_node is not None and type_node.type == "type_annotation":
-                    type_node = type_node.child_by_field_name("name")
-                if type_node is not None and type_node.type == "optional_type":
-                    type_node = type_node.child_by_field_name("wrapped")
-                # Neither [Img] nor Other.Img denotes a local Img.
-                if (
-                    type_node is not None and type_node.type == "user_type"
-                    and not any(part.type == "." for part in type_node.children)
-                ):
-                    self._store_typed_binding(result, name_node, type_node)
-                elif type_node is None and node.type == "property_declaration":
-                    value = node.child_by_field_name("value")
-                    result[name] = self._swift_constructor_name(value) or ""
+                result[name] = self._swift_binding_type(type_node, None, {})
 
         elif language == "java" and node.type in (
             "formal_parameter", "spread_parameter",
@@ -11770,19 +11876,33 @@ class CodeParser:
 
         def constructed(
             node, described: Optional[_RubyClassRef], nesting: tuple[str, ...],
+            local: Optional[dict[str, Optional[_RubyClassRef]]] = None,
         ) -> Optional[_RubyClassRef]:
             if node is None:
                 return None
             if node.type == "identifier" and node.text == b"new":
+                # In "item = new", a local or parameter wins just as in
+                # "new.save". An explicit new() is always a method call.
+                if local is not None and "new" in local:
+                    return local["new"]
+                if "new" in shared:
+                    return shared["new"]
                 receiver = None
             elif node.type == "call" and text_of(node.child_by_field_name("method")) == "new":
                 receiver = node.child_by_field_name("receiver")
             else:
                 return None
             if nesting and (receiver is None or receiver.type == "self"):
-                # A bare new builds the current class. In a ClassMethods
-                # mixin the instance methods live on the enclosing module.
-                return nesting[0].removesuffix(".ClassMethods"), ()
+                # Only a ClassMethods mixin puts the instance methods on
+                # the enclosing module. A class of that name owns its own.
+                owner = nesting[0]
+                if owner.endswith(".ClassMethods"):
+                    scope = node.parent
+                    while scope is not None and scope.type not in ("class", "module"):
+                        scope = scope.parent
+                    if scope is not None and scope.type == "module":
+                        owner = owner.removesuffix(".ClassMethods")
+                return owner, ()
             if receiver is not None and text_of(receiver) == "described_class":
                 return described
             return self._ruby_class_ref(receiver, nesting)
@@ -11889,8 +12009,12 @@ class CodeParser:
                 if parameters is not None:
                     # A parameter hides any ``let`` or outer local of that name.
                     for parameter in parameters.named_children:
-                        if parameter.type == "identifier":
-                            local[text_of(parameter)] = None
+                        name = (
+                            parameter if parameter.type == "identifier"
+                            else parameter.child_by_field_name("name")
+                        )
+                        if name is not None:
+                            local[text_of(name)] = None
             if node.type == "call":
                 receiver = node.child_by_field_name("receiver")
                 method = node.child_by_field_name("method")
@@ -11905,7 +12029,7 @@ class CodeParser:
                 left = node.child_by_field_name("left")
                 if left is not None and left.type == "identifier":
                     local[text_of(left)] = constructed(
-                        node.child_by_field_name("right"), described, nesting,
+                        node.child_by_field_name("right"), described, nesting, local,
                     )
 
         walk(root, {}, None, ())

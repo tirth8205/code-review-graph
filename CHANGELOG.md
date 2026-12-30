@@ -157,10 +157,12 @@
   point to the matching method, and Ruby's `self.class.load` to the class it
   is written in. A Swift call on a type name or a new value, such as
   `Img.make()` or `Img().save()`, still finds an `Img` in another file of
-  the module. Calls on unknown receivers stay unresolved instead of
-  pointing to the first method with that name in the file. The parser epoch
-  is now 2, so the next `update` parses every file again once, or `status`
-  asks for `build` on a large graph (#1377).
+  the module. Swift variables declared together keep their own types, and
+  names in closures, loops and optional bindings hide outer names. Ruby
+  recognizes a local named `new` and a class named `ClassMethods`. Calls on
+  unknown receivers stay unresolved. The parser epoch is now 2, so the next
+  `update` parses every file again once, or `status` asks for `build` on a
+  large graph (#1377).
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the
