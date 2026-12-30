@@ -337,7 +337,7 @@ def _python_function_scope_bindings(
     """Return parameter and local names for each Python function position."""
     try:
         tree = ast.parse(source.decode("utf-8"))
-    except (SyntaxError, UnicodeDecodeError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, ValueError, MemoryError, RecursionError):
         return {}
     scopes: dict[
         tuple[int, int], tuple[frozenset[str], frozenset[str]],
@@ -634,7 +634,7 @@ def _python_unreachable_call_positions(
     """Return positions of calls and attribute loads in proven-dead branches."""
     try:
         tree = ast.parse(source.decode("utf-8"))
-    except (SyntaxError, UnicodeDecodeError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, ValueError, MemoryError, RecursionError):
         return frozenset()
     type_checking_names, typing_modules = _python_type_checking_aliases(tree)
     visitor = _PythonUnreachableCallVisitor(
@@ -674,7 +674,7 @@ def _python_unreachable_import_positions(
     """
     try:
         tree = ast.parse(source.decode("utf-8"))
-    except (SyntaxError, UnicodeDecodeError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, ValueError, MemoryError, RecursionError):
         return frozenset()
     type_checking_names, typing_modules = _python_type_checking_aliases(tree)
     visitor = _PythonUnreachableImportVisitor(
@@ -1086,17 +1086,38 @@ def _clear_parser_probe_cache() -> None:
         _PARSER_PROBE_GRAMMAR_LOCKS.clear()
 
 
+class _PerlParser:
+    """The Perl parser, made safe for a file that ends inside a comment.
+
+    After a bare word the grammar skips a comment by looking for its line
+    break. In a file with no final newline it looks for ever, and Python cannot
+    stop it: ``x#`` alone hung a build. So when the last line holds a ``#``,
+    the grammar gets a line break after it. Callers keep their own bytes, so
+    hashes and line counts stay those of the file.
+    """
+
+    def __init__(self, parser: Any) -> None:
+        self._parser = parser
+        self.language = parser.language
+
+    def parse(self, source: bytes) -> Any:
+        if b"#" in source[source.rfind(b"\n") + 1:]:
+            source = source + b"\n"
+        return self._parser.parse(source)
+
+
 def _load_tree_sitter_parser(grammar: str):
     """Load a probed grammar, suppressing only known availability errors."""
     if not _parser_load_probe_succeeds(grammar):
         return None
     try:
         language_pack = importlib.import_module("tree_sitter_language_pack")
-        return language_pack.get_parser(grammar)  # type: ignore[attr-defined]
+        parser = language_pack.get_parser(grammar)  # type: ignore[attr-defined]
     except _EXPECTED_PARSER_LOAD_ERRORS as exc:
         _mark_parser_unavailable(grammar)
         logger.debug("tree-sitter parser unavailable for %s: %s", grammar, exc)
         return None
+    return _PerlParser(parser) if grammar == "perl" else parser
 
 
 _PhpPsr4Mappings = tuple[tuple[str, tuple[str, ...]], ...]
@@ -4989,6 +5010,10 @@ class CodeParser:
             import_map=import_map, defined_names=defined_names,
         )
 
+        if isinstance(parser, _PerlParser):
+            # A sub with no closing brace ends on the line the parser added.
+            for node in nodes:
+                node.line_end = min(node.line_end, nodes[0].line_end)
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
         if language == "ruby" and test_file:
@@ -5756,9 +5781,11 @@ class CodeParser:
         handlers: list[tuple[str, str, int]] = []
 
         # Iterative: page nesting comes from the input, so it has no safe bound.
-        stack = [tree.root_node]
+        # Each node goes with whether its parent is an error: ``node.parent``
+        # walks down from the root, so asking it here is slow on deep pages.
+        stack = [(tree.root_node, False)]
         while stack:
-            node = stack.pop()
+            node, under_error = stack.pop()
             if node.type == "script_element":
                 scripts.append(node)
                 continue
@@ -5767,9 +5794,7 @@ class CodeParser:
             # An element never closed has no ``element`` node: the grammar
             # leaves its opening tag directly under the error.
             if node.type == "element" or (
-                node.type in ("start_tag", "self_closing_tag")
-                and node.parent is not None
-                and node.parent.type == "ERROR"
+                under_error and node.type in ("start_tag", "self_closing_tag")
             ):
                 start_tag = node if node.type != "element" else _html_start_tag(node)
                 if start_tag is not None:
@@ -5782,7 +5807,8 @@ class CodeParser:
                         node, _html_tag_name(start_tag), attributes, file_path_str,
                         test_file, sections, file_node,
                     )
-            stack.extend(reversed(node.children))
+            is_error = node.type == "ERROR"
+            stack.extend((child, is_error) for child in reversed(node.children))
 
         for section in sections.values():
             all_nodes.append(section)
@@ -6177,9 +6203,14 @@ class CodeParser:
         if not href or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", href):
             return
         target = href
-        candidate = (Path(file_path).parent / href).resolve()
+        candidate = Path(file_path).parent / href
+        try:
+            candidate = candidate.resolve()
+            is_file = candidate.is_file()
+        except (OSError, ValueError):  # A name too long, or one with a NUL.
+            is_file = False
         if (
-            candidate.is_file()
+            is_file
             and (self._repo_root is None or _path_is_within(candidate, self._repo_root))
             and normalize_file_path(candidate) not in self._excluded_files
         ):
@@ -6532,7 +6563,8 @@ class CodeParser:
                 current_line += cell_line_count + 1
 
             concatenated = "\n".join(code_chunks)
-            concat_bytes = concatenated.encode("utf-8")
+            # JSON can hold half a surrogate pair, which UTF-8 cannot.
+            concat_bytes = concatenated.encode("utf-8", errors="replace")
 
             tree = ts_parser.parse(concat_bytes)
 
@@ -7125,10 +7157,11 @@ class CodeParser:
                 cells = [cell.strip() for cell in re.split(r"\s{2,}|\t+", raw_line) if cell.strip()]
             if not cells:
                 continue
-            section_match = re.fullmatch(r"\*+\s*(.+?)\s*\*+", cells[0])
-            if section_match:
+            header = cells[0]
+            # Not a pattern: matching one on a long row of asterisks takes minutes.
+            if len(header) > 2 and header[0] == header[-1] == "*":
                 finish(line_number - 1)
-                section = section_match.group(1).casefold()
+                section = header.strip("*").strip().casefold()
                 section = section_names.get(section, section)
                 continue
             if cells[0] == "...":
@@ -23478,7 +23511,11 @@ class CodeParser:
         if cache_key in self._module_file_cache:
             resolved = self._module_file_cache[cache_key]
         else:
-            resolved = self._do_resolve_module(module, file_path, language, form)
+            try:
+                resolved = self._do_resolve_module(module, file_path, language, form)
+            except (OSError, ValueError):
+                # No file has a name the system refuses: too long, or with a NUL.
+                resolved = None
             if resolved is not None:
                 # Resolution walks the real filesystem, so on Windows the
                 # raw result uses backslashes; identity must not (#774).
@@ -27155,7 +27192,8 @@ class CodeParser:
                 return found
 
         for child in declarator.named_children:
-            if child.type in ("parameter_list", "template_argument_list"):
+            # Looking in *nested* again would double the work at every level.
+            if child == nested or child.type in ("parameter_list", "template_argument_list"):
                 continue
             found = self._cpp_declarator_name(child)
             if found is not None:
