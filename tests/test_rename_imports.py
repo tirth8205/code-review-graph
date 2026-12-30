@@ -1162,6 +1162,33 @@ class TestVueComponents:
         )
         assert "helper" not in _read(root, "comps/Comp.vue")
 
+    def test_method_called_through_a_template_ref_is_renamed(self, tmp_path):
+        """A parent calls a child's Options API method without importing it."""
+        root = _repo(tmp_path, {
+            "comps/Modal.vue": (
+                "<template><div v-if=\"shown\" /></template>\n"
+                "<script>\n"
+                "export default { methods: {\n"
+                "  reveal() { this.shown = true } } }\n"
+                "</script>\n"
+            ),
+            "comps/Page.vue": (
+                "<template><Modal ref=\"modal\" /></template>\n"
+                "<script>\n"
+                "export default { methods: {\n"
+                "  go() {\n"
+                "    this.$refs.modal.reveal() } } }\n"
+                "</script>\n"
+            ),
+        })
+        _rename_and_apply(root, "reveal", "show")
+        assert _read(root, "comps/Modal.vue").splitlines()[3] == (
+            "  show() { this.shown = true } } }"
+        )
+        assert _read(root, "comps/Page.vue").splitlines()[4] == (
+            "    this.$refs.modal.show() } } }"
+        )
+
 
 class TestOtherLanguagesStillRename:
     """Languages without import handling keep their definition and calls,
