@@ -216,8 +216,14 @@ def _read_doc(source: bytes, language: str = "markdown"):
     return [(section.heading, section.cites) for section in sections], truncated
 
 
-# Each shape took seconds to hours before every scan was made linear. ``n`` is
-# its size in eighths: at 8 it fills most of a file at the byte limit.
+# Lines of at most ``MAX_LINE_CHARS`` that one section reads whole. With more of
+# them, or longer ones, both sizes of a shape would be cut to the same length,
+# and slow work would seem to grow in line with the size.
+_LINES_READ = MAX_SECTION_CHARS // MAX_LINE_CHARS
+
+
+# ``n`` is the size of a shape in eighths. A huge line is cut before it is read:
+# those shapes check the cut, and the lines of the others are never cut.
 @pytest.mark.parametrize(("crafted", "headings", "heading"), [
     pytest.param(
         lambda n: "# " + "*a " * (MAX_DOC_BYTES // 24 * n), 1, ("*a " * 67)[:MAX_HEADING_CHARS],
@@ -249,12 +255,15 @@ def _read_doc(source: bytes, language: str = "markdown"):
         id="lines of comment openers",
     ),
     pytest.param(
-        lambda n: "# x\n" + "".join("`" * width + "a" for width in range(225 * n, 0, -1)),
+        # ``17 * n`` runs, padded so that a line is about 1,190 * n characters.
+        lambda n: "# x\n" + ("".join(
+            "`" * width + "a" * (69 - 17 * n // 2) for width in range(17 * n, 0, -1)
+        ) + "\n") * _LINES_READ,
         1, "x",
-        id="backtick runs that never close",
+        id="lines of backtick runs that never close",
     ),
     pytest.param(
-        lambda n: "# x\n" + ("``a` `b`` ```c" * 75 * n + "\n") * 230, 1, "x",
+        lambda n: "# x\n" + ("``a` `b`` ```c" * 75 * n + "\n") * _LINES_READ, 1, "x",
         id="lines of backticks",
     ),
     pytest.param(
@@ -280,10 +289,10 @@ def test_a_crafted_markdown_file_takes_time_in_line_with_its_size(crafted, headi
 
 
 @pytest.mark.parametrize("lines", [
-    lambda n: ":a" * (MAX_DOC_BYTES // 16 * n - 10),
-    lambda n: (":a" * 500 * n + "\n") * 240,
-    lambda n: (":a" * 500 * n + "`x`\n") * 240,
-    lambda n: ("`a`" + ":b" * 500 * n + "\n") * 240,
+    lambda n: ":a" * (MAX_LINE_CHARS // 2 * n),
+    lambda n: (":a" * 500 * n + "\n") * _LINES_READ,
+    lambda n: (":a" * 500 * n + "`x`\n") * _LINES_READ,
+    lambda n: ("`a`" + ":b" * 500 * n + "\n") * _LINES_READ,
 ], ids=["one line of roles", "lines of roles", "roles then code", "code then roles"])
 def test_a_crafted_rst_file_takes_time_in_line_with_its_size(lines):
     small, large = (f"Title\n=====\n\n{lines(n)}".encode() for n in (1, 8))

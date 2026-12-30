@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -2858,15 +2859,19 @@ class TestGraphProvenance:
             assert journal_mode == "delete"
             locker.execute("BEGIN EXCLUSIVE")
 
-            real_connect = common_module.sqlite3.connect
             waits_ms = []
 
-            def recording_connect(*args, **kwargs):
-                connection = real_connect(*args, **kwargs)
-                waits_ms.append(connection.execute("PRAGMA busy_timeout").fetchone()[0])
-                return connection
+            class RecordingConnection(common_module.sqlite3.Connection):
+                """Keeps the wait as it was last set, not only as it was opened."""
 
-            monkeypatch.setattr(common_module.sqlite3, "connect", recording_connect)
+                def close(self):
+                    waits_ms.append(self.execute("PRAGMA busy_timeout").fetchone()[0])
+                    super().close()
+
+            monkeypatch.setattr(
+                common_module.sqlite3, "connect",
+                partial(common_module.sqlite3.connect, factory=RecordingConnection),
+            )
             provenance = common_module.graph_provenance(str(repo))
         finally:
             locker.rollback()

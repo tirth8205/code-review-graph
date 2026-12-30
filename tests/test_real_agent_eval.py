@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import itertools
 import json
 import re
 import subprocess
@@ -891,7 +892,10 @@ def test_both_arms_run_with_the_same_settings_and_get_tool_results(built_repo):
     assert search["tool_use_id"] == "t1" and "pkg/main.py:5:" in search["content"]
 
 
-def test_rows_add_up_tokens_cost_turns_tools_and_score(built_repo):
+def test_rows_add_up_tokens_cost_time_turns_tools_and_score(built_repo, monkeypatch):
+    # A clock that moves on one second each time it is read.
+    clock = types.SimpleNamespace(perf_counter=itertools.count(10.0).__next__)
+    monkeypatch.setattr(real_agent, "time", clock)
     run = _run(built_repo, ScriptedClient(_good_scripts()), model="claude-sonnet-5-5")
 
     base, crg = _row(run.rows, ARM_WITHOUT), _row(run.rows, ARM_WITH)
@@ -910,7 +914,9 @@ def test_rows_add_up_tokens_cost_turns_tools_and_score(built_repo):
     assert base["score_pct"] == crg["score_pct"] == 1.0
     assert crg["points_hit"] == "caller;file"
     assert crg["answer_words"] == 9 and crg["names"] == 1
-    assert crg["seconds"] >= 0 and crg["tool_seconds"] >= 0
+    # Read at the start and end of the session and of each tool call.
+    assert (base["seconds"], base["tool_seconds"]) == (5.0, 2.0)
+    assert (crg["seconds"], crg["tool_seconds"]) == (3.0, 1.0)
 
     [transcript] = [t for t in run.transcripts if t["arm"] == ARM_WITH]
     assert transcript["answer"].startswith("main in pkg/main.py")

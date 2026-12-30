@@ -832,12 +832,13 @@ def test_hostile_patterns_take_time_in_line_with_the_subject(pattern: str) -> No
     )
     matcher = _DottedPattern(pattern)
 
+    # One pass over the short subjects takes too little time to measure.
     answers = assert_time_grows_with_size(
-        lambda subjects: [matcher.match(subject) for subject in subjects],
+        lambda subjects: [matcher.match(subject) for subject in subjects * 50],
         small, large, times=8,
     )
 
-    assert answers == ([False] * 4, [False] * 4)
+    assert answers == ([False] * 200, [False] * 200)
 
 
 @pytest.mark.parametrize(
