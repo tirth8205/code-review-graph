@@ -118,7 +118,7 @@ _PYTHON_CLASS_RETURN_ANNOTATION_CACHE: dict[
     tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
-    tuple[str, int, int], dict[str, tuple[str, str]],
+    tuple[str, int, int], "_PyModuleClassFacts",
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
 
@@ -189,6 +189,10 @@ class _PyReceiverContext(NamedTuple):
     class_names: frozenset[str]
     imported_names: frozenset[str]
     module_bindings: dict[str, set[str]]
+    # Name -> the modules its imports name, as written: ``import a.b`` gives
+    # ``a``, ``import a.b as c`` gives ``a.b`` and ``from a import b`` gives
+    # ``a.b``, found in the repository or not.
+    import_paths: dict[str, set[str]]
     symbol_origins: dict[str, str]
     symbol_names: dict[str, str]
     local_returns: dict[str, str]
@@ -198,6 +202,66 @@ class _PyReceiverContext(NamedTuple):
     # Names this file makes a type variable: ``T = TypeVar("T")`` or the
     # ``[T]`` of a ``def`` or ``class``. None of them is a class.
     type_var_names: frozenset[str]
+
+
+class _PyModuleClassFacts(NamedTuple):
+    """What one Python module says about the class names it holds."""
+
+    # Name -> (file, class) it stands for: a class of the module, a name it
+    # imports, or ``Name = module.Name``.
+    identities: dict[str, tuple[str, str]]
+    # The module of each ``from x import *``, as written.
+    star_modules: tuple[str, ...]
+    # Every other name the module binds itself, which a star import cannot
+    # stand for.
+    bound_names: frozenset[str]
+
+
+def _python_import_paths(node) -> list[tuple[str, str]]:
+    """``(name, module it names)`` for each name one import statement binds.
+
+    ``import a.b`` binds ``a`` to ``a``; ``import a.b as c`` binds ``c`` to
+    ``a.b``; ``from a import b as c`` binds ``c`` to ``a.b``, and
+    ``from . import b`` binds ``b`` to ``.b``. A star import binds nothing
+    here.
+    """
+    def names_of(child) -> list[str]:
+        return [
+            sub.text.decode("utf-8", errors="replace")
+            for sub in child.children
+            if sub.type in ("identifier", "dotted_name")
+        ]
+
+    paths: list[tuple[str, str]] = []
+    if node.type == "import_statement":
+        for child in node.children:
+            if child.type == "dotted_name":
+                root = child.text.decode("utf-8", errors="replace").split(".", 1)[0]
+                paths.append((root, root))
+            elif child.type == "aliased_import":
+                names = names_of(child)
+                if len(names) >= 2:
+                    paths.append((names[-1], names[0]))
+        return paths
+    module_node = node.child_by_field_name("module_name")
+    if node.type != "import_from_statement" or module_node is None:
+        return paths
+    module = module_node.text.decode("utf-8", errors="replace")
+    joiner = "" if module.endswith(".") else "."
+    seen_import_keyword = False
+    for child in node.children:
+        if child.type == "import":
+            seen_import_keyword = True
+        elif not seen_import_keyword:
+            continue
+        elif child.type in ("identifier", "dotted_name"):
+            name = child.text.decode("utf-8", errors="replace")
+            paths.append((name, f"{module}{joiner}{name}"))
+        elif child.type == "aliased_import":
+            names = names_of(child)
+            if len(names) >= 2:
+                paths.append((names[-1], f"{module}{joiner}{names[0]}"))
+    return paths
 
 
 class _NodeGroup(NamedTuple):
@@ -9863,6 +9927,7 @@ class CodeParser:
         stops looking.
         """
         module_bindings: dict[str, set[str]] = {}
+        import_paths: dict[str, set[str]] = {}
         imported_names: set[str] = set()
         class_names: set[str] = set()
         ambiguous_property_classes: set[str] = set()
@@ -9955,6 +10020,9 @@ class CodeParser:
                         symbol_binding_candidates.setdefault(name, set()).add(
                             (origin, imported_name),
                         )
+            if node.type in ("import_statement", "import_from_statement"):
+                for name, module in _python_import_paths(node):
+                    import_paths.setdefault(name, set()).add(module)
             for child in node.children:
                 scan_declarations(
                     child, owner_class,
@@ -9995,6 +10063,7 @@ class CodeParser:
             class_names=frozenset(class_names),
             imported_names=frozenset(imported_names),
             module_bindings=module_bindings,
+            import_paths=import_paths,
             symbol_origins=symbol_origins,
             symbol_names=symbol_names,
             local_returns=local_returns,
@@ -10549,14 +10618,24 @@ class CodeParser:
         self, module_file: str,
     ) -> dict[str, tuple[str, str]]:
         """Resolve class names in one module without borrowing caller names."""
+        return self._python_module_class_facts(module_file).identities
+
+    def _python_module_class_facts(self, module_file: str) -> _PyModuleClassFacts:
+        """Read what one module binds, for :meth:`_python_class_definition`.
+
+        Only the module's own text is kept here: a star import is kept as the
+        module it names and read when asked, so a change to that module is
+        never hidden by this cache.
+        """
+        empty = _PyModuleClassFacts({}, (), frozenset())
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
         except (OSError, RuntimeError, ValueError):
-            return {}
+            return empty
         resolved = normalize_file_path(module_path)
         if self._excluded_files and resolved in self._excluded_files:
-            return {}
+            return empty
         cache_key = (resolved, file_stat.st_mtime_ns, file_stat.st_size)
         with _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK:
             cached = _PYTHON_MODULE_CLASS_IDENTITY_CACHE.get(cache_key)
@@ -10565,23 +10644,34 @@ class CodeParser:
         try:
             source = module_path.read_bytes()
         except OSError:
-            return {}
+            return empty
 
         parser = self._get_parser("python")
         if not parser:
-            return {}
+            return empty
         try:
             tree = parser.parse(source)  # type: ignore[union-attr]
         except (RecursionError, ValueError):  # pragma: no cover
-            return {}
+            return empty
 
         class_counts: dict[str, int] = {}
         imported_names: set[str] = set()
         module_bindings: dict[str, set[str]] = {}
         symbol_bindings: dict[str, set[tuple[str, str]]] = {}
+        star_modules: list[str] = []
+        # Module-level names other than classes and imports: a ``def`` or an
+        # assignment. ``Name = module.Name`` may make a class alias.
+        other_names: set[str] = set()
+        assignment_counts: dict[str, int] = {}
+        aliases: dict[str, tuple[str, str]] = {}
 
-        def visit(node, depth: int = 0) -> None:
-            if depth > self._MAX_AST_DEPTH or node.type == "function_definition":
+        def visit(node, depth: int = 0, in_class: bool = False) -> None:
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type == "function_definition":
+                name_node = node.child_by_field_name("name")
+                if name_node is not None and not in_class:
+                    other_names.add(name_node.text.decode("utf-8", errors="replace"))
                 return
             if node.type == "class_definition":
                 name_node = node.child_by_field_name("name")
@@ -10605,8 +10695,34 @@ class CodeParser:
                         symbol_bindings.setdefault(name, set()).add(
                             (origin, imported_name),
                         )
+                module_node = node.child_by_field_name("module_name")
+                if module_node is not None and any(
+                    child.type == "wildcard_import" for child in node.children
+                ):
+                    star_modules.append(
+                        module_node.text.decode("utf-8", errors="replace"),
+                    )
+            elif node.type == "assignment" and not in_class:
+                left = node.child_by_field_name("left")
+                right = node.child_by_field_name("right")
+                for name, _path in self._python_binding_targets(left):
+                    other_names.add(name)
+                    assignment_counts[name] = assignment_counts.get(name, 0) + 1
+                if (
+                    left is not None
+                    and left.type == "identifier"
+                    and right is not None
+                    and right.type == "attribute"
+                ):
+                    owner = right.child_by_field_name("object")
+                    attribute = right.child_by_field_name("attribute")
+                    if owner is not None and owner.type == "identifier" and attribute:
+                        aliases[left.text.decode("utf-8", errors="replace")] = (
+                            owner.text.decode("utf-8", errors="replace"),
+                            attribute.text.decode("utf-8", errors="replace"),
+                        )
             for child in node.children:
-                visit(child, depth + 1)
+                visit(child, depth + 1, in_class or node.type == "class_definition")
 
         visit(tree.root_node)
         identities = {
@@ -10617,6 +10733,25 @@ class CodeParser:
         for name, bindings in symbol_bindings.items():
             if len(bindings) == 1 and name not in class_counts:
                 identities[name] = next(iter(bindings))
+        for name, (owner, attribute) in aliases.items():
+            # ``Task = shapes.Task``, written once, where ``shapes`` is one
+            # module of the repository and ``Task`` is bound no other way.
+            owner_files = module_bindings.get(owner, set())
+            if (
+                assignment_counts.get(name) == 1
+                and len(owner_files) == 1
+                and name not in class_counts
+                and name not in imported_names
+                and name not in module_bindings
+            ):
+                identities[name] = (next(iter(owner_files)), attribute)
+        facts = _PyModuleClassFacts(
+            identities,
+            tuple(star_modules),
+            frozenset(
+                other_names | imported_names | set(module_bindings) | set(class_counts),
+            ),
+        )
 
         with _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK:
             for stale in [
@@ -10629,8 +10764,33 @@ class CodeParser:
                     : _PYTHON_STAR_CACHE_MAX // 2
                 ]:
                     _PYTHON_MODULE_CLASS_IDENTITY_CACHE.pop(oldest, None)
-            _PYTHON_MODULE_CLASS_IDENTITY_CACHE[cache_key] = identities
-        return identities
+            _PYTHON_MODULE_CLASS_IDENTITY_CACHE[cache_key] = facts
+        return facts
+
+    def _python_star_class_origin(
+        self, module_file: str, star_modules: tuple[str, ...], class_name: str,
+    ) -> Optional[tuple[str, str]]:
+        """Where ``from .shapes import *`` in *module_file* takes *class_name* from.
+
+        None unless exactly one star import of the module gives the name.
+        """
+        if not star_modules:
+            return None
+        try:
+            resolved = normalize_file_path(Path(module_file).resolve())
+        except (OSError, RuntimeError, ValueError):
+            return None
+        origins: set[str] = set()
+        for module in star_modules:
+            target = self._python_import_origin(module, resolved)
+            if target is None:
+                continue
+            origin = self._get_python_star_exports(target).get(class_name)
+            if origin:
+                origins.add(origin)
+        if len(origins) != 1:
+            return None
+        return next(iter(origins)), class_name
 
     def _read_python_class_return_annotations(
         self, module_path: Path,
@@ -10868,7 +11028,8 @@ class CodeParser:
         the import reader cannot place keeps the old reading by the last
         name, unless it is a standard library module or this file has a class
         of that name. It may still be the repository's own, as from
-        ``tests/`` beside a ``src/`` layout.
+        ``tests/`` beside a ``src/`` layout. So does a module that gives no
+        class of that name, as one with a lazy ``__getattr__``.
         """
         root, _, rest = type_path.partition(".")
         type_name = type_path.rsplit(".", 1)[-1]
@@ -10884,11 +11045,20 @@ class CodeParser:
             # A class this file defines answers by name.
             return None
         if "." in rest:
-            # ``import pkg.shapes`` then ``pkg.shapes.Task``: the module the
-            # whole prefix names says what ``Task`` is, even when ``pkg`` is
-            # a namespace package with no ``__init__.py`` to bind it to.
-            module_file = self._resolve_module_to_file(
-                type_path.rsplit(".", 1)[0], context.file_path, "python",
+            # The rest of the prefix is read under the module the root is
+            # bound to. ``import pkg.shapes`` reads ``pkg.shapes.Task`` as
+            # written, even in a namespace package with no ``__init__.py``;
+            # ``import other as pkg`` reads it in ``other.shapes``, and
+            # ``from sqlalchemy import orm`` reads ``orm.session.Session``
+            # in ``sqlalchemy.orm.session``, which no file here is.
+            bound = context.import_paths.get(root, set())
+            module_file = (
+                self._resolve_module_to_file(
+                    f"{next(iter(bound))}.{rest.rsplit('.', 1)[0]}",
+                    context.file_path, "python",
+                )
+                if len(bound) == 1
+                else None
             )
             definition = (
                 self._python_class_definition(module_file, type_name)
@@ -10899,6 +11069,10 @@ class CodeParser:
                 return "class", _python_qualified_class_identity(*definition)
         if not modules:
             # An import from outside the repository is no class of it.
+            if "." in rest and context.import_paths.get(root) != {root}:
+                # ``from sqlalchemy import orm`` or ``import sqlalchemy as sa``
+                # names a module outside the repository for the whole path.
+                return "unknown", ""
             if (
                 unplaced_by_name
                 and root not in sys.stdlib_module_names
@@ -10917,6 +11091,15 @@ class CodeParser:
             return "unknown", ""
         definition = self._python_class_definition(next(iter(modules)), type_name)
         if definition is None:
+            # The module may make the name in a way not read here, as a lazy
+            # ``__getattr__`` does, so a parameter keeps the last name, unless
+            # this file has a class or import of that name.
+            if (
+                unplaced_by_name
+                and type_name not in context.class_names
+                and type_name not in context.imported_names
+            ):
+                return "class", type_name
             return "unknown", ""
         # A package that re-exports the class names the file that defines it.
         return "class", _python_qualified_class_identity(*definition)
@@ -10946,9 +11129,13 @@ class CodeParser:
             if current in seen:
                 return None
             seen.add(current)
-            identity = self._python_module_class_identities(current[0]).get(
-                current[1],
-            )
+            facts = self._python_module_class_facts(current[0])
+            identity = facts.identities.get(current[1])
+            if identity is None and current[1] not in facts.bound_names:
+                # ``from .shapes import *`` in ``pkg/__init__.py``.
+                identity = self._python_star_class_origin(
+                    current[0], facts.star_modules, current[1],
+                )
             if identity is None:
                 return None
             try:

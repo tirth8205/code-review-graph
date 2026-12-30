@@ -218,11 +218,17 @@ def _qn(repo_root: Path, relative: str, symbol: str) -> str:
     return f"{(repo_root / relative).resolve().as_posix()}::{symbol}"
 
 
-def _callers(repo_root: Path, qualified_name: str) -> set[str]:
-    """``callers_of`` through the tool, as the set of caller names."""
+def _callers(
+    repo_root: Path, qualified_name: str, resolution: str = "all",
+) -> set[str]:
+    """``callers_of`` through the tool, as the set of caller names.
+
+    ``resolution="direct"`` leaves out calls that match by name only.
+    """
     found = query_graph(
         pattern="callers_of", target=qualified_name,
         repo_root=str(repo_root), detail_level="standard", max_results=500,
+        resolution=resolution,
     )
     assert found["status"] == "ok", found
     return {result["name"] for result in found["results"]}
@@ -823,6 +829,163 @@ def test_a_dotted_variable_annotation_is_read_as_a_parameter_is(tmp_path):
     assert not _callers(tmp_path, _qn(tmp_path, "pkg/runner.py", "Task.cancel"))
     assert _callers(tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel")) == {
         "stop_variable", "stop_field",
+    }
+
+
+def _write(tmp_path: Path, files: dict[str, str]) -> None:
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+_SESSION = "class Session:\n    def close(self):\n        return 1\n"
+_QUERY_SET = "class QuerySet:\n    def filter(self):\n        return 1\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "target", "receiver"),
+    [
+        (
+            {
+                "app/__init__.py": "",
+                "app/orm/__init__.py": "",
+                "app/orm/session.py": _SESSION,
+                "app/use.py": (
+                    "from sqlalchemy import orm\n\n\n"
+                    "def f(s: orm.session.Session):\n"
+                    "    return s.close()\n\n\n"
+                    "def g(make):\n"
+                    "    s: orm.session.Session = make()\n"
+                    "    return s.close()\n"
+                ),
+            },
+            ("app/orm/session.py", "Session.close"),
+            ("app/use.py", "s"),
+        ),
+        (
+            {
+                "shop/__init__.py": "",
+                "shop/models/__init__.py": "",
+                "shop/models/query.py": _QUERY_SET,
+                "shop/views.py": (
+                    "from django.db import models\n\n\n"
+                    "def f(qs: models.query.QuerySet):\n"
+                    "    return qs.filter()\n"
+                ),
+            },
+            ("shop/models/query.py", "QuerySet.filter"),
+            ("shop/views.py", "qs"),
+        ),
+    ],
+    ids=["sqlalchemy-orm", "django-models"],
+)
+def test_a_dotted_annotation_under_an_outside_module_links_no_repository_class(
+    tmp_path, files, target, receiver,
+):
+    """``orm.session.Session`` is read in ``sqlalchemy.orm``, not ``./orm`` (#1318)."""
+    _write(tmp_path, files)
+    assert set(_bindings(tmp_path, *receiver).values()) == {"unknown"}
+    _build(tmp_path)
+    assert not _callers(tmp_path, _qn(tmp_path, *target), resolution="direct")
+
+
+def test_a_dotted_annotation_is_read_under_the_module_its_root_is_bound_to(
+    tmp_path,
+):
+    """An alias or a ``from`` import says which module the rest is in (#1318)."""
+    _write(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/shapes.py": _SHAPES,
+        "other/__init__.py": "",
+        "other/shapes.py": _SHAPES,
+        # ``shapes.sub`` read from where the caller is would find this file.
+        "shapes/__init__.py": "",
+        "shapes/sub.py": _SHAPES,
+        "lib/__init__.py": "",
+        "lib/shapes/__init__.py": "",
+        "lib/shapes/sub.py": _SHAPES,
+        "lib/use.py": (
+            "from . import shapes\n\n\n"
+            "def stop_relative(task: shapes.sub.Task):\n"
+            "    return task.cancel()\n"
+        ),
+        "use.py": (
+            "import other as pkg\n"
+            "import other.shapes\n"
+            "from lib import shapes\n\n\n"
+            "def stop_alias(task: pkg.shapes.Task):\n"
+            "    return task.cancel()\n\n\n"
+            "def stop_from(task: shapes.sub.Task):\n"
+            "    return task.cancel()\n"
+        ),
+    })
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "other/shapes.py", "Task.cancel")) == {
+        "stop_alias",
+    }
+    assert _callers(tmp_path, _qn(tmp_path, "lib/shapes/sub.py", "Task.cancel")) == {
+        "stop_from", "stop_relative",
+    }
+    for decoy in ("pkg/shapes.py", "shapes/sub.py"):
+        assert not _callers(
+            tmp_path, _qn(tmp_path, decoy, "Task.cancel"), resolution="direct",
+        )
+
+
+_USE_PKG_TASK = (
+    "import pkg\n\n\n"
+    "def stop(task: pkg.Task):\n"
+    "    return task.cancel()\n\n\n"
+    "def stop_variable(make):\n"
+    "    task: pkg.Task = make()\n"
+    "    return task.cancel()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from .shapes import *\n",
+        "from . import shapes\n\nTask = shapes.Task\n",
+    ],
+    ids=["star-import", "name-alias"],
+)
+def test_a_dotted_annotation_follows_a_star_or_alias_re_export(tmp_path, init):
+    """``pkg.Task`` from ``from .shapes import *`` or ``Task = shapes.Task`` (#1318)."""
+    _write(tmp_path, {
+        "pkg/__init__.py": init,
+        "pkg/shapes.py": _SHAPES,
+        "other/__init__.py": "",
+        "other/tasks.py": _SHAPES,
+        "use.py": _USE_PKG_TASK,
+    })
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel")) == {
+        "stop", "stop_variable",
+    }
+    assert not _callers(
+        tmp_path, _qn(tmp_path, "other/tasks.py", "Task.cancel"), resolution="direct",
+    )
+
+
+def test_a_dotted_parameter_keeps_its_name_when_the_package_makes_it_lazily(
+    tmp_path,
+):
+    """A lazy ``__getattr__`` hides the class: the last name still answers (#1318)."""
+    _write(tmp_path, {
+        "pkg/__init__.py": (
+            "def __getattr__(name):\n"
+            "    from . import shapes\n"
+            "    return getattr(shapes, name)\n"
+        ),
+        "pkg/shapes.py": _SHAPES,
+        "use.py": "from pkg.shapes import Frame\n" + _USE_PKG_TASK,
+    })
+    assert set(_bindings(tmp_path, "use.py", "task").values()) == {"class"}
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel")) == {
+        "stop", "stop_variable",
     }
 
 

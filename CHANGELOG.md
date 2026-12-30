@@ -212,11 +212,16 @@
   `asyncio.Task` links to no repository method and `pkg.shapes.Task`,
   `shapes.Task` and `sh.Task` link to `pkg/shapes.py`. A return annotation
   such as `-> pkg.shapes.Task`, and a variable or class field annotation, is
-  read the same way. A package that only re-exports the class, as
-  `falcon.Request` does, names the file that defines it, and a namespace
-  package with no `__init__.py` works too. A module the import reader cannot
-  place, as from `tests/` beside a `src/` layout, is still read by the last
-  name, unless it is in the standard library (#1296).
+  read the same way. A longer path is read under the module its first name
+  is bound to, so after `import other as pkg`, `pkg.shapes.Task` is in
+  `other/shapes.py`, and after `from sqlalchemy import orm`,
+  `orm.session.Session` is no repository class. A package that only
+  re-exports the class, as `falcon.Request` does, names the file that
+  defines it, also through `from .shapes import *` or `Task = shapes.Task`,
+  and a namespace package with no `__init__.py` works too. A module the
+  import reader cannot place, as from `tests/` beside a `src/` layout, or
+  one that makes the class in a way not read, as a lazy `__getattr__`, is
+  still read by the last name, unless it is in the standard library (#1296).
 
 ### Security
 
