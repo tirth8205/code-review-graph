@@ -77,6 +77,7 @@ from .pending_updates import (
     is_pending_note,
     record_pending_update,
 )
+from .watch_observer import make_observer
 
 if TYPE_CHECKING:
     from .parser import CodeParser
@@ -6314,7 +6315,6 @@ def watch(
             stops running.
     """
     from watchdog.events import DirCreatedEvent, DirDeletedEvent
-    from watchdog.observers import Observer
 
     # One boundary, once: ``--repo .`` reaches here relative, and every path
     # comparison below — stored file paths, watch keys, event paths — assumes
@@ -6337,7 +6337,7 @@ def watch(
     # stalled for the whole build.
     supervisor.report_health(observer_alive=True, phase="initial-build", force=True)
 
-    observer = Observer()
+    observer = make_observer()
     supervisor.attach(observer)
     handler = _create_watch_handler(
         repo_root, store, on_files_updated, supervisor.request_replan,

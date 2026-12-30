@@ -367,6 +367,11 @@
   as default (`import * as ns`, `require`) is not taken for one of its
   functions. The parser epoch is now 2, so the next `update` parses every file
   again once (on a large graph, `status` asks for one `build`).
+- On Windows, `watch` and `crg-daemon` no longer close a file that is not
+  theirs after a watched folder is deleted. The folder's handle was closed
+  twice, and Windows could give its number to another file in between, such as
+  one being saved or the graph database, which then failed with "Bad file
+  descriptor".
 - `crg-daemon add` and `crg-daemon remove` no longer delete repos the daemon
   is skipping right now, such as one on a drive that isn't mounted, from
   `watch.toml`, and they keep your comments. `add` appends one `[[repos]]`
