@@ -173,6 +173,11 @@ select = ["E", "F", "I", "N", "W"]
 patch = ["subprocess"]
 parallel = true
 
+[tool.coverage.report]
+# List a file no test loads even when its folder has no __init__.py. Without
+# this, neither the 89% floor nor scripts/changed_lines.py would see it.
+include_namespace_packages = true
+
 [tool.bandit]
 # B101: assert used (fine in non-security code)
 # B404: import subprocess (we need git interaction)

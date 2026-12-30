@@ -9,7 +9,8 @@ coverage report of the ``test`` job. It fails only when both are true:
 
 So a small change is never held up by one hard-to-reach branch. Only lines
 Python can run count: comments, blank lines and the later lines of a long
-statement do not.
+statement do not. The report must hold every changed file, or the check could
+not be made; ``[tool.coverage.report]`` in ``pyproject.toml`` sees to that.
 
 To run it by hand::
 
@@ -117,20 +118,22 @@ def read_coverage(report: Path) -> dict[str, dict[int, bool]]:
 
 def compare(
     changed: dict[str, set[int]], coverage: dict[str, dict[int, bool]]
-) -> tuple[list[FileResult], list[str]]:
-    """Return the result for each measured file, and the files with no data."""
+) -> list[FileResult]:
+    """Return the result for each file with a changed line that Python can run."""
+    unmeasured = sorted(set(changed) - set(coverage))
+    if unmeasured:
+        raise CheckError(
+            f"the coverage report has no data for {', '.join(unmeasured)}, "
+            "so nobody can tell whether the tests run it"
+        )
     results: list[FileResult] = []
-    unmeasured: list[str] = []
     for path in sorted(changed):
-        if path not in coverage:
-            unmeasured.append(path)
-            continue
         lines = coverage[path]
         ran = tuple(sorted(n for n in changed[path] if lines.get(n) is True))
         missed = tuple(sorted(n for n in changed[path] if lines.get(n) is False))
         if ran or missed:
             results.append(FileResult(path, ran, missed))
-    return results, unmeasured
+    return results
 
 
 def ranges(numbers: tuple[int, ...]) -> str:
@@ -154,7 +157,7 @@ def verdict(ran: int, missed: int) -> bool:
     return 100.0 * ran / (ran + missed) >= MIN_PERCENT
 
 
-def render(results: list[FileResult], unmeasured: list[str]) -> tuple[bool, str]:
+def render(results: list[FileResult]) -> tuple[bool, str]:
     """Return the verdict and the report for the job summary, in Markdown."""
     ran = sum(len(result.ran) for result in results)
     missed = sum(len(result.missed) for result in results)
@@ -180,9 +183,6 @@ def render(results: list[FileResult], unmeasured: list[str]) -> tuple[bool, str]
             for result in results
             if result.missed
         ]
-    if unmeasured:
-        lines += ["", "The coverage report has no data for: "
-                  + ", ".join(f"`{path}`" for path in unmeasured) + "."]
     return ok, "\n".join(lines) + "\n"
 
 
@@ -193,13 +193,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary", type=Path, help="also add the report to this file")
     args = parser.parse_args(argv)
     try:
-        results, unmeasured = compare(
-            changed_lines(Path.cwd(), args.base), read_coverage(args.coverage)
-        )
+        results = compare(changed_lines(Path.cwd(), args.base), read_coverage(args.coverage))
     except CheckError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2
-    ok, report = render(results, unmeasured)
+    ok, report = render(results)
     print(report)
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as summary:

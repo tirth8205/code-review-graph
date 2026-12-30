@@ -7,13 +7,15 @@ stay quiet for a small one, and say so when it could not check at all.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).parents[1] / "scripts" / "changed_lines.py"
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "scripts" / "changed_lines.py"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -140,11 +142,51 @@ def test_a_change_outside_the_package_passes(repo: Path) -> None:
     assert "changes no line of the package" in result.stdout
 
 
-def test_a_changed_file_the_report_leaves_out_is_named(repo: Path) -> None:
+def test_a_changed_file_the_report_leaves_out_is_an_error_not_a_pass(repo: Path) -> None:
     _commit(repo, "code_review_graph/unseen.py", _source(["a"]))
     _report(repo, {"mod.py": {1: 1}})
     result = _check(repo)
-    assert "no data for: `code_review_graph/unseen.py`" in result.stdout
+    assert result.returncode == 2, result.stdout
+    assert "no data for code_review_graph/unseen.py," in result.stderr
+    assert result.stdout == ""
+
+
+def test_a_new_file_no_test_loads_is_missed_in_every_folder(repo: Path) -> None:
+    """The report comes from a real run with this repository's own settings.
+
+    By default coverage leaves out a file no test loads when its folder has no
+    ``__init__.py``, so neither this check nor the 89% floor would see it.
+    """
+    (repo / "code_review_graph" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "test_mod.py").write_text(
+        "from code_review_graph.mod import old1\n\ndef test_old():\n    assert old1 == 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "a test")
+    new = ("newpkg/mod.py", "assets/my-tool/scripts/tool.py")
+    for name in new:
+        target = repo / "code_review_graph" / name
+        target.parent.mkdir(parents=True)
+        target.write_text(_source([f"n{n}" for n in range(1, 31)]), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "two files no test loads")
+    # The scratch package has the real one's name; keep its lines out of the
+    # coverage report of the suite running this test.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COV", "PYTEST_"))}
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_mod.py",
+         "--cov=code_review_graph", f"--cov-config={ROOT / 'pyproject.toml'}",
+         "--cov-report=xml"],
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+
+    result = _check(repo)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "0 of the 60 changed lines (0.0%) and miss 60" in result.stdout
+    for name in new:
+        assert f"| `code_review_graph/{name}` | 1-30 |" in result.stdout
 
 
 @pytest.mark.parametrize("content", [None, "not xml", "<coverage/>"])
