@@ -160,6 +160,10 @@
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
+- In TypeScript and TSX, calls like `m.get()` on a `Map`, `xs.map()` on an
+  array, or a call on a `const` made with `new`, no longer point to a
+  same-named method of an unrelated imported class (#1378). The parser epoch
+  is now 2, so the next `update` parses every file again once.
 - Dollar-quoted PostgreSQL procedures include their body lines in the
   graph, so edits inside the body can be attributed to the procedure.
 - When a wiki page cannot be read, the debug log says why but no longer
