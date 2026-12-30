@@ -24048,38 +24048,38 @@ class CodeParser:
             state.scopes = {}
         return state.scopes
 
+    _PY_PATTERN_LIST_TYPES = frozenset({
+        "parameters",
+        "lambda_parameters",
+        "tuple_pattern",
+        "list_pattern",
+        "pattern_list",
+        "list_splat_pattern",
+        "dictionary_splat_pattern",
+        "as_pattern_target",
+    })
+
     @staticmethod
     def _collect_py_pattern_names(node, out: set[str]) -> None:
-        """Add the names a Python parameter list or target pattern binds."""
-        if node is None:
-            return
-        ntype = node.type
-        if ntype == "identifier":
-            out.add(node.text.decode("utf-8", errors="replace"))
-            return
-        if ntype in ("default_parameter", "typed_default_parameter"):
-            CodeParser._collect_py_pattern_names(
-                node.child_by_field_name("name"), out,
-            )
-            return
-        if ntype == "typed_parameter":
-            for sub in node.children:
-                if sub.type == "type":
-                    continue
-                CodeParser._collect_py_pattern_names(sub, out)
-            return
-        if ntype in (
-            "parameters",
-            "lambda_parameters",
-            "tuple_pattern",
-            "list_pattern",
-            "pattern_list",
-            "list_splat_pattern",
-            "dictionary_splat_pattern",
-            "as_pattern_target",
-        ):
-            for sub in node.children:
-                CodeParser._collect_py_pattern_names(sub, out)
+        """Add the names a Python parameter list or target pattern binds.
+
+        The walk uses a stack, not recursion, so a deeply nested pattern in a
+        repo file cannot raise RecursionError and drop the file.
+        """
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            ntype = cur.type
+            if ntype == "identifier":
+                out.add(cur.text.decode("utf-8", errors="replace"))
+            elif ntype in ("default_parameter", "typed_default_parameter"):
+                stack.append(cur.child_by_field_name("name"))
+            elif ntype == "typed_parameter":
+                stack.extend(sub for sub in cur.children if sub.type != "type")
+            elif ntype in CodeParser._PY_PATTERN_LIST_TYPES:
+                stack.extend(cur.children)
 
     @staticmethod
     def _py_scope_local_bindings(
@@ -24208,31 +24208,29 @@ class CodeParser:
 
     @staticmethod
     def _collect_js_pattern_names(node, out: set[str]) -> None:
-        """Add the names a JS/TS parameter list or binding pattern binds."""
-        if node is None:
-            return
-        ntype = node.type
-        if ntype in ("identifier", "shorthand_property_identifier_pattern"):
-            out.add(node.text.decode("utf-8", errors="replace"))
-            return
-        if ntype == "pair_pattern":
-            CodeParser._collect_js_pattern_names(
-                node.child_by_field_name("value"), out,
-            )
-            return
-        if ntype in ("assignment_pattern", "object_assignment_pattern"):
-            CodeParser._collect_js_pattern_names(
-                node.child_by_field_name("left"), out,
-            )
-            return
-        if ntype in ("required_parameter", "optional_parameter"):
-            CodeParser._collect_js_pattern_names(
-                node.child_by_field_name("pattern"), out,
-            )
-            return
-        if ntype in ("object_pattern", "array_pattern", "rest_pattern", "formal_parameters"):
-            for sub in node.children:
-                CodeParser._collect_js_pattern_names(sub, out)
+        """Add the names a JS/TS parameter list or binding pattern binds.
+
+        The walk uses a stack, not recursion, so a deeply nested pattern in a
+        repo file cannot raise RecursionError and drop the file.
+        """
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            ntype = cur.type
+            if ntype in ("identifier", "shorthand_property_identifier_pattern"):
+                out.add(cur.text.decode("utf-8", errors="replace"))
+            elif ntype == "pair_pattern":
+                stack.append(cur.child_by_field_name("value"))
+            elif ntype in ("assignment_pattern", "object_assignment_pattern"):
+                stack.append(cur.child_by_field_name("left"))
+            elif ntype in ("required_parameter", "optional_parameter"):
+                stack.append(cur.child_by_field_name("pattern"))
+            elif ntype in (
+                "object_pattern", "array_pattern", "rest_pattern", "formal_parameters",
+            ):
+                stack.extend(cur.children)
 
     @staticmethod
     def _js_decl_names(stmt, values: set[str], defs: set[str]) -> None:

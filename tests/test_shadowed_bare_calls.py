@@ -267,3 +267,37 @@ def test_each_scope_is_read_once_per_file(tmp_path, monkeypatch):
     shadowed = [e for e in edges if e.kind == "CALLS" and e.extra.get("shadowed_bare_call")]
     assert len(shadowed) == 200
     assert len(reads) == 1
+
+
+def test_a_deeply_nested_pattern_does_not_drop_the_file(tmp_path):
+    # A pattern 2,000 levels deep must not raise RecursionError: that would
+    # drop every function in the file from the graph.
+    depth = 2000
+    util = _write(tmp_path / "util.py", "def helper():\n    return 1\n")
+    _write(
+        tmp_path / "main.py",
+        "from util import helper\n"
+        "\n"
+        "def f(x):\n"
+        "    " + "(" * depth + "helper" + ",)" * depth + " = x\n"
+        "    return helper()\n"
+        "\n"
+        "def g():\n"
+        "    return helper()\n",
+    )
+    lib = _write(tmp_path / "lib.ts", "export function skip(): string { return 'x'; }\n")
+    _write(
+        tmp_path / "use.ts",
+        "import { skip } from './lib';\n"
+        "export function f(x: any) {\n"
+        "  const " + "[" * depth + "skip" + "]" * depth + " = x;\n"
+        "  return skip();\n"
+        "}\n"
+        "export function g() { return skip(); }\n",
+    )
+    edges = _build(tmp_path)
+
+    assert edges[("f", 5)][:2] == ("helper", "UNRESOLVED")
+    assert edges[("g", 8)][:2] == (f"{util.as_posix()}::helper", "EXTRACTED")
+    assert edges[("f", 4)][:2] == ("skip", "UNRESOLVED")
+    assert edges[("g", 6)][:2] == (f"{lib.as_posix()}::skip", "EXTRACTED")
