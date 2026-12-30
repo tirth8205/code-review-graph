@@ -4106,6 +4106,7 @@ def incremental_update(
         # A path with no rows has no stored hash to compare, and may be a large
         # file the graph never indexes, so it is not read here.
         existing = store.get_nodes_by_file(full_path)
+        same_interface = False
         # A nested-scope upgrade renames this file's members, so whoever
         # resolved a call to the old names must be re-resolved too. So may a
         # pending file's: this parser can name its members differently.
@@ -4119,9 +4120,7 @@ def incremental_update(
                     continue
             except (OSError, PermissionError):
                 pass
-            # An edit inside a function changes nothing its importers read, so
-            # the edges they have stay right.
-            if (
+            same_interface = (
                 few_changes
                 and not (jedi_on and rel_path.endswith(".py"))
                 and full_path not in stale_files
@@ -4129,9 +4128,14 @@ def incremental_update(
                 and _same_interface(
                     parser, repo_root / rel_path, rel_path, existing, parsed_early,
                 )
-            ):
-                continue
+            )
         deps = find_dependents(store, full_path)
+        # An edit inside a function changes nothing its importers read, so the
+        # edges they have stay right. Not a call Jedi resolved, though: Jedi
+        # reads function bodies, and that edge may now be wrong even when Jedi
+        # is off in this update. Parsing the importer again drops it.
+        if same_interface and not store.has_jedi_calls_in(deps):
+            continue
         for d in deps:
             # Convert back to relative path if needed
             try:

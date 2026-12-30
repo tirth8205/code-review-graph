@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -733,9 +734,21 @@ def test_interface_does_not_depend_on_where_the_checkout_is():
     assert _interface(source) == _interface(source, 'elsewhere/mod.py')
 
 
-def test_interface_ignores_a_body_that_only_mentions_a_class():
-    body = 'def f():\n    classes = %d\n    return "class", classes\n'
+@pytest.mark.parametrize('body', [
+    'def f():\n    classes = %d\n    return "class", classes\n',
+    # A line that starts with ``class`` inside a string is not a class.
+    'def f():\n    s = """\nclass A:\n"""\n    return s, %d\n',
+])
+def test_interface_ignores_a_body_that_only_mentions_a_class(body):
     assert _interface(body % 1) == _interface(body % 2) is not None
+
+
+def test_interface_of_a_long_run_of_blank_lines_takes_linear_time():
+    """PR #1367: a search for ``class`` that crossed blank lines took minutes here."""
+    source = 'def f():\n    a = 1\n' + '\n' * 200_000 + '    return a\n'
+    started = time.perf_counter()
+    assert _interface(source)
+    assert time.perf_counter() - started < 5.0
 
 
 @pytest.mark.parametrize('source', [
@@ -760,9 +773,18 @@ def test_graph_without_interfaces_still_reparses_importers(built):
         assert sorted(result['dependent_files']) == dependents
 
 
-def test_importers_of_a_python_file_are_parsed_again_when_jedi_is_on(tmp_path):
-    """Jedi reads what ``make`` returns from its body, so the edge in use.py moves."""
+@pytest.mark.parametrize('enrich', [True, False], ids=['jedi-on', 'jedi-off'])
+def test_importers_of_a_python_file_are_parsed_again_when_jedi_was_on(
+    tmp_path, monkeypatch, enrich,
+):
+    """Jedi reads what ``make`` returns from its body, so the edge in use.py moves.
+
+    PR #1367. With Jedi off, as in a hook or watch update after ``build --enrich``,
+    use.py is still parsed again, which drops the edge Jedi made.
+    """
     pytest.importorskip('jedi')
+    monkeypatch.delenv('CRG_ENABLE_ENRICHMENT', raising=False)
+    monkeypatch.delenv('CRG_DISABLE_ENRICHMENT', raising=False)
     files = {
         'pkg/__init__.py': '',
         'pkg/svc.py': (
@@ -781,12 +803,13 @@ def test_importers_of_a_python_file_are_parsed_again_when_jedi_is_on(tmp_path):
         assert not full_build(repo, store, enrich=True)['errors']
         assert _callers(store, repo, 'pkg/svc.py', 'Auth.login')
         _rename(repo, ['pkg/svc.py'], 'return Auth()', 'return Token()')
-        result = incremental_update(repo, store, changed_files=['pkg/svc.py'], enrich=True)
+        result = incremental_update(
+            repo, store, changed_files=['pkg/svc.py'], enrich=enrich,
+        )
         assert not result['errors']
         assert 'pkg/use.py' in result['dependent_files']
         assert not _callers(store, repo, 'pkg/svc.py', 'Auth.login')
-        assert _callers(store, repo, 'pkg/svc.py', 'Token.login') == {
-            f'{(repo / "pkg/use.py").as_posix()}::run',
-        }
+        moved = {f'{(repo / "pkg/use.py").as_posix()}::run'} if enrich else set()
+        assert _callers(store, repo, 'pkg/svc.py', 'Token.login') == moved
     finally:
         store.close()

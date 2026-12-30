@@ -116,12 +116,12 @@ _FUNCTION_BODY_QUERIES = {
         (method_declaration body: (block) @body)
     """,
     "javascript": _JS_FUNCTION_BODIES,
-    "python": "(function_definition body: (block) @body)",
+    # The classes too: their methods are read even if a function declares them.
+    "python": "(function_definition body: (block) @body) (class_definition) @class",
     "rust": "(function_item body: (block) @body)",
     "tsx": _JS_FUNCTION_BODIES,
     "typescript": _JS_FUNCTION_BODIES,
 }
-_PY_CLASS_STATEMENT_RE = re.compile(rb"^\s*class\b", re.MULTILINE)
 
 
 @lru_cache(maxsize=None)
@@ -4881,14 +4881,17 @@ class CodeParser:
             for node, name in zip(nodes[1:], qualified)
         )
         digest = hashlib.sha256("\n".join([_INTERFACE_VERSION, *symbols]).encode())
-        bodies = QueryCursor(query).captures(root).get("body", [])
+        captures = QueryCursor(query).captures(root)
+        bodies = sorted((body.start_byte, body.end_byte) for body in captures.get("body", []))
+        classes = sorted(node.start_byte for node in captures.get("class", []))
         position = 0
-        for start, end in sorted((body.start_byte, body.end_byte) for body in bodies):
+        for start, end in bodies:
             if start < position:
                 continue  # Nested in a body that is already left out.
             # The methods of a Python class are read even if a function
             # declares the class.
-            if language == "python" and _PY_CLASS_STATEMENT_RE.search(source[start:end]):
+            first_class = bisect_left(classes, start)
+            if first_class < len(classes) and classes[first_class] < end:
                 continue
             digest.update(source[position:start])
             digest.update(b"\0")
