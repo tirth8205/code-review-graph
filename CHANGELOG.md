@@ -187,9 +187,12 @@
   variable that has the same name as an imported or file-level function no
   longer links to that function (#1355). The call stays unresolved. When a
   nested function or class of that name hides it, the call links to the
-  nested one. When a nested function imports the name itself, the call links
-  to the import. In JavaScript and TypeScript, a default value such as
-  `value = skip()` calls the parameter `skip`, not an import of that name.
+  nested one. When a function imports the name itself, the call links to what
+  that import names, not to the file's own import or function of that name. It
+  stays unresolved when that is outside the repository. In JavaScript and
+  TypeScript, a default value such as `value = skip()` calls the parameter
+  `skip`, not an import of that name. A parameter's decorator, such as
+  `@body() body`, still calls the import.
   Files take this up when they next change, or on a full build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
@@ -341,8 +344,10 @@
   still cannot be loaded, `update` keeps what the graph holds for the changed
   files and reports them, instead of removing them from the graph. That holds
   too when the file still gave a part result: a SQL file, or a Vue, Svelte or
-  notebook file whose script or cell grammar did not load. A file whose own
-  grammars loaded is still stored when only a file it imports cannot be read.
+  notebook file whose script or cell grammar did not load. A file that is new
+  to the graph is stored with that part result, as `build` stores it. A file
+  whose own grammars loaded is still stored when only a file it imports cannot
+  be read.
   `watch`
   logs such a file and keeps running, and later updates do not try it again
   only because it failed.

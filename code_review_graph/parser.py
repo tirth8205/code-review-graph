@@ -41,6 +41,7 @@ from .constants import (
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
     INTERFACE_KEY,
+    LOCAL_IMPORT_MODULES_KEY,
     SKIPS_CLASS_SCOPE_KEY,
     home_folders,
     normalize_file_path,
@@ -2224,10 +2225,13 @@ _PY_MODULE_BINDING_KEY = "__crg_py_module_binding__:"
 _RUST_INLINE_MODULE_KEY = "__crg_rust_inline_module__:"
 # How a local binding hides an imported or file-level name a bare call uses
 # (#1355). A parameter or variable is a value no node holds; a nested
-# function or class has a node of its own in the same file.
+# function or class has a node of its own in the same file; a Python
+# function's own import may name something else than the file's import does.
 _SHADOW_VALUE = "value"
 _SHADOW_DEFINITION = "definition"
-# Each parse thread's scope bindings for the file it is parsing.
+_SHADOW_IMPORT = "import"
+# Each parse thread's scope bindings for the file it is parsing, and what the
+# local imports there name.
 _SHADOW_SCOPE_STATE = threading.local()
 # JS/TS nodes that open a function scope.
 _JS_SHADOW_FUNCTION_TYPES = frozenset({
@@ -2238,6 +2242,16 @@ _JS_SHADOW_FUNCTION_TYPES = frozenset({
     "method_definition",
     "generator_function",
     "generator_function_declaration",
+})
+# JS/TS syntax that makes a new unnamed function, class or object, and the
+# syntax that only wraps a value.
+_JS_NEW_VALUE_TYPES = frozenset({
+    "arrow_function", "class", "function", "function_expression",
+    "generator_function", "object",
+})
+_JS_VALUE_WRAPPER_TYPES = frozenset({
+    "as_expression", "non_null_expression", "parenthesized_expression",
+    "satisfies_expression",
 })
 # Value syntax that pins a Python name to a builtin container or scalar. A
 # method called on such a name can never belong to a repository node, so the
@@ -4740,6 +4754,10 @@ class CodeParser:
         finally:
             _MISSING_GRAMMARS.reset(missing_token)
             _LOCAL_FUNCTION_NAMES.reset(token)
+            # What a local import names depends on the file and the parser, so
+            # the same bytes parsed again must not find this parse's answers.
+            _SHADOW_SCOPE_STATE.source = None
+            _SHADOW_SCOPE_STATE.scopes = {}
         self._last_parse.result = (path, source, frozenset(missing))
         if (
             path.suffix.lower() in (".yaml", ".yml")
@@ -19301,7 +19319,14 @@ class CodeParser:
                 # A parameter, local or nested definition of this name hides
                 # the import or file-level one (#1355).
                 target = call_name
-                call_extra["shadowed_bare_call"] = shadow
+                if shadow == _SHADOW_IMPORT:
+                    target, evidence = self._resolve_py_local_import_call(
+                        child, call_name, file_path, source,
+                        import_map or {}, defined_names or set(),
+                    )
+                    call_extra.update(evidence)
+                else:
+                    call_extra["shadowed_bare_call"] = shadow
                 if shadow == _SHADOW_VALUE:
                     # No node holds a parameter or local value, so nothing may
                     # bind the call later: not the graph-wide bare resolver,
@@ -24816,10 +24841,10 @@ class CodeParser:
     @staticmethod
     def _py_scope_local_bindings(
         body, values: set[str], defs: set[str], globals_: set[str],
-        imports: set[str],
+        imports: set[str], import_statements: Optional[list[Any]] = None,
     ) -> None:
         """Add what a Python function body binds: values, definitions,
-        globals and imports.
+        globals and imports. *import_statements* gets the imports themselves.
 
         Nested functions, classes, lambdas and comprehensions are scopes of
         their own, so only their names count here.
@@ -24846,6 +24871,8 @@ class CodeParser:
                 continue
             if ctype in ("import_statement", "import_from_statement"):
                 CodeParser._collect_py_import_names(cur, imports)
+                if import_statements is not None:
+                    import_statements.append(cur)
                 continue
             if ctype == "global_statement":
                 for sub in cur.children:
@@ -24906,6 +24933,12 @@ class CodeParser:
     @staticmethod
     def _py_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
         """How the nearest Python scope that binds *name* binds it, if any."""
+        found = CodeParser._py_binding_scope(node, name, cache)
+        return found[0] if found is not None else None
+
+    @staticmethod
+    def _py_binding_scope(node, name: str, cache: dict) -> Optional[tuple[str, Any]]:
+        """``(how, scope)`` for the nearest Python scope that binds *name*."""
         comp_types = {
             "list_comprehension",
             "set_comprehension",
@@ -24939,16 +24972,86 @@ class CodeParser:
                 if name in globals_:
                     return None
                 if name in values:
-                    return _SHADOW_VALUE
+                    return _SHADOW_VALUE, cur
                 if name in defs:
-                    return _SHADOW_DEFINITION
+                    return _SHADOW_DEFINITION, cur
                 if name in imports:
-                    # The scope's own import binds the name, so an outer
-                    # binding does not reach the call; the import does.
-                    return None
+                    # An outer binding does not reach the call, nor does the
+                    # file's own import of the name; this one does.
+                    return _SHADOW_IMPORT, cur
             child = cur
             cur = cur.parent
         return None
+
+    def _resolve_py_local_import_call(
+        self,
+        node,
+        name: str,
+        file_path: str,
+        source: bytes,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> tuple[str, dict[str, Any]]:
+        """``(target, extra)`` of a bare call to a name its function imports.
+
+        The file's own binding of *name* counts only when it is the same
+        import: any other names something else. An import of the repository
+        that only the finished graph can place is left to the bare-name
+        resolver, held to the module it names.
+        """
+        original_key = f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{name}"
+        local_maps = self._py_local_import_maps(node, name, file_path, source)
+        if local_maps and name not in defined_names and all(
+            local.get(key) == import_map.get(key)
+            for local in local_maps for key in (name, original_key)
+        ):
+            return self._resolve_call_target(
+                name, file_path, "python", import_map, defined_names,
+            ), {}
+        targets = {
+            self._resolve_call_target(name, file_path, "python", local, set())
+            for local in local_maps
+        }
+        # Left as the bare name, the parser could not find the module.
+        targets.discard(name)
+        if len(targets) == 1:
+            return targets.pop(), {}
+        extra: dict[str, Any] = {
+            "shadowed_bare_call": _SHADOW_IMPORT, "unresolved_targets": [],
+        }
+        if not targets:
+            # An alias is not the name the module's own symbol has.
+            modules = {local[name] for local in local_maps if original_key not in local}
+            if modules:
+                extra[LOCAL_IMPORT_MODULES_KEY] = sorted(modules)
+        return name, extra
+
+    def _py_local_import_maps(
+        self, node, name: str, file_path: str, source: bytes,
+    ) -> list[dict[str, str]]:
+        """One import map per ``from`` import that binds *name* at *node*.
+
+        They are the ones of the nearest function that binds the name.
+        """
+        cache = self._shadow_scope_cache(source)
+        found = self._py_binding_scope(node, name, cache)
+        if found is None or found[0] != _SHADOW_IMPORT:
+            return []
+        scope = found[1]
+        key = ("python-imports", scope.start_byte, scope.end_byte)
+        if key not in cache:
+            statements: list[Any] = []
+            self._py_scope_local_bindings(
+                scope.child_by_field_name("body"), set(), set(), set(), set(), statements,
+            )
+            local_maps: list[dict[str, str]] = []
+            for statement in statements:
+                local_maps.append({})
+                self._collect_import_names(
+                    statement, "python", source, local_maps[-1], file_path,
+                )
+            cache[key] = local_maps
+        return [local for local in cache[key] if name in local]
 
     @staticmethod
     def _collect_js_pattern_names(node, out: set[str]) -> None:
@@ -25082,8 +25185,13 @@ class CodeParser:
         """How the nearest JS/TS scope that binds *name* binds it, if any."""
         child = node
         cur = node.parent
+        # The parameter list whose parameter *node* decorates. The decorator
+        # runs when the class is defined, outside the function.
+        decorated_params = None
         while cur is not None:
             ctype = cur.type
+            if child.type == "decorator" and cur.parent is not None:
+                decorated_params = cur.parent.id
             if ctype == "program":
                 return None
             in_scope = ctype in (
@@ -25101,6 +25209,7 @@ class CodeParser:
                 if (
                     params is not None
                     and child.id == params.id
+                    and child.id != decorated_params
                     and name in CodeParser._js_param_names(cur, cache)
                 ):
                     # A default value runs where the parameters are bound,
@@ -25396,9 +25505,11 @@ class CodeParser:
     def _js_default_export_names(self, module_file: str) -> Optional[frozenset[str]]:
         """The names that the default export of JS/TS file *module_file* mentions.
 
-        ``export default memo(Button)`` mentions ``memo`` and ``Button``. None
-        when the file has no default export of its own, as with CommonJS
-        (``module.exports = run``) or a file of ``export *`` lines only.
+        ``export default memo(Button)`` mentions ``memo`` and ``Button``. An
+        unnamed function, class or object is new, so whatever its body
+        mentions, the default is none of it. None when the file has no default
+        export of its own, as with CommonJS (``module.exports = run``) or a
+        file of ``export *`` lines only.
         """
         if module_file in self._default_export_names_cache:
             return self._default_export_names_cache[module_file]
@@ -25414,12 +25525,18 @@ class CodeParser:
         except OSError:
             source = None
         exports = []
+        has_default = False
         if parser and source is not None:
             for statement in parser.parse(source).root_node.children:
                 if statement.type != "export_statement":
                     continue
                 if any(sub.type == "default" for sub in statement.children):
-                    exports.append(statement)
+                    has_default = True
+                    value = statement.child_by_field_name("value")
+                    while value is not None and value.type in _JS_VALUE_WRAPPER_TYPES:
+                        value = value.named_children[0] if value.named_children else None
+                    if value is None or value.type not in _JS_NEW_VALUE_TYPES:
+                        exports.append(statement)
                     continue
                 # ``export { x as default }`` and ``export { default } from``
                 exports.extend(
@@ -25438,7 +25555,7 @@ class CodeParser:
             if current.type in ("identifier", "type_identifier", "shorthand_property_identifier"):
                 names.add(current.text.decode("utf-8", errors="replace"))
             stack.extend(current.children)
-        result = frozenset(names) if exports else None
+        result = frozenset(names) if exports or has_default else None
         self._default_export_names_cache[module_file] = result
         return result
 

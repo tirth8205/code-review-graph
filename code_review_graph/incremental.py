@@ -3493,7 +3493,7 @@ def _parse_single_file(
         nodes, edges = parser.parse_bytes(abs_path, raw)
         # The hash and what the parse found come back with this error: a full
         # build still stores them, as it always has, and an update keeps the
-        # old rows.
+        # old rows if there are any.
         error = _GRAMMAR_NOT_LOADED if _grammar_failed(parser, abs_path, raw) else None
         return _parsed_file(
             (rel_path, nodes, edges, error, fhash), parse_clock() - started, size,
@@ -4334,6 +4334,14 @@ def incremental_update(
         flow_node_ids.update(capture_flow_node_ids(store, file_paths))
         store.store_file_nodes_edges(str(repo_root / rel_path), nodes, edges, fhash)
 
+    def keeps_old_rows(rel_path: str, nodes: list) -> bool:
+        """Whether a parse that lost a grammar leaves the file as it is.
+
+        A part result would replace the full rows. A file with no rows is
+        stored with what the parse found, as a full build does.
+        """
+        return not nodes or bool(store.get_nodes_by_file(str(repo_root / rel_path)))
+
     use_serial = os.environ.get("CRG_SERIAL_PARSE", "") == "1"
     parsed_files = 0
     profile = ParseProfile()
@@ -4359,8 +4367,9 @@ def incremental_update(
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(abs_path, source)
-                # Even with nodes: a part parse would replace the full rows.
-                if _grammar_failed(parser, abs_path, source):
+                if _grammar_failed(parser, abs_path, source) and keeps_old_rows(
+                    rel_path, nodes,
+                ):
                     raise RuntimeError(_GRAMMAR_NOT_LOADED)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
@@ -4394,6 +4403,8 @@ def incremental_update(
                 for item in results:
                     rel_path, nodes, edges, error, fhash = item
                     profile.record_result(item)
+                    if error == _GRAMMAR_NOT_LOADED and not keeps_old_rows(rel_path, nodes):
+                        error = None
                     if error:
                         logger.warning("Error parsing %s: %s", rel_path, error)
                         errors.append({"file": rel_path, "error": error})
@@ -4697,7 +4708,7 @@ class _WatchDebouncer(threading.Thread):
 def _raise_watch_update_errors(result: dict, context: str) -> None:
     """Fail the watch boundary when an incremental update reports errors.
 
-    A file whose grammar did not load is only logged. It keeps its rows, and
+    A file whose grammar did not load is only logged. It keeps any rows, and
     the cause is outside the repository, so stopping would only stop the
     watcher again on every start until the grammar loads.
     """
@@ -4705,7 +4716,7 @@ def _raise_watch_update_errors(result: dict, context: str) -> None:
     for error in result.get("errors") or []:
         if error.get("error") == _GRAMMAR_NOT_LOADED:
             logger.warning(
-                "%s: %s, so its graph rows were kept", error.get("file", "unknown"),
+                "%s: %s, so any graph rows were kept", error.get("file", "unknown"),
                 _GRAMMAR_NOT_LOADED,
             )
         else:

@@ -5,6 +5,10 @@ parameters are bound, so ``function use(skip, value = skip()) {}`` calls the
 parameter ``skip`` even when an imported ``skip`` exists. The body's own
 declarations are not bound there yet, so a ``var`` or function of that name in
 the body must not hide the import from a default value.
+
+A parameter's decorator is written in the same list but runs when the class is
+defined, outside the function, so the parameters do not hide the import from it
+(PR #1406).
 """
 
 from __future__ import annotations
@@ -78,6 +82,70 @@ def test_a_default_value_does_not_see_the_body_declarations(tmp_path):
     assert calls["bodyVar"] == [imported]
     assert calls["bodyFn"] == [imported]
     assert calls["plain"] == [imported]
+
+
+def test_a_parameter_decorator_does_not_see_the_parameters(tmp_path):
+    lib = _write(
+        tmp_path / "lib.ts",
+        "export function body() { return () => {}; }\n"
+        "export function param(value: any) { return () => {}; }\n",
+    )
+    use = _write(
+        tmp_path / "use.ts",
+        'import { body, param } from "./lib";\n'
+        "class C {\n"
+        "  constructor(@param(body()) body: any) {}\n"
+        "  create(@body() body: any) { return 1; }\n"
+        "  optional(@body() private body?: any) { return 1; }\n"
+        "  callback(@param(() => body()) body: any) { return 1; }\n"
+        "  both(@body() body: any, value = body()) { return value; }\n"
+        "}\n",
+    )
+    called = f"{lib.as_posix()}::body"
+    calls = _calls_by_func(use)
+    assert called in calls["C.constructor"]
+    assert calls["C.create"] == [called]
+    assert calls["C.optional"] == [called]
+    assert called in calls["C.callback"]
+    # The default value after it still calls the parameter.
+    assert calls["C.both"] == [called, "body"]
+
+
+def test_a_decorator_sees_what_is_bound_around_its_class(tmp_path):
+    lib = _write(tmp_path / "lib.ts", _LIB)
+    use = _write(
+        tmp_path / "use.ts",
+        'import { skip } from "./lib";\n'
+        "function make(skip: any) {\n"
+        "  return class { inBody(@skip() value: any) { return 1; } };\n"
+        "}\n"
+        "function inDefault(skip: any, K = class { @skip() m() { return 1; } }) { return K; }\n"
+        "function ownParameter() {\n"
+        "  return class { m(@wrap((skip: any) => skip()) value: any) { return 1; } };\n"
+        "}\n",
+    )
+    _, edges = CodeParser().parse_file(use)
+    targets = [edge.target for edge in edges if edge.kind == "CALLS"]
+    assert targets.count("skip") == 3
+    assert f"{lib.as_posix()}::skip" not in targets
+
+
+def test_built_graph_links_a_parameter_decorator_to_its_import(tmp_path):
+    lib = _write(tmp_path / "lib.ts", "export function body() { return () => {}; }\n")
+    _write(
+        tmp_path / "app.ts",
+        'import { body } from "./lib";\n'
+        "export class C { create(@body() body: any) { return 1; } }\n",
+    )
+    graph_dir = tmp_path / ".code-review-graph"
+    graph_dir.mkdir()
+    with GraphStore(graph_dir / "graph.db") as store:
+        assert full_build(tmp_path, store)["errors"] == []
+        run_post_processing(store)
+
+    callers = query_graph("callers_of", f"{lib.as_posix()}::body", repo_root=str(tmp_path))
+    assert callers["status"] == "ok"
+    assert [row["name"] for row in callers["results"]] == ["create"]
 
 
 def test_built_graph_keeps_a_default_value_call_off_the_import(tmp_path):

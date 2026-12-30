@@ -112,6 +112,23 @@ def test_stops_from_many_threads_close_the_folder_once(windows, handles):
     _observer, _scheduled, emitter = _open_watch("src")
     (number,) = handles.open_now
     together = threading.Barrier(8)
+    is_open = vars(emitter).pop("_crg_handle_open")
+
+    class SlowToAnswer(type(emitter)):
+        """Without the lock, every thread reads "open" before one can clear it."""
+
+        @property
+        def _crg_handle_open(self) -> bool:
+            answer = is_open
+            time.sleep(0.05)
+            return answer
+
+        @_crg_handle_open.setter
+        def _crg_handle_open(self, value: bool) -> None:
+            nonlocal is_open
+            is_open = value
+
+    emitter.__class__ = SlowToAnswer
 
     def stop() -> None:
         together.wait(timeout=10)

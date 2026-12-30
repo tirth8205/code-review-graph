@@ -55,6 +55,30 @@ def _calls(root: Path, name: str) -> list[str]:
             'export { default } from "./anonymous";\nexport function run() { return 0; }\n',
             id="default re-exported from another module",
         ),
+        pytest.param(
+            "export function run(n = 1) { return n; }\nexport default () => run(2);\n",
+            id="arrow function that calls it",
+        ),
+        pytest.param(
+            "export function run() { return 0; }\n"
+            "export default (async () => run()) as Handler;\n",
+            id="arrow function that calls it, with a type",
+        ),
+        pytest.param(
+            "export function run() { return 0; }\n"
+            "export default function () { return run(); }\n",
+            id="anonymous function that calls it",
+        ),
+        pytest.param(
+            "export function run() { return 0; }\n"
+            "export default class { go() { return run(); } }\n",
+            id="anonymous class that calls it",
+        ),
+        pytest.param(
+            "export function run() { return 0; }\n"
+            "export default { go() { return run(); } };\n",
+            id="object that calls it",
+        ),
     ],
 )
 def test_the_call_does_not_reach_a_named_export(tmp_path, handler):
