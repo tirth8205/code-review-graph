@@ -1,12 +1,12 @@
 """C# ``new T(...)`` produces a CALLS edge to the type it constructs (PR #1227)."""
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
 
 from code_review_graph.parser import CodeParser
-from tests.test_csharp_namespaces import _build, _calls
+from tests.test_csharp_namespaces import _build, _calls, _qn
 
 MODELS = (
     "namespace App.Models { "
@@ -20,9 +20,14 @@ def _kinds(call) -> str:
     return json.loads(call["extra"])["csharp_call_kind"]
 
 
+def _relative(identity: str, root: PurePath) -> str:
+    """Drop the root from an identity. Stored identities use forward slashes."""
+    return identity.replace(root.as_posix() + "/", "")
+
+
 def _targets(store, caller: str, root: Path) -> list[str]:
     return [
-        call["target_qualified"].replace(str(root) + "/", "")
+        _relative(call["target_qualified"], root)
         for call in _calls(store, caller)
         if _kinds(call) == "constructor"
     ]
@@ -116,8 +121,8 @@ def test_a_test_that_constructs_a_type_is_linked_to_it(tmp_path):
             "[Xunit.Fact] public void TestMake() { var s = new Svc(); s.Make(); } } }"
         ),
     }) as store:
-        svc = f"{tmp_path / 'Svc.cs'}::App.Services.Svc"
-        test = f"{tmp_path / 'SvcTests.cs'}::T.SvcTests.TestMake"
+        svc = _qn(tmp_path / "Svc.cs", "App.Services.Svc")
+        test = _qn(tmp_path / "SvcTests.cs", "T.SvcTests.TestMake")
         mirrors = store._conn.execute(
             "SELECT source_qualified, target_qualified FROM edges "
             "WHERE kind = 'TESTED_BY' ORDER BY id",
@@ -206,9 +211,21 @@ def test_update_after_a_type_collision_matches_a_new_build(tmp_path, after):
                 incremental_update(root, store, changed_files=["Box.cs"])
             answers.append([
                 (
-                    call["target_qualified"].replace(str(root) + "/", ""),
+                    _relative(call["target_qualified"], root),
                     call["confidence"], call["confidence_tier"], call["target_resolution"],
                 )
                 for call in _calls(store, "A.U.Go")
             ])
     assert answers[0] == answers[1]
+
+
+def test_a_windows_root_is_dropped_from_a_stored_identity():
+    """The root comes off on Windows too, where ``str(root)`` has backslashes.
+
+    From review of promotion PR #1403.
+    """
+    root = PureWindowsPath(r"C:\tmp\updated")
+    stored = CodeParser()._qualify("Box", str(root / "Box.cs"), "A")
+    assert stored == "C:/tmp/updated/Box.cs::A.Box"
+    assert stored.replace(str(root) + "/", "") == stored
+    assert _relative(stored, root) == "Box.cs::A.Box"
