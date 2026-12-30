@@ -3506,7 +3506,7 @@ def _importers_of_reached_files(
     relative: set[str] = set()
     for file_path in found:
         try:
-            relative.add(str(Path(file_path).relative_to(repo_root)))
+            relative.add(Path(file_path).relative_to(repo_root).as_posix())
         except ValueError:
             relative.add(file_path)
     return relative
@@ -4092,7 +4092,7 @@ def incremental_update(
     pending_csharp = set(json.loads(store.get_metadata(_CSHARP_PENDING_METADATA_KEY) or "[]"))
     if csharp_upgrade:
         pending_csharp.update(
-            str(Path(row[0]).relative_to(repo_root))
+            Path(row[0]).relative_to(repo_root).as_posix()
             for row in store._conn.execute(
                 "SELECT DISTINCT file_path FROM nodes WHERE language = 'csharp'",
             )
@@ -4294,9 +4294,10 @@ def incremental_update(
         if same_interface and not store.has_jedi_calls_in(deps):
             continue
         for d in deps:
-            # Convert back to relative path if needed
+            # Relative and with forward slashes on Windows too, like the changed
+            # files, so one file is not listed twice.
             try:
-                dependent_files.add(str(Path(d).relative_to(repo_root)))
+                dependent_files.add(Path(d).relative_to(repo_root).as_posix())
             except ValueError:
                 dependent_files.add(d)
 
