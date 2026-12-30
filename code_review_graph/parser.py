@@ -9252,6 +9252,14 @@ class CodeParser:
                                 language == "java"
                                 and self._java_same_package_file(receiver, file_path)
                             )
+                            # Swift files in one module need no import, so
+                            # ``Img.make()`` and ``Img().save()`` may name a
+                            # type declared in another file.
+                            or (
+                                language == "swift"
+                                and receiver != "Self"
+                                and receiver not in type_parameters()
+                            )
                         ):
                             type_name = receiver
                             evidence = "class_receiver"
@@ -9272,13 +9280,14 @@ class CodeParser:
                         if target:
                             targets[key] = (target, type_name, evidence)
                         elif (
-                            evidence == "typed_receiver"
+                            (evidence == "typed_receiver" or language == "swift")
                             and language in self._UNRESOLVED_TYPE_LANGUAGES
                         ):
                             # The declared type is known though its file is
                             # not. Keep it, so the resolver can tell ``pet``'s
                             # ``getName`` from any other ``getName``. A type
                             # parameter (``T``) or Java's ``var`` names no class.
+                            # A Swift type name or constructor counts too.
                             base_type = self._base_type_name(type_name)
                             if (
                                 base_type
@@ -9833,10 +9842,12 @@ class CodeParser:
             elif (
                 language == "swift" and edge.kind == "CALLS"
                 and (receiver or edge.extra.get("receiver_form") == "expression")
-                and receiver != "self"
+                and receiver not in ("self", "Self")
             ):
                 # The graph also tries bare names against local and imported
                 # methods. A receiver with no known type admits none of them.
+                # ``Self`` is the type the call is written in, so it is not
+                # unknown.
                 edge.extra["receiver_binding"] = "unknown"
             resolved.append(edge)
         return resolved

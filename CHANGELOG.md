@@ -155,7 +155,9 @@
   the graph without another edit or a full rebuild.
 - Ruby and Swift calls such as `Beta.load` and `i.save()` on an `Img` now
   point to the matching method, and Ruby's `self.class.load` to the class it
-  is written in. Calls on unknown receivers stay unresolved instead of
+  is written in. A Swift call on a type name or a new value, such as
+  `Img.make()` or `Img().save()`, still finds an `Img` in another file of
+  the module. Calls on unknown receivers stay unresolved instead of
   pointing to the first method with that name in the file. The parser epoch
   is now 2, so the next `update` parses every file again once, or `status`
   asks for `build` on a large graph (#1377).

@@ -255,7 +255,55 @@ func chained(_ job: Job) { job.task.resume() }
     }
 
 
-CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
+def test_swift_type_from_another_file_of_the_module_keeps_its_callers(tmp_path):
+    """``Img.make()`` and ``Img().save()`` need no import for an Img in another file (#1381)."""
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": """\
+public class Img {
+    public static func make() -> Img { return Img() }
+    public static func again() -> Img { return Self.make() }
+    public func save() {}
+}
+""",
+        "Sources/App/Queue.swift": """\
+public class Queue {
+    public static func make() -> Queue { return Queue() }
+    public func save() {}
+}
+""",
+        "Sources/App/Main.swift": """\
+func boot() {
+    let a = Img.make()
+    Img().save()
+}
+""",
+        "Tests/AppTests/ImgTests.swift": """\
+import XCTest
+@testable import App
+final class ImgTests: XCTestCase {
+    func testMake() { XCTAssertNotNil(Img.make()) }
+    func testSave() { Img().save() }
+}
+""",
+    }) as store:
+        calls = [
+            row for row in _edges(store)
+            if row["extra"].get("receiver") == "Img"
+        ]
+
+    assert len(calls) == 4
+    for row in calls:
+        assert row["extra"]["receiver_type"] == "Img"
+        assert "receiver_binding" not in row["extra"]
+    make = query_graph("callers_of", "Img.make", str(tmp_path))
+    assert {row["name"] for row in make["results"]} == {"boot", "testMake", "again"}
+    save = query_graph("callers_of", "Img.save", str(tmp_path))
+    assert {row["name"] for row in save["results"]} == {"boot", "testSave"}
+    assert query_graph("callers_of", "Queue.make", str(tmp_path))["results"] == []
+    assert query_graph("callers_of", "Queue.save", str(tmp_path))["results"] == []
+
+
+CARGO ='[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 
 def test_rust_external_scoped_call_stays_what_the_source_wrote(tmp_path):
