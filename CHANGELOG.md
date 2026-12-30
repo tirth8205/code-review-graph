@@ -185,6 +185,10 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- `update` now runs the call and reference resolvers for a changed file whose
+  extension has capital letters, such as `Item.CS`, `Item.PHP` or `vars.TF`, as
+  `build` does. Before, code that was already in the graph stayed unlinked from
+  what such a file added (#1358).
 - An edit saved while another update holds the write lock is no longer lost.
   A hook, `build`, `update` or watch write that stands down now leaves a note
   in the data directory (`pending-update.<pid>.<random>.json`) naming the

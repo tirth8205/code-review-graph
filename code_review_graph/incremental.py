@@ -3684,7 +3684,7 @@ def full_build(
     # entire version gate open for one bad file repeats a full build (#944).
     store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
     store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-        error["file"] for error in errors if error["file"].endswith(".cs")
+        error["file"] for error in errors if _has_extension(error["file"], ".cs")
     )))
     # Post-processing cannot redo these, so they run while the marker still
     # says in progress: a process killed here gets a full rebuild.
@@ -4355,10 +4355,12 @@ def incremental_update(
         )
     if java_record_upgrade:
         store.set_metadata(_JAVA_RECORD_METADATA_KEY, JAVA_RECORD_IDENTITY_VERSION)
-    if csharp_upgrade or pending_csharp or any(p.endswith(".cs") for p in all_files):
+    if csharp_upgrade or pending_csharp or any(
+        _has_extension(p, ".cs") for p in all_files
+    ):
         store.set_metadata(_CSHARP_IDENTITY_METADATA_KEY, CSHARP_IDENTITY_VERSION)
         store.set_metadata(_CSHARP_PENDING_METADATA_KEY, json.dumps(sorted(
-            error["file"] for error in errors if error["file"].endswith(".cs")
+            error["file"] for error in errors if _has_extension(error["file"], ".cs")
         )))
     if identity_pending is not None and remaining_identity != identity_pending:
         _store_cpp_identity_pending(store, remaining_identity)
@@ -4370,12 +4372,12 @@ def incremental_update(
     # Only re-run language-specific resolvers when the graph actually changed
     # and the relevant language files were involved.
     python_changed = has_graph_changes and any(
-        path.endswith(".py") for path in candidate_paths
+        _has_extension(path, ".py") for path in candidate_paths
     )
     python_stats = _run_python_resolver(store) if python_changed else None
 
     rescript_changed = has_graph_changes and any(
-        rp.endswith((".res", ".resi")) for rp in all_files
+        _has_extension(rp, ".res", ".resi") for rp in all_files
     )
     rescript_stats = (
         _run_rescript_resolver(store) if rescript_changed else None
@@ -4385,7 +4387,7 @@ def incremental_update(
     # that only surfaces through reconciliation still clears derived state
     # (e.g. virtual Spring Event nodes — issue #474).
     spring_changed = has_graph_changes and any(
-        path.endswith(".java") for path in candidate_paths
+        _has_extension(path, ".java") for path in candidate_paths
     )
     spring_stats = _run_spring_resolver(store) if spring_changed else None
     aop_stats = _run_aop_resolver(store) if spring_changed else None
@@ -4394,17 +4396,17 @@ def incremental_update(
     )
     temporal_stats = _run_temporal_resolver(store) if spring_changed else None
     hcl_changed = has_graph_changes and any(
-        rp.endswith((".tf", ".hcl")) for rp in all_files
+        _has_extension(rp, ".tf", ".hcl") for rp in all_files
     )
     hcl_stats = _run_hcl_resolver(store) if hcl_changed else None
     if has_graph_changes and any(
-        path.lower().endswith((".yaml", ".yml")) for path in candidate_paths
+        _has_extension(path, ".yaml", ".yml") for path in candidate_paths
     ):
         _run_helm_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
     scoped_changed = any(
-        (has_graph_changes and rp.endswith((".php", ".rs", ".cs")))
+        (has_graph_changes and _has_extension(rp, ".php", ".rs", ".cs"))
         or _is_csharp_project(rp)
         for rp in candidate_paths
     )
@@ -5465,9 +5467,17 @@ class _WatchSupervisor:
             pass
 
 
+def _has_extension(path: str, *extensions: str) -> bool:
+    """Does *path* have one of *extensions*, in upper or lower case?
+
+    ``CodeParser.detect_language`` ignores case, so ``Item.CS`` is C# too (#1358).
+    """
+    return path.lower().endswith(extensions)
+
+
 def _is_csharp_project(relative_path: str) -> bool:
     """A ``.csproj`` decides C# project ownership, so it rebinds calls (#964)."""
-    return relative_path.lower().endswith(".csproj")
+    return _has_extension(relative_path, ".csproj")
 
 
 def _event_only_touches(event: Any, target: Path) -> bool:
