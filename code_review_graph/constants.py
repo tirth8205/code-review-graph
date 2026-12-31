@@ -318,6 +318,43 @@ SERVE_ROOT_NOT_NAMED_ENV = "CRG_SERVE_ROOT_NOT_NAMED"
 CRG_HOME_ENV = "CRG_HOME"
 
 
+def home_folders() -> list[Path]:
+    """The home folders of the account running crg, resolved.
+
+    ``HOME`` (``USERPROFILE`` on Windows) comes first. Whatever started crg
+    can change it, so the account's own home counts too: the one in the
+    account database on POSIX, ``HOMEDRIVE`` plus ``HOMEPATH`` on Windows.
+    """
+    spellings: list[str] = []
+    try:
+        spellings.append(str(Path.home()))
+    except (KeyError, OSError, RuntimeError):  # no HOME, or it cannot be read
+        pass
+    if os.name == "nt":
+        drive = os.environ.get("HOMEDRIVE", "")
+        rest = os.environ.get("HOMEPATH", "")
+        if drive and rest:
+            spellings.append(drive + rest)
+    else:
+        try:
+            import pwd
+
+            spellings.append(pwd.getpwuid(os.getuid()).pw_dir)
+        except (AttributeError, ImportError, KeyError, OSError):  # no entry for this user id
+            pass
+    homes: list[Path] = []
+    for spelling in spellings:
+        if not spelling:
+            continue
+        try:
+            home = Path(spelling).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if home not in homes:
+            homes.append(home)
+    return homes
+
+
 def crg_home() -> Path:
     """Return the per-user state directory for code-review-graph.
 
@@ -382,6 +419,12 @@ def python_cli_args() -> tuple[str, ...]:
 #: the read path expands it; see ``expand_import_scope`` in graph.py.
 IMPORT_SCOPE_KEY = "import_scope"
 
+#: ``edges.extra`` key on a JS or TS ``IMPORTS_FROM`` edge written for a
+#: re-export (``export { x } from "./x"``, ``export * from "./x"``). After an
+#: ordinary edit an update re-parses such a barrel but not the files that
+#: import it; after an import setting change it follows on to them.
+IMPORT_REEXPORT_KEY = "reexport"
+
 #: ``edges.extra`` key holding the qualified name an edge endpoint was written
 #: with, once that name turned out to match no node. The endpoint itself goes
 #: back to the plain name the source wrote. See
@@ -397,6 +440,17 @@ INHERITED_ENDPOINT_KEY = "inherited_endpoint"
 #: ``edges.extra`` key naming the class a call went through when the bare-name
 #: resolver bound it to a method that class inherits.
 INHERITED_THROUGH_KEY = "inherited_through"
+
+#: ``edges.extra`` key on a plain Python call inside a function, such as
+#: ``sorted(xs)``, that the parser kept away from a same-named method in its
+#: file. Python never looks a bare name up in a class body from a function, so
+#: no later pass may bind it to a method either. See: #1333
+SKIPS_CLASS_SCOPE_KEY = "skips_class_scope"
+
+#: Marks a plain Python call to a name that the calling function imports
+#: itself, from modules whose files the parser could not find. It holds their
+#: dotted names: only a symbol of one of them can be what the call reaches.
+LOCAL_IMPORT_MODULES_KEY = "local_import_modules"
 
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
@@ -480,6 +534,17 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
 
+#: Most symbols one impact call may start from (``targets``). Each costs a few
+#: indexed lookups, and a longer list is a diff, which ``changed_files`` takes.
+MAX_IMPACT_TARGETS = 50
+
+#: Most hops ``callers_of`` and ``callees_of`` walk when given ``depth``. Each
+#: hop can multiply the answer; a larger depth is cut to this and said so.
+MAX_CALL_DEPTH = 5
+
+#: The ``query_graph`` patterns that take ``depth``.
+DEPTH_PATTERNS = ("callers_of", "callees_of")
+
 #: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
 #: ``query`` command both take these, so a new one reaches both.
 QUERY_PATTERNS = {
@@ -503,3 +568,7 @@ QUERY_PATTERNS = {
     "file_summary": "Get a summary of all nodes in a file",
     "path_to": "Find how a given symbol or file reaches another",
 }
+
+# ``extra`` key of a File node: a hash of what parsing the files that import it
+# can depend on. See ``CodeParser._interface_fingerprint``.
+INTERFACE_KEY = "interface"

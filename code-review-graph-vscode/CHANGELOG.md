@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Blast radius no longer follows the links from Markdown and RST sections to
+  the code they name, and never lists a doc section as impacted. A doc that
+  names code does not depend on it, so neither the doc nor other code it names
+  is impacted when that code changes. This matches the Python backend.
+- Builds with esbuild 0.28 instead of 0.20. Before 0.25, esbuild's serve mode
+  let any web page read what it served. The extension never used serve mode,
+  and esbuild is not shipped in it, but the old version is gone from the lock.
+
 ## 0.4.0 - 2026-11-10
 
 ### Changed

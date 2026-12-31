@@ -665,8 +665,10 @@ REVIEWED_RUNTIME_PROGRAMS = {
     ("daemon.py", "_start_watcher"),  # code-review-graph watch
     ("daemon.py", "_initial_build"),  # code-review-graph build
     ("doctor.py", "_run_quietly"),  # code-review-graph --version, uv tool list
+    ("hook_update.py", "start_sync_update"),  # this Python: hook-sync --foreground
     ("multi_worktree.py", "start"),  # code-review-graph serve
     ("parser.py", "_run_parser_load_probe"),  # python -c, the grammar load probe
+    ("pending_updates.py", "start_background_update"),  # code-review-graph update
     ("plugin_server.py", "_start"),  # python -m code_review_graph.plugin_server --index
     ("skills.py", "_detect_opencode_major_version"),  # opencode --version
     ("assets/code-review-graph/scripts/crg_readonly.py", "main"),  # code-review-graph

@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from .doc_links import DOC_LANGUAGES, DOC_SECTION_KIND
 from .graph import GraphStore, _sanitize_name, identifier_words
 from .migrations import (
     FTS_STATE_METADATA_KEY,
@@ -65,6 +66,7 @@ _NAME_EXACT_COVERAGE_BOOST = 2.0
 # two-line stub in tests/ could outrank the implementation. Rank test symbols
 # below production ones unless the caller is actually asking about tests.
 _TEST_RANK_PENALTY = 0.4
+_TEST_NODE_SQL = "(COALESCE(nodes.is_test, 0) != 0 OR nodes.kind = 'Test')"
 _TEST_INTENT_WORDS = frozenset({
     "test", "tests", "tested", "testing", "spec", "specs", "fixture",
     "fixtures", "mock", "mocks", "stub", "stubs", "coverage",
@@ -75,6 +77,11 @@ _TEST_INTENT_WORDS = frozenset({
 # path alone. Rank JSON files and paths below code unless the caller asks for
 # them: by kind, by a ``$`` path, or by naming a ``.json`` file.
 _JSON_RANK_PENALTY = 0.25
+
+# A Markdown or RST heading shares words with the code it describes: "Build
+# the graph" matches ``build_graph`` as well as the function does. Rank doc
+# sections below code unless the caller asks for them with kind="DocSection".
+_DOC_RANK_PENALTY = 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -748,13 +755,15 @@ def _fts_column_weights(conn: sqlite3.Connection) -> str:
     return ", ".join(f"{weight:.1f}" for weight in weights)
 
 
-def _fts_search(
+def _fts_window(
     conn: sqlite3.Connection,
-    query: str,
+    expressions: list[str],
     limit: int = 50,
     kind: str | None = None,
     skip_json: bool = False,
-) -> list[tuple[int, float]]:
+    skip_docs: bool = False,
+    skip_tests: bool = False,
+) -> tuple[list[tuple[int, float]], str]:
     """Run an FTS5 BM25 search against the nodes_fts table.
 
     Tries each expression from :func:`build_fts_queries` in turn and returns
@@ -763,20 +772,21 @@ def _fts_search(
     rows of another kind neither use up *limit* nor count as an answer. Without
     *kind*, ``_UNSEARCHED_KIND`` rows are left out there for the same reason.
     With *skip_json*, JSON rows are left out, so an expression that matches
-    only JSON falls through as it did before JSON was indexed.
+    only JSON falls through as it did before JSON was indexed. *skip_docs*
+    does the same for Markdown and RST rows.
+    With *skip_tests*, nodes marked as tests are left out.
 
-    Returns list of ``(node_id, bm25_score)`` tuples. The BM25 score is
+    Returns the rows and the expression that matched. The BM25 score is
     negated so higher = better (FTS5 returns negative BM25).
     """
-    expressions = build_fts_queries(query)
     if not expressions:
-        return []
+        return [], ""
 
     try:
         weights = _fts_column_weights(conn)
     except sqlite3.OperationalError as exc:
         logger.warning("FTS5 index unavailable: %s", exc)
-        return []
+        return [], ""
 
     # The weights are floats formatted from a module constant, never from the
     # query, so there is no user-controlled text in this statement. The MATCH
@@ -795,6 +805,10 @@ def _fts_search(
         filters = (_UNSEARCHED_KIND,)
     if skip_json:
         conditions.append("nodes.language IS NOT 'json'")
+    if skip_docs:
+        conditions.append("COALESCE(nodes.language, '') NOT IN ('markdown', 'rst')")
+    if skip_tests:
+        conditions.append(f"NOT {_TEST_NODE_SQL}")
     if len(conditions) > 1:
         # CROSS JOIN keeps the full-text index as the outer loop.
         sql = (  # nosec B608
@@ -813,11 +827,11 @@ def _fts_search(
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as e:
             logger.warning("FTS5 search failed for %r: %s", expression, e)
-            return []
+            return [], ""
         if rows:
             # bm25() is negative (lower = better); negate for consistency.
-            return [(row[0], -row[1]) for row in rows]
-    return []
+            return [(row[0], -row[1]) for row in rows], expression
+    return [], ""
 
 
 # ---------------------------------------------------------------------------
@@ -959,42 +973,64 @@ def _has_json_intent(query: str, kind: Optional[str]) -> bool:
     )
 
 
-def _fts_search_past_json(
-    conn: sqlite3.Connection,
-    query: str,
-    results: list[tuple[int, float]],
-    limit: int,
-    kind: Optional[str] = None,
-) -> list[tuple[int, float]]:
-    """Add the best other matches when JSON rows take places in a full window.
-
-    On next-i18next, six ``translation.json`` files filled the window for
-    "translation" and pushed ``appWithTranslation`` out of the results. The
-    other rows are fetched on their own, up to *limit* of them, and merged in
-    by score, so no number of JSON rows ahead of the code can hide it.
-    """
-    if len(results) < limit:
-        return results
-    ids = [node_id for node_id, _ in results]
-    json_rows = 0
+def _window_contains(
+    conn: sqlite3.Connection, rows: list[tuple[int, float]], condition: str,
+) -> bool:
+    """Check a fixed node predicate in batches below SQLite's parameter limit."""
+    ids = [node_id for node_id, _ in rows]
     for start in range(0, len(ids), 450):
         batch = ids[start:start + 450]
         placeholders = ",".join("?" for _ in batch)
-        json_rows += conn.execute(
-            "SELECT count(*) FROM nodes WHERE language = 'json' "  # nosec B608
-            f"AND id IN ({placeholders})",
+        if conn.execute(
+            f"SELECT 1 FROM nodes WHERE ({condition}) "  # nosec B608
+            f"AND id IN ({placeholders}) LIMIT 1",
             batch,
-        ).fetchone()[0]
-    if not json_rows:
-        return results
-    seen = set(ids)
-    others = [
-        row for row in _fts_search(conn, query, limit=limit, kind=kind, skip_json=True)
-        if row[0] not in seen
-    ]
-    if not others:
-        return results
-    return sorted(results + others, key=lambda row: row[1], reverse=True)
+        ).fetchone():
+            return True
+    return False
+
+
+def _fts_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = 50,
+    kind: str | None = None,
+    skip_json: bool = False,
+    *,
+    expand_json: bool = False,
+    expand_docs: bool = False,
+    expand_tests: bool = False,
+) -> list[tuple[int, float]]:
+    """Keep JSON, documentation and test hits alongside candidates they crowded out."""
+    expressions = build_fts_queries(query)
+    rows, matched = _fts_window(conn, expressions, limit, kind, skip_json)
+    if not rows or len(rows) < limit:
+        return rows
+
+    window = rows
+    # Search past all lower-ranked content together. Preserve the matched
+    # expression from this window when it is itself filled with tests.
+    if (
+        (expand_json and _window_contains(conn, window, "nodes.language = 'json'"))
+        or (expand_docs and _window_contains(conn, window, "nodes.language IN ('markdown', 'rst')"))
+    ):
+        window, matched = _fts_window(
+            conn, expressions, limit, kind, skip_json=skip_json or expand_json,
+            skip_docs=expand_docs,
+        )
+
+    candidates = dict(rows)
+    candidates.update(window)
+    if expand_tests and len(window) == limit and _window_contains(conn, window, _TEST_NODE_SQL):
+        # A partial source match must never displace a test matching all terms.
+        sources, _ = _fts_window(
+            conn, [matched], limit, kind, skip_json=skip_json or expand_json,
+            skip_docs=expand_docs, skip_tests=True,
+        )
+        candidates.update(sources)
+    if len(candidates) == len(rows):
+        return rows
+    return sorted(candidates.items(), key=lambda row: row[1], reverse=True)
 
 
 def hybrid_search(
@@ -1048,21 +1084,23 @@ def hybrid_search(
     fts_results: list[tuple[int, float]] = []
     emb_results: list[tuple[int, float]] = []
 
-    # Try FTS5 search
+    query_words = identifier_words(query)
+    test_intent = kind == "Test" or bool(
+        {word.lower() for word in query_words} & _TEST_INTENT_WORDS
+    )
+    json_intent = _has_json_intent(query, kind)
     try:
-        fts_results = _fts_search(conn, query, limit=fetch_limit, kind=kind)
+        fts_results = _fts_search(
+            conn, query, limit=fetch_limit, kind=kind,
+            expand_json=not json_intent, expand_docs=kind != DOC_SECTION_KIND,
+            expand_tests=not test_intent,
+        )
     except Exception as e:
         logger.warning("FTS5 unavailable, will use fallback: %s", e)
 
-    # Try embedding search
     emb_results = _embedding_search(
         store, query, limit=fetch_limit, model=model, provider=provider, kind=kind,
     )
-
-    # JSON rows rank below code (``_JSON_RANK_PENALTY``), so they must not use
-    # up the window that code would otherwise fill, whatever the kind filter.
-    if fts_results and not _has_json_intent(query, kind):
-        fts_results = _fts_search_past_json(conn, query, fts_results, fetch_limit, kind)
 
     # ------ Phase 2: Merge via RRF or fallback ------
     if fts_results or emb_results:
@@ -1096,15 +1134,6 @@ def hybrid_search(
     context_set = (
         {normalize_file_path(p) for p in context_files} if context_files else set()
     )
-
-    query_words = identifier_words(query)
-
-    # Asking for kind="Test", or using a word like "spec" or "fixture", means
-    # test code is what was wanted; do not push it down in that case.
-    test_intent = kind == "Test" or bool(
-        {w.lower() for w in query_words} & _TEST_INTENT_WORDS
-    )
-    json_intent = _has_json_intent(query, kind)
 
     # Batch-fetch all candidate nodes in one query
     candidate_ids = [node_id for node_id, _ in merged]
@@ -1161,10 +1190,12 @@ def hybrid_search(
             boost *= 1.5
         if row["language"] == "json" and not json_intent:
             boost *= _JSON_RANK_PENALTY
+        if row["language"] in DOC_LANGUAGES and kind != DOC_SECTION_KIND:
+            boost *= _DOC_RANK_PENALTY
 
         if not test_intent:
             row_keys = row.keys()
-            is_test = bool(row["is_test"]) if "is_test" in row_keys else False
+            is_test = node_kind == "Test" or ("is_test" in row_keys and bool(row["is_test"]))
             if not is_test and file_path:
                 # The graph stores absolute paths, so without the root only
                 # file names count and tests/helpers.py reads as production.

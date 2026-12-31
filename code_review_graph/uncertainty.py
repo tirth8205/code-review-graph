@@ -640,14 +640,40 @@ def empty_query_confidence(
         return None
 
 
+def rename_not_found_confidence(
+    store: GraphStore, root: Path, old_name: str, node: Any | None,
+) -> str | None:
+    """Return the marker for a rename preview that found nothing, or ``None``.
+
+    *node* is the symbol *old_name* names in the graph. When there is one, the
+    preview failed because its definition is not where the graph says, so the
+    graph is stale whatever the file times and commits suggest.
+    """
+    if node is None:
+        return empty_query_confidence(store, root, "rename", old_name, None)
+    return _interpolated(
+        "graph is stale: the definition is no longer where the graph has it in ",
+        Path(node.file_path).name,
+        f"; {_UPDATE_HINT}",
+    )
+
+
 def empty_impact_confidence(
     store: GraphStore,
     root: Path,
     changed_files: list[str],
     resolved_files: list[str],
     language: str | None = None,
+    *,
+    subject: str = "changed files",
+    unresolved_call_sites: int = 0,
 ) -> str | None:
-    """Return the marker for an empty ``get_impact_radius`` blast radius."""
+    """Return the marker for an empty ``get_impact_radius`` blast radius.
+
+    *subject* names what the radius started from: ``"changed files"``, or
+    ``"targets"`` when it started from symbols. Unresolved sites match a seed
+    by name only. They can weaken a zero without proving a dependency.
+    """
     try:
         if not resolved_files:
             unknown = changed_files[0] if changed_files else ""
@@ -661,18 +687,41 @@ def empty_impact_confidence(
         if gap:
             return _bounded(gap)
 
+        if unresolved_call_sites:
+            sites = "site matches" if unresolved_call_sites == 1 else "sites match"
+            return _bounded(
+                f"{unresolved_call_sites} unresolved call {sites} a symbol by name only. "
+                "This 0 may be incomplete."
+            )
+
         if current:
             return _bounded(
-                "changed files are indexed and the graph is current, so this "
+                f"{subject} are indexed and the graph is current, so this "
                 "0 is a real absence"
             )
         return _bounded(
-            "changed files are indexed and nothing depends on them; graph "
+            f"{subject} are indexed and nothing depends on them; graph "
             "currency unverified"
         )
     except Exception:
         logger.debug("Could not compute empty-impact confidence", exc_info=True)
         return None
+
+
+def ambiguous_targets_note(target: str, count: int, others: int = 0) -> str:
+    """Say a symbol name matches several nodes, so no radius was worked out.
+
+    A radius from the wrong one of two same-named symbols looks just as
+    certain as the right one, so the impact tool lists the candidates instead
+    of picking. *others* counts the further targets that are just as unclear.
+    """
+    more = f"; {others} more target(s) unclear" if others > 0 else ""
+    return _bounded(_interpolated_target(
+        "'",
+        target,
+        f"' matches {count} symbols{more}, so no radius was guessed; "
+        "pass a qualified_name from candidates",
+    ))
 
 
 def guessed_calls_confidence(split: dict[str, int] | None) -> str | None:

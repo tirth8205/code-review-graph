@@ -4,20 +4,426 @@
 
 ### Added
 
-- Local plugins that add Code Review Graph to an AI app, for Macs with Apple
-  silicon. Python is included and there is no account. The index stays on your
-  Mac, the plugin makes no network requests, and a macOS window asks which
-  repositories the app may read. Files that usually hold secrets, such as
-  `.env`, are left out of its answers. Each app's plugin is listed on its own.
+- A short answer form, `detail_level="terse"`, for `query_graph_tool` and
+  `semantic_search_nodes_tool`, and `--detail-level terse` for the `query` and
+  `search` commands. Each hit is one row, `<path>:<line>  <name>`: the file's
+  path from the repository root, the line, and the name without its file
+  part, such as `pkg/core.py:9  entry`. The path is always the file of the
+  node the row names, so `<path>::<name>` from a row (or the path alone, for
+  a file's row) can be sent back as a target. A name with no node, such as
+  a call to `len`, shows where it is used and ends in `(unresolved)`, so it
+  is never taken for a symbol of the same name in that file. For
+  `callers_of` and `references_to` the line is the call site. For
+  `callees_of` and `imports_of` the row is where the node called or imported
+  starts, so a node called or imported more than once is one row, and the
+  summary says how many repeats were dropped. An ambiguous
+  target lists its candidates the same way. A control character in a path is
+  shown as a `\u{...}` escape, not dropped, so a row never names another file.
+  The command prints only the rows
+  on stdout and its notes on stderr. With `--detail-level terse`, `query` exits 3 when the
+  target means more than one symbol, `query` and `search` exit 4 when nothing
+  matched, and an error answer exits 1. `minimal` and `standard` answers, and
+  their exit codes, do not change.
+- Markdown (`.md`, `.markdown`, `.mdx`) and reStructuredText (`.rst`) files are
+  indexed: each heading becomes a `DocSection` node. A section links to code
+  only when it writes a name as inline code and that name means exactly one
+  function, class or type outside test files, such as `` `build_index()` ``,
+  `` `GraphStore.get` `` or ``:func:`pkg.core.build_index` ``, or a file path
+  such as `` `pkg/core.py` `` that ends the path of exactly one code file.
+  Plain words
+  (unless written as a bare call such as `` `tokenize()` ``), common words
+  such as `get`, names that fit more than one symbol, names in code blocks
+  and release notes link nothing. `detect-changes`, `detect_changes_tool` and
+  the rename preview of `refactor_tool` list the sections that name a
+  changed, deleted or renamed symbol (or a file the change deleted or moved)
+  under `doc_sections`, so a stale doc is
+  caught in review. Applying a rename leaves docs alone. Doc sections stay
+  out of impact results (in the VS Code extension too), dead-code checks,
+  communities, hubs, gaps and embeddings, and search ranks them below code.
+  An update checks only the docs it stored and the sections that name a
+  symbol or file it added or removed. Doc links are not counted as coupling
+  in `detect-changes --details`. Lines, headings and sections are read only up
+  to a fixed size, and each name is matched in one lookup, so neither a huge
+  doc nor many symbols with one name can stall a build. Set `CRG_DOC_LINKS=0`
+  to turn this off. Run `build` once to index the docs of an existing graph.
+  The graph schema stays at 15.
+- `eval --real-agent` asks a real model the same review questions twice, once
+  with only file tools and once with crg's MCP tools as well, and reports
+  tokens, their cost, time and an answer score for each, and how long the
+  graph took to build (not the clone, which both need). Questions where crg
+  scored lower are listed as losses.
+  It is opt-in and paid: it needs the flag and an API key in
+  `ANTHROPIC_API_KEY`, is not part of `eval --all`, and will not run in CI.
+  The default model is `claude-sonnet-5-5`; `--model` picks another. The
+  questions and scoring are in `code_review_graph/eval/rubrics/real_agent.yaml`,
+  and `docs/REPRODUCING.md` says how to run it and what it costs.
+- `build` and `update` end with a short summary, and
+  `build_or_update_graph_tool` returns it as `build_summary`. It says how many
+  source files no parser reads, with the top extensions; names up to five
+  files that were slow to parse or large, each with its time, its size and
+  the exact line that skips it in `.code-review-graphignore`; and says when the
+  repository is so small that the graph adds little. It shows only when it has
+  something to say. `detail_level="minimal"` gives it as one text string. The
+  build does no extra reads for it.
+- `get_impact_radius_tool` and `impact` can start from symbols, not only
+  files: pass `targets` (`--targets` on the command line) with qualified names
+  or plain names, up to 50. A class brings its methods, and a symbol that is
+  all of its file gives the same radius as the file. A plain name that several
+  symbols share, or that none has, is not guessed: the answer lists the
+  candidates for it, with a short `confidence` note, and works out no radius.
+  `query_graph_tool` `callers_of` and `callees_of` (and `query --depth`) take
+  `depth`, from 1 (the default, as before) to 5, to list callers of callers.
+  Past the first hop each node gets one row, at its nearest hop, so a cycle
+  ends the walk, and at most 100 rows are shown. The server instructions and
+  hints now send "what breaks if X changes" to `targets`.
+- A patch release every 1 to 2 weeks when fixes have merged (`docs/RELEASING.md`).
+- The graph now records which parser built it: a parser epoch, the
+  tree-sitter-language-pack version and the code-review-graph version, in the
+  metadata table (no schema change). When the epoch or the grammars change,
+  the next plain `update` parses every file again, once, and rebuilds flows
+  and communities. `update --skip-flows`, which editor hooks run, leaves it
+  to the next plain one. `update` leaves it to `build` when the last full
+  build says it would take more than 15 seconds (`CRG_REPARSE_MAX_SECONDS`),
+  so a commit hook does not wait long, or when `forget` dropped files that a
+  full build would bring back. A new code-review-graph version alone never
+  causes a re-parse. A file that another copy, with another parser, updated
+  is parsed again on the next `update`, unless `forget` dropped it. A file
+  that fails to parse keeps its rows and is parsed again when it changes. A
+  graph built before this, or built or updated since by an older release, has
+  no record: `update` leaves it as it is, and `status`, `doctor` and
+  `list_graph_stats_tool` ask for one `build`. `update` never warns about any
+  of this, so hooks stay quiet. `status --json`, `doctor --json` and
+  `list_graph_stats_tool` have a new `parser` object.
 - The MCP server sends the project's logo, for clients that show one.
 
 ### Changed
 
+- `update`, the hooks and `watch` are much faster after an edit inside a
+  function in Python, JavaScript, TypeScript, Go or Rust. They no longer
+  parse again the files that import the edited one, since nothing those files
+  can see has changed. In a graph you already have, this starts with the second
+  edit of a file. With Jedi enrichment on, or when an importer holds a call
+  Jedi resolved in an earlier `build --enrich`, the importers are still parsed
+  again, as Jedi reads function bodies.
+- The git hooks now update the graph in the background, so a commit, branch
+  switch, merge, pull or rebase no longer waits for it. They run the new
+  hook-only command `hook-sync`, which starts the update on its own at low
+  priority (`nice` on Linux and macOS, below normal on Windows), writes what
+  it did to `hook-sync.log` in the graph's folder, and stops after
+  `CRG_HOOK_TIMEOUT` seconds when you set it. Each update covers flows and
+  communities too, as `update` does. The `post-checkout`, `post-merge` and
+  `post-rewrite` hooks return at once. The `pre-commit` hook waits 5 seconds
+  at most before it shows the risk summary: a quick update is in the summary,
+  and a slow one goes on after the commit, and the hook says so. Hooks that
+  fire back to back run one update, with at most one more waiting, on Windows
+  too. An update runs again when HEAD or your files change while it runs, so
+  an edit that the edit hook skipped meanwhile is not lost. On Linux and
+  macOS it also waits for any other update of the graph rather than skip;
+  Windows has no such lock, so there an edit hook or `watch` can still write
+  at the same time.
+  The update does not run when `.code-review-graph` is a link, and it does
+  not use a log or lock file that is a link.
+  Run `install` again to switch hooks from older releases; `install`,
+  `uninstall` and `doctor` still know those, and `doctor` now warns when the
+  last background update failed or was stopped.
 - Python 3.11 or newer is now required. Python 3.10 reached end of life in
   October 2026. `uv.lock` now holds one copy each of Pillow, filelock and
   dnspython, the newest it had. MCP entries and hooks that 2.4.0.1 wrote on
   Python 3.10 are still known to `install`, `uninstall` and `doctor`; run
   `install` again from Python 3.11 or newer to rewrite them.
+- `detect-changes` and the affected-flows tool answer much faster when many
+  flows run through the changed files.
+- Large SQL files, such as schema dumps, migrations and Oracle packages, parse
+  faster: line numbers no longer reread the file from the start for each
+  statement.
+- The CLI and GitHub Action show the extra cost when graph context exceeds
+  the baseline. Reports add `extra_tokens` and `extra_percent` in that case
+  and keep savings nonnegative for existing clients and history readers.
+
+### Fixed
+
+- In a repository with ReScript files, imports and calls in other languages
+  no longer point at a `.res` file of the same name. A Python `import Config`
+  or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
+  once to drop links of this kind already in your graph.
+- A path given to a review matches only whole parts of a stored path, so
+  `core.py` no longer picks up `score.py`. An empty path is listed as
+  unmatched instead of counting every file as changed.
+- When `Box` and `Box<T>` share a C# file, `update` now links `new Box()` as
+  a new build does. Removing `Box` no longer links the call to `Box<T>` with
+  confidence 1.0, and removing `Box<T>` or swapping the two gives the same
+  link and confidence as a new build.
+- With an explicit `changed_files` list, `detect_changes_tool` and
+  `get_minimal_context_tool` no longer score edits and deletions from other
+  files in the same working tree.
+- Change reviews now keep edits with the right file when Git quotes a name
+  with a space, such as `café menu.py`, or when edited lines look like Git
+  diff headers.
+- Python calls on a value typed `None | Pool`, `Union[Pool, None]` or
+  `t.Union[Pool, None]` now link to `Pool`, for a parameter, a local, a field
+  or a return value alike. A union of two classes, such as `Pool | Spare`, no
+  longer links to the first one. Run `build` once to fix a graph already
+  stored (#1303).
+- Search no longer loses a function when tests that share its name fill the
+  first page of matches. A test that matches every word still ranks above a
+  function that matches only some of them, and a search that asks for tests
+  still gets them first (#419).
+- Changes to a PostgreSQL procedure with a dollar-quoted body now point to
+  the right name even in `app."run.batch"`. Comments and strings inside the
+  body that say `CREATE PROCEDURE` no longer add procedures to the graph.
+- A plain Python call inside a method, such as `sorted(xs)` in
+  `Report.sorted` or an imported `ip_address(...)` in `Peer.ip_address`, no
+  longer links to a method of the same name, so the method no longer seems to
+  call itself. Python never looks a bare name up in the class body from a
+  function. A function nested in the method, and a call written in the class
+  body, still link as before. (#1333)
+- Running from a folder under a Git-backed home directory no longer
+  installs into or uses a graph for the home dotfiles repository (#1255).
+  The edit and session hooks leave that repository alone there too, unless
+  the session started in the home folder itself. The Claude Code session hook
+  now runs `status` with no `--repo`, so it reports the folder's own graph;
+  run `install` again to get the new hook. `serve --multi-worktree` started
+  there stops with an error, unless `--repo` or `CRG_REPO_ROOT` names the root.
+- In Python, JavaScript and TypeScript, a call on a parameter or local
+  variable that has the same name as an imported or file-level function no
+  longer links to that function (#1355). The call stays unresolved. When a
+  nested function or class of that name hides it, the call links to the
+  nested one. When a function imports the name itself, the call links to what
+  that import names, not to the file's own import or function of that name. It
+  stays unresolved when that is outside the repository. In JavaScript and
+  TypeScript, a default value such as `value = skip()` calls the parameter
+  `skip`, not an import of that name. A parameter's decorator, such as
+  `@body() body`, still calls the import.
+  Files take this up when they next change, or on a full build.
+- A `write.lock` that is a link, or has a second name, is no longer opened.
+  Taking the graph's write lock used to empty the file the link pointed to,
+  and a repository can ship that file in `.code-review-graph`. The command now
+  logs a warning and puts a plain lock file in its place, so the lock still
+  works.
+- A bare method call in a Java or Swift class, or a Swift `self.` call, no
+  longer links to an unrelated method declared earlier in the same file. It
+  still finds a Java default method, a Swift protocol extension method and a
+  method brought in by `import static` (#1376).
+- C# calls through `?.` and `///` summaries are in the graph again on a new
+  install, which brings tree-sitter-c-sharp 0.25. It reads both in another
+  shape, so they were left out. The next `update` reads every C# file again to
+  pick this up in a graph you already have.
+- Change reviews no longer list every function in an edited file when your git
+  config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
+  `color.diff=always` or `diff.interHunkContext`.
+- In TypeScript and TSX, calls like `m.get()` on a `Map`, `xs.map()` on an
+  array, or a call on a `const` made with `new`, no longer point to a
+  same-named method of an unrelated imported class (#1378). The parser epoch
+  is now 2, so the next `update` parses every file again once.
+- Change reviews now find the changed and removed functions when the graph's
+  root is a subfolder of the git repository, such as one service of a monorepo.
+  They used to report no changed functions and a risk of 0.00. Risk scores for
+  such a graph now also count how often each file changes (#594).
+- When parsing a file without a project root, a Git or SVN checkout in your
+  home folder no longer makes unrelated files there import targets (#1255).
+- Dollar-quoted PostgreSQL procedures include their body lines in the
+  graph, so edits inside the body can be attributed to the procedure.
+- When a wiki page cannot be read, the debug log says why but no longer
+  repeats the page name the caller asked for, or its path.
+- The release gate's corpus check passes again, and can catch lost edges on
+  newtonsoft-json. There the C# `new T()` and `?.` calls and the xUnit and
+  MSTest test attributes added about 23% more edges on purpose, so a later
+  drop of up to a quarter still sat inside the band of the old baseline. On
+  fastapi, its 1,484 Markdown files are now indexed, which put its file and
+  node counts out of band. Both baselines are re-recorded; the time budgets
+  keep their old values.
+- SQL tables, views and functions keep dots and escaped quotes inside a quoted
+  name. Tables named `"sale.total"` and `"refund.total"` in the same file no
+  longer collapse into one graph node (#744). Tables quoted with backticks do
+  the same, so `` `my.table` `` is no longer stored as `table`.
+- A rename preview that finds nothing now says whether the graph is empty, out
+  of date or has no such name, as graph queries already did (#1329).
+- An empty impact report now warns when unresolved calls match a changed
+  symbol by name and the graph may have missed a dependent (#1322).
+- If an importer could not be read after an export was renamed, the next
+  update retries it even with an empty diff. Callers can now reappear in
+  the graph without another edit or a full rebuild.
+- `update` now runs the call and reference resolvers for a changed file whose
+  extension has capital letters, such as `Item.CS`, `Item.PHP` or `vars.TF`, as
+  `build` does. Before, code that was already in the graph stayed unlinked from
+  what such a file added (#1358).
+- An edit saved while another update holds the write lock is no longer lost.
+  A hook, `build`, `update` or watch write that stands down now leaves a note
+  in the data directory (`pending-update.<pid>.<random>.json`) naming the
+  changed files, or asking for a rescan. An edit to an ignore file or a
+  manifest always asks for a rescan, so the new rules apply, and so does a
+  file the graph does not hold yet, so Git-ignored and install files stay
+  out, and a file name with a backslash. Before the running write lets go of
+  the lock it runs one more update for all the notes at once, up to three
+  times, then starts one `update` in the background for any still waiting.
+  An update for named files keeps the commit the graph was built at, so a
+  commit that lands meanwhile is still found by the next update. A note is
+  deleted only after its update, so one left by a killed process is read next
+  time. At most 100 notes are kept, and a note that is older than an hour,
+  dated in the future or cannot be read counts as a rescan. `postprocess`,
+  `embed` and `forget` run that update once they finish. The skip message now
+  says `left a note`, and MCP results carry `pending_noted`, `pending_passes`,
+  `pending_background` and `pending_left`.
+- `update`, the git hooks and watch mode now re-parse the JS and TS files
+  whose imports a changed `tsconfig.json` or `jsconfig.json` (or a file it
+  extends), `package.json` or `pnpm-workspace.yaml` can move. Their
+  IMPORTS_FROM and CALLS edges used to point at the old place until a full
+  build. Only files the setting can reach are parsed again: those under its
+  folder, those whose `extends` chain reads it, and those that import the
+  package it names, plus the files that import those (up to two steps, as
+  for an edited file), so a call through a re-export such as an `index.ts`
+  follows too. A change the import lookup does not read, such as a new
+  script or `strict`, re-parses nothing. The graph keeps what it last saw of
+  each setting, and of each file a `tsconfig.json` extends, in the new
+  `js_import_settings` metadata key; the schema stays at 15. Every update
+  checks those files, so an edit undone before a commit, or a deleted file
+  put back with `git checkout`, is followed too. A setting file over 1 MiB,
+  or a `pnpm-workspace.yaml` with YAML aliases, is not read for this: any
+  edit to it counts as a change. A setting file that cannot be read never
+  stops a build or update. A tsconfig `extends` chain is followed for 64
+  steps at most.
+  On a graph built before this release, the first update that sees a
+  setting change re-parses all it reaches once (every JS and TS file for the
+  root `package.json`); run `build` to skip that.
+- A JS or TS file that only re-exports (`export { x } from "./x"`,
+  `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
+  `import` has. `importers_of` lists such a barrel. An update that changes
+  the module parses the barrel again, and one that changes an import
+  setting also reaches the files that import through the barrel. Before, a
+  call through two barrels could keep its old target until a full build.
+  When an edit reaches more than 500 files, the files that use the edited
+  one directly are kept before those one step further away. Files parsed
+  before this release get the edge when they are next parsed; run `build`
+  to add it everywhere at once.
+- Python: when a method or class is written twice in the same block, the
+  later one now gives a call its return type, as Python does. So
+  `conn = self.make()` links `conn.urlopen(url)` to the class the later
+  `make` returns; before, the call stayed a bare `urlopen`. Two definitions
+  in the branches of an `if` or `try` still type nothing unless they agree.
+  Run `build` to pick this up in a graph you already have (#1297).
+- The `impact_accuracy` co-change mode now starts from a changed file the
+  graph holds code for, not the first changed file by name. That file was
+  often a changelog or a docs page with no nodes, so the commit scored 0
+  whatever the graph knew. Markdown and RST docs never count as the seed.
+  A commit with no such file is marked `no_seed` and counted, never scored.
+- Python: a receiver typed with the built-in `type[Pool]` now links its calls
+  to `Pool`, as `Type[Pool]` already did, also when quoted, with `| None` or
+  inside `Optional[...]` (#1302).
+- Calls on typed receivers now keep letters from any script in the class
+  name, with their accents and vowel signs. A parameter typed `Café` used to
+  reach methods on `Caf`. A Java parameter typed `com.acme.other.Élan` now
+  reaches that package's `Élan`, not the one beside the caller.
+- PHP: `App::make(X::class)` and `App::makeWith(X::class, ...)` count as a
+  Laravel container lookup only when `App` there is Laravel's facade:
+  `\App`, `use App;`, `use Illuminate\Support\Facades\App` (under any
+  name), or a plain `App` in a file with no namespace. A repo's own `App`
+  class, or another class imported as `App`, no longer pins the call on the
+  result to `X` (#1304). Run `build` to drop the old edges from a graph you
+  already have.
+- A Go call on a struct that embeds a standard-library type, such as
+  `s.Lock()` on a `struct { sync.Mutex }`, no longer links to an unrelated
+  repository method of the same name; it stays unresolved. A method that
+  comes from a repository type one level deeper, or through an alias, is
+  still found. A call on a method's own receiver now finds the receiver
+  type's methods in every file of its package. Files parsed before this
+  release are marked when they are next parsed; run `build` to mark them all
+  at once.
+- In Python, a method called on an instance of a subclass now links to the
+  base class that defines it. `manager = PoolManager()` followed by
+  `manager.request()`, where `request` is defined on `PoolManager`'s base
+  class, stayed unresolved, so `callers_of` missed it and `dead-code` could
+  report the base method as dead. When two classes share the subclass's name
+  and the file that defines it is not known, the call is left as before. Run
+  `build` once to relink calls already stored (#1261).
+- `build` starts over when a graph opens but is damaged further in. Before,
+  `build` and `update` ended in a traceback on every run until you deleted the
+  file. Other commands now print one line that says how to fix it, and leave the
+  file alone.
+- On a slow or busy machine a build could leave out every file of a language,
+  because its parser had only 5 seconds to load. It has 20 now, and the warning
+  names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
+  still cannot be loaded, `update` keeps what the graph holds for the changed
+  files and reports them, instead of removing them from the graph. That holds
+  too when the file still gave a part result: a SQL file, or a Vue, Svelte or
+  notebook file whose script or cell grammar did not load. A file that is new
+  to the graph is stored with that part result, as `build` stores it. A file
+  whose own grammars loaded is still stored when only a file it imports cannot
+  be read.
+  `watch`
+  logs such a file and keeps running, and later updates do not try it again
+  only because it failed.
+- `detect-changes` and the review tools now count a decorator, attribute or
+  template header as part of the definition below it. A diff that only dropped
+  `@login_required`, moved a route or edited `#[cfg(...)]` used to report no
+  changed function and no risk in Python and Rust, and the same went for
+  TypeScript methods and exported classes, Dart and C++ templates. Adding or
+  removing a whole decorated function still marks only that function, even
+  when git puts the hunk on the next function's decorator. The parser epoch
+  is now 2, so the next `update` parses every file again; on a large graph,
+  or one with no parser record, run `build` once.
+- JavaScript and TypeScript: a call through a default import goes to the
+  function or class behind it, whatever name the importing file gives it. With
+  `import run from "./handler"` and `export default function createHandler()`,
+  the call went to `handler.ts::run`, which either does not exist or is another
+  export. `export { createHandler as default }`, `export { default } from` and
+  `export { default as run } from` are followed as well. A default export
+  without a name, such as `export default () => 1`, stays unresolved, even when
+  the module also exports a function with the importing file's name.
+  `export *` never passes on a default export, and a module object exported
+  as default (`import * as ns`, `require`) is not taken for one of its
+  functions. The parser epoch is now 2, so the next `update` parses every file
+  again once (on a large graph, `status` asks for one `build`).
+- Three kinds of call now reach the right target. A plain name in a Python
+  method's default value, annotation or decorator, such as
+  `def m(self, value=scale(3))`, means the method or nested class above it in
+  the class body. A JavaScript or TypeScript `var` in a class's static block no
+  longer hides an import from the function around the class. And
+  `export { default as run } from "./handler"` no longer leads to a `run` of
+  `handler` that its unnamed default export is not.
+- On Windows, `watch` and `crg-daemon` no longer close a file that is not
+  theirs after a watched folder is deleted. The folder's handle was closed
+  twice, and Windows could give its number to another file in between, such as
+  one being saved or the graph database, which then failed with "Bad file
+  descriptor".
+- `crg-daemon add` and `crg-daemon remove` no longer delete repos the daemon
+  is skipping right now, such as one on a drive that isn't mounted, from
+  `watch.toml`, and they keep your comments. `add` appends one `[[repos]]`
+  table and `remove` deletes only that repo's table. `add` also refuses an
+  alias such a repo already uses, and `remove` can remove it by alias or
+  path, so a repo whose folder is gone no longer stays in the file. If the
+  file can't be edited line by line, it is written out again and a warning
+  says its comments are gone.
+
+### Security
+
+- A cloned repository can no longer make code-review-graph write outside it
+  through a link in `.code-review-graph`. A committed `write.lock` linked to,
+  say, `~/.zshrc` used to have that file emptied and a PID written in it by
+  `build`, `update`, `watch`, the MCP build tool or a hook. Now the default
+  data folder is refused, with one `Error:` line that says what to remove,
+  when it is a link or Git tracks files in it, in any case of the name
+  (only `languages.toml` may be committed there). A link at `write.lock` is
+  replaced with a plain file, so the lock still works. A `graph.db`, or a
+  SQLite side file of it, that is a link is refused before SQLite opens it.
+  An old `.code-review-graph.db` that is a link or that Git tracks is left
+  where it is, and a new graph is built. A running `watch` stops, and says
+  why, if a checkout puts a link where its data folder was. The search hook
+  reads the graph where it really is, and only reads it. The history log,
+  the inner `.gitignore`, exports, saved notes and the install record are
+  never written through a link either. A folder you chose with `--data-dir`
+  or `CRG_DATA_DIR` may still be a link, but the files in it may not.
+- `serve --http` refuses a request that sends more than one `Host` or
+  `Origin` header. Before, the last copy won, so a foreign `Origin` followed
+  by a localhost one got through. A port written with digits that are not
+  ASCII, such as `²`, is now refused, where it used to crash the check in
+  `serve --http` and `visualize --serve`.
+
+### Internal
+
+- The C# test case for `global::GenericBase<int>` now compiles: the class is
+  no longer declared inside a namespace, which `global::` does not look in.
+- Windows CI now runs the C# namespace, dbt, multi-language and import tests.
+  Their assertions use the graph's forward-slash paths on every platform.
 
 ## [2.4.0.1] - 2026-12-15
 

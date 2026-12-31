@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -40,19 +40,24 @@ from .constants import (
     IMPACT_EDGE_DIRECTIONS,
     IMPACT_EDGE_WEIGHTS,
     IMPACT_SCORE_FLOOR,
+    IMPORT_REEXPORT_KEY,
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
     INHERITED_ENDPOINT_KEY,
     INHERITED_THROUGH_KEY,
+    LOCAL_IMPORT_MODULES_KEY,
     MAX_IMPACT_DEPTH,
     MAX_IMPACT_NODES,
+    SKIPS_CLASS_SCOPE_KEY,
     env_int,
     normalize_file_path,
     read_only_requested,
     release_os_memory,
 )
-from .errors import GraphStoreError, is_lock_error
+from .data_links import refuse_linked_database
+from .doc_links import DOC_CITE_KEY, doc_section_sql, is_doc_section
+from .errors import GraphStoreError, is_damage_error, is_lock_error
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -680,6 +685,22 @@ _GO_MAX_EMBED_DEPTH = 8
 _GO_CLOSED_KINDS = frozenset({"struct", "other"})
 
 
+class _GoEmbedLevel(NamedTuple):
+    """The types one depth of Go embedding adds, and what the graph cannot see.
+
+    ``types`` are the graph's own. ``hidden`` is an embedding the graph
+    cannot name: an alias, or a package it cannot place, whose methods may be
+    the repository's. ``standard`` is one from the standard library
+    (``sync.Mutex``), whose methods are not. One that is an interface
+    (``io.Reader``) may hold a repository value, but nothing says which, so
+    a call it may answer stays unresolved. See: #1292
+    """
+
+    types: set[tuple[str, str]]
+    hidden: bool
+    standard: bool
+
+
 class _GoTypes:
     """The Go types the graph declares, and the types each one embeds.
 
@@ -712,22 +733,22 @@ class _GoTypes:
         classes = {
             qualified for found in self._types.values() for qualified, _ in found
         }
-        # class node -> (target, package directory stamped on it) of each of
-        # its INHERITS edges
-        self._embeds: dict[str, list[tuple[str, Optional[str]]]] = {}
+        # class node -> (target, package directory stamped on it, whether it
+        # is from the standard library) of each of its INHERITS edges
+        self._embeds: dict[str, list[tuple[str, Optional[str], bool]]] = {}
         for row in conn.execute(
             "SELECT source_qualified, target_qualified, extra FROM edges "
             "WHERE kind = 'INHERITS'"
         ):
             if row["source_qualified"] in classes:
-                package_dir = _load_collision_extra(row["extra"]).get("go_package_dir")
+                extra = _load_collision_extra(row["extra"])
+                package_dir = extra.get("go_package_dir")
                 self._embeds.setdefault(row["source_qualified"], []).append((
                     row["target_qualified"],
                     package_dir if isinstance(package_dir, str) else None,
+                    extra.get("go_standard_library") is True,
                 ))
-        self._levels: dict[
-            tuple[str, str], list[tuple[set[tuple[str, str]], bool]]
-        ] = {}
+        self._levels: dict[tuple[str, str], list[_GoEmbedLevel]] = {}
 
     def declares(self, type_name: str, package_dir: str) -> bool:
         """Does the graph hold a defined type *type_name* in *package_dir*?"""
@@ -767,35 +788,41 @@ class _GoTypes:
 
     def promoted_from(
         self, type_name: str, package_dir: str,
-    ) -> list[tuple[set[tuple[str, str]], bool]]:
+    ) -> list[_GoEmbedLevel]:
         """The types whose methods a value of this type also has, by depth.
 
         Go takes a promoted method from the shallowest embedding that has
         it, so the first level that answers a call is the answer. Each level
-        also says whether it holds an embedding whose methods the graph does
-        not show: an interface, or a type the graph cannot name.
+        also says whether it holds an embedding the graph cannot name (an
+        alias, or a package it cannot place), and whether it holds one from
+        the standard library. See :class:`_GoEmbedLevel`.
         """
         key = (type_name, package_dir)
         if key not in self._levels:
-            levels: list[tuple[set[tuple[str, str]], bool]] = []
+            levels: list[_GoEmbedLevel] = []
             seen = {key}
             frontier = [key]
             for _ in range(_GO_MAX_EMBED_DEPTH):
                 level: set[tuple[str, str]] = set()
                 hidden = False
+                standard = False
                 for current in frontier:
                     for qualified, class_file in self._types.get(current, ()):
-                        for target, target_dir in self._embeds.get(qualified, ()):
+                        for target, target_dir, is_standard in self._embeds.get(
+                            qualified, (),
+                        ):
                             embedded = self._embedded(target, target_dir, class_file)
                             if embedded is None:
-                                hidden = True
+                                if is_standard:
+                                    standard = True
+                                else:
+                                    hidden = True
                             elif embedded not in seen:
                                 seen.add(embedded)
                                 level.add(embedded)
-                                hidden = hidden or not self.is_closed(embedded)
-                if not level and not hidden:
+                if not level and not hidden and not standard:
                     break
-                levels.append((level, hidden))
+                levels.append(_GoEmbedLevel(level, hidden, standard))
                 frontier = sorted(level)
             self._levels[key] = levels
         return self._levels[key]
@@ -957,6 +984,13 @@ _IMPACT_AOP_EXTRA_LIKE = '%"aop_resolved"%'
 _IMPACT_AOP_DIRECTION_CASE = (
     "CASE WHEN e.extra LIKE ? THEN ? ELSE COALESCE(p.direction, ?) END"
 )
+
+# Markdown and RST sections are left out of impact results: a doc that names a
+# symbol does not depend on it the way code does, and change reports list such
+# docs on their own (``doc_sections``). They are sinks, so leaving them out of
+# the answer is the same as never reaching them.
+_DOC_SECTION_N = doc_section_sql("n")
+_DOC_CITE_NEEDLE = f'"{DOC_CITE_KEY}"'
 
 
 def _impact_candidate_sql(resolution_guard: str) -> str:
@@ -1159,9 +1193,11 @@ def _is_unreadable_database(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
 
     A missing directory or a permission error also raises
     ``sqlite3.DatabaseError``; deleting the file would be wrong there, so
-    only SQLite's own corruption messages, or a file that does not carry the
-    SQLite header, count as corruption.
+    only SQLite's own corruption code or messages, or a file that does not
+    carry the SQLite header, count as corruption.
     """
+    if is_damage_error(exc):
+        return True
     message = str(exc).lower()
     if any(known in message for known in _CORRUPTION_MESSAGES):
         return True
@@ -1200,6 +1236,20 @@ def _has_incompatible_schema(db_path: Path, exc: sqlite3.DatabaseError) -> bool:
     return True
 
 
+def corruption_error(
+    db_path: str | Path, exc: sqlite3.DatabaseError
+) -> CorruptGraphDatabaseError | None:
+    """*exc* as a :class:`CorruptGraphDatabaseError`, or None when it is not damage.
+
+    For a file that opens and turns out to be damaged further in: SQLite reads
+    a page only when a statement needs it, so opening the graph proves little.
+    """
+    path = Path(db_path)
+    if is_lock_error(exc) or not _is_unreadable_database(path, exc):
+        return None
+    return CorruptGraphDatabaseError(path, exc)
+
+
 def discard_corrupt_database(db_path: str | Path) -> bool:
     """Delete an unusable graph database and its WAL sidecars.
 
@@ -1234,6 +1284,7 @@ class GraphStore:
         self.read_only = read_only_requested() if read_only is None else read_only
         conn: sqlite3.Connection | None = None
         try:
+            refuse_linked_database(self.db_path)
             if self.read_only:
                 if not self.db_path.is_file():
                     raise GraphStoreError(
@@ -2325,9 +2376,36 @@ class GraphStore:
         )
         self._conn.commit()
 
+    def set_metadata_many(self, items: dict[str, str]) -> None:
+        """Write several metadata keys at once, so no reader sees some without the rest."""
+        rows = list(items.items())
+        if self._conn.in_transaction:
+            # As set_metadata does: join what is open, and commit it all.
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", rows
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def get_metadata(self, key: str) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def count_file_nodes(self) -> int:
+        """How many files the graph holds (its ``File`` nodes)."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE kind = ?", ("File",)
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_repo_root(self) -> Optional[str]:
         """Absolute root of the repository this graph describes, if known.
@@ -2459,24 +2537,57 @@ class GraphStore:
         params = short + full + full + namespaces + namespaces
         return self._conn.execute(sql, params).fetchone() is not None
 
-    def get_direct_dependent_files(self, file_path: str) -> set[str]:
+    def get_direct_dependent_files(
+        self, file_path: str, *, through_reexports: bool = True,
+    ) -> set[str]:
         """Files that import *file_path* or point an edge at a node in it.
 
         One indexed query instead of one lookup per node in the file. The
         node edges counted are CALLS, IMPORTS_FROM, INHERITS and IMPLEMENTS;
-        *file_path* itself is never its own dependent.
+        *file_path* itself is never its own dependent. With
+        *through_reexports* false, a file that only re-exports *file_path*
+        (see ``IMPORT_REEXPORT_KEY``) is left out.
+
+        A call on a default export that has no name points at no node: it
+        keeps ``<file>::default`` under ``CLAIMED_ENDPOINT_KEY``. It counts
+        when that file is *file_path* or one that imports it, which may only
+        pass the default on.
         """
         norm_fp = normalize_file_path(file_path)
+        # The file's own File node is named by its path, so the second
+        # query sees import edges as well and needs the same filter.
+        skip_reexports = (
+            "" if through_reexports else
+            " AND NOT (COALESCE(e.extra, '') LIKE ? AND json_valid(e.extra) "
+            "AND json_extract(e.extra, ?) IS NOT NULL)"
+        )
+        reexport_params: tuple[str, ...] = (
+            () if through_reexports
+            else (f'%"{IMPORT_REEXPORT_KEY}"%', f"$.{IMPORT_REEXPORT_KEY}")
+        )
         rows = self._conn.execute(
-            "SELECT file_path FROM edges INDEXED BY idx_edges_target_kind "
-            "WHERE target_qualified IN (?, ?) AND kind = 'IMPORTS_FROM' "
-            "UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified IN (?, ?) AND e.kind = 'IMPORTS_FROM'"
+            + skip_reexports +
+            " UNION "
             "SELECT e.file_path FROM nodes n "
             "JOIN edges e INDEXED BY idx_edges_target_kind "
             "ON e.target_qualified = n.qualified_name "
             "WHERE n.file_path = ? "
-            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')",
-            (file_path, norm_fp, norm_fp),
+            "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')"
+            + skip_reexports +
+            " UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified = 'default' "
+            "AND e.kind IN ('CALLS', 'INHERITS', 'IMPLEMENTS') "
+            "AND json_valid(e.extra) AND json_extract(e.extra, ?) IN ("
+            "SELECT ? || '::default' UNION "
+            "SELECT i.file_path || '::default' FROM edges i INDEXED BY idx_edges_target_kind "
+            "WHERE i.target_qualified = ? AND i.kind = 'IMPORTS_FROM')",
+            (
+                file_path, norm_fp, *reexport_params, norm_fp, *reexport_params,
+                f"$.{CLAIMED_ENDPOINT_KEY}", norm_fp, norm_fp,
+            ),
         ).fetchall()
         dependents = {row[0] for row in rows}
         dependents.discard(file_path)
@@ -3324,6 +3435,8 @@ class GraphStore:
         ``class``
             the name is annotated, constructed, or is itself an imported
             symbol, so the method has to belong to a class of that name.
+            A Python method that class inherits is found by
+            ``_class_backed_candidates`` instead.
         anything else
             a container literal, or a local with no evidence at all. There is
             nothing to attribute the call to, so nothing is attributed and the
@@ -3384,7 +3497,9 @@ class GraphStore:
         ``getName`` that ``Pet`` inherits; a same-named method elsewhere is no
         answer, not even in the same file. ``$this->run()`` and Java's
         ``this.run()`` name the caller's own class the same way, and
-        ``super.run()`` its parent. See: #984
+        ``super.run()`` its parent. See: #984. ``manager.request()`` on a
+        Python ``PoolManager()`` names ``PoolManager`` the same way, but only
+        answers here when ``request`` is inherited. See: #1261
 
         None when the receiver says nothing about a class, so the usual file
         and import evidence applies.
@@ -3418,6 +3533,30 @@ class GraphStore:
             owner = inheritance.resolve_type(receiver, context_file, "java")
             if owner is None:
                 return None
+        elif (
+            caller_language == "python"
+            and edge_extra.get("receiver_binding") == "class"
+            and (
+                edge_extra.get("receiver_form") == "expression"
+                or (
+                    isinstance(receiver, str)
+                    and bool(receiver)
+                    and receiver not in _SELF_RECEIVERS
+                    and receiver not in _SUPER_RECEIVERS
+                )
+            )
+        ):
+            # ``manager.request()`` on a ``PoolManager()``: when the class does
+            # not declare ``request`` itself, the base class that does is the
+            # answer. A method the class declares keeps the usual path, and a
+            # bare ``helper()`` never reaches an inherited method in Python.
+            owner = GraphStore._class_binding_owner(
+                edge_extra, context_file, caller_language, inheritance,
+            )
+            if owner is None or inheritance.method_of(owner, bare_name) is not None:
+                return None
+            inherited = inheritance.inherited_method(owner, bare_name)
+            return ([inherited], owner) if inherited is not None else None
         else:
             return None
 
@@ -3433,6 +3572,30 @@ class GraphStore:
             # the call to the usual evidence, as before.
             return None
         return [], None
+
+    @staticmethod
+    def _class_binding_owner(
+        edge_extra: dict,
+        context_file: str,
+        caller_language: str,
+        inheritance: InheritanceIndex,
+    ) -> Optional[str]:
+        """The class node a ``receiver_binding == "class"`` edge names, if sure."""
+        class_name = edge_extra.get("receiver_class")
+        if not isinstance(class_name, str) or not class_name:
+            return None
+        class_file = edge_extra.get("receiver_class_file")
+        if class_file is not None and not isinstance(class_file, str):
+            return None
+        if class_file:
+            qualified = f"{class_file}::{class_name}"
+            return qualified if inheritance.is_class(qualified) else None
+        # A bare name does not say which of two same-named classes was meant:
+        # ``x.Foo()`` or an imported factory's ``-> Foo`` is not the local
+        # ``Foo``. Leave those to the file and import evidence.
+        if inheritance.is_shared_name(class_name, caller_language):
+            return None
+        return inheritance.resolve_type(class_name, context_file, caller_language)
 
     @staticmethod
     def _go_receiver_type(
@@ -3516,27 +3679,34 @@ class GraphStore:
         # may be a type with the interface's own name (``gh.Config`` holding
         # a ``config.Config``).
         hidden = not index.is_closed(receiver) or through_alias({package_dir})
-        for level, level_hidden in index.promoted_from(type_name, package_dir):
+        # An embedding from the standard library, such as ``sync.Mutex``.
+        standard = False
+        for level in index.promoted_from(type_name, package_dir):
             # ``type Context struct { *web.Context }`` has ``web.Context``'s
             # methods.
-            promoted = methods_of(level)
+            promoted = methods_of(level.types)
             if promoted:
-                if hidden:
+                if hidden or standard:
                     # A shallower embedding the graph cannot see into, such
-                    # as an interface, may have the method first.
+                    # as an interface or ``sync.Mutex``, may have the method
+                    # first.
                     return [], methods, False
                 return promoted, candidates, False
             hidden = (
-                hidden or level_hidden
-                or through_alias({directory for _, directory in level})
+                hidden or level.hidden
+                or any(not index.is_closed(key) for key in level.types)
+                or through_alias({directory for _, directory in level.types})
             )
+            standard = standard or level.standard
         if hidden:
-            # The method may come from an interface, or from a type outside
-            # the graph that is one (``struct { io.Reader }``).
+            # The method may come from an interface, from an alias, or from a
+            # package the graph cannot place.
             return [], methods, False
-        # A struct the graph holds in full, with every type it embeds, and
-        # none has the method: ``opts.Remotes()`` calls a func-typed field.
-        # No method of another type can answer.
+        # A struct the graph holds in full, with every type it embeds that is
+        # not from the standard library, and none has the method:
+        # ``opts.Remotes()`` calls a func-typed field, and ``s.Lock()`` on a
+        # ``struct { sync.Mutex }`` calls ``sync.Mutex.Lock``. No method of
+        # another type can answer. See: #1292
         return [], [], bool(candidates)
 
     @staticmethod
@@ -3615,6 +3785,9 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+            # A plain Python call in a function never means a method.
+            return not parent_name
         if _go_declared_receiver(edge_extra) is not None:
             # A call on a Go value never reaches a package-level function.
             # Any method may: the declared type can be an alias of another
@@ -4531,6 +4704,23 @@ class GraphStore:
                 go_results[key] = type_name
             return go_results[key]
 
+        module_files: list[dict[str, str]] = []
+
+        def in_python_modules(file_path: str, modules: Any) -> bool:
+            """Whether *file_path* is one of the dotted *modules*, or in its package."""
+            if not module_files:
+                module_files.append(self._python_module_file_index(conn))
+            for module in modules if isinstance(modules, list) else ():
+                module_file = module_files[0].get(module)
+                if module_file is None:
+                    continue
+                package = module_file.removesuffix("__init__.py")
+                if file_path == module_file or (
+                    package != module_file and file_path.startswith(package)
+                ):
+                    return True
+            return False
+
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
@@ -4553,7 +4743,8 @@ class GraphStore:
                     edge_extra = {}
                 if not isinstance(edge_extra, dict):
                     edge_extra = {}
-                if raw_key not in edge_extra and (
+                local_modules = edge_extra.get(LOCAL_IMPORT_MODULES_KEY)
+                if raw_key not in edge_extra and local_modules is None and (
                     "ambiguous_targets" in edge_extra
                     or "unresolved_targets" in edge_extra
                     or CLAIMED_ENDPOINT_KEY in edge_extra
@@ -4579,6 +4770,21 @@ class GraphStore:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
                     )
+                if edge_extra.get(SKIPS_CLASS_SCOPE_KEY) is True:
+                    # ``sorted(xs)`` inside ``Report.sorted`` calls the
+                    # builtin: a plain Python name never means a method.
+                    candidates = [
+                        candidate for candidate in candidates
+                        if not parent_lookup.get(candidate[0])
+                    ]
+                if local_modules is not None:
+                    # The calling function imports the name itself, so what
+                    # the rest of the file binds or imports is no evidence.
+                    candidates = [
+                        candidate for candidate in candidates
+                        if not parent_lookup.get(candidate[0])
+                        and in_python_modules(candidate[1], local_modules)
+                    ]
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
@@ -4589,13 +4795,27 @@ class GraphStore:
             go_own: list[str] = []
             go_settled = False
             go_receiver = self._go_receiver_type(edge_extra, go_result_type)
+            if (
+                go_receiver is None
+                and caller_language == "go"
+                and edge_extra.get("go_method_receiver")
+            ):
+                # ``s.Lock()`` in ``func (s *Store) Save()``: ``s`` is a
+                # ``Store``, which Go declares in the method's own package.
+                owner = parent_lookup.get(caller)
+                if isinstance(owner, str) and owner:
+                    go_receiver = (owner, _directory_of(context_file))
             if go_receiver is not None:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
+            # A call at module level has the file as its caller, which has no
+            # language in the lookup: ``manager.request()`` there is still
+            # Python.
             class_backed = None if go_own else self._class_backed_candidates(
-                edge_extra, bare_name, caller_class, caller_language, context_file,
-                inheritance,
+                edge_extra, bare_name, caller_class,
+                caller_language or ("python" if context_file.endswith(".py") else ""),
+                context_file, inheritance,
             )
             ambiguity_supported: list[str] = []
             if go_own:
@@ -4685,6 +4905,16 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if edge_extra.get("shadowed_bare_call") == "definition":
+                    # A nested function or class hides the imported name, so
+                    # only a definition in the caller's own file fits (#1355).
+                    own_file = {
+                        qualified
+                        for qualified, candidate_file in candidates
+                        if candidate_file == context_file
+                    }
+                    supported = [q for q in supported if q in own_file]
+                    ambiguity_supported = []
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1
@@ -5152,8 +5382,14 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Calculate the impact radius (dependents and tests) of changed files within depth N.
+
+        *seed_qualified_names* adds single symbols to the seeds, so a radius
+        can start from a function or a class rather than a whole file. Only
+        the names given are seeded: their file's other symbols are not.
 
         Delegates to ``get_impact_radius_sql()`` by default (faster for
         large graphs).  Set ``CRG_BFS_ENGINE=networkx`` to use the legacy
@@ -5184,11 +5420,11 @@ class GraphStore:
         if BFS_ENGINE == "networkx":
             return self._get_impact_radius_networkx(
                 changed_files, max_depth=max_depth, max_nodes=max_nodes,
-                resolution=resolution,
+                resolution=resolution, seed_qualified_names=seed_qualified_names,
             )
         return self.get_impact_radius_sql(
             changed_files, max_depth=max_depth, max_nodes=max_nodes,
-            resolution=resolution,
+            resolution=resolution, seed_qualified_names=seed_qualified_names,
         )
 
     # -- Bounded SQLite relaxation version (default) ----------------------
@@ -5199,6 +5435,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Impact radius via bounded best-score relaxation in SQLite.
 
@@ -5210,7 +5448,8 @@ class GraphStore:
         resolution_guard = _impact_resolution_guard(resolution)
         max_depth = max(0, int(max_depth))
         max_nodes = max(0, int(max_nodes))
-        if not changed_files:
+        symbol_seeds = set(seed_qualified_names)
+        if not changed_files and not symbol_seeds:
             return {
                 "changed_nodes": [],
                 "impacted_nodes": [],
@@ -5222,7 +5461,7 @@ class GraphStore:
             }
 
         # Seed qualified names
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | symbol_seeds
 
         if not seeds:
             return {
@@ -5359,6 +5598,7 @@ class GraphStore:
                 "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                 "WHERE s.qn IS NULL "
                 "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                f"AND NOT {_DOC_SECTION_N} "
                 "ORDER BY b.score DESC, b.node_qn "
                 "LIMIT ?",
                 (max_nodes + 1,),
@@ -5371,7 +5611,8 @@ class GraphStore:
                     "JOIN nodes n ON n.qualified_name = b.node_qn "
                     "LEFT JOIN _impact_seeds s ON s.qn = b.node_qn "
                     "WHERE s.qn IS NULL "
-                    "AND n.extra NOT LIKE '%\"verilog_kind\"%'"
+                    "AND n.extra NOT LIKE '%\"verilog_kind\"%' "
+                    f"AND NOT {_DOC_SECTION_N}"
                 ).fetchone()[0]
             else:
                 total_impacted = len(rows)
@@ -5442,6 +5683,8 @@ class GraphStore:
         max_depth: int = MAX_IMPACT_DEPTH,
         max_nodes: int = MAX_IMPACT_NODES,
         resolution: str = "all",
+        *,
+        seed_qualified_names: Iterable[str] = (),
     ) -> dict[str, Any]:
         """BFS via NetworkX (legacy). Used when CRG_BFS_ENGINE=networkx."""
         if resolution not in IMPACT_RESOLUTIONS:
@@ -5454,7 +5697,7 @@ class GraphStore:
         max_nodes = max(0, int(max_nodes))
         nxg = self._build_networkx_graph()
 
-        seeds = self._impact_seed_qns(changed_files)
+        seeds = self._impact_seed_qns(changed_files) | set(seed_qualified_names)
 
         # Parity with the SQL engine's directory-scoped branch: a Go import
         # edge targets the package directory, so a file is reached through
@@ -5511,6 +5754,7 @@ class GraphStore:
         impacted_nodes = [
             node for node in impacted_nodes
             if not node.extra.get("verilog_kind")
+            and not is_doc_section(node.kind, node.language)
         ]
         impacted_nodes.sort(
             key=lambda node: (
@@ -5713,6 +5957,20 @@ class GraphStore:
         ).fetchone()
         return self._row_to_node(row) if row else None
 
+    def iter_nodes_by_ids(self, node_ids: Iterable[int]) -> Iterator[GraphNode]:
+        """Yield the nodes with these ids, in no set order; unknown ids are skipped."""
+        ids = list(node_ids)
+        batch_size = 450
+        for i in range(0, len(ids), batch_size):
+            batch = ids[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(  # nosec B608
+                f"SELECT * FROM nodes WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                yield self._row_to_node(row)
+
     def get_nodes_by_kind(
         self,
         kinds: list[str],
@@ -5806,22 +6064,26 @@ class GraphStore:
         return result
 
     def get_files_matching(self, pattern: str) -> list[str]:
-        """Return distinct ``file_path`` values ending with *pattern*.
+        """Return files matching *pattern* exactly or after a path separator.
 
         Paths are normalized to POSIX separators first. ``%`` and ``_`` in
         *pattern* are treated as literal characters, not SQL ``LIKE``
-        wildcards.
+        wildcards. A pattern that starts with ``/`` already starts at a
+        separator, so ``/tmp/repo/a.py`` still finds ``/private/tmp/repo/a.py``.
         """
         normalized = normalize_file_path(pattern)
+        if not normalized:
+            return []
         escaped = (
             normalized.replace("\\", "\\\\")
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
+        suffix = f"%{escaped}" if normalized.startswith("/") else f"%/{escaped}"
         rows = self._conn.execute(
             "SELECT DISTINCT file_path FROM nodes "
-            "WHERE file_path LIKE ? ESCAPE '\\'",
-            (f"%{escaped}",),
+            "WHERE file_path = ? COLLATE NOCASE OR file_path LIKE ? ESCAPE '\\'",
+            (normalized, suffix),
         ).fetchall()
         return [r["file_path"] for r in rows]
 
@@ -6148,6 +6410,23 @@ class GraphStore:
             found.update(row["file_path"] for row in rows)
         return found
 
+    def has_jedi_calls_in(self, file_paths: Iterable[str]) -> bool:
+        """Return whether Jedi resolved a call made in one of *file_paths*."""
+        wanted = list(file_paths)
+        batch_size = 450
+        for i in range(0, len(wanted), batch_size):
+            batch = wanted[i:i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            row = self._conn.execute(  # nosec B608
+                f"SELECT 1 FROM edges WHERE file_path IN ({placeholders}) "
+                "AND kind = 'CALLS' AND extra LIKE ? AND json_valid(extra) "
+                "AND json_extract(extra, '$.call_resolution') = ? LIMIT 1",
+                [*batch, "%jedi%", "jedi"],
+            ).fetchone()
+            if row is not None:
+                return True
+        return False
+
     def has_edge_with_backslash_path(self) -> bool:
         """Return whether any edge's file path still holds a backslash (before #774)."""
         row = self._conn.execute(
@@ -6199,18 +6478,32 @@ class GraphStore:
         Counts edges of every kind, which is the measure
         :func:`~code_review_graph.analysis.find_hub_nodes` ranks hubs by,
         without loading every edge into Python. ``include_tests=False``
-        leaves out nodes marked as test code.
+        leaves out nodes marked as test code. Markdown and RST sections and
+        their links to code are not code structure, so they are not counted.
         """
         sql = (
-            "SELECT n.qualified_name, "
+            "SELECT n.qualified_name, "  # nosec B608
             "(SELECT COUNT(*) FROM edges e WHERE e.target_qualified = n.qualified_name), "
             "(SELECT COUNT(*) FROM edges e WHERE e.source_qualified = n.qualified_name) "
-            "FROM nodes n WHERE n.kind != 'File'"
+            f"FROM nodes n WHERE n.kind != 'File' AND NOT {_DOC_SECTION_N}"
         )
         if not include_tests:
             sql += " AND n.is_test = 0 AND n.kind != 'Test'"
         rows = self._conn.execute(sql).fetchall()
-        return {row[0]: (int(row[1]), int(row[2])) for row in rows}
+        # A doc section's only outgoing edges are its links to code, so they
+        # are the edges whose source is one. Taking them off by that, rather
+        # than by reading every edge's extra, keeps the counts index-only.
+        doc_links = {
+            row[0]: int(row[1]) for row in self._conn.execute(
+                "SELECT e.target_qualified, COUNT(*) FROM nodes n "  # nosec B608
+                "JOIN edges e ON e.source_qualified = n.qualified_name "
+                f"WHERE {_DOC_SECTION_N} GROUP BY e.target_qualified"
+            )
+        }
+        return {
+            row[0]: (int(row[1]) - doc_links.get(row[0], 0), int(row[2]))
+            for row in rows
+        }
 
     def get_communities_by_ids(self, ids: Iterable[int]) -> dict[int, sqlite3.Row]:
         """``id -> row`` with ``id``, ``name`` and ``size`` for these communities."""
@@ -6289,6 +6582,10 @@ class GraphStore:
                 source = r["source_qualified"]
                 target = r["target_qualified"]
                 kind = r["kind"]
+                # A doc's link to code is no dependency: impact and the
+                # bridge ranking both read this graph as code structure.
+                if kind == "REFERENCES" and _DOC_CITE_NEEDLE in (r["extra"] or ""):
+                    continue
                 candidate_weight = IMPACT_EDGE_WEIGHTS.get(
                     kind, IMPACT_DEFAULT_EDGE_WEIGHT,
                 )

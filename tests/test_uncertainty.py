@@ -29,6 +29,7 @@ from code_review_graph.tools.query import (
     query_graph,
     semantic_search_nodes,
 )
+from code_review_graph.tools.refactor_tools import refactor_func
 from code_review_graph.uncertainty import (
     LANGUAGE_GAPS,
     MAX_CONFIDENCE_CHARS,
@@ -459,6 +460,53 @@ def test_impact_radius_nonempty_has_no_confidence_key(repo):
     assert "confidence" not in result
 
 
+@pytest.mark.parametrize("detail", ["minimal", "standard", "compact"])
+@pytest.mark.parametrize("by_symbol", [True, False])
+def test_empty_impact_with_matching_unresolved_calls(repo, monkeypatch, detail, by_symbol):
+    # The graph is up to date, but the bare name cannot join a qualified seed.
+    # A same-named call is a possible omission, not a proven dependent.
+    monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, True))
+    service = (repo / "shop.ex").as_posix()
+    caller = (repo / "client.ex").as_posix()
+    with _store(repo) as store:
+        store.upsert_node(NodeInfo("File", service, service, 1, 3, language="elixir"))
+        store.upsert_node(NodeInfo("Function", "run", service, 2, 2, language="elixir"))
+        store.upsert_node(NodeInfo("File", caller, caller, 1, 4, language="elixir"))
+        store.upsert_node(NodeInfo("Function", "process", caller, 1, 4, language="elixir"))
+        for line, name in enumerate(("run", "unrelated"), start=1):
+            store.upsert_edge(EdgeInfo("CALLS", f"{caller}::process", name, caller, line))
+        store.commit()
+
+    result = get_impact_radius(
+        targets=[f"{service}::run"] if by_symbol else None,
+        changed_files=None if by_symbol else ["shop.ex"],
+        repo_root=str(repo), detail_level=detail,
+    )
+
+    assert result["unresolved_call_sites"] == 1
+    assert result.get("total_impacted", result.get("impacted_file_count")) == 0
+    note = result["confidence"]
+    assert "1 unresolved" in note and "may be incomplete" in note
+    assert "real absence" not in note
+    assert len(note) <= MAX_CONFIDENCE_CHARS
+
+
+def test_empty_impact_keeps_stale_and_verified_markers(repo, monkeypatch):
+    with _store(repo) as store:
+        args = (store, repo, ["app.ex"], ["app.ex"])
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, True))
+        assert "real absence" in uncertainty.empty_impact_confidence(*args)
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: (None, False))
+        note = uncertainty.empty_impact_confidence(*args, unresolved_call_sites=2)
+        assert "2 unresolved call sites match" in note
+        assert "nothing depends" not in note
+        note = uncertainty.empty_impact_confidence(*args, "python", unresolved_call_sites=2)
+        assert "callers can be missing" in note
+        monkeypatch.setattr(uncertainty, "_staleness", lambda *_: ("graph is stale", False))
+        note = uncertainty.empty_impact_confidence(*args, unresolved_call_sites=2)
+        assert note == "graph is stale"
+
+
 def test_impact_radius_minimal_carries_the_marker(repo):
     result = get_impact_radius(
         changed_files=["never_parsed.py"], repo_root=str(repo),
@@ -659,6 +707,72 @@ def test_unresolved_target_on_an_empty_graph_says_build(tmp_path):
 
     assert "graph is empty" in result["confidence"]
     assert "build" in result["confidence"]
+
+
+def _rename(repo: Path, old_name: str) -> dict:
+    return refactor_func(
+        mode="rename", old_name=old_name, new_name="renamed", repo_root=str(repo),
+    )
+
+
+def test_rename_of_an_unknown_name_carries_the_query_marker(repo):
+    """A rename preview says why it found nothing, as query_graph does (#1329)."""
+    result = _rename(repo, "NoSuchSymbol")
+    query = query_graph(
+        pattern="callers_of", target="NoSuchSymbol", repo_root=str(repo),
+    )
+
+    assert result["status"] == "not_found"
+    assert "NoSuchSymbol" in result["confidence"]
+    assert result["confidence"] == query["confidence"]
+
+
+def test_rename_on_an_empty_graph_says_build(tmp_path):
+    root = (tmp_path / "empty").resolve()
+    (root / ".code-review-graph").mkdir(parents=True)
+    (root / ".git").mkdir()
+    GraphStore(root / ".code-review-graph" / "graph.db").close()
+
+    result = _rename(root, "Anything")
+
+    assert result["status"] == "not_found"
+    assert "graph is empty" in result["confidence"]
+    assert "build" in result["confidence"]
+
+
+def test_rename_of_a_moved_definition_says_stale_not_unindexed(repo):
+    """The graph holds the symbol, so "not indexed" would be false.
+
+    The file keeps an old mtime, so only the missing definition shows that the
+    graph is out of date.
+    """
+    auth = repo / "auth.py"
+    auth.write_text("import os\n\n\ndef login():\n    pass\n", encoding="utf-8")
+    os.utime(auth, (1, 1))
+
+    result = _rename(repo, "login")
+
+    assert result["status"] == "not_found"
+    assert "stale" in result["confidence"]
+    assert "auth.py" in result["confidence"]
+    assert "update" in result["confidence"]
+    assert "not indexed" not in result["confidence"]
+
+
+def test_successful_rename_has_no_confidence_key(repo):
+    result = _rename(repo, "login")
+
+    assert result["status"] == "ok"
+    assert "confidence" not in result
+
+
+def test_rename_failure_degrades_to_no_marker(repo, monkeypatch):
+    monkeypatch.setattr(uncertainty, "not_indexed_note", lambda target: 1 / 0)
+
+    result = _rename(repo, "NoSuchSymbol")
+
+    assert result["status"] == "not_found"
+    assert "confidence" not in result
 
 
 def test_resolved_target_with_results_still_has_no_marker(repo):

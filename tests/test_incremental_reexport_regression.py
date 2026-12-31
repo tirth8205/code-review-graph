@@ -13,11 +13,13 @@ import hashlib
 import itertools
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 import code_review_graph.incremental as incremental_module
+from code_review_graph.constants import INTERFACE_KEY
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
@@ -238,9 +240,9 @@ def test_body_only_seed_edit_leaves_graph_identical_to_full_build(built):
     result = incremental_update(repo, store, changed_files=['fee.ts'])
 
     assert not result['errors']
-    assert sorted(result['dependent_files']) == ['client.ts', 'use.ts']
+    assert sorted(result['dependent_files']) == ['barrel.ts', 'client.ts', 'use.ts']
     # Listed is not enough: the old update listed them too and skipped them.
-    assert result['files_updated'] == 3
+    assert result['files_updated'] == 4
     _assert_matches_full_build(repo, store)
 
 
@@ -252,7 +254,7 @@ def test_deleted_seed_in_watch_batch_reparses_its_importers(built):
     result = incremental_update(repo, store, changed_files=['fee.ts'], reconcile_stale=False)
 
     assert not result['errors']
-    assert sorted(result['dependent_files']) == ['client.ts', 'use.ts']
+    assert sorted(result['dependent_files']) == ['barrel.ts', 'client.ts', 'use.ts']
     assert not store.get_nodes_by_file(str(repo / 'fee.ts'))
     _assert_matches_full_build(repo, store)
 
@@ -275,7 +277,7 @@ def test_unreadable_seed_still_invalidates_its_dependents(built, monkeypatch):
         repo, store, changed_files=list(RENAMED), reconcile_stale=False,
     )
     assert [e['file'] for e in result['errors']] == ['fee.ts']
-    assert sorted(result['dependent_files']) == ['client.ts', 'use.ts']
+    assert sorted(result['dependent_files']) == ['barrel.ts', 'client.ts', 'use.ts']
 
     monkeypatch.setattr(Path, 'read_bytes', real_read_bytes)
     retry = incremental_update(repo, store, changed_files=['fee.ts'], reconcile_stale=False)
@@ -299,7 +301,7 @@ def test_paths_with_spaces_and_unicode_keep_reexport_callers(tmp_path):
 
         assert not result['errors']
         assert sorted(Path(p).as_posix() for p in result['dependent_files']) == [
-            'src dir/ü client.ts', 'src dir/ü use.ts',
+            'src dir/ü barrel.ts', 'src dir/ü client.ts', 'src dir/ü use.ts',
         ]
         _assert_matches_full_build(repo, store)
     finally:
@@ -464,9 +466,10 @@ def test_permission_error_on_seed_hash_does_not_crash_update(built):
     finally:
         seed.chmod(0o644)
     assert [e['file'] for e in result['errors']] == ['fee.ts']
-    # client.ts is reached only through fee.ts, so this fails if an unreadable
-    # seed is treated as a replay; use.ts alone is also reached via barrel.ts.
-    assert sorted(result['dependent_files']) == ['client.ts', 'use.ts']
+    # client.ts and barrel.ts are reached only through fee.ts, so this fails if
+    # an unreadable seed is treated as a replay; use.ts is also reached via
+    # barrel.ts.
+    assert sorted(result['dependent_files']) == ['barrel.ts', 'client.ts', 'use.ts']
 
 
 @pytest.fixture
@@ -596,7 +599,8 @@ def test_deleted_seed_through_update_keeps_importer_edges(committed):
     _assert_matches_full_build(repo, store)
 
 
-def test_failed_dependent_reparse_is_retried_by_the_next_update(committed, monkeypatch):
+@pytest.mark.parametrize('retry', ['automatic', 'explicit_base', 'empty_batch'])
+def test_failed_dependent_reparse_is_retried_by_the_next_update(committed, monkeypatch, retry):
     repo, store = committed
     monkeypatch.setenv('CRG_SERIAL_PARSE', '1')
     _rename(repo, RENAMED)
@@ -613,9 +617,22 @@ def test_failed_dependent_reparse_is_retried_by_the_next_update(committed, monke
     assert [e['file'] for e in first['errors']] == ['use.ts']
 
     monkeypatch.setattr(Path, 'read_bytes', real_read_bytes)
-    incremental_update(repo, store, base=store.get_metadata('git_head_sha'))
+    if retry == 'automatic':
+        result = incremental_update(repo, store, base=store.get_metadata('git_head_sha'))
+    elif retry == 'explicit_base':
+        _git(repo, 'commit', '-qam', 'rename export')
+        result = incremental_update(repo, store, base='HEAD')
+    else:
+        result = incremental_update(repo, store, changed_files=[], reconcile_stale=False)
 
+    assert not result['errors']
+    assert 'use.ts' in result['dependent_files']
+    assert store.get_metadata('dependents_reparse_pending') == '[]'
     _assert_matches_full_build(repo, store)
+
+    idle = incremental_update(repo, store, changed_files=[], reconcile_stale=False)
+    assert idle['files_updated'] == 0
+    assert idle['dependent_files'] == []
 
 
 def test_unindexed_changed_file_is_not_read(committed, monkeypatch):
@@ -639,3 +656,160 @@ def test_unindexed_changed_file_is_not_read(committed, monkeypatch):
     assert not result['errors']
     assert result['files_updated'] == 0
     assert 'model.bin' not in reads
+
+
+# One module per language whose importers can be left alone, with an edit inside
+# a function and one that its importers can see.
+INTERFACE_CASES = {
+    'python': (
+        {
+            'pkg/__init__.py': '',
+            'pkg/fee.py': (
+                'class Rate:\n    def net(self) -> int:\n        return 2\n\n'
+                'def fee(n) -> Rate:\n    return Rate()\n'
+            ),
+            'pkg/use.py': (
+                'from pkg.fee import fee\n\ndef invoice():\n    return fee(3).net()\n'
+            ),
+        },
+        'pkg/fee.py', ('return 2', 'return 2 + 3'), (') -> Rate', ')'), 'pkg/use.py',
+    ),
+    'typescript': (
+        BASE_FILES, 'fee.ts', ('return n + 2', 'return n + 3'),
+        ('calculateFee', 'computeFee'), 'client.ts',
+    ),
+    'rust': (
+        {
+            'src/lib.rs': 'pub mod fee;\npub mod shop;\n',
+            'src/fee.rs': 'pub fn fee(n: i32) -> i32 {\n    n + 2\n}\n',
+            'src/shop.rs': (
+                'use crate::fee::fee;\n\npub fn invoice() -> i32 {\n    fee(3)\n}\n'
+            ),
+            'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\n',
+        },
+        'src/fee.rs', ('n + 2', 'n + 3'), ('fn fee', 'fn charge'), 'src/shop.rs',
+    ),
+}
+
+
+@pytest.mark.parametrize('case', INTERFACE_CASES.values(), ids=INTERFACE_CASES)
+def test_only_an_edit_its_importers_can_see_reparses_them(tmp_path, case):
+    files, name, inside, visible, importer = case
+    repo = _repo(tmp_path / 'repo', files)
+    store = GraphStore(tmp_path / 'graph.db')
+    try:
+        assert not full_build(repo, store)['errors']
+        for (old, new), reparsed in ((inside, False), (visible, True)):
+            _rename(repo, [name], old, new)
+            result = incremental_update(repo, store, changed_files=[name])
+            assert not result['errors']
+            assert (importer in result['dependent_files']) is reparsed
+            _assert_matches_full_build(repo, store)
+    finally:
+        store.close()
+
+
+def _interface(source: str, name: str = 'mod.py') -> str | None:
+    nodes, _edges = CodeParser().parse_bytes(Path('/repo') / name, source.encode())
+    return nodes[0].extra.get(INTERFACE_KEY)
+
+
+@pytest.mark.parametrize(('before', 'after'), [
+    # What importers read of a class counts even if a function declares it.
+    ('def f():\n    class A:\n        def g(self) -> int: ...\n',
+     'def f():\n    class A:\n        def g(self) -> str: ...\n'),
+    # Same symbols and text, but the second ``f`` is known by its line.
+    ('def f():\n    a()\n\ndef f():\n    b()\n',
+     'def f():\n    a()\n    a()\n\ndef f():\n    b()\n'),
+    # A nested function is a symbol of its own.
+    ('def f():\n    def g(): ...\n', 'def f():\n    def h(): ...\n'),
+    ('x = 1\n', 'x = 2\n'),
+])
+def test_interface_changes_with_what_importers_can_see(before, after):
+    assert _interface(before) and _interface(before) != _interface(after)
+
+
+def test_interface_does_not_depend_on_where_the_checkout_is():
+    source = 'class A:\n    def f(self): ...\n'
+    assert _interface(source) == _interface(source, 'elsewhere/mod.py')
+
+
+@pytest.mark.parametrize('body', [
+    'def f():\n    classes = %d\n    return "class", classes\n',
+    # A line that starts with ``class`` inside a string is not a class.
+    'def f():\n    s = """\nclass A:\n"""\n    return s, %d\n',
+])
+def test_interface_ignores_a_body_that_only_mentions_a_class(body):
+    assert _interface(body % 1) == _interface(body % 2) is not None
+
+
+def test_interface_of_a_long_run_of_blank_lines_takes_linear_time():
+    """PR #1367: a search for ``class`` that crossed blank lines took minutes here."""
+    source = 'def f():\n    a = 1\n' + '\n' * 200_000 + '    return a\n'
+    started = time.perf_counter()
+    assert _interface(source)
+    assert time.perf_counter() - started < 5.0
+
+
+@pytest.mark.parametrize('source', [
+    'def f(:\n    return 1\n',
+    'import sys\ndef f():\n    sys.modules[__name__] = None\n',
+])
+def test_no_interface_when_it_cannot_be_trusted(source):
+    """Two missing interfaces never compare equal, so importers are re-parsed."""
+    assert _interface(source) is None
+
+
+def test_graph_without_interfaces_still_reparses_importers(built):
+    """A graph an earlier version built gains them one edited file at a time."""
+    repo, store = built
+    store._conn.execute("UPDATE nodes SET extra = '{}' WHERE kind = 'File'")
+    store.commit()
+    for text, dependents in (
+        ('n + 3', ['barrel.ts', 'client.ts', 'use.ts']), ('n + 4', []),
+    ):
+        (repo / 'fee.ts').write_text(BASE_FILES['fee.ts'].replace('n + 2', text))
+        result = incremental_update(repo, store, changed_files=['fee.ts'])
+        assert sorted(result['dependent_files']) == dependents
+
+
+@pytest.mark.parametrize('enrich', [True, False], ids=['jedi-on', 'jedi-off'])
+def test_importers_of_a_python_file_are_parsed_again_when_jedi_was_on(
+    tmp_path, monkeypatch, enrich,
+):
+    """Jedi reads what ``make`` returns from its body, so the edge in use.py moves.
+
+    PR #1367. With Jedi off, as in a hook or watch update after ``build --enrich``,
+    use.py is still parsed again, which drops the edge Jedi made.
+    """
+    pytest.importorskip('jedi')
+    monkeypatch.delenv('CRG_ENABLE_ENRICHMENT', raising=False)
+    monkeypatch.delenv('CRG_DISABLE_ENRICHMENT', raising=False)
+    files = {
+        'pkg/__init__.py': '',
+        'pkg/svc.py': (
+            'class Auth:\n    def login(self):\n        return 1\n\n'
+            'class Token:\n    def login(self):\n        return 2\n\n'
+            'def make():\n    return Auth()\n'
+        ),
+        'pkg/use.py': (
+            'from pkg.svc import make\n\n'
+            'def run():\n    svc = make()\n    return svc.login()\n'
+        ),
+    }
+    repo = _repo(tmp_path / 'repo', files)
+    store = GraphStore(tmp_path / 'graph.db')
+    try:
+        assert not full_build(repo, store, enrich=True)['errors']
+        assert _callers(store, repo, 'pkg/svc.py', 'Auth.login')
+        _rename(repo, ['pkg/svc.py'], 'return Auth()', 'return Token()')
+        result = incremental_update(
+            repo, store, changed_files=['pkg/svc.py'], enrich=enrich,
+        )
+        assert not result['errors']
+        assert 'pkg/use.py' in result['dependent_files']
+        assert not _callers(store, repo, 'pkg/svc.py', 'Auth.login')
+        moved = {f'{(repo / "pkg/use.py").as_posix()}::run'} if enrich else set()
+        assert _callers(store, repo, 'pkg/svc.py', 'Token.login') == moved
+    finally:
+        store.close()
