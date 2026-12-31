@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
-<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="6" y1="0" x2="114" y2="0"><stop offset="0.13" stop-color="#7438E2"/><stop offset="0.22" stop-color="#7339E0"/><stop offset="0.31" stop-color="#6650D6"/><stop offset="0.36" stop-color="#5B61CC"/><stop offset="0.41" stop-color="#5070C5"/><stop offset="0.5" stop-color="#418CC1"/><stop offset="0.59" stop-color="#2DA2B6"/><stop offset="0.64" stop-color="#21AFB0"/><stop offset="0.69" stop-color="#1CB5AC"/><stop offset="0.78" stop-color="#18B6AA"/></linearGradient>
-<g fill="none" stroke="url(#g)">
-<g stroke-width="3"><circle cx="15" cy="60" r="7.5"/><circle cx="60" cy="15" r="7.5"/><circle cx="105" cy="60" r="7.5"/><circle cx="60" cy="105" r="7.5"/><circle cx="60" cy="60" r="11.5"/></g>
-<path stroke-width="3" d="M20.3 54.7L54.7 20.3M51.87 51.87L37.5 37.5M65.3 20.3L99.7 54.7M68.13 51.87L82.5 37.5M99.7 65.3L65.3 99.7M68.13 68.13L82.5 82.5M54.7 99.7L20.3 65.3M51.87 68.13L37.5 82.5"/>
-<path stroke-width="3" d="M22.5 60L48.5 60M60 22.5L60 48.5M97.5 60L71.5 60M60 97.5L60 71.5"/>
-<path stroke-width="1.5" d="M21.89 57.05L46.5 46.5M57.05 21.89L46.5 46.5M62.95 21.89L73.5 46.5M98.11 57.05L73.5 46.5M98.11 62.95L73.5 73.5M62.95 98.11L73.5 73.5M57.05 98.11L46.5 73.5M21.89 62.95L46.5 73.5"/>
-</g>
-</svg>

@@ -12,8 +12,6 @@ from fastmcp import Client
 
 from code_review_graph import constants, main
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def _png_size(data: bytes) -> tuple[int, int]:
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
@@ -46,8 +44,3 @@ async def test_a_client_receives_the_logo(server, monkeypatch, tmp_path):
 def test_a_missing_logo_does_not_stop_the_server(monkeypatch, tmp_path):
     monkeypatch.setattr(constants, "__file__", str(tmp_path / "constants.py"))
     assert constants.server_icons() == []
-
-
-def test_the_plugin_logo_is_large_enough_for_every_app():
-    """Claude asks for 512 by 512."""
-    assert _png_size((ROOT / "scripts/local_plugin/icon.png").read_bytes()) == (512, 512)
