@@ -5,8 +5,6 @@ Judged by the path alone. A password written inside ordinary source is not found
 
 from __future__ import annotations
 
-from pathlib import Path
-
 _PRIVATE_PARTS = {
     ".git",
     ".ssh",
@@ -29,7 +27,11 @@ _PRIVATE_PARTS = {
     "id_ecdsa",
     "id_dsa",
 }
-_PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfstate", ".kdbx"}
+_PRIVATE_STARTS = (".env.", ".env-", ".env_", "credentials.", "secrets.")
+_PRIVATE_ENDS = (
+    ".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".tfstate", ".tfvars",
+    ".tfvars.json",
+)
 
 
 def may_show(path: str) -> bool:
@@ -43,10 +45,8 @@ def may_show(path: str) -> bool:
     return not any(
         part in {"", ".", ".."}
         or part in _PRIVATE_PARTS
-        or part == ".env"
-        or part.startswith(".env.")
         or part in {"credentials", "secrets"}
-        or part.startswith(("credentials.", "secrets."))
-        or Path(part).suffix in _PRIVATE_SUFFIXES
+        or part.startswith(_PRIVATE_STARTS)
+        or part.endswith(_PRIVATE_ENDS)
         for part in parts
     )

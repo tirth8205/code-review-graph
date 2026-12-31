@@ -310,6 +310,26 @@ class TestWhatLeavesTheMachine:
             answer = plugin.call("fetch", repository_id=repo, id=name)
             assert "error" in answer and "41" not in answer["error"]
 
+    def test_links_to_a_private_file_are_not_followed(self, plugin, tmp_path):
+        secret = "def hunter_token():\n    return 'hunter2'\n"
+        root = _repo(tmp_path / "inside", {
+            "a.py": "def a():\n    return 1\n", "secrets.py": secret, ".aws/keys.py": secret,
+        })
+        (root / "helper.py").symlink_to("secrets.py")
+        (root / "again.py").symlink_to("helper.py")
+        (root / "shared").symlink_to(".aws")
+        (root / "alias.py").symlink_to("a.py")
+        _git(root, "add", "-f", ".")
+        _git(root, "commit", "-qm", "links")
+        repo = plugin.allow(root)
+        names = ("helper.py", "again.py", "shared/keys.py", "helper.py::hunter_token")
+        answers = [plugin.call("fetch", repository_id=repo, id=name) for name in names]
+        assert all("error" in answer for answer in answers), answers
+        answers.append(plugin.call("search", repository_id=repo, query="hunter_token"))
+        assert "hunter2" not in json.dumps(answers)
+        # A link to a file that may be shown still opens.
+        assert "return 1" in plugin.call("fetch", repository_id=repo, id="alias.py")["source"]
+
     def test_private_and_ignored_files_are_kept_back(self, plugin, tmp_path):
         root = _repo(tmp_path / "keys", {
             "a.py": "def a():\n    return 1\n",

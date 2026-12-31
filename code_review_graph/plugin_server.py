@@ -564,9 +564,11 @@ def _read_source(root: Path, name: str, first: int, last: int | None) -> dict[st
     finally:
         store.close()
     try:
-        # Open the file the check was about, and refuse if it became a link since.
+        # Open the file the name leads to, if that one may be shown too, and refuse
+        # if it became a link since.
         real = (root / name).resolve()
-        real.relative_to(root)
+        if not may_show(real.relative_to(root).as_posix()):
+            raise unavailable
         descriptor = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with open(descriptor, "rb") as handle:
             info = os.fstat(handle.fileno())
