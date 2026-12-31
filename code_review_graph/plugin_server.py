@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -34,7 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -87,6 +88,7 @@ _REMOVE = {**_CHOOSE, "destructiveHint": True}
 #: apps give up on a tool call after 60 seconds.
 _INDEX_WAIT_SECONDS = 25.0
 _DIALOG_SECONDS = 240
+_STOP_SECONDS = 10.0
 _GIT_SECONDS = 30
 #: The engine leaves out every file of a language whose grammar takes over five
 #: seconds to load. The first start can be slower, as macOS checks new libraries.
@@ -178,31 +180,56 @@ class Approvals:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield Registry(self.state / "registry.json")
 
-    def all(self) -> dict[str, Path]:
-        """Approved repositories by ID. Read on every call, so removal is immediate."""
+    @contextmanager
+    def _reading(self) -> Iterator[dict[str, Path]]:
         with open(self.state / "registry.lock", "a", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_SH)
-            entries = Registry(self.state / "registry.json").list_repos()
-        return {
-            entry["alias"]: Path(entry["path"])
-            for entry in entries
-            if isinstance(entry, dict) and entry.get("alias") and entry.get("path")
-        }
+            yield {
+                entry["alias"]: Path(entry["path"])
+                for entry in Registry(self.state / "registry.json").list_repos()
+                if isinstance(entry, dict) and entry.get("alias") and entry.get("path")
+            }
+
+    def all(self) -> dict[str, Path]:
+        """Approved repositories by ID. Read on every call, so removal is immediate."""
+        with self._reading() as approved:
+            return approved
+
+    @contextmanager
+    def folder(self, repository_id: str, root: Path) -> Iterator[Path]:
+        """The graph folder, made if missing. No chat can remove the approval meanwhile."""
+        with self._reading() as approved:
+            if approved.get(repository_id) != root:
+                raise _not_available()
+            data_dir = self.graphs / repository_id
+            data_dir.mkdir(parents=True, exist_ok=True)
+            yield data_dir
 
     def add(self, root: Path) -> str:
         repository_id = _repository_id(root)
         data_dir = self.graphs / repository_id
-        # The engine ignores a data folder that does not exist yet and would
-        # write into the user's checkout instead.
-        data_dir.mkdir(parents=True, exist_ok=True)
         with self._writing() as registry:
+            data_dir.mkdir(parents=True, exist_ok=True)
             registry.register(str(root), alias=repository_id, data_dir=str(data_dir))
         return repository_id
 
-    def remove(self, repository_id: str) -> None:
+    def withdraw(self, repository_id: str) -> None:
+        """End the approval. The graph is still there: see :meth:`Indexer.remove`."""
         with self._writing() as registry:
             registry.unregister(repository_id)
-        shutil.rmtree(self.graphs / repository_id, ignore_errors=True)
+
+    def delete_withdrawn_graph(self, repository_id: str) -> None:
+        """Delete a graph, unless the user has allowed its repository again."""
+        with self._writing() as registry:
+            if registry.find_by_alias(repository_id) is None:
+                shutil.rmtree(self.graphs / repository_id, ignore_errors=True)
+
+
+def _not_available() -> ToolError:
+    return ToolError(
+        "That repository is not available. Call list_repositories for the ones the "
+        "user allowed, or choose_repository so they can allow another."
+    )
 
 
 def repository_top(path: str | Path) -> Path:
@@ -426,6 +453,58 @@ def build_index(root: Path, data_dir: Path) -> int:
     return 0 if ok else 1
 
 
+def _kill_job(pid: int) -> None:
+    """End an index process and its parser processes. Its graph is deleted next."""
+    # macOS answers PermissionError for a process that has just ended.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+@contextmanager
+def _running_job(data_dir: Path) -> Iterator[bool]:
+    """Hold ``index.lock``, with this process's ID in it, while it builds the graph.
+
+    Yields False if the folder was deleted.
+    """
+    try:
+        handle = open(data_dir / "index.lock", "a+", encoding="utf-8")
+    except FileNotFoundError:
+        yield False
+        return
+    with handle:
+        fcntl.lockf(handle, fcntl.LOCK_EX)  # Unlike flock, not shared with a forked parser.
+        handle.truncate(0)
+        handle.write(str(os.getpid()))
+        handle.flush()
+        try:
+            yield True
+        finally:
+            handle.truncate(0)
+
+
+def _stop_other_job(data_dir: Path) -> None:
+    """End a build of this graph that another chat's server started."""
+    try:
+        handle = open(data_dir / "index.lock", "r+", encoding="utf-8")
+    except FileNotFoundError:
+        return  # Nothing was started, or it has yet to check the approval.
+    with handle:
+        deadline = time.monotonic() + _STOP_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except (BlockingIOError, PermissionError):  # POSIX allows either.
+                handle.seek(0)
+                pid = handle.read()
+            # The lock is held, so this is the process that holds it.
+            if pid.isdigit():
+                _kill_job(int(pid))
+            time.sleep(0.05)
+    # Without its approval the graph is never read, and it is deleted all the same.
+    logger.warning("An index job did not stop within %d seconds.", _STOP_SECONDS)
+
+
 class Indexer:
     """Starts index builds and says whether a graph matches the files on disk."""
 
@@ -459,14 +538,29 @@ class Indexer:
             command += ["-X", f"pycache_prefix={sys.pycache_prefix}"]
         command += ["-m", __name__ if __name__ != "__main__" else "code_review_graph.plugin_server"]
         command += ["--state", str(self._approvals.state), "--index", str(root)]
-        data_dir = self._approvals.graphs / repository_id
-        data_dir.mkdir(parents=True, exist_ok=True)
-        with open(data_dir / "index.log", "wb") as log:
+        with (
+            self._approvals.folder(repository_id, root) as data_dir,
+            open(data_dir / "index.log", "wb") as log,
+        ):
             return subprocess.Popen(
                 command, cwd=data_dir, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                # If the registry could not be read, still never write into the checkout.
-                env={**os.environ, "CRG_DATA_DIR": str(data_dir)},
+                start_new_session=True,  # So that _kill_job also ends its parser processes.
             )
+
+    def remove(self, repository_id: str) -> None:
+        """End an approval, stop the build it allowed and delete the graph.
+
+        In that order: a build started by any chat checks the approval first, so none
+        can start after this one was stopped, and nothing writes the folder again.
+        """
+        self._approvals.withdraw(repository_id)
+        with self._lock:
+            job = self._jobs.pop(repository_id, None)
+        if job is not None and job.poll() is None:
+            _kill_job(job.pid)
+            job.wait()
+        _stop_other_job(self._approvals.graphs / repository_id)
+        self._approvals.delete_withdrawn_graph(repository_id)
 
     def busy(self, repository_id: str) -> bool:
         with self._lock:
@@ -489,6 +583,8 @@ class Indexer:
             except subprocess.TimeoutExpired:
                 raise _IndexingError from None
             if code != 0:
+                if self._approvals.all().get(repository_id) != root:
+                    raise _not_available()  # Removing it is what stopped the job.
                 raise ToolError(self._failure(repository_id))
             state = working_state(root)
         return state
@@ -620,10 +716,7 @@ def create_server(
     def allowed(repository_id: str) -> Path:
         root = approvals.all().get(repository_id)
         if root is None:
-            raise ToolError(
-                "That repository is not available. Call list_repositories for the ones the "
-                "user allowed, or choose_repository so they can allow another."
-            )
+            raise _not_available()
         try:
             # A folder replaced by a link since the approval is a different folder.
             if root.resolve() != root or not (root / ".git").exists():
@@ -635,7 +728,17 @@ def create_server(
                 "That repository was moved or deleted. Ask the user to choose it again "
                 "with choose_repository."
             ) from None
+        # The engine would look the folder up, and use the user's checkout if it was
+        # not found, such as when another chat removes the repository meanwhile.
+        _incremental.use_data_dir(root, approvals.graphs / repository_id)
         return root
+
+    def check_not_removed(repository_id: str, root: Path) -> None:
+        """Refuse an answer if a chat removed the repository while it was being made."""
+        if approvals.all().get(repository_id) != root:
+            # Opening the graph may have made its folder again.
+            approvals.delete_withdrawn_graph(repository_id)
+            raise _not_available()
 
     def about(repository_id: str, root: Path, state: dict[str, Any]) -> dict[str, Any]:
         record = indexer.record(repository_id)
@@ -682,6 +785,8 @@ def create_server(
                 # Engine errors quote absolute paths, so they stay in the log.
                 logger.exception("%s failed", work.__name__)
                 raise ToolError(f"The question could not be answered: {_reason(exc)}") from None
+            finally:
+                check_not_removed(repository_id, root)
             return {"repository": about(repository_id, root, state), **body}
 
         # FastMCP reads the schema from the signature, where *work* takes the root.
@@ -766,8 +871,8 @@ def create_server(
     def remove_repository(repository_id: str) -> dict[str, Any]:
         """Stop reading a repository and delete its index. The user's own files are not touched."""
         if repository_id not in approvals.all():
-            raise ToolError("That repository is not available.")
-        approvals.remove(repository_id)
+            raise _not_available()
+        indexer.remove(repository_id)
         return {"status": "removed", "repository_id": repository_id}
 
     @server.tool(title="Check index status", annotations=_READ)
@@ -982,7 +1087,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plugin-version", default=__version__, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
-    data_dir = os.environ.get("CRG_DATA_DIR")
     _clear_environment()
     state = (args.state or default_state_dir(args.client)).expanduser().resolve()
     os.environ["CRG_HOME"] = str(state)
@@ -992,13 +1096,16 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(args.index)
         approvals = Approvals(state)
         repository_id = _repository_id(root)
-        if approvals.all().get(repository_id) != root:
-            print("This repository is not allowed.", file=sys.stderr)
-            return 1
-        if data_dir:
-            os.environ["CRG_DATA_DIR"] = data_dir
+        data_dir = approvals.graphs / repository_id
         os.environ["CRG_PARSER_LOAD_TIMEOUT_SECONDS"] = str(_GRAMMAR_SECONDS)
-        return build_index(root, approvals.graphs / repository_id)
+        _incremental.use_data_dir(root, data_dir)
+        with _running_job(data_dir) as started:
+            # Checked once the lock is held, so that Indexer.remove either finds
+            # this process or has ended the approval already.
+            if started and approvals.all().get(repository_id) == root:
+                return build_index(root, data_dir)
+        print("This repository is not allowed.", file=sys.stderr)
+        return 1
     if args.approve:
         try:
             print(Approvals(state).add(repository_top(Path(args.approve).absolute())))

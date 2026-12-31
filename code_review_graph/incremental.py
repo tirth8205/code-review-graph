@@ -1060,10 +1060,28 @@ def _create_data_dir(data_dir: Path) -> None:
     _write_data_dir_gitignore(data_dir)
 
 
+#: Graph folders named by :func:`use_data_dir`, by repository root.
+_CHOSEN_DATA_DIRS: dict[Path, Path] = {}
+
+
+def use_data_dir(repo_root: Path, data_dir: Path) -> None:
+    """Keep *repo_root*'s graph in *data_dir* for as long as this process runs.
+
+    For a caller that knows the folder and must never write to the checkout.
+    Nothing is looked up after this, so no failed lookup can fall back to it.
+    """
+    _CHOSEN_DATA_DIRS[repo_root.resolve()] = data_dir
+
+
+def _chosen_data_dir(repo_root: Path) -> Path | None:
+    return _CHOSEN_DATA_DIRS.get(repo_root.resolve()) if _CHOSEN_DATA_DIRS else None
+
+
 def get_data_dir(repo_root: Path, *, create: bool = True) -> Path:
     """Return the directory where this project's graph data lives.
 
-    Resolution priority:
+    A folder given to :func:`use_data_dir` is always the answer. Otherwise,
+    resolution priority:
     1. Registry entry for this repo (set via --data-dir)
     2. CRG_DATA_DIR environment variable (global override)
     3. Default: <repo>/.code-review-graph/
@@ -1085,6 +1103,12 @@ def get_data_dir(repo_root: Path, *, create: bool = True) -> Path:
         DataFolderError: the default folder is a link, or Git tracks files
             in it (see :func:`data_links.check_default_data_dir`).
     """
+    chosen = _chosen_data_dir(repo_root)
+    if chosen is not None:
+        if create:
+            _create_data_dir(chosen)
+        return chosen
+
     # Check registry first
     try:
         from .registry import Registry, default_registry_path
@@ -1174,6 +1198,8 @@ def _legacy_db_usable(repo_root: Path, legacy_db: Path) -> bool:
 def _prepare_db_path(repo_root: Path, new_db: Path) -> None:
     """Prepare an already resolved database path, under the writer's lock."""
     _create_data_dir(new_db.parent)
+    if _chosen_data_dir(repo_root) is not None:
+        return  # The checkout is not this caller's to change.
 
     # Migrate legacy database if present (only meaningful when the
     # legacy file sits at the repo root — if CRG_DATA_DIR is set we

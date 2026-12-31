@@ -13,8 +13,10 @@ import os
 import subprocess
 import sys
 import threading
+import time
+from contextlib import suppress
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -69,6 +71,30 @@ def _repo(root: Path, files: dict[str, str]) -> Path:
     _git(root, "add", "-f", ".")
     _git(root, "commit", "-qm", "baseline")
     return root.resolve()
+
+
+def _wait_for_job(folder: Path) -> str:
+    """The process ID of the index job, once it is about to build the graph in *folder*."""
+    for _ in range(300):
+        lock = folder / "index.lock"
+        if lock.exists() and (pid := lock.read_text()):
+            return pid
+        time.sleep(0.1)
+    raise AssertionError("no index job started")
+
+
+def _has_ended(pid: str, wait: float = 5) -> bool:
+    deadline = time.monotonic() + wait
+    while True:
+        with suppress(ChildProcessError):
+            os.waitpid(int(pid), os.WNOHANG)  # An ended child counts as running until then.
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
 
 
 class FakeAsker(Asker):
@@ -133,6 +159,23 @@ def beta(tmp_path: Path) -> Path:
     return _repo(tmp_path / "beta", {"vault.py": "def beta_secret():\n    return 41\n"})
 
 
+#: A call to each tool that reads a graph.
+EVERY_QUESTION = [
+    pytest.param(tool, arguments, id=tool)
+    for tool, arguments in {
+        "graph_status": {},
+        "search": {"query": "build_report"},
+        "fetch": {"id": "report.py::build_report"},
+        "relationships": {"id": "report.py::build_report", "relation": "callers_of"},
+        "trace_path": {"from_id": "app.py::export", "to_id": "report.py::build_report"},
+        "change_impact": {"files": ["report.py"]},
+        "review_diff": {"base": "HEAD"},
+        "architecture_overview": {},
+        "get_flow": {"name": "export"},
+    }.items()
+]
+
+
 class TestTheToolList:
     def test_every_tool_has_a_title_and_says_what_it_may_change(self, plugin):
         tools = {tool.name: tool for tool in plugin.tools()}
@@ -145,6 +188,12 @@ class TestTheToolList:
             if not tool.annotations.model_dump(by_alias=True)["readOnlyHint"]
         }
         assert writers == {"choose_repository", "remove_repository"}
+
+    def test_every_question_is_tried_below(self, plugin):
+        others = {"list_repositories", "choose_repository", "remove_repository"}
+        assert {tool.name for tool in plugin.tools()} - others == {
+            question.id for question in EVERY_QUESTION
+        }
 
     def test_queries_must_name_a_repository(self, plugin):
         unbound = {"list_repositories", "choose_repository"}
@@ -270,6 +319,86 @@ class TestOnlyWhatTheUserAllowed:
         assert not (plugin.state / "graphs" / repo).exists()
         assert (alpha / "report.py").read_text() == REPORT
 
+    @pytest.mark.parametrize(("tool", "arguments"), EVERY_QUESTION)
+    def test_removing_in_another_chat_during_a_call(
+        self, plugin, alpha, monkeypatch, tool, arguments
+    ):
+        repo = plugin.allow(alpha)
+        other_chat = Plugin(plugin.state)
+        ready = plugin_server.Indexer.ready
+
+        def ready_then_removed(indexer, *args):
+            state = ready(indexer, *args)
+            removed = other_chat.call("remove_repository", repository_id=repo)
+            assert removed["status"] == "removed"
+            return state
+
+        monkeypatch.setattr(plugin_server.Indexer, "ready", ready_then_removed)
+        answer = plugin.call(tool, repository_id=repo, **arguments)
+        assert "not available" in answer.get("error", ""), answer
+        assert sorted(p.name for p in alpha.iterdir()) == [
+            ".git", "app.py", "report.py", "test_report.py",
+        ]
+        assert not (plugin.state / "graphs" / repo).exists()
+
+    @pytest.mark.parametrize("same_chat", [True, False], ids=["same chat", "another chat"])
+    def test_removing_stops_a_running_index_job(self, tmp_path, alpha, same_chat):
+        plugin = Plugin((tmp_path / "state").resolve(), wait=0.01)
+        repo = _repository_id(alpha)
+        folder = plugin.state / "graphs" / repo
+        folder.mkdir()
+        # Holds the job where it is about to write the graph.
+        building = plugin_server.WriteLock(folder / "graph.db")
+        assert building.acquire()
+        try:
+            assert plugin.call("choose_repository", path=str(alpha))["status"] == "indexing"
+            job = _wait_for_job(folder)
+            assert not _has_ended(job, wait=1)
+            chat = plugin if same_chat else Plugin(plugin.state)
+            assert chat.call("remove_repository", repository_id=repo)["status"] == "removed"
+            assert _has_ended(job)
+        finally:
+            building.release()
+        time.sleep(1)
+        assert not folder.exists()
+        assert "not available" in plugin.call("graph_status", repository_id=repo)["error"]
+
+    def test_a_job_that_will_not_stop_does_not_keep_the_graph(self, plugin, alpha, monkeypatch):
+        repo = plugin.allow(alpha)
+        folder = plugin.state / "graphs" / repo
+        monkeypatch.setattr(plugin_server, "_STOP_SECONDS", 0.3)
+        monkeypatch.setattr(plugin_server.os, "killpg", Mock(side_effect=PermissionError))
+        hold = (
+            "import sys, time; from pathlib import Path;"
+            "from code_review_graph.plugin_server import _running_job\n"
+            "with _running_job(Path(sys.argv[1])): print('held', flush=True); time.sleep(60)"
+        )
+        job = subprocess.Popen(
+            [sys.executable, "-c", hold, str(folder)], stdout=subprocess.PIPE, text=True
+        )
+        try:
+            assert job.stdout.readline() == "held\n"
+            answer = plugin.call("remove_repository", repository_id=repo)
+            assert answer["status"] == "removed" and not folder.exists()
+            assert plugin_server.os.killpg.call_args.args[0] == job.pid
+        finally:
+            job.kill()
+            job.communicate()
+
+    def test_a_job_that_starts_late_finds_the_repository_removed(self, plugin, alpha, capsys):
+        repo = plugin.allow(alpha)
+        Approvals(plugin.state).withdraw(repo)
+        with patch.dict(os.environ):
+            assert main(["--state", str(plugin.state), "--index", str(alpha)]) == 1
+        assert "not allowed" in capsys.readouterr().err
+
+    def test_removing_and_allowing_again_keeps_the_new_index(self, plugin, alpha):
+        repo = plugin.allow(alpha)
+        plugin.call("remove_repository", repository_id=repo)
+        assert plugin.allow(alpha) == repo
+        Approvals(plugin.state).delete_withdrawn_graph(repo)
+        assert plugin.call("search", repository_id=repo, query="export")["results"]
+
     def test_a_folder_swapped_for_a_link_is_refused(self, plugin, alpha, beta):
         repo = plugin.allow(alpha)
         alpha.rename(alpha.with_name("moved"))
@@ -383,6 +512,14 @@ class TestWhatLeavesTheMachine:
         assert _git(alpha, "status", "--porcelain") == ""
         assert (plugin.state / "graphs" / repo / "graph.db").is_file()
 
+    def test_a_graph_an_old_release_left_in_the_checkout_stays_there(self, plugin, alpha):
+        left = {alpha / ".code-review-graph.db": b"old", alpha / ".code-review-graph.db-wal": b"w"}
+        for path, data in left.items():
+            path.write_bytes(data)
+        repo = plugin.allow(alpha)
+        assert plugin.call("search", repository_id=repo, query="export")["results"]
+        assert {path: path.read_bytes() for path in left if path.exists()} == left
+
 
 class TestIndexing:
     def test_a_slow_index_says_so_instead_of_timing_out(self, tmp_path, alpha):
@@ -462,7 +599,8 @@ class TestIndexing:
         assert again.call("search", repository_id=repo, query="export")["results"]
 
     def test_the_index_process_refuses_a_repository_nobody_allowed(self, plugin, beta, capsys):
-        assert main(["--state", str(plugin.state), "--index", str(beta)]) == 1
+        with patch.dict(os.environ):
+            assert main(["--state", str(plugin.state), "--index", str(beta)]) == 1
         assert "not allowed" in capsys.readouterr().err
 
     def test_a_slow_first_start_does_not_leave_out_a_language(self, plugin, alpha, monkeypatch):
