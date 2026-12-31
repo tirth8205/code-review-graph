@@ -113,7 +113,7 @@ TS_BASE = {
 
 def test_inherited_self_call_through_a_subclass_binds(tmp_path):
     store = _build(tmp_path, TS_BASE)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "ExportService.run", "onError")
     finally:
@@ -130,7 +130,7 @@ def test_inherited_self_call_through_a_subclass_binds(tmp_path):
 
 def test_two_levels_up_through_a_generic_abstract_class(tmp_path):
     store = _build(tmp_path, TS_BASE)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "ImportService.load", "onError")
     finally:
@@ -154,7 +154,7 @@ def test_a_method_the_class_declares_itself_stays_put(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "OwnService.run", "onError")
     finally:
@@ -183,7 +183,7 @@ def test_php_this_binds_to_its_own_method_and_to_an_inherited_one(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         inherited = _call_from(store, "Repo.run", "execute")
         own = _call_from(store, "Repo.run", "own")
@@ -215,7 +215,7 @@ def test_php_interface_is_not_where_the_body_comes_from(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Job.run", "execute")
     finally:
@@ -240,7 +240,7 @@ def test_java_test_under_another_source_root_reaches_the_ancestor(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "PetTests.name", "getName")
     finally:
@@ -259,7 +259,7 @@ def test_php_this_still_reaches_a_method_of_its_own_class(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Repo.run", "execute")
     finally:
@@ -296,7 +296,7 @@ JAVA_MODEL = {
 
 def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_path):
     store = _build(tmp_path, JAVA_MODEL)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         inherited = _call_from(store, "Owner.addVisit", "getName")
         direct = _call_from(store, "Owner.addVisit", "addVisit")
@@ -513,7 +513,7 @@ def test_java_this_call_reaches_the_ancestor(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Cat.label", "getName")
     finally:
@@ -533,7 +533,7 @@ def test_a_test_through_a_subclass_is_a_test_of_the_ancestor(tmp_path):
             "        assert self.shared() == 1\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         mirrors = [
             row for row in _calls(store, "TESTED_BY")
@@ -583,7 +583,7 @@ def test_a_homonym_class_in_another_file_does_not_bind(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith(".run")]
         by_file = {row["source"].split("::")[0].rsplit("/", 1)[-1]: row for row in rows}
@@ -617,7 +617,7 @@ def test_same_package_class_that_is_not_an_ancestor_does_not_bind(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith("A.run")]
     finally:
@@ -663,7 +663,7 @@ def test_an_untyped_receiver_does_not_land_on_the_callers_own_method(tmp_path):
             "declare function make(): any;\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith("Widget.equals")]
     finally:
@@ -686,7 +686,7 @@ def test_setting_aside_the_callers_own_method_does_not_crown_another(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [
             row for row in _calls(store)
@@ -762,7 +762,7 @@ def test_python_instance_of_a_subclass_reaches_the_inherited_method(tmp_path):
             "    return manager.request('/')\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         inherited = _call_from(store, "use.py::run", "request")
         own = _call_from(store, "use.py::run", "urlopen")
@@ -787,7 +787,7 @@ def test_python_instance_keeps_the_method_its_class_overrides(tmp_path):
             "def run():\n    child = Child()\n    return child.ping()\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "tree.py::run", "ping")
     finally:
@@ -811,7 +811,7 @@ def test_python_module_level_instance_reaches_the_inherited_method(tmp_path):
             "manager.request('/')\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "use.py", "request")
     finally:
@@ -881,7 +881,7 @@ def test_python_instance_of_a_same_named_class_keeps_its_own_method(tmp_path, se
             f"def run():\n    s = {body.strip()}\n    return s.ping()\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "use.py::run", "ping")
     finally:
@@ -932,9 +932,11 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     """E -> D -> C -> B -> A. B gains ``m`` and loses it again, and only b.ts
     is parsed each time; e.ts's call follows, and equals a fresh build."""
     root = (tmp_path / "repo").resolve()
+    # Names in the graph use forward slashes on every system, Windows too.
+    ident = root.as_posix()
     store = _build(root, CHAIN)
     try:
-        assert _call_from(store, "E.run", "m")["target"] == f"{root}/a.ts::A.m"
+        assert _call_from(store, "E.run", "m")["target"] == f"{ident}/a.ts::A.m"
 
         _write(root, {"b.ts": (
             "import { A } from './a';\n\n"
@@ -942,7 +944,7 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
         )})
         _parse_into(store, root, "b.ts")
         run_post_processing(store)
-        assert _call_from(store, "E.run", "m")["target"] == f"{root}/b.ts::B.m"
+        assert _call_from(store, "E.run", "m")["target"] == f"{ident}/b.ts::B.m"
         updated = _snapshot(store)
     finally:
         store.close()
@@ -956,7 +958,7 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     finally:
         fresh.close()
     assert [row[1:] for row in updated] == [
-        tuple(part.replace(str(fresh_root.resolve()), str(root)) if isinstance(part, str)
+        tuple(part.replace(fresh_root.resolve().as_posix(), ident) if isinstance(part, str)
               else part for part in row[1:])
         for row in rebuilt
     ]
@@ -973,17 +975,18 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     # Nothing declares ``m`` now: back to what a fresh parse and the settle
     # pass write, and labelled so.
     assert row["target"] == "m"
-    assert row["extra"]["claimed_endpoint"] == f"{root}/e.ts::E.m"
+    assert row["extra"]["claimed_endpoint"] == f"{ident}/e.ts::E.m"
     assert "inherited_endpoint" not in row["extra"]
     assert row["tier"] == "UNRESOLVED"
 
 
 def test_a_settled_call_is_taken_up_once_the_ancestor_appears(tmp_path):
     root = tmp_path.resolve()
+    ident = root.as_posix()
     store = _build(root, {**CHAIN, "a.ts": "export class A {\n}\n"})
     try:
         settled = _call_from(store, "E.run", "m")
-        assert settled["extra"]["claimed_endpoint"] == f"{root}/e.ts::E.m"
+        assert settled["extra"]["claimed_endpoint"] == f"{ident}/e.ts::E.m"
 
         _write(root, {"a.ts": CHAIN["a.ts"]})
         _parse_into(store, root, "a.ts")
@@ -992,7 +995,7 @@ def test_a_settled_call_is_taken_up_once_the_ancestor_appears(tmp_path):
     finally:
         store.close()
 
-    assert row["target"] == f"{root}/a.ts::A.m"
+    assert row["target"] == f"{ident}/a.ts::A.m"
     assert "claimed_endpoint" not in row["extra"]
 
 
@@ -1025,7 +1028,7 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
         "util.py": "from base import Base\n\n\nclass Util(Base):\n    pass\n",
         "app.py": "from util import Util\n\n\ndef run():\n    return Util.make()\n",
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "app.py::run", "make")
         dead = {node["name"] for node in find_dead_code(store)}

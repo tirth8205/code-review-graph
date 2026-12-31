@@ -46,6 +46,7 @@ from .constants import (
     IMPORT_SCOPE_TREE,
     INHERITED_ENDPOINT_KEY,
     INHERITED_THROUGH_KEY,
+    LOCAL_IMPORT_MODULES_KEY,
     MAX_IMPACT_DEPTH,
     MAX_IMPACT_NODES,
     SKIPS_CLASS_SCOPE_KEY,
@@ -2595,6 +2596,11 @@ class GraphStore:
         *file_path* itself is never its own dependent. With
         *through_reexports* false, a file that only re-exports *file_path*
         (see ``IMPORT_REEXPORT_KEY``) is left out.
+
+        A call on a default export that has no name points at no node: it
+        keeps ``<file>::default`` under ``CLAIMED_ENDPOINT_KEY``. It counts
+        when that file is *file_path* or one that imports it, which may only
+        pass the default on.
         """
         norm_fp = normalize_file_path(file_path)
         # The file's own File node is named by its path, so the second
@@ -2618,8 +2624,19 @@ class GraphStore:
             "ON e.target_qualified = n.qualified_name "
             "WHERE n.file_path = ? "
             "AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'INHERITS', 'IMPLEMENTS')"
-            + skip_reexports,
-            (file_path, norm_fp, *reexport_params, norm_fp, *reexport_params),
+            + skip_reexports +
+            " UNION "
+            "SELECT e.file_path FROM edges e INDEXED BY idx_edges_target_kind "
+            "WHERE e.target_qualified = 'default' "
+            "AND e.kind IN ('CALLS', 'INHERITS', 'IMPLEMENTS') "
+            "AND json_valid(e.extra) AND json_extract(e.extra, ?) IN ("
+            "SELECT ? || '::default' UNION "
+            "SELECT i.file_path || '::default' FROM edges i INDEXED BY idx_edges_target_kind "
+            "WHERE i.target_qualified = ? AND i.kind = 'IMPORTS_FROM')",
+            (
+                file_path, norm_fp, *reexport_params, norm_fp, *reexport_params,
+                f"$.{CLAIMED_ENDPOINT_KEY}", norm_fp, norm_fp,
+            ),
         ).fetchall()
         dependents = {row[0] for row in rows}
         dependents.discard(file_path)
@@ -4770,6 +4787,23 @@ class GraphStore:
                 qualified.rpartition(".")[0],
             )
 
+        module_files: list[dict[str, str]] = []
+
+        def in_python_modules(file_path: str, modules: Any) -> bool:
+            """Whether *file_path* is one of the dotted *modules*, or in its package."""
+            if not module_files:
+                module_files.append(self._python_module_file_index(conn))
+            for module in modules if isinstance(modules, list) else ():
+                module_file = module_files[0].get(module)
+                if module_file is None:
+                    continue
+                package = module_file.removesuffix("__init__.py")
+                if file_path == module_file or (
+                    package != module_file and file_path.startswith(package)
+                ):
+                    return True
+            return False
+
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
@@ -4792,7 +4826,8 @@ class GraphStore:
                     edge_extra = {}
                 if not isinstance(edge_extra, dict):
                     edge_extra = {}
-                if raw_key not in edge_extra and (
+                local_modules = edge_extra.get(LOCAL_IMPORT_MODULES_KEY)
+                if raw_key not in edge_extra and local_modules is None and (
                     "ambiguous_targets" in edge_extra
                     or "unresolved_targets" in edge_extra
                     or CLAIMED_ENDPOINT_KEY in edge_extra
@@ -4824,6 +4859,14 @@ class GraphStore:
                     candidates = [
                         candidate for candidate in candidates
                         if not parent_lookup.get(candidate[0])
+                    ]
+                if local_modules is not None:
+                    # The calling function imports the name itself, so what
+                    # the rest of the file binds or imports is no evidence.
+                    candidates = [
+                        candidate for candidate in candidates
+                        if not parent_lookup.get(candidate[0])
+                        and in_python_modules(candidate[1], local_modules)
                     ]
 
             context_file = edge["file_path"]

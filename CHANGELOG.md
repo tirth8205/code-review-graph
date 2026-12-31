@@ -187,7 +187,13 @@
   variable that has the same name as an imported or file-level function no
   longer links to that function (#1355). The call stays unresolved. When a
   nested function or class of that name hides it, the call links to the
-  nested one. Files take this up when they next change, or on a full build.
+  nested one. When a function imports the name itself, the call links to what
+  that import names, not to the file's own import or function of that name. It
+  stays unresolved when that is outside the repository. In JavaScript and
+  TypeScript, a default value such as `value = skip()` calls the parameter
+  `skip`, not an import of that name. A parameter's decorator, such as
+  `@body() body`, still calls the import.
+  Files take this up when they next change, or on a full build.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
@@ -352,7 +358,13 @@
   because its parser had only 5 seconds to load. It has 20 now, and the warning
   names `CRG_PARSER_LOAD_TIMEOUT_SECONDS`, which sets another limit. If a parser
   still cannot be loaded, `update` keeps what the graph holds for the changed
-  files and reports them, instead of removing them from the graph. `watch`
+  files and reports them, instead of removing them from the graph. That holds
+  too when the file still gave a part result: a SQL file, or a Vue, Svelte or
+  notebook file whose script or cell grammar did not load. A file that is new
+  to the graph is stored with that part result, as `build` stores it. A file
+  whose own grammars loaded is still stored when only a file it imports cannot
+  be read.
+  `watch`
   logs such a file and keeps running, and later updates do not try it again
   only because it failed.
 - `detect-changes` and the review tools now count a decorator, attribute or
@@ -370,11 +382,24 @@
   the call went to `handler.ts::run`, which either does not exist or is another
   export. `export { createHandler as default }`, `export { default } from` and
   `export { default as run } from` are followed as well. A default export
-  without a name, such as `export default () => 1`, stays unresolved.
+  without a name, such as `export default () => 1`, stays unresolved, even when
+  the module also exports a function with the importing file's name.
   `export *` never passes on a default export, and a module object exported
   as default (`import * as ns`, `require`) is not taken for one of its
   functions. The parser epoch is now 2, so the next `update` parses every file
   again once (on a large graph, `status` asks for one `build`).
+- Three kinds of call now reach the right target. A plain name in a Python
+  method's default value, annotation or decorator, such as
+  `def m(self, value=scale(3))`, means the method or nested class above it in
+  the class body. A JavaScript or TypeScript `var` in a class's static block no
+  longer hides an import from the function around the class. And
+  `export { default as run } from "./handler"` no longer leads to a `run` of
+  `handler` that its unnamed default export is not.
+- On Windows, `watch` and `crg-daemon` no longer close a file that is not
+  theirs after a watched folder is deleted. The folder's handle was closed
+  twice, and Windows could give its number to another file in between, such as
+  one being saved or the graph database, which then failed with "Bad file
+  descriptor".
 - `crg-daemon add` and `crg-daemon remove` no longer delete repos the daemon
   is skipping right now, such as one on a drive that isn't mounted, from
   `watch.toml`, and they keep your comments. `add` appends one `[[repos]]`
