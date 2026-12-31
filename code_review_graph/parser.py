@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import contextvars
 import hashlib
+import heapq
 import html
 import importlib
 import importlib.util
@@ -8606,13 +8607,27 @@ class CodeParser:
         # inside string literals (`l_sql := 'SELECT * FROM ' || t;`), which
         # would otherwise produce a phantom IMPORTS_FROM to a table name
         # that's just documentation/example text inside a string.
+        quoted: Iterator[tuple[int, int, str]] = iter(())
+        if parser and b'"' in source:
+            quoted = self._sql_quoted_relations(tree.root_node, source, text)
+
+        def table_refs() -> Iterator[tuple[int, int, str]]:
+            for m in _SQL_TABLE_RE.finditer(clean_text):
+                ref = m.group(1).strip("`").split(".")[-1]
+                if ref.upper() not in _SQL_KEYWORDS:
+                    yield m.start(), 0, ref
+
         seen_refs: set[str] = set()
-        for m in _SQL_TABLE_RE.finditer(clean_text):
-            raw_ref = m.group(1).strip("`")
-            ref = raw_ref.split(".")[-1]  # strip schema/db prefix
-            if ref and ref.upper() not in _SQL_KEYWORDS and ref not in seen_refs:
+        skip_until = 0
+        # At equal offsets the tree wins. Ignore fallback matches both for a
+        # schema prefix and inside a name such as "orders JOIN archive".
+        for offset, end, ref in heapq.merge(quoted, table_refs(), key=lambda item: item[0]):
+            if offset < skip_until:
+                continue
+            skip_until = end
+            if ref and ref not in seen_refs:
                 seen_refs.add(ref)
-                line = line_at(m.start())
+                line = line_at(offset)
                 edges.append(EdgeInfo(
                     kind="IMPORTS_FROM",
                     source=file_path_str,
@@ -8622,6 +8637,43 @@ class CodeParser:
                 ))
 
         return nodes, edges
+
+    def _sql_quoted_relations(
+        self, root: Any, source: bytes, text: str,
+    ) -> Iterator[tuple[int, int, str]]:
+        """Yield quoted FROM/JOIN relations and their character ranges in source order."""
+        stack = [root]
+        byte = offset = 0
+        while stack:
+            node = stack.pop()
+            if node.type != "relation":
+                stack.extend(reversed(node.children))
+                continue
+            obj = node.child(0)
+            if not obj or obj.type != "object_reference":
+                stack.extend(reversed(node.children))
+                continue
+            keyword = node.prev_sibling
+            while keyword and keyword.type in ("comment", "marginalia"):
+                keyword = keyword.prev_sibling
+            if not keyword or keyword.type not in ("keyword_from", "keyword_join"):
+                continue
+            if b'"' not in obj.text:
+                continue
+            # A doubled quote can split the identifier across an alias and
+            # ERROR siblings. Read components at the confirmed object start.
+            offset += len(source[byte:keyword.start_byte].decode("utf-8", "replace"))
+            byte = keyword.start_byte
+            pos = offset + len(source[byte:obj.start_byte].decode("utf-8", "replace"))
+            while part := self._SQL_DDL_PART.match(text, pos):
+                dot = self._SQL_DDL_DOT.match(text, part.end())
+                if not dot:
+                    name = part.group()
+                    if name.startswith('"'):
+                        name = name[1:-1].replace('""', '"')
+                    yield offset, part.end(), name
+                    break
+                pos = dot.end()
 
     def _is_dbt_model_path(self, path: Path) -> Optional[bool]:
         """Return whether *path* belongs to a configured dbt model directory.
