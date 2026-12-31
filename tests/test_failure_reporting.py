@@ -19,6 +19,7 @@ of the functions that carry the contract.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import subprocess
@@ -46,6 +47,7 @@ from code_review_graph.incremental import (
     get_staged_and_unstaged,
 )
 from code_review_graph.migrations import LATEST_VERSION
+from code_review_graph.tools.build import build_or_update_graph
 
 # ---------------------------------------------------------------------------
 # 1. An unusable graph.db
@@ -654,3 +656,163 @@ def test_the_discarded_database_takes_its_wal_sidecars_with_it(tmp_path):
     for suffix in ("-wal", "-shm"):
         sidecar = db.with_name(db.name + suffix)
         assert not sidecar.exists() or sidecar.read_bytes() != b"stale", suffix
+
+
+# A damaged page inside a file that still opens. SQLite reads a page only when
+# a statement needs it, so ``GraphStore`` opens and the build fails later.
+
+
+@pytest.fixture
+def damaged_repo(tmp_path, monkeypatch):
+    """A built repository, and a function that ruins part of its graph."""
+    monkeypatch.setenv("CRG_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CRG_DATA_DIR", raising=False)
+    root = tmp_path / "repo"
+    root.mkdir()
+    for number in range(40):
+        (root / f"m{number}.py").write_text(
+            f"def f{number}():\n    return g{number}()\n\n"
+            f"def g{number}():\n    return {number}\n"
+        )
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *command], cwd=root, check=True, capture_output=True)
+    build_or_update_graph(full_rebuild=True, repo_root=str(root))
+    db = root / ".code-review-graph" / "graph.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def damage(where: float | str) -> Path:
+        """Ruin three pages that far into the file, or one table's first page."""
+        size = 4096
+        data = bytearray(db.read_bytes())
+        if isinstance(where, str):
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                (page,) = conn.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE name = ?", (where,)
+                ).fetchone()
+            first, count = page - 1, 1
+        else:
+            # Never page one: without it the file does not open at all.
+            first, count = max(1, int(where * (len(data) // size - 3))), 3
+        data[first * size:(first + count) * size] = b"\xff" * (count * size)
+        db.write_bytes(data)
+        return db
+
+    return root, damage
+
+
+# Which page a fraction hits depends on the platform. The names do not, and
+# SQLite words damage to ``nodes_fts_config`` differently from the rest.
+@pytest.mark.parametrize(
+    "where",
+    [
+        0.25, 0.35, 0.5, 0.67, 0.95,
+        "nodes", "edges", "metadata",
+        "nodes_fts_config", "nodes_fts_data", "nodes_fts_docsize", "nodes_fts_idx",
+    ],
+)
+def test_build_replaces_a_graph_that_is_damaged_further_in(damaged_repo, where):
+    root, damage = damaged_repo
+    db = damage(where)
+    result = build_or_update_graph(
+        full_rebuild=True, recover_corrupt=True, repo_root=str(root)
+    )
+    assert result["status"] == "ok"
+    assert result["files_parsed"] == 40
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+def test_update_reports_damage_further_in_and_keeps_the_file(damaged_repo):
+    root, damage = damaged_repo
+    sound = (root / ".code-review-graph" / "graph.db").read_bytes()
+    for where in (0.5, 0.35, 0.67, 0.25):
+        db = damage(where)
+        try:
+            GraphStore(db).close()
+            break  # Damaged, and it still opens.
+        except CorruptGraphDatabaseError:
+            db.write_bytes(sound)
+    else:
+        pytest.fail("no damage left the file openable")
+    inode = db.stat().st_ino
+    (root / "m0.py").write_text("def f0():\n    return 5\n")
+    with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):
+        build_or_update_graph(repo_root=str(root))
+    assert db.stat().st_ino == inode
+
+
+def test_update_reports_a_damaged_search_index_and_keeps_the_file(damaged_repo):
+    root, damage = damaged_repo
+    db = damage("nodes_fts_config")
+    inode = db.stat().st_ino
+    (root / "m0.py").write_text("def f0():\n    return 5\n")
+    with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):
+        build_or_update_graph(repo_root=str(root))
+    assert db.stat().st_ino == inode
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sqlite3.OperationalError("disk I/O error"),
+        sqlite3.OperationalError("database is locked"),
+        sqlite3.IntegrityError("UNIQUE constraint failed: nodes.qualified_name"),
+    ],
+    ids=str,
+)
+def test_build_does_not_discard_a_sound_graph_when_something_else_fails(
+    damaged_repo, error
+):
+    root, _damage = damaged_repo
+    db = root / ".code-review-graph" / "graph.db"
+    inode = db.stat().st_ino
+    with patch("code_review_graph.tools.build.full_build", side_effect=error):
+        with pytest.raises(type(error)):
+            build_or_update_graph(
+                full_rebuild=True, recover_corrupt=True, repo_root=str(root)
+            )
+    assert db.stat().st_ino == inode
+
+
+def test_build_starts_over_only_once(damaged_repo):
+    root, _damage = damaged_repo
+    db = root / ".code-review-graph" / "graph.db"
+    error = sqlite3.DatabaseError("database disk image is malformed")
+    with patch("code_review_graph.tools.build.full_build", side_effect=error) as build:
+        # Damage again after starting over: say where, not "run build" again.
+        with pytest.raises(GraphStoreError, match="still damaged") as raised:
+            build_or_update_graph(
+                full_rebuild=True, recover_corrupt=True, repo_root=str(root)
+            )
+    assert build.call_count == 2
+    assert str(db) in str(raised.value)
+    assert not isinstance(raised.value, CorruptGraphDatabaseError)
+
+
+def test_a_full_rebuild_without_recovery_keeps_a_damaged_graph(damaged_repo):
+    """The MCP build tool never passes ``recover_corrupt``, so it never deletes."""
+    root, damage = damaged_repo
+    db = damage("nodes_fts_config")
+    inode = db.stat().st_ino
+    with pytest.raises(CorruptGraphDatabaseError, match="code-review-graph build"):
+        build_or_update_graph(full_rebuild=True, repo_root=str(root))
+    assert db.stat().st_ino == inode
+
+
+def test_a_command_that_meets_damage_prints_one_line(tmp_path, capsys):
+    broken = tmp_path / "graph.db"
+    broken.write_bytes(b"not a database" * 500)
+
+    def read() -> None:
+        with contextlib.closing(sqlite3.connect(broken)) as conn:
+            conn.execute("SELECT * FROM nodes")
+
+    with patch("code_review_graph.cli._dispatch", side_effect=read):
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+    assert stopped.value.code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("Error: the graph database is damaged")
+    assert "code-review-graph build" in error

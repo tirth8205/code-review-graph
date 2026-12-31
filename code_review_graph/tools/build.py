@@ -6,6 +6,7 @@ import functools
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,8 @@ from ..build_state import (
     read_build_state,
 )
 from ..constants import normalize_file_path
-from ..errors import CodeReviewGraphError
+from ..errors import CodeReviewGraphError, GraphStoreError
+from ..graph import corruption_error, discard_corrupt_database
 from ..incremental import (
     VERIFIED_FILE_COUNT_KEY,
     _prepare_db_path,
@@ -626,9 +628,12 @@ def build_or_update_graph(
         # files still gets its own pass below, which costs a hash check per
         # file, because a file can be one this run does not look for.
         waiting = [note for note in pending_notes(db_path) if asks_for_rescan(note)]
-        result = locked(
-            full_rebuild=full_rebuild, base=base, embedding_provider=embedding_provider,
+        own_run = functools.partial(
+            locked, full_rebuild=full_rebuild, base=base, embedding_provider=embedding_provider,
             embedding_model=embedding_model, recover_corrupt=recover_corrupt,
+        )
+        result = _run_replacing_damage(
+            own_run, db_path, may_discard=full_rebuild and recover_corrupt
         )
         if result.get("status") != "error":
             drain.covered(waiting)
@@ -639,6 +644,46 @@ def build_or_update_graph(
         drain.after_release(lock, run_pass)
     _report_pending_passes(result, drain, pass_results, pass_failures)
     return result
+
+
+def _run_replacing_damage(
+    run: Callable[[], dict[str, Any]], db_path: Path, *, may_discard: bool
+) -> dict[str, Any]:
+    """Run *run*, and start over once if the graph is damaged further in.
+
+    SQLite reads a page only when a statement needs it, so a graph with a
+    damaged page still opens, and ``_open_graph_store`` (which replaces an
+    unusable graph) never sees it. Without this every later ``build`` stops
+    at the same page. Only an explicit full rebuild (*may_discard*) deletes
+    the file; anything else raises :class:`CorruptGraphDatabaseError`, which
+    says to run ``build``. Damage again after starting over is not old damage,
+    so that error names the file and does not send the user back to ``build``.
+    """
+    try:
+        return run()
+    except sqlite3.DatabaseError as exc:
+        damage = corruption_error(db_path, exc)
+        if damage is None:
+            raise
+        if not may_discard:
+            raise damage from exc
+        logger.warning(
+            "Graph database at %s is damaged (%s); discarding it and building from scratch.",
+            db_path, damage.reason,
+        )
+    # Once, and outside the handler: a second failure is not old damage.
+    discard_corrupt_database(db_path)
+    try:
+        return run()
+    except sqlite3.DatabaseError as exc:
+        damage = corruption_error(db_path, exc)
+        if damage is None:
+            raise
+        raise GraphStoreError(
+            f"the graph database at {db_path} is still damaged after starting over "
+            f"({damage.reason}). Stop every process that uses it, delete the file, "
+            "and run `code-review-graph build` again."
+        ) from exc
 
 
 def _report_pending_passes(
