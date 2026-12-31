@@ -107,7 +107,7 @@ def test_phpunit_instance_call_creates_canonical_tested_by_edge(
 
     assert dict(test_node) == {
         "qualified_name": (
-            f"{tmp_path}/tests/CalculatorTest.php"
+            f"{tmp_path.as_posix()}/tests/CalculatorTest.php"
             "::CalculatorTest.testItAddsTwoNumbers"
         ),
         "kind": "Test",

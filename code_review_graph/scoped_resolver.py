@@ -74,6 +74,14 @@ _RECEIVER_SCOPE_LANGUAGES = ("php",)
 # Node kinds that can be a scoped-call target (methods live under a class).
 _METHOD_KINDS = ("Function", "Test", "Method")
 
+# What the bare-name pass writes on a call it could not bind. Once this pass
+# binds the call, it owns it, as after a fresh parse, so they are stale.
+_UNBOUND_KEYS = (
+    "bare_call_target",
+    "ambiguous_targets", "ambiguous_target_count", "ambiguous_targets_truncated",
+    "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
+)
+
 # PHP scope receivers (case-insensitive) that mean the enclosing class.
 _PHP_SELF_SCOPES = {"self", "static"}
 
@@ -384,8 +392,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         vendor class or another crate's type of the same name may be meant.
         """
         candidate_file = file_of.get(candidate, "")
-        if candidate_file == caller_file:
-            return True
         if (
             language == "php"
             and "\\" in scope.strip("\\")
@@ -395,6 +401,8 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             # ``Illuminate\Contracts\Config\Repository``, is not a class of the
             # same short name declared elsewhere, whatever the imports say (#850).
             return False
+        if candidate_file == caller_file:
+            return True
         if disambiguate([candidate], caller_file, class_name, language) is not None:
             return True
         folded = _fold(class_name, language)
@@ -440,6 +448,9 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             and receiver_scope
         ):
             resolution_target = f"{receiver_scope}::{target}"
+            # Persist the cleanup only when the scoped receiver binds below.
+            for stale in _UNBOUND_KEYS:
+                extra.pop(stale, None)
         elif not _is_unresolved_scoped_target(target):
             continue
 
@@ -470,12 +481,31 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             ):
                 continue
         else:
+            if language == "php" and isinstance(receiver_scope, str) and "\\" in receiver_scope:
+                # An import of Other\Post cannot override M\Post when M names
+                # a different namespace. Restrict the short-name matches first.
+                candidates = [
+                    candidate for candidate in candidates
+                    if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
+                ]
+                if not candidates:
+                    continue
             new_target = disambiguate(
                 candidates, row["file_path"], class_name, language
             )
+            via = "import"
+            if new_target is None and language == "php" and receiver_scope:
+                # An unimported A in App\Http names App\Http\A even when
+                # another namespace also defines A with the same method.
+                local = [
+                    candidate for candidate in candidates
+                    if php_namespace_backs(file_of[candidate], row["file_path"], receiver_scope)
+                ]
+                if len(local) == 1:
+                    new_target = local[0]
+                    via = "namespace"
             if new_target is None:
                 continue
-            via = "import"
 
         extra["scoped_resolved"] = True
         extra["scoped_via"] = via

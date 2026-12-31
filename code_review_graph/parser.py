@@ -3595,7 +3595,8 @@ def _php_container_lookup_class(node) -> Optional[str]:
         or parts[1].text.decode("utf-8", errors="replace").casefold() != "class"
     ):
         return None
-    class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
+    # Keep an absolute name distinct from a relative namespace alias.
+    class_name = parts[0].text.decode("utf-8", errors="replace")
     # Reading the facade walks the file's imports, so it comes last:
     # ``TextInput::make('name')`` is common and has no ``X::class``.
     if facade is not None and not CodeParser._php_is_container_facade(facade):
@@ -9767,6 +9768,10 @@ class CodeParser:
         # them, so two such calls on one line are not taken for each other.
         expression_calls: dict[tuple[int, str], int] = {}
         container_targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
+        # PHP imports belong to the current namespace block. The file-wide
+        # map may include a later block's binding for the same alias.
+        if language == "php":
+            import_map = {}
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -9798,6 +9803,12 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if language == "php":
+                if node.type == "namespace_definition":
+                    import_map.clear()
+                elif node.type == "namespace_use_declaration":
+                    import_map.update(self._php_import_bindings(node))
+                    return
             if node.type in class_types:
                 fields = self._collect_class_typed_fields(
                     node, language, function_types, class_types,
@@ -9949,9 +9960,18 @@ class CodeParser:
                     expression_calls[(line, method)] = (
                         expression_calls.get((line, method), 0) + 1
                     )
-                    looked_up = _php_container_lookup_class(
-                        node.child_by_field_name("object"),
-                    )
+                    obj = node.child_by_field_name("object")
+                    while obj is not None and obj.type == "parenthesized_expression":
+                        obj = obj.named_child(0)
+                    evidence = "container_receiver"
+                    looked_up = _php_container_lookup_class(obj)
+                    if obj is not None and obj.type == "object_creation_expression":
+                        evidence = "constructed_receiver"
+                        looked_up = next((
+                            child.text.decode("utf-8", errors="replace")
+                            for child in obj.named_children
+                            if child.type in ("name", "qualified_name")
+                        ), None)
                     if looked_up:
                         target = self._resolve_typed_method_target(
                             looked_up,
@@ -9963,7 +9983,7 @@ class CodeParser:
                         )
                         if target:
                             container_targets[(line, "", method)] = (
-                                target, looked_up, "container_receiver",
+                                target, looked_up, evidence,
                             )
 
             for child in node.children:
@@ -10240,7 +10260,7 @@ class CodeParser:
                     )
                     type_name = type_node.text.decode(
                         "utf-8", errors="replace",
-                    ).strip("\\")
+                    )
                     if name and type_name:
                         result[name] = type_name
             elif name_node is not None and name_node.type == "variable_name":
@@ -10379,12 +10399,11 @@ class CodeParser:
         defined_names: set[str],
     ) -> Optional[str]:
         if language == "php":
-            normalized = type_name.strip("\\")
-            if not normalized:
+            # A use alias replaces the first component of M\Post. An import
+            # of another Post must not override that qualified reference.
+            scope = self._php_resolve_class_reference(type_name, "", import_map)
+            if not scope:
                 return None
-            local_name = normalized.rsplit("\\", 1)[-1]
-            imported = import_map.get(local_name.casefold())
-            scope = imported or normalized
             return f"{scope}::{method}"
 
         if language == "csharp":
@@ -19370,7 +19389,7 @@ class CodeParser:
                     kind="CALLS",
                     source=caller,
                     target=self._resolve_call_target(
-                        looked_up, file_path, language,
+                        looked_up.lstrip("\\"), file_path, language,
                         import_map or {}, defined_names or set(),
                     ),
                     file_path=file_path,

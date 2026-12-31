@@ -12,7 +12,8 @@ This index answers both questions from the stored graph:
   files may each declare a ``Widget``.
 * A name in an ``extends`` clause, or a declared receiver type, means a class
   only when the file says which one: the same file, a file it imports, a Java
-  ``java_type`` or same-package class, or a PHP class in the same namespace.
+  ``java_type`` or same-package class, or a PHP class in the same namespace
+  (the global one, when neither file declares a namespace).
 * An inherited method is the nearest one up the superclass chain. Where a class
   has more than one parent that could hold code (Python), it must be the only
   declaration among all ancestors, so no lookup order can pick another. A
@@ -60,6 +61,11 @@ def _is_interface(language: str, extra: dict) -> bool:
     return False
 
 
+def _unique(candidates: list[str]) -> list[str]:
+    """*candidates* once each, sorted, so the order does not depend on rows."""
+    return sorted(set(candidates))
+
+
 def _strip_type(raw: str) -> str:
     """``Base<T>`` -> ``Base``; ``Foo[]`` -> ``Foo``; whitespace trimmed."""
     text = raw.strip()
@@ -90,8 +96,13 @@ class InheritanceIndex:
         # qualified name -> (short name, file, language, is_interface)
         self._classes: dict[str, tuple[str, str, str, bool]] = {}
         self._by_name: dict[str, list[str]] = {}
-        self._java_fqcn: dict[str, Optional[str]] = {}
+        # PHP class names ignore case: ``new child()`` builds a ``Child``.
+        self._php_by_name: dict[str, list[str]] = {}
+        # ``org.acme.Owner`` -> every class node with that name. Two nodes for
+        # one name is no evidence for either.
+        self._java_fqcn: dict[str, list[str]] = {}
         self._java_package: dict[str, str] = {}
+        self._php_traits: set[str] = set()
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,15 +115,16 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            if language == "php":
+                self._php_by_name.setdefault(row["name"].casefold(), []).append(qualified)
+                if extra.get("php_kind") == "trait":
+                    self._php_traits.add(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
                 outer = f"{row['parent_name']}." if row["parent_name"] else ""
                 fqcn = f"{package}.{outer}{row['name']}"
-                # Two nodes for one name is no evidence for either.
-                self._java_fqcn[fqcn] = (
-                    qualified if fqcn not in self._java_fqcn else None
-                )
+                self._java_fqcn.setdefault(fqcn, []).append(qualified)
 
         self._php_namespaces: dict[str, set[str]] = {}
         for row in conn.execute(
@@ -124,14 +136,14 @@ class InheritanceIndex:
                 self._php_namespaces[row["file_path"]] = {
                     ns for ns in declared if isinstance(ns, str) and ns
                 }
-        # ``App\Mail\Mailer`` -> its class node, like ``_java_fqcn``.
-        self._php_fqn: dict[str, Optional[str]] = {}
+        # ``App\Mail\Mailer`` -> its class nodes, like ``_java_fqcn``.
+        self._php_fqn: dict[str, list[str]] = {}
         for qualified, (name, file_path, language, _) in self._classes.items():
             if language != "php":
                 continue
             for namespace in self._php_namespaces.get(file_path, ()):
                 fqn = f"{namespace}\\{name}"
-                self._php_fqn[fqn] = qualified if fqn not in self._php_fqn else None
+                self._php_fqn.setdefault(fqn, []).append(qualified)
 
         # (class, method name) -> the method node. A method's qualified name is
         # ``<file>::<parent_name>.<name>``, so its class is everything before
@@ -170,6 +182,10 @@ class InheritanceIndex:
         """The package a Java file declares, as the parser recorded it."""
         return self._java_package.get(file_path)
 
+    def is_php_trait(self, qualified_name: str) -> bool:
+        """Is this a PHP ``trait``, whose methods a class gets by ``use``?"""
+        return qualified_name in self._php_traits
+
     def method_of(self, class_name: str, method: str) -> Optional[str]:
         """The method *class_name* declares itself, if any."""
         return self._methods.get((class_name, method))
@@ -187,6 +203,16 @@ class InheritanceIndex:
         None when the file gives no evidence, when two classes fit, or when the
         name comes from outside the graph.
         """
+        return self._only(self.type_candidates(raw, context_file, language))
+
+    def type_candidates(
+        self, raw: str, context_file: str, language: str,
+    ) -> list[str]:
+        """Every class *raw* can mean when written in *context_file*.
+
+        Empty when the file gives no evidence or the name comes from outside
+        the graph; more than one when the file does not say which.
+        """
         text = _strip_type(raw)
         if language == "php":
             absolute = text.startswith("\\")
@@ -194,9 +220,13 @@ class InheritanceIndex:
         else:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
-        candidates = self._by_name.get(name, [])
+        candidates = (
+            self._php_by_name.get(name.casefold(), [])
+            if language == "php"
+            else self._by_name.get(name, [])
+        )
         if not candidates:
-            return None
+            return []
         if namespace:
             # ``\App\Base`` or ``Sub\Base``: the namespace says which. A
             # relative one sits under the file's namespace, or under the
@@ -211,39 +241,45 @@ class InheritanceIndex:
                 for target in self._imports.get(context_file, ()):
                     if target.rpartition("\\")[2] == head and "\\" in target:
                         wanted.add(f"{target}\\{rest}" if rest else target)
-            return self._only([
+            return _unique([
                 c for c in candidates
                 if self._php_namespaces.get(self._classes[c][1], set()) & wanted
             ])
         same_file = [c for c in candidates if self._classes[c][1] == context_file]
         if same_file:
-            return self._only(same_file)
+            return _unique(same_file)
         full_name = self._raw_imports.get(context_file, {}).get(name)
         if full_name is not None and language == "java":
-            # None when the class is outside the graph (``java.util.Date``).
-            return self._java_fqcn.get(full_name)
+            # Empty when the class is outside the graph (``java.util.Date``).
+            return _unique(self._java_fqcn.get(full_name, []))
         if full_name is not None and language == "php":
-            return self._php_fqn.get(full_name.strip("\\"))
+            return _unique(self._php_fqn.get(full_name.strip("\\"), []))
         imported_files = self._imports.get(context_file, set())
         imported = [c for c in candidates if self._classes[c][1] in imported_files]
         if imported:
-            return self._only(imported)
+            return _unique(imported)
         if language == "java":
             package = self._java_package.get(context_file)
             if package:
-                return self._only([
+                return _unique([
                     c for c in candidates
                     if self._java_package.get(self._classes[c][1]) == package
                 ])
         if language == "php":
             namespaces = self._php_namespaces.get(context_file, set())
             if namespaces:
-                return self._only([
+                return _unique([
                     c for c in candidates
                     if self._php_namespaces.get(self._classes[c][1], set())
                     & namespaces
                 ])
-        return None
+            # A file with no ``namespace`` is in the global one, and so is
+            # every other such file: ``Base`` there is the global ``Base``.
+            return _unique([
+                c for c in candidates
+                if not self._php_namespaces.get(self._classes[c][1])
+            ])
+        return []
 
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
@@ -270,7 +306,7 @@ class InheritanceIndex:
             java_type = extra.get("java_type")
             if isinstance(java_type, str) and "." in _strip_type(java_type):
                 # The parser read the imports and the package for us.
-                return self._java_fqcn.get(_strip_type(java_type))
+                return self._only(self._java_fqcn.get(_strip_type(java_type), []))
         return self.resolve_type(raw, child_file, language)
 
     def _parents_of(self, class_name: str) -> tuple[list[str], bool]:
