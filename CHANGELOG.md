@@ -141,6 +141,9 @@
 
 ### Fixed
 
+- Reviews against a Git range such as `main...HEAD` or `HEAD~1..HEAD` now
+  report removed functions and their remaining callers, and flag docs that
+  still use the old name of a renamed function.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`

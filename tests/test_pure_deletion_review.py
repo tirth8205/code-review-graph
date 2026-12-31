@@ -440,6 +440,36 @@ def test_scoping_a_diff_keeps_the_marks_of_the_kept_files(make_repo, monkeypatch
     assert seen[0].additions_only == {normalize_file_path(repo / "two.py")}
 
 
+@pytest.mark.parametrize(
+    ("base", "removed"),
+    [("upstream..HEAD", {"upstream_only": set()}), ("upstream...HEAD", {"original": {"caller"}})],
+)
+def test_revision_range_names_the_function_removed_from_its_old_side(
+    make_repo, base, removed,
+):
+    from code_review_graph.tools.review import detect_changes_func
+
+    repo, store = make_repo({
+        "lib.py": _functions(["original", "kept"]),
+        "use.py": "from lib import original\n\n\ndef caller():\n    return original(1)\n",
+    })
+    # Upstream renamed the function that the topic branch deleted.
+    _git(repo, "branch", "topic")
+    _git(repo, "checkout", "-q", "-b", "upstream")
+    (repo / "lib.py").write_text(_functions(["upstream_only", "kept"]), encoding="utf-8")
+    _git(repo, "commit", "-qam", "rename on upstream")
+    _git(repo, "checkout", "-q", "topic")
+    (repo / "lib.py").write_text(_functions(["kept"]), encoding="utf-8")
+    _git(repo, "commit", "-qam", "remove on topic")
+    incremental_update(repo, store, base="HEAD~1", changed_files=["lib.py"])
+
+    result = detect_changes_func(base=base, repo_root=str(repo))
+
+    assert result["status"] == "ok", result
+    assert _removed(result) == removed
+    assert not _changed(result)
+
+
 def test_detect_changes_tool_reports_removed_symbols_in_both_modes(make_repo):
     from code_review_graph.tools.review import detect_changes_func
 
