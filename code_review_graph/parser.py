@@ -9894,8 +9894,18 @@ class CodeParser:
                         # when the class is not visible in this file: the
                         # graph-wide scoped resolver validates it against
                         # actual Class nodes plus namespace evidence (#612).
+                        module = import_map.get(f"{_PY_MODULE_BINDING_KEY}{receiver}")
                         if (
-                            receiver in import_map
+                            (
+                                receiver in import_map
+                                # `from pkg import util as Util` binds a module,
+                                # but `from pkg import Pool` may be the class
+                                # that `pkg/__init__.py` takes from `Pool.py`.
+                                and (
+                                    module is None
+                                    or self._python_module_defines_class(module, receiver)
+                                )
+                            )
                             or receiver in defined_names
                             or language == "csharp"
                             or (
@@ -23268,6 +23278,8 @@ class CodeParser:
                             )
                             return
                     import_map[local_name] = module
+                    # The name may have been a module until this import.
+                    import_map.pop(f"{_PY_MODULE_BINDING_KEY}{local_name}", None)
                     original_key = f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{local_name}"
                     if imported_name != local_name:
                         # `from X import A as B; B()` calls X's `A`; without
