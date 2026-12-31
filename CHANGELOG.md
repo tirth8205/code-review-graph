@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- Python calls through a module imported under a capitalised name, such as
+  `Util.helper()` after `from pkg import util as Util`, now link to the
+  module's function, so `callers_of` no longer misses them. The parser epoch
+  is now 3, so the next `update` parses every file again once.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
