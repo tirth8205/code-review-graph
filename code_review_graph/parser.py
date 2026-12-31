@@ -41,6 +41,7 @@ from .constants import (
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
     INTERFACE_KEY,
+    LOCAL_IMPORT_MODULES_KEY,
     SKIPS_CLASS_SCOPE_KEY,
     home_folders,
     normalize_file_path,
@@ -182,6 +183,16 @@ _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
 # of two trees never share an entry; a context variable keeps threads apart.
 _LOCAL_FUNCTION_NAMES: contextvars.ContextVar[Optional[dict[Any, frozenset[str]]]] = (
     contextvars.ContextVar("_LOCAL_FUNCTION_NAMES", default=None)
+)
+# The same for the methods and nested classes of each Python class body, as
+# ``{body node: {name: definition nodes}}``.
+_CLASS_BODY_MEMBERS: contextvars.ContextVar[Optional[dict[Any, dict[str, list[Any]]]]] = (
+    contextvars.ContextVar("_CLASS_BODY_MEMBERS", default=None)
+)
+# Grammars that did not load during one :meth:`CodeParser.parse_bytes` call,
+# the ones it hands script blocks or notebook cells to as well.
+_MISSING_GRAMMARS: contextvars.ContextVar[Optional[set[str]]] = (
+    contextvars.ContextVar("_MISSING_GRAMMARS", default=None)
 )
 
 # Marker separating expression-receiver evidence from name-receiver evidence
@@ -2219,13 +2230,18 @@ _PY_MODULE_BINDING_KEY = "__crg_py_module_binding__:"
 _RUST_INLINE_MODULE_KEY = "__crg_rust_inline_module__:"
 # How a local binding hides an imported or file-level name a bare call uses
 # (#1355). A parameter or variable is a value no node holds; a nested
-# function or class has a node of its own in the same file.
+# function or class has a node of its own in the same file; a Python
+# function's own import may name something else than the file's import does.
 _SHADOW_VALUE = "value"
 _SHADOW_DEFINITION = "definition"
-# Each parse thread's scope bindings for the file it is parsing.
+_SHADOW_IMPORT = "import"
+# Each parse thread's scope bindings for the file it is parsing, and what the
+# local imports there name.
 _SHADOW_SCOPE_STATE = threading.local()
-# JS/TS nodes that open a function scope.
+# JS/TS nodes that open a function scope. A class's static block is one for the
+# ``var`` names in it.
 _JS_SHADOW_FUNCTION_TYPES = frozenset({
+    "class_static_block",
     "function_declaration",
     "function_expression",
     "function",
@@ -2233,6 +2249,16 @@ _JS_SHADOW_FUNCTION_TYPES = frozenset({
     "method_definition",
     "generator_function",
     "generator_function_declaration",
+})
+# JS/TS syntax that makes a new unnamed function, class or object, and the
+# syntax that only wraps a value.
+_JS_NEW_VALUE_TYPES = frozenset({
+    "arrow_function", "class", "function", "function_expression",
+    "generator_function", "object",
+})
+_JS_VALUE_WRAPPER_TYPES = frozenset({
+    "as_expression", "non_null_expression", "parenthesized_expression",
+    "satisfies_expression",
 })
 # Value syntax that pins a Python name to a builtin container or scalar. A
 # method called on such a name can never belong to a repository node, so the
@@ -4419,6 +4445,8 @@ class CodeParser:
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self._dbt_model_paths_cache: dict[Path, tuple[Path, ...]] = {}
         self._parsers: dict[str, object] = {}
+        # This thread's last parse; see :meth:`grammar_failed_to_load`.
+        self._last_parse = threading.local()
         self._module_file_cache: dict[str, Optional[str]] = {}
         # Ignore patterns per repository boundary, so a resolver never names
         # a path the build will not index; see :meth:`_path_is_indexed`.
@@ -4448,6 +4476,9 @@ class CodeParser:
         # files never existed on disk. See ``forget.forget_files``.
         self._excluded_files: set[str] = set()
         self._export_symbol_cache: dict[str, Optional[str]] = {}
+        # JS/TS module file -> the file that holds its default export, and the
+        # names that export mentions; see :meth:`_js_default_export`.
+        self._default_export_cache: dict[str, tuple[str, Optional[frozenset[str]]]] = {}
         self._tsconfig_resolver = TsconfigResolver()
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
@@ -4497,23 +4528,47 @@ class CodeParser:
                 self._import_types[custom.name] = list(custom.import_node_types)
                 self._call_types[custom.name] = list(custom.call_node_types)
 
-    def _get_parser(self, language: str):  # type: ignore[arg-type]
+    def _get_parser(self, language: str, *, needed: bool = True):  # type: ignore[arg-type]
+        """Return the tree-sitter parser for *language*, or None.
+
+        A grammar that does not load during :meth:`parse_bytes` marks that
+        parse as missing part of its file. Pass ``needed=False`` when the
+        parse does not need the grammar for its own file: the caller reads
+        the file another way just as well, or reads another file.
+        """
         if language not in self._parsers:
             # Custom languages map their name onto a packaged grammar.
             custom = self._custom_languages.get(language)
             grammar = custom.grammar if custom is not None else language
             parser = _load_tree_sitter_parser(grammar)
             if parser is None:
+                missing = _MISSING_GRAMMARS.get()
+                if missing is not None and needed:
+                    missing.add(grammar)
                 return None
             self._parsers[language] = parser
         return self._parsers[language]
 
     def grammar_failed_to_load(self, path: Path, source: Optional[bytes] = None) -> bool:
-        """Return whether this process could not load the grammar of *path*.
+        """Return whether a grammar the parse of *path* needed did not load.
+
+        Asked after :meth:`parse_bytes` on the same thread, the answer is that
+        parse's: any grammar it asked for counts, the ones it hands script
+        blocks or notebook cells to as well, so a parse that still returned a
+        File node is caught too. A dbt model needs no grammar, and an empty
+        file has nothing a grammar could find, so neither counts. Otherwise
+        the answer is whether this process could not load the grammar of
+        *path*.
 
         Pass the bytes that were parsed, so a file with no suffix is judged by
         the same shebang the parse saw.
         """
+        last = getattr(self._last_parse, "result", None)
+        if last is not None:
+            last_path, last_source, missing = last
+            if last_path == path and (source is None or source == last_source):
+                has_text = bool(last_source) and not last_source.isspace()
+                return bool(missing) and has_text
         language = self.detect_language(path, source)
         custom = self._custom_languages.get(language or "")
         grammar = custom.grammar if custom is not None else language
@@ -4533,6 +4588,7 @@ class CodeParser:
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
         self._export_symbol_cache.clear()
+        self._default_export_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
         self._tsconfig_resolver = TsconfigResolver()
@@ -4696,11 +4752,22 @@ class CodeParser:
         *source* so the stored file hash always describes the bytes that were
         actually parsed (issue #746).
         """
+        self._last_parse.result = None
         token = _LOCAL_FUNCTION_NAMES.set({})
+        members_token = _CLASS_BODY_MEMBERS.set({})
+        missing: set[str] = set()
+        missing_token = _MISSING_GRAMMARS.set(missing)
         try:
             nodes, edges = self._extract_bytes(path, source)
         finally:
+            _MISSING_GRAMMARS.reset(missing_token)
+            _CLASS_BODY_MEMBERS.reset(members_token)
             _LOCAL_FUNCTION_NAMES.reset(token)
+            # What a local import names depends on the file and the parser, so
+            # the same bytes parsed again must not find this parse's answers.
+            _SHADOW_SCOPE_STATE.source = None
+            _SHADOW_SCOPE_STATE.scopes = {}
+        self._last_parse.result = (path, source, frozenset(missing))
         if (
             path.suffix.lower() in (".yaml", ".yml")
             and "templates" in path.parent.parts
@@ -5539,7 +5606,7 @@ class CodeParser:
         """
         # Svelte uses HTML-like structure; reuse the vue grammar which
         # also handles generic HTML with <script> elements.
-        svelte_parser = self._get_parser("svelte")
+        svelte_parser = self._get_parser("svelte", needed=False)
         # Fall back to the vue grammar if a dedicated svelte grammar
         # is not available in the installed tree-sitter language pack.
         if not svelte_parser:
@@ -11163,7 +11230,7 @@ class CodeParser:
         except OSError:
             return {}
 
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}
         try:
@@ -11240,7 +11307,7 @@ class CodeParser:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
             return {}, {}
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}, {}
         try:
@@ -12011,7 +12078,7 @@ class CodeParser:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
             return {}
-        parser = self._get_parser("python")
+        parser = self._get_parser("python", needed=False)
         if not parser:
             return {}
         try:
@@ -19244,6 +19311,12 @@ class CodeParser:
                 )
             elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
+            elif language == "python" and enclosing_class and (
+                class_member := self._py_class_body_target(
+                    child, call_name, file_path, import_map or {},
+                )
+            ):
+                target = class_member
             elif (
                 language in ("python", "javascript", "typescript", "tsx")
                 and "." not in call_name
@@ -19261,7 +19334,14 @@ class CodeParser:
                 # A parameter, local or nested definition of this name hides
                 # the import or file-level one (#1355).
                 target = call_name
-                call_extra["shadowed_bare_call"] = shadow
+                if shadow == _SHADOW_IMPORT:
+                    target, evidence = self._resolve_py_local_import_call(
+                        child, call_name, file_path, source,
+                        import_map or {}, defined_names or set(),
+                    )
+                    call_extra.update(evidence)
+                else:
+                    call_extra["shadowed_bare_call"] = shadow
                 if shadow == _SHADOW_VALUE:
                     # No node holds a parameter or local value, so nothing may
                     # bind the call later: not the graph-wide bare resolver,
@@ -21083,7 +21163,13 @@ class CodeParser:
         if name.isupper() or len(name) <= 1:
             return
         # Must be a known local definition or import to be worth tracking.
-        if name in defined_names or name in import_map:
+        if language == "python" and enclosing_class and value_node is not None and (
+            class_member := self._py_class_body_target(
+                value_node, name, file_path, import_map,
+            )
+        ):
+            target = class_member
+        elif name in defined_names or name in import_map:
             target = self._resolve_call_target(
                 name, file_path, language, import_map, defined_names,
             )
@@ -22280,7 +22366,7 @@ class CodeParser:
         except (OSError, PermissionError):
             return {}
         try:
-            parser = self._get_parser("python")
+            parser = self._get_parser("python", needed=False)
             if not parser:
                 return {}
             tree = parser.parse(source)  # type: ignore[union-attr]
@@ -24762,14 +24848,29 @@ class CodeParser:
                 stack.extend(cur.children)
 
     @staticmethod
+    def _collect_py_import_names(stmt, out: set[str]) -> None:
+        """Add the names one Python ``import`` or ``from ... import`` binds."""
+        for sub in stmt.children_by_field_name("name"):
+            if sub.type == "aliased_import":
+                sub = sub.child_by_field_name("alias")
+            elif sub.type == "dotted_name" and sub.children:
+                # ``import a.b`` binds ``a``.
+                sub = sub.children[0]
+            if sub is not None and sub.type == "identifier":
+                out.add(sub.text.decode("utf-8", errors="replace"))
+
+    @staticmethod
     def _py_scope_local_bindings(
         body, values: set[str], defs: set[str], globals_: set[str],
+        imports: set[str], import_statements: Optional[list[Any]] = None,
+        definitions: Optional[dict[str, list[Any]]] = None,
     ) -> None:
-        """Add what a Python function body binds: values, definitions, globals.
+        """Add what a Python function or class body binds: values, definitions,
+        globals and imports. *import_statements* gets the imports themselves,
+        and *definitions* the functions, classes and imports, by name.
 
         Nested functions, classes, lambdas and comprehensions are scopes of
-        their own, so only their names count here. Imports inside the body
-        are left to the import table.
+        their own, so only their names count here.
         """
         if body is None:
             return
@@ -24780,8 +24881,6 @@ class CodeParser:
             "dictionary_comprehension",
             "generator_expression",
             "lambda",
-            "import_statement",
-            "import_from_statement",
         }
         while stack:
             cur = stack.pop()
@@ -24789,9 +24888,22 @@ class CodeParser:
             if ctype in ("function_definition", "class_definition"):
                 name_node = cur.child_by_field_name("name")
                 if name_node is not None:
-                    defs.add(name_node.text.decode("utf-8", errors="replace"))
+                    name = name_node.text.decode("utf-8", errors="replace")
+                    defs.add(name)
+                    if definitions is not None:
+                        definitions.setdefault(name, []).append(cur)
                 continue
             if ctype in skip_types:
+                continue
+            if ctype in ("import_statement", "import_from_statement"):
+                imported: set[str] = set()
+                CodeParser._collect_py_import_names(cur, imported)
+                imports |= imported
+                if import_statements is not None:
+                    import_statements.append(cur)
+                if definitions is not None:
+                    for name in imported:
+                        definitions.setdefault(name, []).append(cur)
                 continue
             if ctype == "global_statement":
                 for sub in cur.children:
@@ -24814,9 +24926,10 @@ class CodeParser:
 
     @staticmethod
     def _py_scope_bindings(scope, cache: dict) -> tuple[
-        frozenset[str], frozenset[str], frozenset[str],
+        frozenset[str], frozenset[str], frozenset[str], frozenset[str],
     ]:
-        """``(values, definitions, globals)`` one Python scope binds, cached."""
+        """``(values, definitions, globals, imports)`` one Python scope binds,
+        cached."""
         key = ("python", scope.type, scope.start_byte, scope.end_byte)
         cached = cache.get(key)
         if cached is not None:
@@ -24824,12 +24937,13 @@ class CodeParser:
         values: set[str] = set()
         defs: set[str] = set()
         globals_: set[str] = set()
+        imports: set[str] = set()
         if scope.type == "function_definition":
             CodeParser._collect_py_pattern_names(
                 scope.child_by_field_name("parameters"), values,
             )
             CodeParser._py_scope_local_bindings(
-                scope.child_by_field_name("body"), values, defs, globals_,
+                scope.child_by_field_name("body"), values, defs, globals_, imports,
             )
         elif scope.type == "lambda":
             CodeParser._collect_py_pattern_names(
@@ -24841,50 +24955,183 @@ class CodeParser:
                     CodeParser._collect_py_pattern_names(
                         sub.child_by_field_name("left"), values,
                     )
-        result = (frozenset(values), frozenset(defs), frozenset(globals_))
+        result = (
+            frozenset(values), frozenset(defs), frozenset(globals_), frozenset(imports),
+        )
         cache[key] = result
         return result
 
     @staticmethod
-    def _py_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
-        """How the nearest Python scope that binds *name* binds it, if any."""
-        comp_types = {
+    def _py_runs_in(scope, child, node) -> bool:
+        """Whether *node* runs in the function, lambda or comprehension *scope*.
+
+        *child* is the child of *scope* that holds *node*.
+        """
+        if scope.type in (
             "list_comprehension",
             "set_comprehension",
             "dictionary_comprehension",
             "generator_expression",
-        }
+        ):
+            # The first ``for`` clause's iterable runs in the outer scope.
+            first = next(
+                (sub for sub in scope.children if sub.type == "for_in_clause"),
+                None,
+            )
+            outer = first.child_by_field_name("right") if first else None
+            return outer is None or not (
+                outer.start_byte <= node.start_byte
+                and node.end_byte <= outer.end_byte
+            )
+        if scope.type in ("lambda", "function_definition"):
+            # Defaults and decorators run in the outer scope too.
+            body = scope.child_by_field_name("body")
+            return body is not None and child.id == body.id
+        return False
+
+    def _py_class_body_target(
+        self, node, name: str, file_path: str, import_map: dict[str, str],
+    ) -> Optional[str]:
+        """The method or nested class *name* that *node* finds in a class body.
+
+        A class body runs from top to bottom, with its methods' decorators,
+        default values and annotations, so a bare name there means a member
+        defined above it before anything outside the class, unless an import
+        in the class body has replaced that member. What runs in a function,
+        lambda or comprehension never sees the class body.
+        """
+        child = node
+        cur = node.parent
+        while cur is not None and not (
+            cur.type == "class_definition" and child.type == "block"
+        ):
+            if self._py_runs_in(cur, child, node):
+                return None
+            child = cur
+            cur = cur.parent
+        if cur is None:
+            return None
+        cache = _CLASS_BODY_MEMBERS.get()
+        members = cache.get(child) if cache is not None else None
+        if members is None:
+            members = {}
+            self._py_scope_local_bindings(
+                child, set(), set(), set(), set(), definitions=members,
+            )
+            if cache is not None:
+                cache[child] = members
+        member = max(
+            (m for m in members.get(name, ()) if m.end_byte <= node.start_byte),
+            key=lambda m: m.start_byte,
+            default=None,
+        )
+        if member is None or member.type not in ("function_definition", "class_definition"):
+            return None
+        # Set only where two classes of the file share a name (#999).
+        scope = import_map.get(f"__crg_method_scope__:{member.id}")
+        return self._qualify(
+            name, file_path, scope or self._get_name(cur, "python", "class"),
+        )
+
+    @staticmethod
+    def _py_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
+        """How the nearest Python scope that binds *name* binds it, if any."""
+        found = CodeParser._py_binding_scope(node, name, cache)
+        return found[0] if found is not None else None
+
+    @staticmethod
+    def _py_binding_scope(node, name: str, cache: dict) -> Optional[tuple[str, Any]]:
+        """``(how, scope)`` for the nearest Python scope that binds *name*."""
         child = node
         cur = node.parent
         while cur is not None:
-            ctype = cur.type
-            in_scope = False
-            if ctype in comp_types:
-                # The first ``for`` clause's iterable runs in the outer scope.
-                first = next(
-                    (sub for sub in cur.children if sub.type == "for_in_clause"),
-                    None,
+            if CodeParser._py_runs_in(cur, child, node):
+                values, defs, globals_, imports = CodeParser._py_scope_bindings(
+                    cur, cache,
                 )
-                outer = first.child_by_field_name("right") if first else None
-                in_scope = outer is None or not (
-                    outer.start_byte <= node.start_byte
-                    and node.end_byte <= outer.end_byte
-                )
-            elif ctype in ("lambda", "function_definition"):
-                # Defaults and decorators run in the outer scope too.
-                body = cur.child_by_field_name("body")
-                in_scope = body is not None and child.id == body.id
-            if in_scope:
-                values, defs, globals_ = CodeParser._py_scope_bindings(cur, cache)
                 if name in globals_:
                     return None
                 if name in values:
-                    return _SHADOW_VALUE
+                    return _SHADOW_VALUE, cur
                 if name in defs:
-                    return _SHADOW_DEFINITION
+                    return _SHADOW_DEFINITION, cur
+                if name in imports:
+                    # An outer binding does not reach the call, nor does the
+                    # file's own import of the name; this one does.
+                    return _SHADOW_IMPORT, cur
             child = cur
             cur = cur.parent
         return None
+
+    def _resolve_py_local_import_call(
+        self,
+        node,
+        name: str,
+        file_path: str,
+        source: bytes,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> tuple[str, dict[str, Any]]:
+        """``(target, extra)`` of a bare call to a name its function imports.
+
+        The file's own binding of *name* counts only when it is the same
+        import: any other names something else. An import of the repository
+        that only the finished graph can place is left to the bare-name
+        resolver, held to the module it names.
+        """
+        original_key = f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{name}"
+        local_maps = self._py_local_import_maps(node, name, file_path, source)
+        if local_maps and name not in defined_names and all(
+            local.get(key) == import_map.get(key)
+            for local in local_maps for key in (name, original_key)
+        ):
+            return self._resolve_call_target(
+                name, file_path, "python", import_map, defined_names,
+            ), {}
+        targets = {
+            self._resolve_call_target(name, file_path, "python", local, set())
+            for local in local_maps
+        }
+        # Left as the bare name, the parser could not find the module.
+        targets.discard(name)
+        if len(targets) == 1:
+            return targets.pop(), {}
+        extra: dict[str, Any] = {
+            "shadowed_bare_call": _SHADOW_IMPORT, "unresolved_targets": [],
+        }
+        if not targets:
+            # An alias is not the name the module's own symbol has.
+            modules = {local[name] for local in local_maps if original_key not in local}
+            if modules:
+                extra[LOCAL_IMPORT_MODULES_KEY] = sorted(modules)
+        return name, extra
+
+    def _py_local_import_maps(
+        self, node, name: str, file_path: str, source: bytes,
+    ) -> list[dict[str, str]]:
+        """One import map per ``from`` import that binds *name* at *node*.
+
+        They are the ones of the nearest function that binds the name.
+        """
+        cache = self._shadow_scope_cache(source)
+        found = self._py_binding_scope(node, name, cache)
+        if found is None or found[0] != _SHADOW_IMPORT:
+            return []
+        scope = found[1]
+        key = ("python-imports", scope.start_byte, scope.end_byte)
+        if key not in cache:
+            statements: list[Any] = []
+            self._py_scope_local_bindings(
+                scope.child_by_field_name("body"), set(), set(), set(), set(), statements,
+            )
+            local_maps: list[dict[str, str]] = []
+            for statement in statements:
+                local_maps.append({})
+                self._collect_import_names(
+                    statement, "python", source, local_maps[-1], file_path,
+                )
+            cache[key] = local_maps
+        return [local for local in cache[key] if name in local]
 
     @staticmethod
     def _collect_js_pattern_names(node, out: set[str]) -> None:
@@ -24959,6 +25206,12 @@ class CodeParser:
             if ctype == "variable_declaration":
                 CodeParser._js_decl_names(cur, values, defs)
                 continue
+            if ctype == "for_in_statement":
+                kind = cur.child_by_field_name("kind")
+                if kind is not None and kind.type == "var":
+                    CodeParser._collect_js_pattern_names(
+                        cur.child_by_field_name("left"), values,
+                    )
             stack.extend(cur.children)
 
     @staticmethod
@@ -25000,12 +25253,31 @@ class CodeParser:
         return result
 
     @staticmethod
+    def _js_param_names(scope, cache: dict) -> frozenset[str]:
+        """The names one JS/TS function's parameter list binds, cached."""
+        key = ("javascript-parameters", scope.start_byte, scope.end_byte)
+        cached = cache.get(key)
+        if cached is None:
+            names: set[str] = set()
+            CodeParser._collect_js_pattern_names(
+                scope.child_by_field_name("parameters"), names,
+            )
+            cached = frozenset(names)
+            cache[key] = cached
+        return cached
+
+    @staticmethod
     def _js_bare_call_shadow(node, name: str, cache: dict) -> Optional[str]:
         """How the nearest JS/TS scope that binds *name* binds it, if any."""
         child = node
         cur = node.parent
+        # The parameter list whose parameter *node* decorates. The decorator
+        # runs when the class is defined, outside the function.
+        decorated_params = None
         while cur is not None:
             ctype = cur.type
+            if child.type == "decorator" and cur.parent is not None:
+                decorated_params = cur.parent.id
             if ctype == "program":
                 return None
             in_scope = ctype in (
@@ -25019,6 +25291,16 @@ class CodeParser:
             if ctype in _JS_SHADOW_FUNCTION_TYPES:
                 body = cur.child_by_field_name("body")
                 in_scope = body is not None and child.id == body.id
+                params = cur.child_by_field_name("parameters")
+                if (
+                    params is not None
+                    and child.id == params.id
+                    and child.id != decorated_params
+                    and name in CodeParser._js_param_names(cur, cache)
+                ):
+                    # A default value runs where the parameters are bound,
+                    # before the body's own declarations exist.
+                    return _SHADOW_VALUE
             if in_scope:
                 values, defs = CodeParser._js_scope_bindings(cur, cache)
                 if name in values:
@@ -25093,9 +25375,10 @@ class CodeParser:
         module = import_map[local_name]
         if f"{_JS_DEFAULT_IMPORT_KEY}{local_name}" in import_map:
             module_file = self._resolve_module_to_file(module, file_path, language)
-            target = module_file and self._resolve_exported_symbol(module_file, "default")
-            if target:
-                return target
+            if module_file:
+                return self._resolve_exported_symbol(
+                    module_file, "default",
+                ) or self._resolve_unnamed_default(module_file, local_name)
         return self._resolve_imported_symbol(
             self._js_imported_symbol_name(local_name, import_map),
             module,
@@ -25201,7 +25484,7 @@ class CodeParser:
         except (OSError, PermissionError):
             return None
 
-        parser = self._get_parser(language)
+        parser = self._get_parser(language, needed=False)
         if not parser:
             return None
 
@@ -25265,13 +25548,12 @@ class CodeParser:
                             result = self._resolve_exported_symbol(
                                 resolved_module, original_name, seen,
                             )
-                            # An unnamed default export is best known by the
-                            # name that this module gives it.
-                            fallback = (
-                                exported_name if original_name == "default" else original_name
-                            )
-                            if result is None and fallback != "default":
-                                result = self._qualify(fallback, resolved_module, None)
+                            if result is None and original_name != "default":
+                                result = self._qualify(original_name, resolved_module, None)
+                            elif result is None and exported_name != "default":
+                                result = self._resolve_unnamed_default(
+                                    resolved_module, exported_name, seen,
+                                )
                             self._export_symbol_cache[cache_key] = result
                             return result
                     result = self._qualify(original_name, module_file, None)
@@ -25293,6 +25575,112 @@ class CodeParser:
 
         self._export_symbol_cache[cache_key] = None
         return None
+
+    def _resolve_unnamed_default(
+        self,
+        module_file: str,
+        name: str,
+        seen: Optional[set[tuple[str, str]]] = None,
+    ) -> str:
+        """Resolve a default export of *module_file* that has no name to follow.
+
+        *name* is what the module that imports it, or passes it on, calls it.
+        That is the best guess at the function or class behind it, so a symbol
+        of that name in the module that holds the default is the target, unless
+        the default never mentions it. Such a symbol is a different one, and so
+        is one of a module that only passes the default on. The target is then
+        the default export, which no node stands for.
+        """
+        holder, mentioned = self._js_default_export(module_file)
+        own = self._resolve_exported_symbol(holder, name, seen)
+        if own and (mentioned is None or name in mentioned):
+            return own
+        if own or (
+            holder != module_file and self._resolve_exported_symbol(module_file, name, seen)
+        ):
+            return self._qualify("default", module_file, None)
+        return self._qualify(name, module_file, None)
+
+    def _js_default_export(self, module_file: str) -> tuple[str, Optional[frozenset[str]]]:
+        """The file that holds the default export of *module_file*, and its names.
+
+        ``export { default } from "./x"`` passes on the default of ``x``, so
+        ``x`` holds it, or the file that ``x`` in turn has it from.
+
+        The names are those the export mentions: ``memo`` and ``Button`` in
+        ``export default memo(Button)``. An unnamed function, class or object
+        is new, so whatever its body mentions, the default is none of it. None
+        when the file has no default export the parser can see, as with CommonJS
+        (``module.exports = run``) or a file of ``export *`` lines only.
+        """
+        if module_file in self._default_export_cache:
+            return self._default_export_cache[module_file]
+        path = Path(module_file)
+        language = self.detect_language(path)
+        parser = (
+            self._get_parser(language, needed=False)
+            if language in ("javascript", "typescript", "tsx", "vue")
+            else None
+        )
+        try:
+            source = path.read_bytes() if parser else None
+        except OSError:
+            source = None
+        exports = []
+        has_default = False
+        origin = None
+        if parser and source is not None:
+            for statement in parser.parse(source).root_node.children:
+                if statement.type != "export_statement":
+                    continue
+                if any(sub.type == "default" for sub in statement.children):
+                    has_default = True
+                    value = statement.child_by_field_name("value")
+                    while value is not None and value.type in _JS_VALUE_WRAPPER_TYPES:
+                        value = value.named_children[0] if value.named_children else None
+                    if value is None or value.type not in _JS_NEW_VALUE_TYPES:
+                        exports.append(statement)
+                    continue
+                # ``export { x as default }`` and ``export { default } from``
+                passed_on = [
+                    spec
+                    for clause in statement.children
+                    if clause.type == "export_clause"
+                    for spec in clause.children
+                    if spec.type == "export_specifier"
+                    and spec.children
+                    and spec.children[-1].text == b"default"
+                ]
+                exports.extend(passed_on)
+                # ``export * as default from``: a whole module object.
+                has_default |= any(
+                    sub.type == "namespace_export" and sub.children[-1].text == b"default"
+                    for sub in statement.children
+                )
+                from_module = statement.child_by_field_name("source")
+                if from_module is not None and any(
+                    spec.children[0].text == b"default" for spec in passed_on
+                ):
+                    origin = self._resolve_module_to_file(
+                        from_module.text.decode("utf-8", errors="replace").strip("'\""),
+                        module_file, language,
+                    )
+        if origin:
+            # Modules that pass a default round in a circle have none.
+            self._default_export_cache[module_file] = (module_file, None)
+            result = self._js_default_export(origin)
+            self._default_export_cache[module_file] = result
+            return result
+        names: set[str] = set()
+        stack = list(exports)
+        while stack:
+            current = stack.pop()
+            if current.type in ("identifier", "type_identifier", "shorthand_property_identifier"):
+                names.add(current.text.decode("utf-8", errors="replace"))
+            stack.extend(current.children)
+        result = (module_file, frozenset(names) if exports or has_default else None)
+        self._default_export_cache[module_file] = result
+        return result
 
     def _resolve_default_export(
         self,
@@ -25328,10 +25716,12 @@ class CodeParser:
         if not origin:
             return None
         if f"{_JS_DEFAULT_IMPORT_KEY}{name}" in import_map:
-            original_name = "default"
-        else:
-            original_name = self._js_imported_symbol_name(name, import_map)
-        return self._resolve_exported_symbol(origin, original_name, seen)
+            return self._resolve_exported_symbol(
+                origin, "default", seen,
+            ) or self._resolve_unnamed_default(origin, name, seen)
+        return self._resolve_exported_symbol(
+            origin, self._js_imported_symbol_name(name, import_map), seen,
+        )
 
     @staticmethod
     def _js_file_declares(root, name: str) -> bool:
