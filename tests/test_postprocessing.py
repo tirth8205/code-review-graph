@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from code_review_graph.communities import get_communities
+from code_review_graph.flows import get_flows
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import EdgeInfo, NodeInfo
@@ -161,14 +163,21 @@ class TestRunPostProcessing:
     def test_detects_flows(self):
         result = run_post_processing(self.store)
 
-        assert "flows_detected" in result
-        assert result["flows_detected"] >= 0
+        # One flow: handle calls process. A test starts no flow.
+        assert result["flows_detected"] == 1
+        assert [(flow["name"], flow["node_count"]) for flow in get_flows(self.store)] == [
+            ("handle", 2),
+        ]
 
     def test_detects_communities(self):
         result = run_post_processing(self.store)
 
-        assert "communities_detected" in result
-        assert result["communities_detected"] >= 0
+        # One community: app.py. The lone test is too small to be one.
+        assert result["communities_detected"] == 1
+        [community] = get_communities(self.store)
+        assert set(community["members"]) == {
+            "/repo/app.py::Service", "/repo/app.py::Service.handle", "/repo/app.py::process",
+        }
 
     def test_no_warnings_on_healthy_store(self):
         result = run_post_processing(self.store)

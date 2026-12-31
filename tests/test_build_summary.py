@@ -226,8 +226,11 @@ def test_a_test_double_without_timings_is_ignored():
     assert profile.notable() == []
 
 
-def test_a_worker_result_still_unpacks_as_five_and_carries_its_timing(tmp_path):
+def test_a_worker_result_still_unpacks_as_five_and_carries_its_timing(tmp_path, monkeypatch):
     _write(tmp_path, "mod.py", _py("work"))
+    _parse_single_file(("mod.py", str(tmp_path)))  # makes this worker's parser
+    ticks = iter([10.0, 12.5])
+    monkeypatch.setattr(incremental_module, "parse_clock", lambda: next(ticks))
 
     result = _parse_single_file(("mod.py", str(tmp_path)))
     rel_path, nodes, edges, error, fhash = result
@@ -235,7 +238,7 @@ def test_a_worker_result_still_unpacks_as_five_and_carries_its_timing(tmp_path):
     assert (rel_path, error) == ("mod.py", None) and nodes and fhash
     assert result == (rel_path, nodes, edges, error, fhash)
     assert result.size == len(b"def work():\n    return 1\n")
-    assert result.seconds >= 0.0
+    assert result.seconds == 2.5
 
 
 def test_a_process_pool_build_brings_the_timings_back(tmp_path, monkeypatch):
@@ -285,10 +288,15 @@ def test_the_parse_clock_is_cpu_time_and_falls_back_to_wall_time(monkeypatch):
     assert bs._pick_parse_clock() is bs.time.perf_counter
 
 
-def test_a_failed_parse_still_reports_its_time(tmp_path):
+def test_a_failed_parse_still_reports_its_time(tmp_path, monkeypatch):
+    _parse_single_file(("missing.py", str(tmp_path)))  # makes this worker's parser
+    ticks = iter([10.0, 12.5])
+    monkeypatch.setattr(incremental_module, "parse_clock", lambda: next(ticks))
+
     result = _parse_single_file(("missing.py", str(tmp_path)))
+
     assert result[3]  # the error
-    assert result.size == 0 and result.seconds >= 0.0
+    assert (result.size, result.seconds) == (0, 2.5)
 
 
 @pytest.mark.parametrize("operation", ["full", "update"])

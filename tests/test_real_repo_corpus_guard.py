@@ -168,7 +168,7 @@ def test_bands_are_complete_and_sane() -> None:
         elif field.endswith("_drop"):
             assert 0.0 < value < 0.5, f"{field}={value} is not a percentage-point floor"
     assert bands.build_seconds_multiplier >= 1.0
-    assert bands.build_seconds_floor >= 0.0
+    assert bands.build_seconds_floor > 0.0, "a slow runner would fail every quick repository"
 
 
 # ---------------------------------------------------------------------------

@@ -14,7 +14,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -47,6 +46,7 @@ from code_review_graph.search import hybrid_search
 from code_review_graph.tools.query import get_impact_radius
 from code_review_graph.tools.refactor_tools import refactor_func
 from code_review_graph.tools.review import detect_changes_func
+from tests.growth import assert_time_grows_with_size
 
 # ---------------------------------------------------------------------------
 # Which names count
@@ -210,43 +210,99 @@ def test_release_notes_are_history(path, history):
 # Size limits: a crafted doc cannot stall a build
 # ---------------------------------------------------------------------------
 
-# Each of these took seconds to hours before every scan was made linear.
-_CRAFTED = {
-    "huge emphasis heading": "# " + "*a " * (MAX_DOC_BYTES // 3),
-    "huge link heading": "# " + "[" * (MAX_DOC_BYTES - 4),
-    "huge comment heading": "# " + "<!--" * (MAX_DOC_BYTES // 4 - 1),
-    "heading with a long gap": ("# a" + " " * 9_000 + "b\n") * 200,
-    "many long headings": ("# " + "_a " * 300 + "\n") * 2_000,
-    "huge line of comment openers": "# x\n" + "<!--" * (MAX_DOC_BYTES // 4 - 2),
-    "lines of comment openers": "# x\n" + ("<!--" * 2_000 + "\n") * 240,
-    "backtick runs that never close": "# x\n" + "".join(
-        "`" * width + "a" for width in range(1_800, 0, -1)
+def _read_doc(source: bytes, language: str = "markdown"):
+    """The heading and names of each section, and whether the file was cut short."""
+    sections, truncated = parse_doc_sections(source, language)
+    return [(section.heading, section.cites) for section in sections], truncated
+
+
+# Lines of at most ``MAX_LINE_CHARS`` that one section reads whole. With more of
+# them, or longer ones, both sizes of a shape would be cut to the same length,
+# and slow work would seem to grow in line with the size.
+_LINES_READ = MAX_SECTION_CHARS // MAX_LINE_CHARS
+
+
+# ``n`` is the size of a shape in eighths. A huge line is cut before it is read:
+# those shapes check the cut, and the lines of the others are never cut.
+@pytest.mark.parametrize(("crafted", "headings", "heading"), [
+    pytest.param(
+        lambda n: "# " + "*a " * (MAX_DOC_BYTES // 24 * n), 1, ("*a " * 67)[:MAX_HEADING_CHARS],
+        id="huge emphasis heading",
     ),
-    "lines of backticks": "# x\n" + ("``a` `b`` ```c" * 600 + "\n") * 230,
-    "heading of blanks with no end": "#" + " \t" * (MAX_DOC_BYTES // 2 - 2) + "x",
-    "lines of heading blanks": ("#" + " \t" * 4_000 + "#\n") * 240,
-    "lines of closing hashes": ("# a" + " #" * 4_000 + "\n") * 240,
-}
+    pytest.param(
+        lambda n: "# " + "[" * (MAX_DOC_BYTES // 8 * n - 4), 1, "[" * MAX_HEADING_CHARS,
+        id="huge link heading",
+    ),
+    pytest.param(
+        lambda n: "# " + "<!--" * (MAX_DOC_BYTES // 32 * n - 1),
+        1, ("<!--" * 50)[:MAX_HEADING_CHARS],
+        id="huge comment heading",
+    ),
+    pytest.param(
+        lambda n: ("# a" + " " * 1_125 * n + "b\n") * 200, 200, "a",
+        id="headings with a long gap",
+    ),
+    pytest.param(
+        lambda n: ("# " + "_a " * 300 * n + "\n") * 100, 100, ("_a " * 67)[:MAX_HEADING_CHARS],
+        id="long headings",
+    ),
+    pytest.param(
+        lambda n: "# x\n" + "<!--" * (MAX_DOC_BYTES // 32 * n - 2), 1, "x",
+        id="huge line of comment openers",
+    ),
+    pytest.param(
+        # The closing lines let each line of openers be read, not only the first.
+        lambda n: "# x\n" + ("<!--" * 250 * n + "\n-->\n") * 40, 1, "x",
+        id="lines of comment openers",
+    ),
+    pytest.param(
+        # ``17 * n`` runs, padded so that a line is about 1,190 * n characters.
+        lambda n: "# x\n" + ("".join(
+            "`" * width + "a" * (69 - 17 * n // 2) for width in range(17 * n, 0, -1)
+        ) + "\n") * _LINES_READ,
+        1, "x",
+        id="lines of backtick runs that never close",
+    ),
+    pytest.param(
+        lambda n: "# x\n" + ("``a` `b`` ```c" * 75 * n + "\n") * _LINES_READ, 1, "x",
+        id="lines of backticks",
+    ),
+    pytest.param(
+        lambda n: "#" + " \t" * (MAX_DOC_BYTES // 16 * n - 2) + "x", 1, "",
+        id="heading of blanks with no end",
+    ),
+    pytest.param(
+        lambda n: ("#" + " \t" * 500 * n + "#\n") * 240, 240, "",
+        id="lines of heading blanks",
+    ),
+    pytest.param(
+        lambda n: ("# a" + " #" * 500 * n + "\n") * 240,
+        240, ("a" + " #" * 100)[:MAX_HEADING_CHARS],
+        id="lines of closing hashes",
+    ),
+])
+def test_a_crafted_markdown_file_takes_time_in_line_with_its_size(crafted, headings, heading):
+    small, large = (crafted(n).encode("utf-8") for n in (1, 8))
+    assert len(large) <= MAX_DOC_BYTES
+
+    expected = ([(heading, [])] * headings, False)
+    assert assert_time_grows_with_size(_read_doc, small, large, times=8) == (expected, expected)
 
 
-@pytest.mark.parametrize("text", list(_CRAFTED.values()), ids=list(_CRAFTED))
-def test_a_crafted_markdown_file_parses_fast(text):
-    source = text.encode("utf-8")[:MAX_DOC_BYTES]
-    started = time.perf_counter()
-    parse_doc_sections(source, "markdown")
-    assert time.perf_counter() - started < 5.0
-
-
-@pytest.mark.parametrize("text", [
-    "Title\n=====\n\n" + ":a" * (MAX_DOC_BYTES // 2 - 10),
-    "Title\n=====\n\n" + (":a" * 4_000 + "\n") * 240,
-    "Title\n=====\n\n" + (":a" * 4_000 + "`x`\n") * 240,
-    "Title\n=====\n\n" + ("`a`" + ":b" * 4_000 + "\n") * 240,
+@pytest.mark.parametrize("lines", [
+    lambda n: ":a" * (MAX_LINE_CHARS // 2 * n),
+    lambda n: (":a" * 500 * n + "\n") * _LINES_READ,
+    lambda n: (":a" * 500 * n + "`x`\n") * _LINES_READ,
+    lambda n: ("`a`" + ":b" * 500 * n + "\n") * _LINES_READ,
 ], ids=["one line of roles", "lines of roles", "roles then code", "code then roles"])
-def test_a_crafted_rst_file_parses_fast(text):
-    started = time.perf_counter()
-    parse_doc_sections(text.encode("utf-8"), "rst")
-    assert time.perf_counter() - started < 5.0
+def test_a_crafted_rst_file_takes_time_in_line_with_its_size(lines):
+    small, large = (f"Title\n=====\n\n{lines(n)}".encode() for n in (1, 8))
+    assert len(large) <= MAX_DOC_BYTES
+
+    expected = ([("Title", [])], False)
+    assert assert_time_grows_with_size(
+        lambda source: _read_doc(source, "rst"), small, large, times=8,
+    ) == (expected, expected)
 
 
 def test_a_long_heading_is_cut():
@@ -1164,19 +1220,23 @@ def test_detect_changes_skips_a_doc_the_change_also_edits(repo):
 # ---------------------------------------------------------------------------
 
 _SAME_NAMED = 1_000
-_CRAFTED_SECTIONS = 500
 
 
 def _same_named(index: int) -> str:
     return f"/r/q{index}/m.py::Foo"
 
 
-def _store_same_named_graph(tmp_path: Path, *, with_symbols: bool) -> GraphStore:
-    """1,000 classes named ``Foo``, and a doc whose 25,000 names each end one."""
-    store = GraphStore(tmp_path / "graph.db")
+def _store_same_named_graph(
+    tmp_path: Path, *, with_symbols: bool, same_named: int = _SAME_NAMED,
+) -> GraphStore:
+    """*same_named* classes named ``Foo``, and a doc whose names each end one.
+
+    The doc has a section for every two classes, and each section names 50.
+    """
+    store = GraphStore(tmp_path / f"graph-{same_named}.db")
     batch: list[tuple[str, list[NodeInfo], list, str]] = []
     if with_symbols:
-        for index in range(_SAME_NAMED):
+        for index in range(same_named):
             path = f"/r/q{index}/m.py"
             batch.append((path, [
                 NodeInfo(kind="File", name=path, file_path=path, line_start=1,
@@ -1185,11 +1245,12 @@ def _store_same_named_graph(tmp_path: Path, *, with_symbols: bool) -> GraphStore
                          line_end=2, language="python"),
             ], [], ""))
     readme = "/r/README.md"
+    sections = same_named // 2
     nodes = [NodeInfo(kind="File", name=readme, file_path=readme, line_start=1,
-                      line_end=_CRAFTED_SECTIONS, language="markdown")]
-    for section in range(_CRAFTED_SECTIONS):
+                      line_end=sections, language="markdown")]
+    for section in range(sections):
         cites = [
-            [f"q{(section * MAX_CITES_PER_SECTION + i) % _SAME_NAMED}.m.Foo", section + 1]
+            [f"q{(section * MAX_CITES_PER_SECTION + i) % same_named}.m.Foo", section + 1]
             for i in range(MAX_CITES_PER_SECTION)
         ]
         nodes.append(NodeInfo(
@@ -1202,33 +1263,52 @@ def _store_same_named_graph(tmp_path: Path, *, with_symbols: bool) -> GraphStore
     return store
 
 
-def test_many_same_named_symbols_link_fast(tmp_path, monkeypatch):
+def test_time_to_link_same_named_symbols_grows_with_their_number(tmp_path, monkeypatch):
+    """Checking each name against each "Foo" would take 25 million checks here."""
     monkeypatch.delenv(DOC_LINKS_ENV, raising=False)
-    store = _store_same_named_graph(tmp_path, with_symbols=True)
-    try:
-        started = time.perf_counter()
-        stats = link_doc_sections(store)
-        took = time.perf_counter() - started
-    finally:
-        store.close()
-    # Each name is checked against each "Foo" otherwise: 25 million checks.
-    assert stats["cites"] == _CRAFTED_SECTIONS * MAX_CITES_PER_SECTION
-    assert stats["links"] == stats["cites"]
-    assert took < 2.0
+    small, large = (
+        _store_same_named_graph(tmp_path, with_symbols=True, same_named=count)
+        for count in (_SAME_NAMED // 8, _SAME_NAMED)
+    )
+    with small, large:
+        written = assert_time_grows_with_size(
+            link_doc_sections, small, large, times=8,
+            # So that each run writes every link again.
+            reset=lambda store: store._conn.execute("DELETE FROM edges"),
+        )
+        # The links are there now, so this times the search without the writes.
+        kept = assert_time_grows_with_size(link_doc_sections, small, large, times=8)
+        targets = {
+            row[0] for row in large._conn.execute(
+                "SELECT target_qualified FROM edges WHERE kind = 'REFERENCES'"
+            )
+        }
+
+    names = [_SAME_NAMED // 16 * MAX_CITES_PER_SECTION, _SAME_NAMED // 2 * MAX_CITES_PER_SECTION]
+    for answers in (written, kept):
+        assert [stats["cites"] for stats in answers] == names
+        assert [stats["links"] for stats in answers] == names
+    assert [stats["added"] for stats in written] == names
+    assert [stats["added"] for stats in kept] == [0, 0]
+    assert targets == {_same_named(index) for index in range(_SAME_NAMED)}
 
 
-def test_docs_naming_many_removed_symbols_are_found_fast(tmp_path):
-    store = _store_same_named_graph(tmp_path, with_symbols=False)
-    removed = [(_same_named(index), "Foo") for index in range(_SAME_NAMED)]
-    try:
-        started = time.perf_counter()
-        sections = sections_citing_removed(store, removed)
-        took = time.perf_counter() - started
-    finally:
-        store.close()
-    assert len(sections) == _CRAFTED_SECTIONS
-    assert all(len(s.cites_removed) == MAX_CITES_PER_SECTION for s in sections)
-    assert took < 2.0
+def test_time_to_find_docs_naming_removed_symbols_grows_with_their_number(tmp_path):
+    small, large = (
+        (
+            _store_same_named_graph(tmp_path, with_symbols=False, same_named=count),
+            [(_same_named(index), "Foo") for index in range(count)],
+        )
+        for count in (_SAME_NAMED // 8, _SAME_NAMED)
+    )
+    with small[0], large[0]:
+        answers = assert_time_grows_with_size(
+            lambda given: sections_citing_removed(*given), small, large, times=8,
+        )
+
+    assert [len(sections) for sections in answers] == [_SAME_NAMED // 16, _SAME_NAMED // 2]
+    for sections in answers:
+        assert all(len(s.cites_removed) == MAX_CITES_PER_SECTION for s in sections)
 
 
 def test_detect_changes_matches_a_bounded_number_of_removed_names(tmp_path, monkeypatch):

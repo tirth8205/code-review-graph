@@ -381,7 +381,7 @@ def test_a_flow_starts_at_a_cli_entry_point(repo_graph: BuiltGraph) -> None:
         f"cli.py::main is not a flow entry point; found {sorted(cli_flows)}"
     )
     assert main_flow["node_count"] > 1, "the CLI flow reached nothing"
-    assert main_flow["criticality"] >= 0.0
+    assert 0.0 < main_flow["criticality"] <= 1.0
 
 
 def test_hybrid_search_ranks_impact_radius_nodes_first(repo_graph: BuiltGraph) -> None:

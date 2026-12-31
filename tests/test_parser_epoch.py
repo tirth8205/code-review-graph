@@ -390,7 +390,7 @@ def test_a_full_build_records_the_parser(repo):
     assert meta[parser_epoch.EPOCH_KEY] == str(parser_epoch.PARSER_EPOCH)
     assert meta[parser_epoch.GRAMMAR_KEY] == GRAMMAR
     assert meta[parser_epoch.CRG_VERSION_KEY] == __version__
-    assert float(meta[parser_epoch.SECONDS_KEY]) >= 0
+    assert float(meta[parser_epoch.SECONDS_KEY]) > 0
     assert meta[parser_epoch.FILES_KEY] == "2"
     assert meta[parser_epoch.LAST_WRITE_KEY] == meta["last_updated"]
     assert json.loads(meta[parser_epoch.PENDING_KEY]) == []

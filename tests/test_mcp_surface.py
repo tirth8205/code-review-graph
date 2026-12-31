@@ -552,10 +552,26 @@ async def test_every_registered_tool_returns_real_content(unbuilt: Fixture) -> N
             assert [_posix(p) for p in radius["changed_files"]] == [LEAF_FILE]
             changed = {row["name"] for row in radius["changed_nodes"]}
             assert any(name.startswith("helper_2_3_") for name in changed), changed
-            assert radius["total_impacted"] >= 0
+            assert radius["total_impacted"] == 0, radius["summary"]
+
+            # Every module of pkg2, and pkg0's own tests, use pkg0/mod0.py.
+            shared = await _call(
+                session, "get_impact_radius_tool",
+                {"changed_files": ["pkg0/mod0.py"], "max_depth": 1},
+            )
+            users = {_posix(p).rpartition(f"{fixture.repo.name}/")[2]
+                     for p in shared["impacted_files"]}
+            assert users == {
+                "pkg0/test_pkg0.py", *(f"pkg2/mod{i}.py" for i in range(_MODULES_PER_PACKAGE)),
+            }
+            # Each of those files, and each of its functions.
+            assert shared["total_impacted"] == len(users) * (1 + _FUNCS_PER_MODULE)
             walk.verify(
                 "get_impact_radius_tool",
-                ["status", "changed_files", "changed_nodes", "total_impacted"],
+                [
+                    "status", "changed_files", "changed_nodes", "impacted_files",
+                    "total_impacted",
+                ],
             )
 
             # --- 6. query_graph, across several patterns -------------------
