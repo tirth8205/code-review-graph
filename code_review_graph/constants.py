@@ -428,6 +428,10 @@ INHERITED_THROUGH_KEY = "inherited_through"
 #: no later pass may bind it to a method either. See: #1333
 SKIPS_CLASS_SCOPE_KEY = "skips_class_scope"
 
+#: The declaration line selected by a Python method call when a later plain
+#: definition replaces an earlier one in the same class body (#1297).
+PYTHON_METHOD_LINE_KEY = "python_method_line"
+
 #: Marks a plain Python call to a name that the calling function imports
 #: itself, from modules whose files the parser could not find. It holds their
 #: dotted names: only a symbol of one of them can be what the call reaches.

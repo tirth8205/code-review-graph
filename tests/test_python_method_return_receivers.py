@@ -22,11 +22,12 @@ and name exact targets, as ``tests/test_python_receiver_shapes.py`` does.
 from __future__ import annotations
 
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
 from code_review_graph.tools import query_graph
@@ -138,6 +139,10 @@ class Twice:
     def through_disagreeing_return(self, url):
         conn = self.make()
         return conn.urlopen(url)
+
+    @classmethod
+    def through_class(cls, instance):
+        return cls.make(instance)
 '''
 
 _CONNECTIONPOOL = '''\
@@ -327,6 +332,101 @@ def test_last_method_in_the_class_body_wins(repo, pool_urlopen_callers):
     assert "through_disagreeing_return" in _callers(
         repo, _qn(repo, "pkg/pool.py", "ProxyManager.urlopen"),
     )
+
+
+@pytest.mark.parametrize("caller", ["through_disagreeing_return", "through_class"])
+def test_self_call_reaches_the_method_that_supplies_the_return_type(repo, caller):
+    target = _qn(repo, "pkg/pool.py", f"Twice.{caller}")
+    answer = query_graph("callees_of", target, str(repo), resolution="direct")
+    [method] = [row for row in answer["results"] if row["name"] == "make"]
+    assert _POOL.splitlines()[method["line_start"] - 1].strip().startswith(
+        "def make(self) -> ProxyManager:",
+    )
+    assert caller in _callers(repo, method["qualified_name"])
+    assert caller not in _callers(repo, _qn(repo, "pkg/pool.py", "Twice.make"))
+
+
+def test_reordering_methods_moves_the_call_and_its_test_edge(tmp_path):
+    """An update can leave the last method with the unsuffixed identity."""
+    path = tmp_path / "test_maker.py"
+    first = "    def make(self): return 1\n"
+    second = "    def make(self, size=2): return size\n"
+    caller = "    def test_use(self): self.make()\n"
+    with GraphStore(tmp_path / "graph.db") as store:
+        for index, methods in enumerate((first + second, second + first)):
+            path.write_text("class Maker:\n" + methods + caller, encoding="utf-8")
+            if index == 0:
+                full_build(tmp_path, store)
+            else:
+                incremental_update(tmp_path, store, changed_files=[path.name])
+            run_post_processing(store)
+            earlier, later = sorted(
+                (n for n in store.get_nodes_by_file(path.as_posix()) if n.name == "make"),
+                key=lambda n: n.line_start,
+            )
+            test = _qn(tmp_path, path.name, "Maker.test_use")
+            assert earlier.qualified_name != later.qualified_name
+            assert later.params == ("(self, size=2)" if index == 0 else "(self)")
+            assert {
+                (e.kind, e.source_qualified, e.target_qualified) for e in store.get_all_edges()
+                if e.kind in ("CALLS", "TESTED_BY")
+            } == {("CALLS", test, later.qualified_name), ("TESTED_BY", later.qualified_name, test)}
+
+
+def test_each_self_call_stays_in_the_class_body_that_defines_it(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "class Maker:\n"
+        "    def make(self): return 1\n"
+        "    def first(self): return self.make()\n"
+        "class Maker:\n"
+        "    def make(self): return 2\n"
+        "    def second(self): return self.make()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    for name, line in (("first", 2), ("second", 5)):
+        target = _qn(tmp_path, "models.py", f"Maker.{name}")
+        [method] = query_graph("callees_of", target, str(tmp_path), resolution="direct")["results"]
+        assert method["line_start"] == line
+
+
+_PLAIN_METHODS = "    def make(self): pass\n    def make(self): pass\n"
+
+
+@pytest.mark.parametrize(("methods", "caller"), [
+    ("    if fast:\n        def make(self): pass\n    else:\n        def make(self): pass\n",
+     "self.make()"),
+    ("    def make(self): pass\n    @property\n    def make(self): pass\n", "self.make()"),
+    (_PLAIN_METHODS + "    make = another\n", "self.make()"),
+    (_PLAIN_METHODS + "    del make\n", "self.make()"),
+    (_PLAIN_METHODS + "    del make, other\n", "self.make()"),
+    (_PLAIN_METHODS + "    def __init__(self): self.make = another\n", "self.make()"),
+    (_PLAIN_METHODS + "    def init(self, x=(make := other)): pass\n", "self.make()"),
+    (_PLAIN_METHODS + "    match another:\n        case make: pass\n", "self.make()"),
+    (_PLAIN_METHODS, "self = another; self.make()"),
+    (_PLAIN_METHODS, "self.make = another; self.make()"),
+    (_PLAIN_METHODS, "setattr(self, 'make', other)\nself.make()"),
+    (_PLAIN_METHODS, "with nullcontext(other) as self.make:\n    self.make()"),
+    (_PLAIN_METHODS, "*_, self.make = items\nself.make()"),
+    (_PLAIN_METHODS, "a, (self.make, b) = items\nself.make()"),
+    (_PLAIN_METHODS, "match other:\n    case self: self.make()"),
+    (_PLAIN_METHODS, "[(self := other) for _ in items]\nself.make()"),
+    (_PLAIN_METHODS, "self.self.make()"),
+    (_PLAIN_METHODS, "self.make(), self.self.make()"),
+    (_PLAIN_METHODS, "[self.make() for self in others]"),
+])
+def test_self_call_without_a_unique_plain_replacement_stays_ambiguous(tmp_path, methods, caller):
+    (tmp_path / "models.py").write_text(
+        f"class Maker:\n{methods}    def use(self):\n{indent(caller, '        ')}\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    target = _qn(tmp_path, "models.py", "Maker.use")
+    edges = query_graph("callees_of", target, str(tmp_path))["edges"]
+    [call] = [edge for edge in edges if edge["target"] == "make"]
+    assert call["confidence_tier"] == "AMBIGUOUS"
+    assert call["ambiguous_target_count"] == 2
+    assert not query_graph("callees_of", target, str(tmp_path), resolution="direct")["results"]
 
 
 def test_last_class_in_the_module_supplies_the_method(tmp_path):

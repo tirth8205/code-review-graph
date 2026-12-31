@@ -294,6 +294,11 @@
   one directly are kept before those one step further away. Files parsed
   before this release get the edge when they are next parsed; run `build`
   to add it everywhere at once.
+- When a Python class defines the same plain method twice, `callees_of`
+  follows `self.make()` or `cls.make(...)` to the later definition. If the
+  class itself is written twice, each call follows the method in its own
+  class body. Competing branches or writes to a same-named attribute
+  leave the call ambiguous (#1297).
 - Python: when a method or class is written twice in the same block, the
   later one now gives a call its return type, as Python does. So
   `conn = self.make()` links `conn.urlopen(url)` to the class the later

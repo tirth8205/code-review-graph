@@ -24,7 +24,7 @@ import tomllib
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePath
@@ -42,6 +42,7 @@ from .constants import (
     IMPORT_SCOPE_TREE,
     INTERFACE_KEY,
     LOCAL_IMPORT_MODULES_KEY,
+    PYTHON_METHOD_LINE_KEY,
     SKIPS_CLASS_SCOPE_KEY,
     home_folders,
     normalize_file_path,
@@ -335,6 +336,57 @@ class _PythonScopeBindingVisitor(ast.NodeVisitor):
 
     def visit_Global(self, node: ast.Global) -> None:  # noqa: N802
         self.names.update(node.names)
+
+
+def _python_written_names(statements: Iterable[ast.stmt]) -> set[str]:
+    """Conservatively include nested bindings and names captured by patterns."""
+    names: set[str] = set()
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+            elif isinstance(node, ast.arg):
+                names.add(node.arg)
+            elif isinstance(node, ast.alias):
+                names.add(node.asname or node.name.split(".", 1)[0])
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                names.add(node.rest)
+            elif isinstance(node, (
+                ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                ast.MatchAs, ast.MatchStar,
+            )) and node.name:
+                names.add(node.name)
+    return names
+
+
+def _python_plain_methods(cls: ast.ClassDef, wanted: set[str]) -> dict[str, int]:
+    """The last direct definition of each method the class body clearly keeps."""
+    methods = [s for s in cls.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    last = {m.name: m.lineno for m in methods if m.name in wanted}
+    if not last:
+        return {}
+    # An assignment or a definition in a branch can replace a method.
+    hidden = _python_written_names(
+        s for s in cls.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+    hidden.update(m.name for m in methods if m.decorator_list)
+    # A write in another method (often __init__) can mask the method on
+    # the instance. Do not guess which aliases or dynamic writes reach it.
+    for node in ast.walk(cls):
+        if isinstance(node, ast.Attribute):
+            if node.attr in ("__dict__", "__setattr__", "__delattr__"):
+                return {}
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                hidden.add(node.attr)
+        elif isinstance(node, ast.Name) and node.id in ("setattr", "delattr"):
+            return {}
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            # Defaults and decorators run in the class body.
+            hidden.add(node.target.id)
+    return {name: line for name, line in last.items() if name not in hidden}
+
 
 def _python_function_scope_bindings(
     source: bytes,
@@ -5060,6 +5112,9 @@ class CodeParser:
             )
             if test_file:
                 edges = self._mark_java_unknown_test_receivers(edges)
+
+        if language == "python":
+            self._mark_redefined_python_calls(source, nodes, edges)
 
         # Generate TESTED_BY edges: when a test function calls a production
         # function, create an edge from the production function back to the test.
@@ -12225,6 +12280,69 @@ class CodeParser:
             ):
                 return attribute.text.decode("utf-8", errors="replace")
         return None
+
+    def _mark_redefined_python_calls(
+        self, source: bytes, nodes: list[NodeInfo], edges: list[EdgeInfo],
+    ) -> None:
+        """Give a self or cls call the declaration line its class body keeps (#1297).
+
+        The store keeps all definitions of a repeated method, including when
+        the class itself is repeated. Only inspect files with such a call.
+        """
+        counts = Counter(
+            self._node_qualified(node) for node in nodes
+            if node.parent_name and node.kind in ("Function", "Test")
+        )
+        calls: dict[tuple[int, str, str], Optional[EdgeInfo]] = {}
+        for edge in edges:
+            if edge.kind != "CALLS" or counts[edge.target] < 2:
+                continue
+            receiver = edge.extra.get("receiver")
+            if receiver in ("self", "cls"):
+                # Edges carry lines but no columns. Never pick one of two
+                # indistinguishable sites such as self.make(), self.self.make().
+                key = (edge.line, receiver, edge.target.rsplit(".", 1)[-1])
+                calls[key] = None if key in calls else edge
+        if not calls:
+            return
+        try:
+            tree = ast.parse(source.decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+            # The file can use syntax newer than the running Python.
+            return
+
+        wanted = {name for _, _, name in calls}
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            last = _python_plain_methods(cls, wanted)
+            if not last:
+                continue
+            for method in cls.body:
+                if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                params = method.args.posonlyargs + method.args.args
+                if not params or params[0].arg not in ("self", "cls"):
+                    continue
+                decorators = method.decorator_list
+                if decorators and not (
+                    len(decorators) == 1 and isinstance(decorators[0], ast.Name)
+                    and decorators[0].id == "classmethod"
+                ):
+                    continue
+                receiver = params[0].arg
+                if receiver in _python_written_names(method.body):
+                    continue
+                # Defaults and decorators run outside the method body.
+                for call in (n for stmt in method.body for n in ast.walk(stmt)):
+                    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                        continue
+                    owner, name = call.func.value, call.func.attr
+                    if not isinstance(owner, ast.Name) or owner.id != receiver:
+                        continue
+                    site = calls.get((call.lineno, receiver, name))
+                    if site and name in last and site.source.endswith(f".{method.name}"):
+                        site.extra[PYTHON_METHOD_LINE_KEY] = last[name]
 
     def _apply_python_receiver_evidence(
         self,

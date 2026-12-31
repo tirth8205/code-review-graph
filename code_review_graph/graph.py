@@ -49,6 +49,7 @@ from .constants import (
     LOCAL_IMPORT_MODULES_KEY,
     MAX_IMPACT_DEPTH,
     MAX_IMPACT_NODES,
+    PYTHON_METHOD_LINE_KEY,
     SKIPS_CLASS_SCOPE_KEY,
     env_int,
     normalize_file_path,
@@ -1885,6 +1886,10 @@ class GraphStore:
             candidates = current(base)
             endpoint = row[column]
             if len(candidates) > 1:
+                # After a reorder, the method selected by its declaration
+                # line can be the one that kept the unsuffixed identity.
+                if endpoint == base and PYTHON_METHOD_LINE_KEY in extra:
+                    return
                 new_endpoint = _plain_collision_name(base)
                 new_extra = _ambiguous_collision_extra(extra, base, candidates)
                 score, tier, resolution = (
@@ -2330,6 +2335,12 @@ class GraphStore:
 
         target = edge.target
         target_candidates = collisions.get(target, [])
+        if target_candidates and edge.kind == "CALLS" and PYTHON_METHOD_LINE_KEY in edge.extra:
+            # A Python class body can tell us which method the call reaches.
+            line = edge.extra[PYTHON_METHOD_LINE_KEY]
+            matches = [candidate for candidate in target_candidates if candidate[0] == line]
+            if len(matches) == 1:
+                target_candidates = matches
         if len(target_candidates) == 1:
             target = target_candidates[0][2]
         elif edge.kind == "CONTAINS" and target_candidates:
