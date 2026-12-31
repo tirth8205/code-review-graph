@@ -71,7 +71,7 @@ except ImportError:
     _YamlMapping = _YamlSequence = _YamlScalar = None  # type: ignore[assignment,misc]
     _YamlAliasEvent = None  # type: ignore[assignment,misc]
 
-from .tsconfig_resolver import TsconfigResolver
+from .tsconfig_resolver import _SOURCE_SUBSTITUTIONS, TsconfigResolver
 from .workspace_resolver import WorkspaceResolver
 
 
@@ -23630,17 +23630,10 @@ class CodeParser:
                         return str(target.resolve())
                 # ESM/NodeNext writes `./foo.js` for a file that is `foo.ts` on
                 # disk; only here does replacing the suffix become correct.
-                suffix_substitutions = {
-                    ".js": (".ts", ".tsx", ".jsx"),
-                    ".jsx": (".ts", ".tsx"),
-                    ".mjs": (".mts", ".ts", ".tsx"),
-                    ".cjs": (".cts", ".ts", ".tsx"),
-                }
-                if base.suffix in suffix_substitutions:
-                    for ext in suffix_substitutions[base.suffix]:
-                        target = base.with_suffix(ext)
-                        if target.is_file():
-                            return str(target.resolve())
+                for ext in _SOURCE_SUBSTITUTIONS.get(base.suffix, ()):
+                    target = base.with_suffix(ext)
+                    if target.is_file():
+                        return str(target.resolve())
                 # Try index file in directory
                 if base.is_dir():
                     for ext in extensions:

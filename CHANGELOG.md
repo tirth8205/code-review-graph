@@ -284,6 +284,12 @@
   On a graph built before this release, the first update that sees a
   setting change re-parses all it reaches once (every JS and TS file for the
   root `package.json`); run `build` to skip that.
+- TypeScript and JavaScript imports through a `paths` alias or `baseUrl` that
+  end in `.js`, such as `@/lib/pay.js` for a file that is `pay.ts`, now link to
+  that file, as relative imports already did. They were left out, so changing
+  `pay.ts` reported no affected files. The same goes for `.jsx`, `.mjs` and
+  `.cjs`. The parser epoch is now 3, so the next `update` parses every file
+  again; on a large graph, run `build` once.
 - A JS or TS file that only re-exports (`export { x } from "./x"`,
   `export * from "./x"`) now has an IMPORTS_FROM edge to that module, as an
   `import` has. `importers_of` lists such a barrel. An update that changes
