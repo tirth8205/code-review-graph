@@ -364,7 +364,7 @@ def test_a_container_lookup_counts_as_a_call_to_the_class(tmp_path: Path) -> Non
     )
     rows = store._conn.execute(
         "SELECT extra FROM edges WHERE kind = 'CALLS' AND target_qualified = ?",
-        (f"{tmp_path}/{_A}::A",),
+        (f"{tmp_path.as_posix()}/{_A}::A",),
     ).fetchall()
     store.close()
 

@@ -18721,6 +18721,10 @@ class CodeParser:
             method_extra["julia_module_qualifier"] = julia_qualifier
         if child.type == "abstract_method_signature":
             method_extra["abstract"] = True
+        if language == "php" and child.type == "method_declaration" and any(
+            part.type == "abstract_modifier" for part in child.children
+        ):
+            method_extra["php_abstract"] = True
         if language == "java" and deco_list:
             endpoint_count = self._emit_spring_endpoint_nodes(
                 child,
@@ -19214,6 +19218,9 @@ class CodeParser:
                     # In PHP, ``$this->service->run()`` inside a test named
                     # ``run`` was bound to that test itself (#850).
                     call_extra["receiver_form"] = "expression"
+                    if language == "php":
+                        # Chained calls share a start and can share a line.
+                        call_extra["_php_end"] = child.end_byte
                 elif (
                     method_name
                     and language == "java"
@@ -19752,6 +19759,51 @@ class CodeParser:
     # PHP / Laravel semantic constructs
     # ------------------------------------------------------------------
 
+    def _php_promoted_properties(
+        self, cls, namespace: str, imports: dict[str, str],
+    ) -> dict[bytes, str]:
+        """Read single class types on properties created by the constructor."""
+        body = cls.child_by_field_name("body")
+        if body is None:
+            return {}
+        fields: dict[bytes, str] = {}
+        for method in body.named_children:
+            if method.type != "method_declaration":
+                continue
+            name = method.child_by_field_name("name")
+            params = method.child_by_field_name("parameters")
+            if not name or name.text.lower() != b"__construct" or not params:
+                continue
+            for param in params.named_children:
+                if param.type != "property_promotion_parameter":
+                    continue
+                field = param.child_by_field_name("name")
+                hint = param.child_by_field_name("type")
+                if hint and hint.type == "optional_type":
+                    hint = hint.named_child(0)
+                if not field or not hint or hint.type != "named_type":
+                    continue
+                ref = hint.text.decode("utf-8", errors="replace")
+                if ref.casefold() in {"self", "static", "parent"}:
+                    continue
+                fields[field.text.lstrip(b"$")] = self._php_resolve_class_reference(
+                    ref, namespace, imports,
+                )
+        return fields
+
+    @staticmethod
+    def _php_property_receiver(call, properties: dict[bytes, str]) -> Optional[str]:
+        """Only a literal $this->field->method() names the promoted field."""
+        obj = call.child_by_field_name("object")
+        called = call.child_by_field_name("name")
+        if not obj or obj.type != "member_access_expression" or not called or called.type != "name":
+            return None
+        base = obj.child_by_field_name("object")
+        field = obj.child_by_field_name("name")
+        if not base or base.text != b"$this" or not field or field.type != "name":
+            return None
+        return properties.get(field.text)
+
     def _resolve_php_scoped_calls(
         self,
         root,
@@ -19844,6 +19896,10 @@ class CodeParser:
             )
 
         resolutions: dict[tuple[int, str, str], tuple[str, str]] = {}
+        expressions = {
+            edge.extra.pop("_php_end"): edge
+            for edge in edges if "_php_end" in edge.extra
+        }
 
         def walk_node(
             node,
@@ -19851,12 +19907,14 @@ class CodeParser:
             imports: dict[str, str],
             enclosing_class: Optional[str],
             enclosing_func: Optional[str],
+            properties: dict[bytes, str],
             depth: int = 0,
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
             if node.type in self._class_types["php"]:
                 class_name = self._get_name(node, "php", "class")
+                fields = self._php_promoted_properties(node, namespace, imports)
                 for child in node.children:
                     walk_node(
                         child,
@@ -19864,12 +19922,17 @@ class CodeParser:
                         imports,
                         class_name or enclosing_class,
                         None,
+                        fields,
                         depth + 1,
                     )
                 return
 
             if node.type in self._function_types["php"]:
                 function_name = self._get_name(node, "php", "function")
+                if node.type != "method_declaration" or any(
+                    child.type == "static_modifier" for child in node.named_children
+                ):
+                    properties = {}
                 for child in node.children:
                     walk_node(
                         child,
@@ -19877,9 +19940,22 @@ class CodeParser:
                         imports,
                         enclosing_class,
                         function_name or enclosing_func,
+                        properties,
                         depth + 1,
                     )
                 return
+
+            if node.type in ("anonymous_class", "anonymous_function", "arrow_function"):
+                properties = {}
+            if properties and node.type in (
+                "member_call_expression", "nullsafe_member_call_expression",
+            ):
+                edge = expressions.get(node.end_byte)
+                declared = self._php_property_receiver(node, properties)
+                if edge and declared:
+                    edge.target = f"\\{declared}::{edge.target}"
+                    edge.extra["php_promoted_target"] = edge.target
+                    edge.extra["receiver_resolution"] = "promoted_property"
 
             scope, method = self._php_scoped_call_parts(node)
             if scope and method:
@@ -19912,6 +19988,7 @@ class CodeParser:
                     imports,
                     enclosing_class,
                     enclosing_func,
+                    properties,
                     depth + 1,
                 )
 
@@ -19947,6 +20024,7 @@ class CodeParser:
                     imports,
                     enclosing_class=None,
                     enclosing_func=None,
+                    properties={},
                     depth=depth + 1,
                 )
 

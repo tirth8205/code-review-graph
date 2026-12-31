@@ -13,6 +13,15 @@ When a local receiver was directly constructed (``$x = new Type(); $x->run()``),
 the parser stores the class as ``extra.receiver_scope`` and this pass uses that
 evidence to resolve the call without changing parse-only output (GitHub #745).
 
+A call through a constructor-promoted property (``$this->billing->charge()``)
+is written ``\\Ns\\Class::method`` from the declared type, and kept in
+``extra.php_promoted_target``. This pass binds it to that class's method, or to
+the ancestor method the class surely inherits. When the class is in the graph
+but nothing binds (an interface, abstract or trait method, ``__call``), the
+call goes back to the plain method name, so ``callers_of`` still finds it by
+name. Only a class outside the graph keeps the raw target, so a vendor type's
+method is never credited to a project method of the same name (GitHub #851).
+
 C# calls use the dedicated namespace-aware pass in ``csharp_resolver``.
 
 This module runs after the graph is built and rewrites the resolvable
@@ -57,7 +66,13 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from .constants import (
+    CLAIMED_ENDPOINT_KEY,
+    INHERITED_ENDPOINT_KEY,
+    INHERITED_THROUGH_KEY,
+)
 from .csharp_resolver import resolve_csharp_calls
+from .inheritance import InheritanceIndex
 
 if TYPE_CHECKING:
     from .graph import GraphStore
@@ -76,6 +91,23 @@ _METHOD_KINDS = ("Function", "Test", "Method")
 
 # PHP scope receivers (case-insensitive) that mean the enclosing class.
 _PHP_SELF_SCOPES = {"self", "static"}
+
+# Keys a promoted-property call drops each time it is placed again: this
+# pass's own binding, and what another pass left after an earlier binding.
+_PROMOTED_STALE_KEYS = frozenset({
+    "scoped_resolved",
+    "scoped_via",
+    INHERITED_THROUGH_KEY,
+    INHERITED_ENDPOINT_KEY,
+    CLAIMED_ENDPOINT_KEY,
+    "bare_call_target",
+    "ambiguous_targets",
+    "ambiguous_target_count",
+    "ambiguous_targets_truncated",
+    "unresolved_targets",
+    "unresolved_target_count",
+    "unresolved_targets_truncated",
+})
 
 # Separators that split an import target into path segments across languages
 # (PHP ``App\Mail\Mailer``, Rust ``crate::mail::Mailer``, resolved paths).
@@ -235,8 +267,8 @@ def _scope_and_method(
 def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> dict:
     """Rewrite evidence-backed scoped CALLS targets to node qualified names.
 
-    Safe to call repeatedly. PHP/Rust skip resolved edges; C# re-evaluates
-    retained source references and only writes bindings that have changed.
+    Safe to call repeatedly. PHP promoted properties and C# calls retain
+    source references so a later edit can invalidate a binding.
 
     Returns a dict with resolution counts for telemetry.
     """
@@ -262,21 +294,26 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
     # keys are case-folded for PHP only (Rust identifiers are case-sensitive).
     # ------------------------------------------------------------------
     method_map: dict[tuple[str, str, str], list[str]] = {}
+    php_abstract_methods: set[str] = set()
     file_of: dict[str, str] = {}
     kind_placeholders = ",".join("?" for _ in _METHOD_KINDS)
     for row in conn.execute(
-        "SELECT name, parent_name, qualified_name, file_path, language FROM nodes "
+        "SELECT name, parent_name, qualified_name, file_path, language, "
+        "CASE WHEN language = 'php' AND json_valid(extra) "
+        "THEN json_extract(extra, '$.php_abstract') END AS php_abstract FROM nodes "
         f"WHERE kind IN ({kind_placeholders}) "  # nosec B608
         f"AND language IN ({lang_placeholders}) "  # nosec B608
         "AND parent_name IS NOT NULL",
         (*_METHOD_KINDS, *_SCOPED_LANGUAGES),
     ).fetchall():
         lang = row["language"]
+        if row["php_abstract"]:
+            php_abstract_methods.add(row["qualified_name"])
         key = (lang, _fold(row["parent_name"], lang), _fold(row["name"], lang))
         method_map.setdefault(key, []).append(row["qualified_name"])
         file_of[row["qualified_name"]] = row["file_path"]
 
-    if not method_map:
+    if not method_map and "php" not in file_language.values():
         return {
             "files_indexed": len(file_language) + csharp_stats["files_indexed"],
             "calls_resolved": csharp_stats["calls_resolved"],
@@ -406,6 +443,60 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return php_namespace_backs(candidate_file, caller_file, scope)
         return False
 
+    # Read only when a promoted-property call needs them.
+    php_classes: Optional[dict[str, set[str]]] = None
+    php_interfaces: set[str] = set()
+    inheritance: list[InheritanceIndex] = []
+
+    def php_classes_named(full_name: str) -> set[str]:
+        """The PHP class nodes whose namespace and name are *full_name*."""
+        nonlocal php_classes
+        if php_classes is None:
+            php_classes = {}
+            for row in conn.execute(
+                "SELECT qualified_name, name, file_path, "
+                "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.php_kind') END "
+                "AS php_kind FROM nodes "
+                "WHERE kind = 'Class' AND language = 'php'"
+            ).fetchall():
+                if row["php_kind"] == "interface":
+                    php_interfaces.add(row["qualified_name"])
+                for namespace in php_namespaces.get(row["file_path"]) or {""}:
+                    key = f"{namespace}\\{row['name']}" if namespace else row["name"]
+                    php_classes.setdefault(key.casefold(), set()).add(row["qualified_name"])
+        return php_classes.get(full_name.strip("\\").casefold(), set())
+
+    def promoted_binding(
+        raw: str, method: str, candidates: list[str],
+    ) -> tuple[str, Optional[str]]:
+        """Where a promoted-property call goes: (target, class it inherits through).
+
+        *candidates* are the methods whose class has the declared short name.
+        A target that is neither *raw* nor *method* is a method node.
+        """
+        owners = php_classes_named(raw.partition("::")[0])
+        if not owners:
+            # A class from outside the graph, such as a vendor type.
+            return raw, None
+        if len(owners) > 1:
+            return method, None
+        owner = next(iter(owners))
+        # Binding to a contract hides the caller from every implementation.
+        if owner in php_interfaces:
+            return method, None
+        own = sorted({qn for qn in candidates if qn.rpartition(".")[0] == owner})
+        if len(own) == 1 and own[0] not in php_abstract_methods:
+            return own[0], None
+        if not own:
+            if not inheritance:
+                import_targets, _, raw_imports = store._import_evidence()
+                inheritance.append(InheritanceIndex(conn, import_targets, raw_imports))
+            inherited = inheritance[0].inherited_method(owner, method)
+            if inherited is not None and inherited not in php_abstract_methods:
+                return inherited, owner
+        # An abstract or trait method, ``__call`` or a missing method: keep the name.
+        return method, None
+
     calls_rows = []
     for start in range(0, len(scoped_file_list), 450):
         batch = scoped_file_list[start : start + 450]
@@ -418,7 +509,7 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             ).fetchall()
         )
 
-    resolved = 0
+    resolved = reverted = 0
     for row in calls_rows:
         language = file_language.get(row["file_path"])
         if language is None:
@@ -433,7 +524,11 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
 
         resolution_target = target
         receiver_scope = extra.get("receiver_scope")
-        if (
+        raw = extra.get("php_promoted_target") if language == "php" else None
+        promoted = isinstance(raw, str) and _is_unresolved_scoped_target(raw)
+        if promoted:
+            resolution_target = raw
+        elif (
             language in _RECEIVER_SCOPE_LANGUAGES
             and "::" not in target
             and isinstance(receiver_scope, str)
@@ -456,12 +551,32 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         assert class_name is not None  # non-enclosing parse always sets a class
 
         candidates = method_map.get(
-            (language, _fold(class_name, language), _fold(method, language))
+            (language, _fold(class_name, language), _fold(method, language)), []
         )
-        if not candidates:
+        if promoted:
+            # The declaration already resolved use aliases and the caller's
+            # namespace, so the raw target names one class, or none in the graph.
+            new_target, through = promoted_binding(resolution_target, method, candidates)
+            bound = new_target not in (resolution_target, method)
+            if not bound and new_target == method and extra.get("bare_call_target") == method:
+                # The bare-name resolver has taken up the plain name.
+                continue
+            desired = {
+                key: value for key, value in extra.items()
+                if key not in _PROMOTED_STALE_KEYS
+            }
+            if bound:
+                desired["scoped_resolved"] = True
+                desired["scoped_via"] = "promoted_property"
+                if through is not None:
+                    desired[INHERITED_THROUGH_KEY] = through
+            if new_target == target and desired == extra:
+                continue
+            extra = desired
+            via = "promoted_property"
+        elif not candidates:
             continue
-
-        if len(candidates) == 1:
+        elif len(candidates) == 1:
             new_target = candidates[0]
             via = "single_match"
             if not needs_enclosing and not backed(
@@ -477,14 +592,23 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 continue
             via = "import"
 
-        extra["scoped_resolved"] = True
-        extra["scoped_via"] = via
+        if promoted:
+            tier = "INFERRED" if bound else "EXTRACTED"
+            if bound:
+                resolved += 1
+            else:
+                reverted += 1
+        else:
+            extra["scoped_resolved"] = True
+            extra["scoped_via"] = via
+            tier = "INFERRED"
+            resolved += 1
         serialized_extra = json.dumps(extra)
 
         conn.execute(
             "UPDATE edges SET target_qualified = ?, extra = ?, "
-            "confidence_tier = 'INFERRED' WHERE id = ?",
-            (new_target, serialized_extra, row["id"]),
+            "confidence_tier = ? WHERE id = ?",
+            (new_target, serialized_extra, tier, row["id"]),
         )
         # The parser mirrors calls made by Test nodes as TESTED_BY edges.
         # Keep that mirror aligned when a scoped target becomes canonical;
@@ -492,25 +616,25 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         # source even though callers_of sees the resolved CALLS target.
         conn.execute(
             "UPDATE edges SET source_qualified = ?, extra = ?, "
-            "confidence_tier = 'INFERRED' "
+            "confidence_tier = ? "
             "WHERE kind = 'TESTED_BY' AND source_qualified = ? "
             "AND target_qualified = ? AND file_path = ? AND line = ?",
             (
                 new_target,
                 serialized_extra,
+                tier,
                 target,
                 row["source_qualified"],
                 row["file_path"],
                 row["line"],
             ),
         )
-        resolved += 1
         logger.debug(
             "Scoped resolver: %s → %s (via %s)",
             resolution_target, new_target, via,
         )
 
-    if resolved:
+    if resolved or reverted:
         store.commit()
 
     logger.info(
