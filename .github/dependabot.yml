@@ -1,6 +1,8 @@
 version: 2
 updates:
-  - package-ecosystem: "pip"
+  # "uv" rather than "pip": it updates uv.lock together with pyproject.toml, and
+  # the pull request checks install from uv.lock.
+  - package-ecosystem: "uv"
     directory: "/"
     target-branch: "staging"
     schedule:
@@ -10,8 +12,22 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "deps"
+  - package-ecosystem: "npm"
+    directory: "/code-review-graph-vscode"
+    target-branch: "staging"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "deps"
+  # Also keeps the pinned commit SHAs of the actions, and the version written
+  # after each one, up to date.
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/setup"
     target-branch: "staging"
     schedule:
       interval: "weekly"

@@ -1,0 +1,55 @@
+# Sets up Python and installs packages at the versions in uv.lock, for every
+# job in .github/workflows/ that runs this repository's code. A new release of
+# a dependency then reaches a pull request only when uv.lock changes, so a pull
+# request goes red only for its own code.
+name: Set up Python with the locked packages
+description: Install packages at the versions uv.lock holds
+
+inputs:
+  python-version:
+    description: The Python version to run
+    required: true
+  packages:
+    description: What to hand to pip install, for example "-e .[dev]"
+    required: true
+
+outputs:
+  constraints:
+    description: The pip constraints file that holds the locked versions
+    value: ${{ steps.export.outputs.constraints }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: uv.lock
+    - name: Set up uv
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      with:
+        version: "0.14.0"
+        enable-cache: false
+    - name: Read the locked versions
+      id: export
+      shell: bash
+      run: |
+        constraints="${RUNNER_TEMP}/constraints.txt"
+        uv export --frozen --no-emit-project --all-extras --all-groups --no-hashes \
+          --quiet --output-file "${constraints}"
+        echo "constraints=${constraints}" >> "${GITHUB_OUTPUT}"
+    # -I keeps pip from being imported out of the checkout, and "set -f" keeps
+    # the shell from reading ".[dev]" as a file pattern. pip gets the tool that
+    # builds this package (hatchling) in a step of its own, which -c does not
+    # reach: older pip reads PIP_CONSTRAINT there, newer pip PIP_BUILD_CONSTRAINT.
+    - name: Install the packages
+      shell: bash
+      env:
+        PIP_CONSTRAINT: ${{ steps.export.outputs.constraints }}
+        PIP_BUILD_CONSTRAINT: ${{ steps.export.outputs.constraints }}
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -f
+        python -I -m pip install ${PACKAGES} -c "${PIP_CONSTRAINT}"

@@ -250,7 +250,13 @@ def test_rename_finds_a_name_shown_escaped(repo: Path) -> None:
     assert preview["edits"], preview
 
 
-def test_community_names_are_shown_escaped(repo: Path) -> None:
+@pytest.fixture()
+def file_based_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Group by file, as without igraph, so the groups are the same everywhere."""
+    monkeypatch.setattr("code_review_graph.communities.IGRAPH_AVAILABLE", False)
+
+
+def test_community_names_are_shown_escaped(file_based_groups: None, repo: Path) -> None:
     """Community names, and the questions that quote them, show escapes.
 
     The analysis tools' qualified names are still sent as stored; see the

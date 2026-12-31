@@ -47,22 +47,56 @@ def test_current_user_docs_have_no_unquoted_pip_extras():
 
 
 def test_github_action_references_use_current_supported_majors():
-    """Keep active workflows and copy-paste examples on supported majors."""
+    """Keep active workflows and copy-paste examples on supported majors.
+
+    A reference names a tag (``@v7``) or a commit with its version after it
+    (``@<sha> # v7.0.1``). Anything else would hide the version, so it fails.
+    """
     files = [
         ROOT / "action.yml",
         ROOT / "README.md",
         ROOT / "docs/GITHUB_ACTION.md",
+        ROOT / ".github/actions/setup/action.yml",
         *(ROOT / ".github/workflows").glob("*.yml"),
     ]
-    expected_majors = {"checkout": "7", "cache": "6"}
+    expected_majors = {"checkout": "7", "cache": "6", "setup-python": "7"}
+    seen = dict.fromkeys(expected_majors, 0)
     for path in files:
         content = path.read_text(encoding="utf-8")
         for action, expected in expected_majors.items():
-            for actual in re.findall(rf"actions/{action}@v(\d+)", content):
-                assert actual == expected, (
-                    f"{path.relative_to(ROOT)} uses actions/{action}@v{actual}; "
-                    f"expected v{expected}"
+            for reference in re.findall(rf"actions/{action}@.*", content):
+                version = re.match(
+                    rf"actions/{action}@(?:v|[0-9a-f]{{40}} # v)(\d+)", reference
                 )
+                assert version is not None and version[1] == expected, (
+                    f"{path.relative_to(ROOT)} uses {reference}; expected v{expected}"
+                )
+                seen[action] += 1
+    assert all(seen.values()), f"found no reference to check: {seen}"
+
+
+def test_pull_request_workflows_pin_every_action_to_a_commit():
+    """A tag can be moved to other code; a commit cannot.
+
+    The version after the commit is what a person reads, and what the weekly
+    dependency pull request updates.
+    """
+    for name in (
+        "workflows/ci.yml",
+        "workflows/pr-review.yml",
+        "workflows/pr-review-comment.yml",
+        "actions/setup/action.yml",
+    ):
+        content = (ROOT / ".github" / name).read_text(encoding="utf-8")
+        used = re.findall(r"^\s*(?:- )?uses: (.+)$", content, re.MULTILINE)
+        outside = [reference for reference in used if not reference.startswith("./")]
+        assert outside, f"{name} uses no action from outside, so this checks nothing"
+        loose = [
+            reference
+            for reference in outside
+            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+)*", reference)
+        ]
+        assert not loose, f"{name}: pin these to a commit, with '# vN' after it: {loose}"
 
 
 def test_codebuddy_install_docs_cover_project_artifacts():

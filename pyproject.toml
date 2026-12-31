@@ -95,13 +95,20 @@ enrichment = [
     "jedi>=0.19.2",
 ]
 dev = [
+    # Random inputs for the property tests, with a fixed seed on a pull request.
+    "hypothesis>=6.100,<7",
     "mypy>=1.10,<3",
     # Optional at runtime (the "embeddings" extra pulls it in), but
     # EmbeddingStore.search() has a numpy path the test job has to exercise.
     "numpy>=1.26,<3",
     "pytest>=8.0,<10",
     "pytest-asyncio>=0.23,<2",
-    "pytest-cov>=4.0,<8",
+    # 7 is the first that measures child processes the way [tool.coverage.run]
+    # below asks for.
+    "pytest-cov>=7.0,<8",
+    # Stops a test that hangs; see `timeout` below. Never add pytest-randomly
+    # here: once it is installed it shuffles every run.
+    "pytest-timeout>=2.3,<3",
     # Runs the suite across every CPU (`pytest -n auto`), as CI does.
     "pytest-xdist>=3.6,<4",
     "ruff>=0.3.0,<1",
@@ -159,6 +166,18 @@ select = ["E", "F", "I", "N", "W"]
 "tests/fixtures/sample_notebook.ipynb" = ["F401", "I001"]  # fixture imports: intentionally unused, split across cells
 "tests/test_multilang.py" = ["E501"]  # long assertions with explanatory comments
 
+[tool.coverage.run]
+# Count the lines child processes run: the CLI, the daemon, the hooks and the
+# MCP server are mostly tested as real processes. Each process writes a file of
+# its own, and pytest-cov joins them at the end of the run.
+patch = ["subprocess"]
+parallel = true
+
+[tool.coverage.report]
+# List a file no test loads even when its folder has no __init__.py. Without
+# this, neither the 89% floor nor scripts/changed_lines.py would see it.
+include_namespace_packages = true
+
 [tool.bandit]
 # B101: assert used (fine in non-security code)
 # B404: import subprocess (we need git interaction)
@@ -169,11 +188,20 @@ skips = ["B101", "B404", "B603", "B607", "B608"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 norecursedirs = ["tests/fixtures"]
-# Browser tests are opt-in: they need the "browser-test" extra and a
-# Chromium build (`python -m playwright install chromium`). CI runs them in
-# the separate "viz-browser" job; the coverage job excludes them.
+# A marker that is not in the list below is an error, not a silent new one.
+addopts = "--strict-markers"
+# An expected failure that passes turns the run red, so a fixed bug cannot sit
+# behind its marker.
+xfail_strict = true
+# No test may hang a run. tests/conftest.py gives the suites that build a whole
+# repository longer. On Windows a stopped test takes its worker with it, so the
+# run says only that the worker "crashed while running" the test.
+timeout = 300
+# Each suite below that the ordinary run leaves out has a job of its own in
+# CI; tests/test_every_opt_in_suite_runs_in_ci.py fails if one has none.
 markers = [
     "e2e: end-to-end tests that drive the real pipeline, MCP server or CLI as a subprocess",
     "browser: drives the generated visualization page in a real headless browser",
@@ -185,14 +213,30 @@ markers = [
     "surface: drives every registered MCP tool and prompt through a real client over stdio",
     "corpus: builds the graph over pinned real repositories and compares recorded baselines",
     "exports: slow conformance checks for every artefact the tool writes (visualize --format html/json/graphml/cypher/obsidian/svg, and wiki)",
-    "action_e2e: drives the composite GitHub Action's own steps against scratch repositories",
     "cli_surface: enumerates the whole CLI and its failure modes as subprocesses (slow)",
     "concurrency: cross-process database contention, interrupted builds, daemon lifecycle and watcher stress (opt-in, slow)",
 ]
 
 [dependency-groups]
+# What a plain `uv run pytest` installs. Every package the suite needs to start
+# is here as well as in the "dev" extra, with the same bounds.
 dev = [
+    "hypothesis>=6.100,<7",
     "pytest>=8.4.2",
     "pytest-asyncio>=0.23,<2",
+    "pytest-cov>=7.0,<8",
+    "pytest-timeout>=2.3,<3",
     "pytest-xdist>=3.6,<4",
 ]
+# Tools only CI jobs install, so that uv.lock pins them too. pytest-randomly
+# stays out of "dev": where it is installed, it shuffles every run.
+ci = [
+    "bandit[toml]>=1.8,<2",
+    "build>=1.2,<2",
+    "pytest-randomly>=4.0,<6",
+    "types-networkx>=3.6",
+    "xmlschema>=4.0,<5",
+]
+# What builds this package, as [build-system] above says, so that uv.lock and
+# .github/constraints-minimum.txt pin it for CI. Users' builds are not held.
+build-system = ["hatchling>=1.29,<2"]
