@@ -465,6 +465,34 @@ class GitSnapshotTest(unittest.TestCase):
         self.assertIn("lib", message)
         self.assertIn(c1, message)
 
+    def test_snapshot_requires_a_verified_index_even_when_worktree_can_continue(self) -> None:
+        from code_review_graph import data_links
+        from code_review_graph.errors import DataFolderError
+        from code_review_graph.snapshot_store import build_snapshot
+
+        data = self.repo / ".code-review-graph"
+        data.mkdir()
+        original = data_links.run_git
+        with patch.dict(os.environ, self.env, clear=True):
+            for failure in (OSError("unavailable"), subprocess.CompletedProcess([], 128)):
+                with self.subTest(failure=failure):
+                    def fail_listing(args, **kwargs):
+                        if args[0] != "ls-files":
+                            return original(args, **kwargs)
+                        if isinstance(failure, OSError):
+                            raise failure
+                        return failure
+
+                    with patch.object(data_links, "run_git", side_effect=fail_listing) as git:
+                        data_links.check_default_data_dir(self.repo, data)
+                        self.assertEqual(git.call_args.args[0][0], "ls-files")
+                        with self.assertRaisesRegex(DataFolderError, "could not verify"):
+                            build_snapshot(self.repo, "HEAD", "none", "minimal")
+                    self.assertFalse((data / "snapshots").exists())
+            result = build_snapshot(self.repo, "HEAD", "none", "minimal")
+            marker = data / "snapshots" / result["snapshot_id"] / "manifest.json"
+            self.assertTrue(marker.is_file())
+
     def test_git_overrides_cannot_hide_tracked_cache_files(self) -> None:
         data = self.repo / ".code-review-graph"
         data.mkdir()
@@ -495,6 +523,17 @@ class GitSnapshotTest(unittest.TestCase):
         self.assertFalse((path / "source/main.py").stat().st_mode & 0o111)
         self.assertFalse(os.path.lexists(path / "source/alias.py"))
         self.assertFalse((self.home / "out").exists())
+
+    def test_only_the_reserved_snapshot_subtree_rejects_worktree_storage(self) -> None:
+        from code_review_graph.data_links import refuse_snapshot_data_dir
+        from code_review_graph.errors import DataFolderError
+
+        data = self.repo / ".code-review-graph"
+        for path in (data / "snapshots", data / "Snapshots" / "id" / "source"):
+            with self.assertRaises(DataFolderError):
+                refuse_snapshot_data_dir(path)
+        refuse_snapshot_data_dir(self.repo / "snapshots")
+        refuse_snapshot_data_dir(data / "snapshots-backup")
 
     def test_read_only_snapshot_cannot_be_used_as_a_worktree_database(self) -> None:
         sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
@@ -602,19 +641,24 @@ class GitSnapshotTest(unittest.TestCase):
         target = lib / "Item.php"
         target.write_text("<?php class Item {}", encoding="utf-8")
         (self.repo / "external").symlink_to(lib, target_is_directory=True)
-        (source / "composer.json").write_text(json.dumps({
+        manifest = json.dumps({
             "autoload": {"psr-4": {"Local\\": "lib", "Outer\\": "../external"}},
-        }), encoding="utf-8")
+        })
         entry = str(source / "app.php")
-        normal = CodeParser(source)
-        self.assertEqual(normal._resolve_module_to_file(
-            r"Outer\Item", entry, "php",
-        ), target.as_posix())
-        pinned = CodeParser(source, snapshot=True)
-        self.assertEqual(pinned._resolve_module_to_file(
-            r"Local\Item", entry, "php",
-        ), target.as_posix())
-        self.assertIsNone(pinned._resolve_module_to_file(r"Outer\Item", entry, "php"))
+        for first in (False, True):
+            with self.subTest(snapshot_first=first):
+                # Change the cache key (file size) between pairs, not between reads.
+                contents = manifest + ("\n" if first else "")
+                (source / "composer.json").write_text(contents, encoding="utf-8")
+                for snapshot in (first, not first):
+                    parser = CodeParser(source, snapshot=snapshot)
+                    mappings = dict(parser._find_php_composer_psr4(lib, source))
+                    self.assertEqual(mappings["Local"], (str(lib),))
+                    self.assertEqual(mappings.get("Outer", ()), () if snapshot else (str(lib),))
+                    local = parser._resolve_module_to_file(r"Local\Item", entry, "php")
+                    outer = parser._resolve_module_to_file(r"Outer\Item", entry, "php")
+                    self.assertEqual(local, target.as_posix())
+                    self.assertEqual(outer, None if snapshot else target.as_posix())
 
     def test_dart_package_lookup_stops_at_snapshot_root(self) -> None:
         from code_review_graph.parser import CodeParser
@@ -825,6 +869,93 @@ class GitSnapshotTest(unittest.TestCase):
         text = (self.repo / ".code-review-graph/snapshots" / sid / "source/main.py").as_posix()
         result = json.loads(self.cli("search", text, "--snapshot", sid))
         self.assertEqual(result["query"], text)
+
+    def test_snapshot_call_walk_keeps_lookup_keys_separate_from_display_names(self) -> None:
+        from code_review_graph.tools.query import _query_store, _walk_call_sites, query_graph
+
+        self.main.write_text(
+            "def leaf(): pass\n\ndef middle(): leaf()\n\ndef start(): middle()\n",
+            encoding="utf-8",
+        )
+        self.commit(self.repo, "two hops")
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        store, root = _query_store(str(self.repo), sid)
+        with store:
+            prefix = (root / "main.py").as_posix() + "::"
+            start = store.get_node(prefix + "start")
+            self.assertIsNotNone(start)
+            walk = _walk_call_sites(
+                store, "callees_of", start, 2, "all", store.get_node,
+                lambda name: name.removeprefix(prefix),
+            )
+            self.assertEqual([site[0] for site in walk.sites], [prefix + "middle", prefix + "leaf"])
+            self.assertEqual(walk.sites[1][1]["via"], "middle")
+
+        answer = query_graph(
+            "callees_of", "start", str(self.repo), depth=2, max_results=1, snapshot_id=sid,
+        )
+        self.assertEqual((answer["result_count"], answer["results_omitted"]), (2, 1))
+        row, = answer["results"]
+        edge, = answer["edges"]
+        self.assertEqual(row["qualified_name"], "main.py::middle")
+        self.assertEqual(edge["source"], "main.py::start")
+        self.assertEqual(edge["target"], row["qualified_name"])
+        self.assertEqual(edge["line"], row["call_site"]["line"])
+
+    def test_query_answer_projects_only_paths_from_the_selected_store(self) -> None:
+        from code_review_graph.tools.query import _query_answer, _query_store
+
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        store, root = _query_store(str(self.repo), sid)
+        with store:
+            self.assertTrue(store.read_only)
+            self.assertEqual(store.snapshot_id, sid)
+            self.assertEqual(root, self.repo / ".code-review-graph/snapshots" / sid / "source")
+            path = (root / "main.py").as_posix()
+            other = (root.parent / "source-copy/main.py").as_posix()
+            hit = {"file_path": path, "source": path, "call_site": {"file": other}}
+            result = {"query": path, "results": [hit]}
+            answer = _query_answer(root, sid, result)
+            self.assertEqual(answer["snapshot_id"], sid)
+            self.assertEqual(answer["query"], path)
+            self.assertEqual(answer["results"], [
+                {"file_path": "main.py", "source": path, "call_site": {"file": other}},
+            ])
+            self.assertEqual(hit["file_path"], path)
+            self.assertEqual(_query_answer(root, None, result), result)
+
+    def test_snapshot_route_candidates_select_distinct_callers(self) -> None:
+        from code_review_graph.tools.query import query_graph
+
+        (self.repo / "a.py").write_text("def shared(): return 0\n", encoding="utf-8")
+        (self.repo / "b.py").write_text(
+            "def finish(): return 1\n\ndef shared(): return finish()\n", encoding="utf-8",
+        )
+        self.commit(self.repo, "two functions with the same name")
+        sid = json.loads(self.cli("build", "--ref", "HEAD", "--skip-flows"))["snapshot_id"]
+        for level in ("standard", "minimal"):
+            with self.subTest(level=level):
+                result = query_graph(
+                    "path_to", "shared", str(self.repo), to="finish",
+                    detail_level=level, snapshot_id=sid,
+                )
+                self.assertEqual(result["status"], "ambiguous")
+                self.assertEqual(result["endpoint"], "target")
+                self.assertEqual(result["snapshot_id"], sid)
+                names = [row["qualified_name"] for row in result["candidates"]]
+                self.assertEqual(names, ["a.py::shared", "b.py::shared"])
+                self.assertNotIn(".code-review-graph", json.dumps(result))
+                for name, count in zip(names, (0, 1), strict=True):
+                    route = query_graph(
+                        "path_to", name, str(self.repo), to="finish", snapshot_id=sid,
+                    )
+                    self.assertEqual(route["status"], "ok")
+                    self.assertEqual(route["target"], name)
+                    self.assertEqual(route["result_count"], count)
+                    if count:
+                        hop, = route["results"]
+                        self.assertEqual((hop["from"], hop["to"]), (name, "b.py::finish"))
+                        self.assertEqual(hop["file_path"], "b.py")
 
     def test_snapshot_tools_use_logical_paths_before_display_limits(self) -> None:
         from code_review_graph.tools.query import query_graph, semantic_search_nodes

@@ -157,24 +157,28 @@ def test_snapshot_selector_is_never_dropped(tmp_path, argv, forwarded, snapshot)
     ]
 
 
-def test_path_to_forwards_its_to_argument(tmp_path):
+@pytest.mark.parametrize("selector", [[], ["--snapshot", "a" * 64]])
+def test_path_to_forwards_its_to_argument(tmp_path, selector):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
+    nested = repo / "pkg" / "sub"
+    nested.mkdir(parents=True)
     fake_cli, captured = _capture_cli(tmp_path)
 
     result = subprocess.run(
         [
             sys.executable, str(WRAPPER), "query", "path_to", "start",
-            "--to", "finish", "--repo", str(repo),
+            "--to", "finish", *selector, "--repo", str(nested if selector else repo),
         ],
         env={**os.environ, "CRG_BIN": str(fake_cli), "CAPTURE_ARGV": str(captured)},
         capture_output=True,
         text=True,
+        timeout=20,
     )
 
     assert result.returncode == 0, result.stderr
     assert json.loads(captured.read_text()) == [
-        "query", "path_to", "start", "--to", "finish", "--repo", str(repo.resolve())
+        "query", "path_to", "start", "--to", "finish", *selector, "--repo", str(repo.resolve())
     ]
 
 
