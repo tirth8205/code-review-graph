@@ -4809,6 +4809,10 @@ class GraphStore:
                 go_own, candidates, go_settled = self._go_receiver_candidates(
                     go_receiver, candidates, parent_lookup, language_lookup, go_types,
                 )
+            elif edge_extra.get("go_chain_root") == "external":
+                # An unrelated import cannot identify req.Header.Set when
+                # req is an external type. Leave stronger evidence eligible.
+                candidates = []
             # A call at module level has the file as its caller, which has no
             # language in the lookup: ``manager.request()`` there is still
             # Python.

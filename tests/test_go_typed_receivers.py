@@ -164,6 +164,84 @@ def _undecided(edge: dict, method: str, candidates: list[str]) -> None:
 
 
 class TestIssueRepository:
+    def test_chain_through_repository_field_keeps_imported_method(self, tmp_path):
+        _issue_repo(
+            tmp_path,
+            orders__service=(
+                "package orders\ntype Service struct{}\n"
+                "func (s *Service) CreateOrder(id string) error { return nil }\n"
+            ),
+            api__handler=(
+                'package api\nimport "example.com/demo/orders"\n'
+                "type Handler struct{ svc *orders.Service }\n"
+                'func (h *Handler) Create() { _ = h.svc.CreateOrder("1") }\n'
+            ),
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            edge = _call(store, tmp_path, "handler.go::Handler.Create", "CreateOrder")
+            _bound(edge, "orders/service.go::Service.CreateOrder")
+            assert edge["tier"] == "INFERRED"
+
+    @pytest.mark.parametrize("chain", ["x.a", "getClient(cfg)", "getClient(cfg.URL)"])
+    def test_unknown_chain_keeps_staging_import_evidence(self, tmp_path, chain):
+        _issue_repo(
+            tmp_path,
+            web__web=_WEB + "\nfunc (c *Context) Set() {}\n",
+            mw__mw=(
+                'package mw\nimport "example.com/demo/web"\n'
+                f"func Unknown() {{ x := f(); {chain}.Set() }}\n"
+            ),
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            edge = _call(store, tmp_path, "mw.go::Unknown", "Set")
+            _bound(edge, "web/web.go::Context.Set")
+
+    def test_chain_rechecks_root_type_on_update(self, tmp_path):
+        source = (
+            'package mw\nimport (\n h "net/http"\n "example.com/demo/web"\n)\n'
+            'type Local struct { Header *web.Context }\n'
+            'func Handle(req *Local) { req.Header.Set() }\n'
+        )
+        _issue_repo(
+            tmp_path,
+            web__web=_WEB + "\nfunc (c *Context) Set() {}\n",
+            mw__mw=source,
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            target = "web/web.go::Context.Set"
+            _bound(_call(store, tmp_path, "mw.go::Handle", "Set"), target)
+            _write(tmp_path, {"mw/mw.go": source.replace("*Local", "*h.Request")})
+            _update(tmp_path, store, ["mw/mw.go"])
+            edge = _call(store, tmp_path, "mw.go::Handle", "Set")
+            assert edge["tier"] == "UNRESOLVED", edge
+            assert "bare_call_target" not in edge["extra"]
+            _write(tmp_path, {"mw/mw.go": source})
+            _update(tmp_path, store, ["mw/mw.go"])
+            _bound(_call(store, tmp_path, "mw.go::Handle", "Set"), target)
+
+    def test_chained_selectors_do_not_borrow_an_imported_method(self, tmp_path):
+        _issue_repo(
+            tmp_path,
+            web__web=_WEB + "\nfunc (c *Context) Set(key string, val any) {}\n",
+            mw__mw=(
+                "package mw\n\n"
+                'import (\n\t"net/http"\n\tw "example.com/demo/web"\n)\n\n'
+                "func Request(req *http.Request) { req.Header.Set(\"X\", \"1\") }\n"
+                "func Response(r http.ResponseWriter) { r.Header().Set(\"X\", \"1\") }\n"
+                "func Direct(c *w.Context) { c.Set(\"X\", \"1\") }\n"
+            ),
+        )
+        with _store(tmp_path) as store:
+            _build(tmp_path, store)
+            _bound(_call(store, tmp_path, "mw.go::Direct", "Set"), "web/web.go::Context.Set")
+            for caller in ("Request", "Response"):
+                edge = _call(store, tmp_path, f"mw.go::{caller}", "Set")
+                assert edge["target"] == "Set", edge
+                assert edge["tier"] == "UNRESOLVED", edge
+
     def test_parameter_and_constructor_result_bind_to_their_types(self, tmp_path):
         _issue_repo(tmp_path)
         with _store(tmp_path) as store:
