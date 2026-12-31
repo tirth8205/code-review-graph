@@ -945,6 +945,32 @@ class _OldSide:
     calls: dict[str, list[str]]
 
 
+def _old_side_ref(repo_root: str | None, base: str) -> str:
+    """Name the single tree to read old files from after diffing a range.
+
+    Git accepts a range in diff but not as the revision in revision:path.
+    Its expansion excludes A for A..B and the merge base for A...B. If
+    there is no unique answer, fall back to an unavailable old side.
+    """
+    if repo_root is None or ".." not in base or not _is_safe_git_ref(base):
+        return base
+    try:
+        result = run_git(
+            ["rev-parse", "--revs-only", "--end-of-options", base, "--"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=repo_root,
+            timeout=_GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not resolve the old side of %s: %s", base, exc)
+        return ""
+    excluded = [line[1:] for line in result.stdout.splitlines() if line.startswith("^")]
+    return excluded[0] if result.returncode == 0 and len(excluded) == 1 else ""
+
+
 def _old_side_nodes(
     parser: CodeParser,
     repo_root: str,
@@ -2156,6 +2182,7 @@ def analyze_changes(
     deletions: dict[str, FileDeletions] = (
         changed_ranges.deletions if isinstance(changed_ranges, DiffRanges) else {}
     )
+    old_ref = _old_side_ref(repo_root, base)
     deletion_review = _DeletionReview()
     if deletions and isinstance(changed_ranges, DiffRanges):
         # A pure deletion has no new lines, and the lines around the hole are
@@ -2165,7 +2192,7 @@ def analyze_changes(
         changed_nodes = map_changes_to_nodes(store, changed_ranges.edit_ranges())
         seen_qns = {node.qualified_name for node in changed_nodes}
         deletion_review = _review_pure_deletions(
-            store, deletions, repo_root, base, churn_counts,
+            store, deletions, repo_root, old_ref, churn_counts,
         )
         positions = {
             path: [(hunk.anchor, hunk.anchor) for hunk in held.hunks]
@@ -2348,7 +2375,7 @@ def analyze_changes(
 
     # Docs that name what changed, so a stale one is caught in review.
     gone = deletion_review.removed_names + _symbols_gone_since_base(
-        store, changed_files, deletion_review, deletions, repo_root, base,
+        store, changed_files, deletion_review, deletions, repo_root, old_ref,
         changed_ranges if isinstance(changed_ranges, DiffRanges) else None,
     )
     doc_sections, doc_sections_total = _doc_sections_for_change(store, changed_nodes, gone)

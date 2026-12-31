@@ -23,6 +23,7 @@ import pytest
 
 from code_review_graph.changes import (
     DiffRanges,
+    _old_side_ref,
     _parse_unified_diff,
     analyze_changes,
 )
@@ -438,6 +439,52 @@ def test_scoping_a_diff_keeps_the_marks_of_the_kept_files(make_repo, monkeypatch
     )
     assert seen and seen[0] is not None
     assert seen[0].additions_only == {normalize_file_path(repo / "two.py")}
+
+
+def test_old_side_ref_does_not_guess_between_two_merge_bases(make_repo):
+    repo, _ = make_repo({"lib.py": "x = 1\n"})
+    # Each tip merges the first commit on the opposite branch. Both first
+    # commits are then equally good merge bases for the three-dot diff.
+    _git(repo, "checkout", "-q", "-b", "left")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "left change")
+    _git(repo, "checkout", "-q", "-b", "right", "HEAD^")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "right change")
+    _git(repo, "merge", "-q", "--no-edit", "-s", "ours", "left")
+    _git(repo, "checkout", "-q", "left")
+    _git(repo, "merge", "-q", "--no-edit", "-s", "ours", "right^1")
+
+    assert _old_side_ref(str(repo), "left...right") == ""
+    assert _old_side_ref(str(repo), "left..right")  # the left endpoint is unambiguous
+
+
+@pytest.mark.parametrize(
+    ("base", "removed"),
+    [("upstream..HEAD", {"upstream_only": set()}), ("upstream...HEAD", {"original": {"caller"}})],
+)
+def test_revision_range_names_the_function_removed_from_its_old_side(
+    make_repo, base, removed,
+):
+    from code_review_graph.tools.review import detect_changes_func
+
+    repo, store = make_repo({
+        "lib.py": _functions(["original", "kept"]),
+        "use.py": "from lib import original\n\n\ndef caller():\n    return original(1)\n",
+    })
+    # Upstream renamed the function that the topic branch deleted.
+    _git(repo, "branch", "topic")
+    _git(repo, "checkout", "-q", "-b", "upstream")
+    (repo / "lib.py").write_text(_functions(["upstream_only", "kept"]), encoding="utf-8")
+    _git(repo, "commit", "-qam", "rename on upstream")
+    _git(repo, "checkout", "-q", "topic")
+    (repo / "lib.py").write_text(_functions(["kept"]), encoding="utf-8")
+    _git(repo, "commit", "-qam", "remove on topic")
+    incremental_update(repo, store, base="HEAD~1", changed_files=["lib.py"])
+
+    result = detect_changes_func(base=base, repo_root=str(repo))
+
+    assert result["status"] == "ok", result
+    assert _removed(result) == removed
+    assert not _changed(result)
 
 
 def test_detect_changes_tool_reports_removed_symbols_in_both_modes(make_repo):

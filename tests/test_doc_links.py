@@ -829,11 +829,12 @@ def test_detect_changes_lists_docs_that_name_a_removed_symbol(repo):
         assert not any(".md" in user or ".rst" in user for user in entry.get("used_by", []))
 
 
-def test_detect_changes_lists_docs_that_name_a_symbol_renamed_by_hand(repo):
+@pytest.mark.parametrize("base", ["HEAD~1", "HEAD~1..HEAD"])
+def test_detect_changes_lists_docs_that_name_a_symbol_renamed_by_hand(repo, base):
     _write(repo, "pkg/core.py", CORE.replace("def build_index(items)", "def make_index(items)"))
     _commit(repo, "rename by hand")
     _update(repo)
-    result = detect_changes_func(base="HEAD~1", repo_root=str(repo))
+    result = detect_changes_func(base=base, repo_root=str(repo))
     removed = {
         Path(entry["file"]).name: entry.get("cites_removed")
         for entry in result["doc_sections"]
