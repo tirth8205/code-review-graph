@@ -428,6 +428,11 @@ INHERITED_THROUGH_KEY = "inherited_through"
 #: no later pass may bind it to a method either. See: #1333
 SKIPS_CLASS_SCOPE_KEY = "skips_class_scope"
 
+#: Marks a plain Python call to a name that the calling function imports
+#: itself, from modules whose files the parser could not find. It holds their
+#: dotted names: only a symbol of one of them can be what the call reaches.
+LOCAL_IMPORT_MODULES_KEY = "local_import_modules"
+
 #: The target directory's own files are the imported unit; subdirectories are
 #: separate packages and are NOT members. This is Go's rule.
 IMPORT_SCOPE_PACKAGE = "package"
