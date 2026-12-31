@@ -94,6 +94,7 @@
   `list_graph_stats_tool` ask for one `build`. `update` never warns about any
   of this, so hooks stay quiet. `status --json`, `doctor --json` and
   `list_graph_stats_tool` have a new `parser` object.
+- The MCP server sends the project's logo, for clients that show one.
 
 ### Changed
 

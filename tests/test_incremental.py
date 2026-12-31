@@ -633,6 +633,25 @@ class TestIgnorePatterns:
 class TestDataDir:
     """Tests for get_data_dir / CRG_DATA_DIR / CRG_REPO_ROOT (#155)."""
 
+    def test_a_folder_the_caller_chose_is_the_only_answer(self, tmp_path, monkeypatch):
+        from code_review_graph import incremental
+        from code_review_graph.registry import Registry
+
+        monkeypatch.setattr(incremental, "_CHOSEN_DATA_DIRS", {})
+        repo, other, chosen = (tmp_path / name for name in ("repo", "other", "chosen"))
+        for root in (repo, other):
+            (root / ".git").mkdir(parents=True)
+        (repo / ".code-review-graph.db").write_bytes(b"old")
+        Registry().register(str(repo), data_dir=str(tmp_path / "registered"))
+        monkeypatch.setenv("CRG_DATA_DIR", str(tmp_path / "from-the-environment"))
+        incremental.use_data_dir(repo, chosen)
+
+        assert incremental.get_data_dir(repo, create=False) == chosen
+        assert not chosen.exists()
+        assert incremental.get_db_path(repo) == chosen / "graph.db"
+        assert sorted(p.name for p in repo.iterdir()) == [".code-review-graph.db", ".git"]
+        assert incremental.get_data_dir(other).name == "from-the-environment"
+
     def test_default_uses_repo_subdir(self, tmp_path, monkeypatch):
         """Without CRG_DATA_DIR, graphs live at <repo>/.code-review-graph."""
         monkeypatch.delenv("CRG_DATA_DIR", raising=False)

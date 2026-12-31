@@ -28,7 +28,7 @@ from fastmcp.prompts import Message
 from . import __version__
 from . import incremental as _incremental
 from .build_summary import shape_build_summary
-from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int
+from .constants import MAX_IMPACT_NODES, SERVE_ROOT_NOT_NAMED_ENV, env_int, server_icons
 from .errors import DataFolderError
 
 # The graph store and incremental module load with the server anyway (the
@@ -384,6 +384,7 @@ mcp = FastMCP(
     "code-review-graph",
     version=__version__,
     instructions=SERVER_INSTRUCTIONS,
+    icons=server_icons(),
 )
 
 
