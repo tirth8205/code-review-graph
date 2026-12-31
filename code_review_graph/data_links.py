@@ -127,6 +127,14 @@ def refuse_link(path: str | os.PathLike[str]) -> None:
         raise link_error(path)
 
 
+def refuse_snapshot_data_dir(path: Path) -> None:
+    """Never aim a worktree writer or its registry entry at snapshot state."""
+    for folder in (path, *path.parents):
+        if (folder.name.casefold() == "snapshots"
+                and folder.parent.name.casefold() == ".code-review-graph"):
+            raise DataFolderError(f"{path} is reserved for Git snapshots; use --snapshot instead")
+
+
 def refuse_linked_database(db_path: Path) -> None:
     """Refuse a ``graph.db``, or a SQLite side file of it, that is a link.
 
@@ -187,9 +195,23 @@ def _tracked_as(repo_root: Path, path: Path) -> list[str]:
     with _cache_lock:
         if key in _tracked:
             return _tracked[key]
-    # Pathspec magic set in the environment would change what the one below
-    # means, so it is left out.
-    env = {name: value for name, value in os.environ.items() if name not in _PATHSPEC_ENV}
+    tracked = _tracked_in_index(repo_root, path, snapshot=False)
+    if tracked is None:
+        return []
+    with _cache_lock:
+        if len(_tracked) > 256:
+            _tracked.clear()
+        _tracked[key] = tracked
+    return tracked
+
+
+def _tracked_in_index(repo_root: Path, path: Path, *, snapshot: bool) -> list[str] | None:
+    # Snapshots must check the checkout's own index even inside a Git hook.
+    # Ordinary builds honor index overrides but not pathspec magic.
+    env = {
+        name: value for name, value in os.environ.items()
+        if name not in _PATHSPEC_ENV and not (snapshot and name.upper().startswith("GIT_"))
+    }
     try:
         result = run_git(
             ["ls-files", "-z", "--", f":(literal,icase){path.name}"],
@@ -200,46 +222,44 @@ def _tracked_as(repo_root: Path, path: Path) -> list[str]:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("git ls-files failed for %s: %s", path, exc)
-        return []
+        return None
     if result.returncode != 0:
-        return []
+        return None
     wanted = path.name.casefold()
-    tracked = [
+    return [
         name for name in result.stdout.decode("utf-8", "surrogateescape").split("\0")
         if name and name.split("/", 1)[0].casefold() == wanted
     ]
-    with _cache_lock:
-        if len(_tracked) > 256:
-            _tracked.clear()
-        _tracked[key] = tracked
-    return tracked
 
 
 def _shown(paths: list[str]) -> str:
     return ", ".join(paths[:3]) + (", ..." if len(paths) > 3 else "")
 
 
-def check_default_data_dir(repo_root: Path, data_dir: Path) -> None:
-    """Refuse the default data folder when it is a link or came with the checkout.
-
-    Raises:
-        DataFolderError: *data_dir* is a link, or Git tracks files in it.
-    """
+def check_default_data_dir(
+    repo_root: Path, data_dir: Path, *, snapshot: bool = False,
+) -> None:
+    """Refuse links and checkout content. Snapshots require a verified, local index."""
     if is_link(data_dir):
+        alternative = "" if snapshot else ", or set CRG_DATA_DIR to another folder"
         raise DataFolderError(
-            f"{data_dir} is a link, so code-review-graph will not use it. Remove "
-            "the link, or set CRG_DATA_DIR to the folder you want the graph in."
+            f"{data_dir} is a link, so code-review-graph will not use it. "
+            f"Remove the link{alternative}."
         )
     allowed = {f"{data_dir.name}/{name}".casefold() for name in _MAY_BE_TRACKED}
-    tracked = [
-        name for name in _tracked_as(repo_root, data_dir) if name.casefold() not in allowed
-    ]
+    if snapshot:
+        tracked_paths = _tracked_in_index(repo_root, data_dir, snapshot=True)
+        if tracked_paths is None:
+            raise DataFolderError(f"Git could not verify the snapshot data folder {data_dir}")
+    else:
+        tracked_paths = _tracked_as(repo_root, data_dir)
+    tracked = [name for name in tracked_paths if name.casefold() not in allowed]
     if tracked:
+        alternative = "" if snapshot else ", or set CRG_DATA_DIR to another folder"
         raise DataFolderError(
             f"Git tracks files in {data_dir} ({_shown(tracked)}), so they came with the "
             "checkout and code-review-graph will not use the folder. Remove them "
-            "with `git rm` (only languages.toml belongs in Git there), or set "
-            "CRG_DATA_DIR to another folder."
+            f"with `git rm` (only languages.toml belongs in Git there){alternative}."
         )
 
 

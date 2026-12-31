@@ -61,7 +61,12 @@ from .constants import (
     read_only_requested,
 )
 from .csharp_resolver import restore_csharp_references
-from .data_links import check_default_data_dir, check_legacy_database, open_no_follow
+from .data_links import (
+    check_default_data_dir,
+    check_legacy_database,
+    open_no_follow,
+    refuse_snapshot_data_dir,
+)
 from .errors import (
     ChangeDiscoveryError,
     DataFolderError,
@@ -80,6 +85,7 @@ from .pending_updates import (
 from .watch_observer import make_observer
 
 if TYPE_CHECKING:
+    from .git_snapshot import GitSnapshot
     from .parser import CodeParser
 
 
@@ -505,92 +511,76 @@ def _store_cpp_identity_pending(store: GraphStore, files: set[str]) -> None:
     )
 
 
-def _run_python_resolver(store: GraphStore) -> Optional[dict]:
-    """Run repository-wide Python import resolution without failing a build."""
+@contextlib.contextmanager
+def _resolver_pass(
+    store: GraphStore, stage: str, handled: type[Exception] = Exception,
+) -> Iterator[None]:
+    """Warn for worktrees, but never publish a snapshot with a failed resolver."""
     try:
+        yield
+    except handled as exc:
+        if isinstance(getattr(store, "snapshot_id", None), str):
+            from .git_snapshot import SnapshotError
+
+            raise SnapshotError(f"Snapshot {stage} failed: {exc}") from exc
+        logger.warning("%s failed: %s", stage, exc)
+
+
+def _run_python_resolver(store: GraphStore) -> Optional[dict]:
+    """Run repository-wide Python import resolution."""
+    with _resolver_pass(store, "Python import resolver"):
         from .python_resolver import resolve_python_imports
         return resolve_python_imports(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Python import resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_rescript_resolver(store: GraphStore) -> Optional[dict]:
-    """Run the ReScript cross-module resolver, swallowing any failure so
-    build never fails because of it. Returns stats or None on error.
-    """
-    try:
+    with _resolver_pass(store, "ReScript cross-module resolver"):
         from .rescript_resolver import resolve_rescript_cross_module
         return resolve_rescript_cross_module(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("ReScript cross-module resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_spring_resolver(store: GraphStore) -> Optional[dict]:
-    """Run the Spring DI call resolver, swallowing any failure so
-    build never fails because of it. Returns stats or None on error.
-    """
-    try:
+    with _resolver_pass(store, "Spring DI resolver"):
         from .spring_resolver import resolve_spring_di_calls
         return resolve_spring_di_calls(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Spring DI resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_aop_resolver(store: GraphStore) -> Optional[dict]:
-    """Run the Spring AOP advice-to-target call resolver, swallowing any
-    failure so build never fails because of it. Returns stats or None on error.
-    """
-    try:
+    with _resolver_pass(store, "AOP resolver"):
         from .aop_resolver import resolve_aop_advice
         return resolve_aop_advice(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("AOP resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_spring_event_resolver(store: GraphStore) -> Optional[dict]:
-    """Run the Spring application-event resolver without failing a build."""
-    try:
+    with _resolver_pass(store, "Spring event resolver"):
         from .event_resolver import resolve_spring_events
         return resolve_spring_events(store)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Spring event resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_temporal_resolver(store: GraphStore) -> Optional[dict]:
-    """Run the Temporal workflow/activity call resolver, swallowing any failure so
-    build never fails because of it. Returns stats or None on error.
-    """
-    try:
+    with _resolver_pass(store, "Temporal resolver"):
         from .temporal_resolver import resolve_temporal_calls
         return resolve_temporal_calls(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Temporal resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_hcl_resolver(store: GraphStore) -> Optional[dict]:
-    """Run Terraform module-scope resolution without failing a build."""
-    try:
+    with _resolver_pass(store, "Terraform/HCL resolver"):
         from .hcl_resolver import resolve_hcl_module_references
         return resolve_hcl_module_references(store)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Terraform/HCL resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
-    """Resolve static/scoped ``Class::method`` calls without failing a build."""
-    try:
+    with _resolver_pass(store, "Scoped call resolver"):
         from .scoped_resolver import resolve_scoped_calls
         return resolve_scoped_calls(store, repo_root)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Scoped call resolver failed: %s", exc)
-        return None
+    return None
 
 
 def _run_doc_links(
@@ -602,16 +592,13 @@ def _run_doc_links(
     """Link Markdown and RST sections to the code they cite.
 
     Runs after every other resolver, since any of them can add, move or drop
-    a symbol a doc names. Best-effort like them: a failure costs the doc
-    links, never the build. With no *doc_files* and *names* every section is
+    a symbol a doc names. With no *doc_files* and *names* every section is
     checked; see :func:`~code_review_graph.doc_links.link_doc_sections`.
     """
-    try:
+    with _resolver_pass(store, "Doc link pass"):
         from .doc_links import link_doc_sections
         return link_doc_sections(store, doc_files=doc_files, names=names)
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Doc link pass failed: %s", exc)
-        return None
+    return None
 
 
 def _doc_link_symbols(store: GraphStore, paths: list[str]) -> Optional[set[tuple[str, str]]]:
@@ -657,10 +644,8 @@ def _run_helm_resolver(store: GraphStore) -> None:
     """Recompute dependencies on chart defaults from indexed YAML files."""
     from .helm import resolve_helm_values
 
-    try:
+    with _resolver_pass(store, "Helm values resolution", sqlite3.OperationalError):
         resolve_helm_values(store)
-    except sqlite3.OperationalError as exc:
-        logger.warning("Helm values resolution failed: %s", exc)
 
 
 def _enrichment_skip_reason(enrich: Optional[bool]) -> Optional[str]:
@@ -711,14 +696,10 @@ def _refresh_target_resolution(store: GraphStore) -> None:
     """Reclassify CALLS/REFERENCES targets after the cross-file resolvers.
 
     The resolvers above rewrite bare targets into qualified ones, so this has
-    to run last. A failure here costs the query layer its stored certainty
-    column, which every read falls back from safely, so it must never fail a
-    build.
+    to run last. Worktree queries can fall back if the refresh fails.
     """
-    try:
+    with _resolver_pass(store, "Target-resolution refresh"):
         store.refresh_target_resolution()
-    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
-        logger.warning("Target-resolution refresh failed: %s", exc)
 
 
 # Default ignore patterns (in addition to .gitignore).
@@ -1095,6 +1076,7 @@ def get_data_dir(repo_root: Path, *, create: bool = True) -> Path:
             registry_data_dir = Registry().get_data_dir_for_repo(str(repo_root))
             if registry_data_dir:
                 data_dir = Path(registry_data_dir).resolve()
+                refuse_snapshot_data_dir(data_dir)
                 local_dir = repo_root / ".code-review-graph"
                 if not data_dir.exists() and (local_dir / "graph.db").is_file():
                     logger.warning(
@@ -1106,6 +1088,8 @@ def get_data_dir(repo_root: Path, *, create: bool = True) -> Path:
                     if create:
                         _create_data_dir(data_dir)
                     return data_dir
+    except DataFolderError:
+        raise
     except Exception as exc:
         # If registry lookup fails, log and fall through to other methods
         logger.debug("Registry lookup failed for %s: %s", repo_root, exc)
@@ -1120,6 +1104,7 @@ def get_data_dir(repo_root: Path, *, create: bool = True) -> Path:
         # files in it.
         check_default_data_dir(repo_root, data_dir)
 
+    refuse_snapshot_data_dir(data_dir)
     if create:
         _create_data_dir(data_dir)
 
@@ -1375,6 +1360,11 @@ def _scan_nested_output_dirs(
     return patterns
 
 
+def nested_output_scan_enabled() -> bool:
+    value = os.environ.get("CRG_NESTED_OUTPUT_SCAN", "1").strip().lower()
+    return value not in ("0", "false", "no")
+
+
 def _nested_output_ignore_patterns(
     repo_root: Path,
     base_patterns: list[str],
@@ -1392,7 +1382,7 @@ def _nested_output_ignore_patterns(
     logged at info level: an unexpected exclusion has to be discoverable from
     a normal build, not only by diffing file counts.
     """
-    if os.environ.get("CRG_NESTED_OUTPUT_SCAN", "1").strip().lower() in ("0", "false", "no"):
+    if not nested_output_scan_enabled():
         return []
     # The base patterns decide which trees the scan skips, so a scan made under
     # other patterns (a root manifest since removed, say) cannot be reused.
@@ -3464,7 +3454,7 @@ def _parsed_file(
 
 
 def _parse_single_file(
-    args: tuple[str, str],
+    args: tuple[str, str], *, snapshot: bool = False,
 ) -> tuple[str, list, list, str | None, str]:
     """Parse one file in a process- or thread-pool worker.
 
@@ -3480,8 +3470,12 @@ def _parse_single_file(
     try:
         parser = getattr(_PARSE_WORKER_STATE, "parser", None)
         parser_repo_root = getattr(_PARSE_WORKER_STATE, "repo_root", None)
-        if parser is None or parser_repo_root != repo_root_str:
-            parser = _get_code_parser_cls()(Path(repo_root_str))
+        if (parser is None or parser_repo_root != repo_root_str
+                or getattr(_PARSE_WORKER_STATE, "snapshot", False) != snapshot):
+            parser = _get_code_parser_cls()(
+                Path(repo_root_str), **({"snapshot": True} if snapshot else {}),
+            )
+            _PARSE_WORKER_STATE.snapshot = snapshot
             _PARSE_WORKER_STATE.parser = parser
             _PARSE_WORKER_STATE.repo_root = repo_root_str
             # Making the worker's parser (a first import, in a new process)
@@ -3511,12 +3505,14 @@ _PARSE_CHUNK_SIZE = 20
 
 
 def _parse_file_chunk(
-    args_chunk: list[tuple[str, str]],
+    args_chunk: list[tuple[str, str]], *, snapshot: bool = False,
 ) -> list[tuple[str, list, list, str | None, str]]:
     """Parse a chunk of files in one pool task, in order.
 
     Module-level so ``ProcessPoolExecutor`` can pickle it.
     """
+    if snapshot:
+        return [_parse_single_file(args, snapshot=True) for args in args_chunk]
     return [_parse_single_file(args) for args in args_chunk]
 
 
@@ -3525,6 +3521,7 @@ def _bounded_parse_results(
     args_list: list[tuple[str, str]],
     max_outstanding: int,
     chunk_size: int = _PARSE_CHUNK_SIZE,
+    *, snapshot: bool = False,
 ) -> Generator[tuple[str, list, list, str | None, str], None, None]:
     """Yield parsed files in input order, holding few results at once.
 
@@ -3549,7 +3546,10 @@ def _bounded_parse_results(
         chunk = list(islice(args_iter, size))
         if not chunk:
             return False
-        pending.append(executor.submit(_parse_file_chunk, chunk))
+        if snapshot:
+            pending.append(executor.submit(_parse_file_chunk, chunk, snapshot=True))
+        else:
+            pending.append(executor.submit(_parse_file_chunk, chunk))
         return True
 
     try:
@@ -3584,6 +3584,8 @@ def full_build(
     recurse_submodules: bool | None = None,
     enrich: bool | None = None,
     follow_symlinks: bool | None = None,
+    *,
+    snapshot: GitSnapshot | None = None,
 ) -> dict:
     """Full rebuild of the entire graph.
 
@@ -3602,15 +3604,26 @@ def full_build(
     # Not ``started``: the serial parse loop below uses that name per file.
     build_started = time.perf_counter()
     repo_root = _canonical_repo_root(repo_root)
-    parser = _get_code_parser_cls()(repo_root)
-    no_parser: Counter[str] = Counter()
-    files, followed, followed_dirs = _collect_files(
-        repo_root, recurse_submodules, follow_symlinks, no_parser=no_parser,
+    parser = _get_code_parser_cls()(
+        repo_root, **({"snapshot": True} if snapshot is not None else {}),
     )
-    # Read before parsing, saved once the files are stored. A setting saved
-    # while the build runs then shows as changed on the next update. Read
-    # later, the record could hold a shape the edges were not built from.
-    import_settings = js_config_scope.read_settings(repo_root, files)
+    no_parser: Counter[str] = Counter()
+    if snapshot is None:
+        files, followed, followed_dirs = _collect_files(
+            repo_root, recurse_submodules, follow_symlinks, no_parser=no_parser,
+        )
+        # A setting saved while the build runs must show as changed on the next update.
+        import_settings = js_config_scope.read_settings(repo_root, files)
+    else:
+        # Git discovery here would walk up into the mutable checkout.
+        patterns = _load_ignore_patterns(repo_root)
+        files = [
+            blob.path for blob in snapshot.files
+            if _keep_candidate(repo_root, blob.path, patterns, parser, no_parser)
+        ]
+        followed, followed_dirs = [], {}
+        enrich = False
+        import_settings = None
     stale_files = _reconcile_stale_files(repo_root, store, files)
     # Recorded before parsing: a record ahead of the graph is harmless, one
     # behind it would let a file outlive the link that brought it in.
@@ -3642,11 +3655,15 @@ def full_build(
                 size = len(source)
                 fhash = hashlib.sha256(source).hexdigest()
                 nodes, edges = parser.parse_bytes(full_path, source)
-                # Stop the clock here, as a pool worker does: relinking runs
-                # after the worker returns, so it is not the file's parse time.
+                # Stop the clock before relinking, as a pool worker does.
                 parse_seconds = parse_clock() - started
-                _relink_edges(edges, repo_root, followed_dirs)
-                parsed = (nodes, edges, fhash)
+                if snapshot is not None and _grammar_failed(parser, full_path, source):
+                    errors.append({"file": rel_path, "error": _GRAMMAR_NOT_LOADED})
+                    if parser.detect_language(full_path) == "cpp":
+                        cpp_errors.add(str(rel_path))
+                else:
+                    _relink_edges(edges, repo_root, followed_dirs)
+                    parsed = (nodes, edges, fhash)
             except (OSError, PermissionError) as e:
                 errors.append({"file": rel_path, "error": str(e)})
                 if parser.detect_language(full_path) == "cpp":
@@ -3686,11 +3703,12 @@ def full_build(
                 executor,
                 args_list,
                 max_outstanding=2 * _MAX_PARSE_WORKERS,
+                **({"snapshot": True} if snapshot is not None else {}),
             )) as results:
                 for i, item in enumerate(results, 1):
                     rel_path, nodes, edges, error, fhash = item
                     profile.record_result(item)
-                    if error == _GRAMMAR_NOT_LOADED:
+                    if error == _GRAMMAR_NOT_LOADED and snapshot is None:
                         # The probe has warned once for the language; one
                         # error per file would flood a large repository.
                         error = None
@@ -3759,7 +3777,8 @@ def full_build(
         ],
         built_at=built_at,
     )
-    js_config_scope.save_record(store, import_settings)
+    if import_settings is not None:
+        js_config_scope.save_record(store, import_settings)
     # Storing is over: every file that could be parsed has its rows. Recorded
     # before the anchor and before post-processing, so a process killed from
     # here on leaves a graph that ``postprocess`` can genuinely finish, told
@@ -3767,7 +3786,10 @@ def full_build(
     advance_to_postprocess_pending(store)
     # Failed files are reported in ``errors`` and simply hold no rows; the
     # anchor still describes the commit the stored files were parsed at.
-    _store_vcs_metadata(repo_root, store)
+    if snapshot is None:
+        _store_vcs_metadata(repo_root, store)
+    else:
+        store.set_metadata_many({"repo_root": str(repo_root), "git_head_sha": snapshot.commit})
     store.commit()
 
     build_summary = summarize(

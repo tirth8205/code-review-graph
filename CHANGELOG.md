@@ -4,6 +4,12 @@
 
 ### Added
 
+- `build --ref` creates a separate graph from local Git objects. Use
+  `--submodule PATH` or `--submodules [recursive]` to follow the commits
+  recorded by the parent. Pass the returned identifier to `status`, `query`
+  or `search` with `--snapshot`. The objects must already be local. The
+  command does not switch branches, update submodules or fetch objects.
+
 - A short answer form, `detail_level="terse"`, for `query_graph_tool` and
   `semantic_search_nodes_tool`, and `--detail-level terse` for the `query` and
   `search` commands. Each hit is one row, `<path>:<line>  <name>`: the file's

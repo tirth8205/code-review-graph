@@ -1274,6 +1274,9 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
 class GraphStore:
     """SQLite-backed code knowledge graph."""
 
+    # Set only by the snapshot builder or after validating a published snapshot.
+    snapshot_id: str | None = None
+
     def __init__(
         self,
         db_path: str | Path,
@@ -6894,11 +6897,11 @@ def node_to_dict(n: GraphNode) -> dict:
     return result
 
 
-def edge_to_dict(e: GraphEdge) -> dict:
+def edge_to_dict(e: GraphEdge, *, show_name: Callable[[str], str] = _sanitize_name) -> dict:
     result: dict = {
         "id": e.id, "kind": e.kind,
-        "source": _sanitize_name(e.source_qualified),
-        "target": _sanitize_name(e.target_qualified),
+        "source": show_name(e.source_qualified),
+        "target": show_name(e.target_qualified),
         "file_path": e.file_path, "line": e.line,
         "confidence": e.confidence, "confidence_tier": e.confidence_tier,
     }
@@ -6911,7 +6914,7 @@ def edge_to_dict(e: GraphEdge) -> dict:
         targets = e.extra.get(key)
         if isinstance(targets, list):
             result[key] = [
-                _sanitize_name(target)
+                show_name(target)
                 for target in targets[:20]
                 if isinstance(target, str)
             ]

@@ -1,0 +1,918 @@
+"""Exercise Git snapshots with local repositories and the checkout's CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+def _disable_grammar() -> None:
+    # Change only the spawned worker, not the parent that prewarms the parser.
+    patch("code_review_graph.parser._load_tree_sitter_parser", return_value=None).start()
+
+
+class GitSnapshotTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.repo = self.home / "parent"
+        self.repo.mkdir()
+        self.env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "CRG_"))
+        }
+        self.env.update(
+            HOME=str(self.home), CRG_HOME=str(self.home / "state"),
+            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+            GIT_ALLOW_PROTOCOL="file", CRG_SERIAL_PARSE="1",
+        )
+        self.git(self.repo, "init", "-b", "main")
+        self.main = self.repo / "main.py"
+        self.main.write_text("def first_parent():\n    return 1\n", encoding="utf-8")
+        self.commit(self.repo, "initial parent")
+
+    def git(self, path: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Example", "-c", "user.email=example.invalid", *args],
+            cwd=path, env=self.env, text=True, capture_output=True, check=True, timeout=10,
+        ).stdout.strip()
+
+    def commit(self, path: Path, message: str) -> str:
+        self.git(path, "add", ".")
+        self.git(path, "commit", "-m", message)
+        return self.git(path, "rev-parse", "HEAD")
+
+    def cli(self, *args: str, code: int = 0) -> str:
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-m", "code_review_graph", *args,
+             "--repo", str(self.repo)],
+            cwd=self.home, env=self.env, text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, code, (args, result.stderr, result.stdout))
+        return result.stderr if code else result.stdout
+
+    def pins(self) -> tuple[str, str, str]:
+        child = self.home / "child"
+        child.mkdir()
+        self.git(child, "init", "-b", "main")
+        util = child / "util.py"
+        util.write_text(
+            "def old_function():\n    return 1\n\ndef caller():\n    return old_function()\n",
+            encoding="utf-8",
+        )
+        c1 = self.commit(child, "old library")
+        self.git(self.repo, "submodule", "add", "--name", "engine", str(child), "lib")
+        p1 = self.commit(self.repo, "pin first library version")
+        self.git(self.repo, "tag", "v1")
+        lib = self.repo / "lib"
+        util = lib / "util.py"
+        util.write_text("def new_function():\n    return 2\n", encoding="utf-8")
+        c2 = self.commit(lib, "rename function")
+        self.commit(self.repo, "bump pin")
+        self.main.write_text("def latest_parent():\n    return 3\n", encoding="utf-8")
+        self.commit(self.repo, "parent-only change")
+        util.write_text(util.read_text() + "\ndef dirty_only():\n    return 4\n", encoding="utf-8")
+        self.main.write_text("def dirty_parent():\n    return 5\n", encoding="utf-8")
+        return p1, c1, c2
+
+    def state(self) -> tuple:
+        return tuple(
+            (self.git(repo, "rev-parse", "HEAD"), self.git(repo, "ls-files", "--stage"),
+             self.git(repo, "status", "--porcelain"), (repo / path).read_bytes())
+            for repo, path in [(self.repo, "main.py"), (self.repo / "lib", "util.py")]
+        )
+
+    def functions(self, path: Path) -> set[str]:
+        db = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+        try:
+            return {row[0] for row in db.execute("SELECT name FROM nodes WHERE kind='Function'")}
+        finally:
+            db.close()
+
+    def test_parent_only(self) -> None:
+        p1, c1, _ = self.pins()
+        self.env["CRG_RECURSE_SUBMODULES"] = "1"
+        (self.repo / "extra.py").write_text("def stray(): pass\n", encoding="utf-8")
+        (self.repo / ".code-review-graphignore").write_text("main.py\n", encoding="utf-8")
+        graph_dir = self.repo / ".code-review-graph"
+        result = json.loads(self.cli("build", "--ref", "v1"))
+        sid = result["snapshot_id"]
+        self.assertRegex(sid, r"^[0-9a-f]{64}$")
+        self.assertEqual(result["resolved_commit"], p1)
+        self.assertEqual(result["submodules"], [{"path": "lib", "commit": c1, "expanded": False}])
+        snapshot = graph_dir / "snapshots" / sid
+        self.assertEqual(self.functions(snapshot / "graph.db"), {"first_parent"})
+        self.assertFalse((graph_dir / "graph.db").exists())
+        self.assertFalse((snapshot / "source" / "lib").exists())
+        self.assertFalse((snapshot / "source" / "extra.py").exists())
+        self.assertEqual(json.loads(self.cli("build", "--ref", p1)), result)
+        self.assertEqual(json.loads(self.cli("status", "--snapshot", sid, "--json")), result)
+
+    def test_read_by_id_after_ref_moves(self) -> None:
+        p1, _, _ = self.pins()
+        result = json.loads(self.cli("build", "--ref", "v1", "--submodules"))
+        sid = result["snapshot_id"]
+        self.git(self.repo, "tag", "-f", "v1", "HEAD")
+        newer = json.loads(self.cli("build", "--ref", "v1", "--submodules"))
+        self.assertNotEqual(sid, newer["snapshot_id"])
+        self.assertNotEqual(p1, newer["resolved_commit"])
+        # Reintroduce the old name, but not its caller, after both builds.
+        (self.repo / "lib/util.py").write_text(
+            "def old_function():\n    return 42\n", encoding="utf-8",
+        )
+        self.env["CRG_READ_ONLY"] = "1"
+        snapshot = self.repo / ".code-review-graph" / "snapshots" / sid
+        before = (snapshot / "graph.db").read_bytes()
+        selector = ("--snapshot", sid)
+        search = ("search", "old_function", "--include-source", *selector)
+        hits = json.loads(self.cli(*search))
+        self.assertEqual(hits["snapshot_id"], sid)
+        hit = next(node for node in hits["results"] if node["name"] == "old_function")
+        self.assertEqual(hit["source"], "def old_function():\n    return 1")
+        self.assertEqual(hit["file_path"], "lib/util.py")
+        calls = json.loads(self.cli("query", "callers_of", hit["qualified_name"], *selector))
+        self.assertEqual(calls["snapshot_id"], sid)
+        self.assertEqual([n["name"] for n in calls["results"]], ["caller"])
+        self.assertEqual(calls["results"][0]["file_path"], "lib/util.py")
+        self.assertEqual(calls["results"][0]["call_site"]["line"], 5)
+        by_name = json.loads(self.cli("query", "callers_of", "old_function", *selector))
+        self.assertEqual(by_name["results"], calls["results"])
+        self.assertEqual(by_name["target"], "lib/util.py::old_function")
+        self.assertIn("callers_of('lib/util.py::old_function')", by_name["summary"])
+        self.cli("search", "no_such_symbol", *selector, "--detail-level", "terse", code=4)
+        self.assertEqual(before, (snapshot / "graph.db").read_bytes())
+        self.assertFalse((snapshot.parent.parent / "graph.db").exists())
+        self.assertEqual(set(p.name for p in snapshot.iterdir()),
+                         {"manifest.json", "source", "graph.db"})
+        (snapshot / "source/lib/util.py").write_text("def wrong(): pass\n", encoding="utf-8")
+        self.assertIn("source", self.cli(*search, code=1))
+
+    def test_nested_pins_and_unavailable_object(self) -> None:
+        self.pins()
+        leaf = self.home / "leaf"
+        leaf.mkdir()
+        self.git(leaf, "init", "-b", "main")
+        (leaf / "leaf.py").write_text("def inner_function(): pass\n", encoding="utf-8")
+        pinned = self.commit(leaf, "nested version")
+        lib = self.repo / "lib"
+        self.git(lib, "submodule", "add", "--name", "layer", str(leaf), "deps/nested")
+        self.commit(lib, "pin nested version")
+        self.commit(self.repo, "pin outer version")
+        (self.repo / ".gitmodules").write_text("[not-the-committed-file]\n", encoding="utf-8")
+        args = ("build", "--ref", "HEAD", "--submodules")
+        direct = json.loads(self.cli(*args))
+        nested = json.loads(self.cli(*args, "recursive"))
+        self.assertNotEqual(direct["snapshot_id"], nested["snapshot_id"])
+        base = self.repo / ".code-review-graph/snapshots"
+        for result, expanded in ((direct, False), (nested, True)):
+            self.assertEqual(result["submodules"][1], {
+                "path": "lib/deps/nested", "commit": pinned, "expanded": expanded,
+            })
+            functions = self.functions(base / result["snapshot_id"] / "graph.db")
+            self.assertEqual("inner_function" in functions, expanded)
+        missing = "a" * len(pinned)
+        self.git(lib, "update-index", "--cacheinfo", f"160000,{missing},deps/nested")
+        self.git(lib, "commit", "-m", "reference a commit not in this clone")
+        self.git(self.repo, "add", "lib")
+        self.git(self.repo, "commit", "-m", "pin unavailable grandchild")
+        self.cli(*args)
+        before = set(base.iterdir())
+        error = self.cli(*args, "recursive", code=1)
+        self.assertIn("lib/deps/nested", error)
+        self.assertIn(missing, error)
+        self.assertEqual(before, set(base.iterdir()))
+
+    def test_two_instances_one_commit(self) -> None:
+        self.pins()
+        self.git(self.repo, "submodule", "add", str(self.home / "child"), "other lib")
+        self.git(self.repo / "lib", "checkout", "-f", "HEAD~1")
+        self.commit(self.repo, "two mounts of the same commit")
+        args = ("build", "--ref", "HEAD", "--submodule", "lib", "--submodule", "other lib")
+        result = json.loads(self.cli(*args))
+        self.assertEqual(len({link["commit"] for link in result["submodules"]}), 1)
+        sid = result["snapshot_id"]
+        query = ("query", "callers_of")
+        selector = ("--snapshot", sid)
+        ambiguous = json.loads(self.cli(*query, "old_function", *selector))
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.cli(*query, "old_function", *selector, "--detail-level", "terse", code=3)
+        for mount in ["lib", "other lib"]:
+            path = f"{mount}/util.py"
+            calls = json.loads(self.cli(*query, f"{path}::old_function", *selector))
+            self.assertEqual([n["file_path"] for n in calls["results"]], [path])
+
+    def test_snapshot_settings_and_recovery(self) -> None:
+        from code_review_graph import snapshot_store, uncertainty
+
+        self.main.write_text("def large_body():\n" + "    pass\n" * 80, encoding="utf-8")
+        self.commit(self.repo, "long function")
+        args = ("build", "--ref", "HEAD", "--skip-flows")
+        self.assertEqual(self.cli(*args, "--quiet"), "")
+        sid = json.loads(self.cli(*args))["snapshot_id"]
+        self.assertEqual(self.cli("status", "--snapshot", sid, "--quiet"), "")
+        result = json.loads(self.cli("search", "large_body", "--snapshot", sid, "--include-source"))
+        hit = next(r for r in result["results"] if r["name"] == "large_body")
+        self.assertTrue(hit["source_truncated"])
+        self.assertLess(len(hit["source"].splitlines()), 81)
+        store, root, identity = snapshot_store.open_snapshot(self.repo, sid)
+        with store, patch.object(uncertainty, "_live_git_head") as live:
+            self.assertEqual(uncertainty._staleness(store, root, None), (None, False))
+            live.assert_not_called()
+            self.assertIsNone(store._conn.execute("SELECT 1 FROM flows LIMIT 1").fetchone())
+            self.assertIsNone(store._conn.execute("SELECT 1 FROM communities LIMIT 1").fetchone())
+        for key in ["grammar", "parser_epoch", "version", "scan_depth", "scan_dirs",
+                    "doc_links", "schema", "postprocess"]:
+            self.assertIn(key, identity)
+            self.assertNotEqual(snapshot_store._identifier({**identity, key: None}), sid)
+        with patch.object(snapshot_store, "LATEST_VERSION", identity["schema"] + 1):
+            with self.assertRaisesRegex(snapshot_store.SnapshotError, "incompatible"):
+                snapshot_store.open_snapshot(self.repo, sid)
+        # A stopped writer left a private directory but no publication record.
+        folder = root.parent
+        (folder / "manifest.json").unlink()
+        self.assertIn("incomplete", self.cli(*args, code=1))
+        folder.rename(self.home / "interrupted")
+        self.assertEqual(json.loads(self.cli(*args))["snapshot_id"], sid)
+
+    def test_equivalent_nested_scan_settings_reuse_a_snapshot(self) -> None:
+        def build(value):
+            self.env["CRG_NESTED_OUTPUT_SCAN"] = value
+            return json.loads(self.cli("build", "--ref", "HEAD", "--skip-flows"))["snapshot_id"]
+
+        self.assertEqual(build("0"), build(" False "))
+        self.assertEqual(build("1"), build("yes"))
+
+    def test_cache_configuration_and_incomplete_publication(self) -> None:
+        folder = self.repo / "module"
+        (folder / "vendor").mkdir(parents=True)
+        (folder / "Cargo.toml").write_text('[package]\nname = "example"\n', encoding="utf-8")
+        (folder / "vendor" / "extra.py").write_text("def extra(): pass\n", encoding="utf-8")
+        self.commit(self.repo, "nested dependencies")
+        args = ("build", "--ref", "HEAD", "--skip-flows")
+        first = json.loads(self.cli(*args))["snapshot_id"]
+        self.env["CRG_NESTED_OUTPUT_SCAN"] = "0"
+        second = json.loads(self.cli(*args))["snapshot_id"]
+        self.assertNotEqual(first, second)
+        base = self.repo / ".code-review-graph/snapshots"
+        self.assertNotIn("extra", self.functions(base / first / "graph.db"))
+        self.assertIn("extra", self.functions(base / second / "graph.db"))
+        graph = base / second / "graph.db"
+        marker = graph.with_name("manifest.json")
+        original = marker.read_bytes()
+        marker.rename(marker.with_suffix(".tmp"))
+        self.assertIn("incomplete", self.cli("status", "--snapshot", second, code=1))
+        self.assertIn("incomplete", self.cli(*args, code=1))
+        self.assertFalse(marker.exists())
+        marker.write_bytes(original)
+        graph.write_bytes((base / first / "graph.db").read_bytes())
+        self.assertIn("metadata", self.cli("search", "extra", "--snapshot", second, code=1))
+        self.assertFalse((base.parent / "graph.db").exists())
+
+    def test_build_failure_cannot_publish(self) -> None:
+        from code_review_graph.git_snapshot import SnapshotError
+        from code_review_graph.snapshot_store import build_snapshot
+
+        base = self.repo / ".code-review-graph/snapshots"
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch("code_review_graph.python_resolver.resolve_python_imports",
+                       side_effect=RuntimeError("resolver fault")):
+                with self.assertRaisesRegex(SnapshotError, "resolver"):
+                    build_snapshot(self.repo, "HEAD", "none", "minimal")
+            self.assertEqual(list(base.glob("*/manifest.json")), [])
+            with patch("code_review_graph.search.rebuild_fts_index",
+                       side_effect=sqlite3.OperationalError("index fault")):
+                with self.assertRaisesRegex(SnapshotError, "postprocessing"):
+                    build_snapshot(self.repo, "HEAD", "none", "minimal")
+            self.assertEqual(list(base.glob("*/manifest.json")), [])
+            build_snapshot(self.repo, "HEAD", "none", "minimal")
+            self.assertEqual(len(list(base.glob("*/manifest.json"))), 1)
+
+    def test_missing_grammar_prevents_publication(self) -> None:
+        from code_review_graph.git_snapshot import SnapshotError
+        from code_review_graph.snapshot_store import build_snapshot
+
+        for i in range(10):
+            (self.repo / f"item{i}.py").write_text("def f(): pass\n", encoding="utf-8")
+        self.commit(self.repo, "enough inputs for parallel parsing")
+        self.cli("build", "--skip-flows")
+        data = self.repo / ".code-review-graph"
+        ordinary = (data / "graph.db").read_bytes()
+        for serial in ["1", "0"]:
+            with self.subTest(serial=serial), patch.dict(os.environ, self.env, clear=True):
+                os.environ.update(CRG_SERIAL_PARSE=serial, CRG_PARSE_EXECUTOR="thread")
+                with patch(
+                    "code_review_graph.parser._load_tree_sitter_parser", return_value=None,
+                ) as load:
+                    with self.assertRaisesRegex(SnapshotError, "grammar"):
+                        level = "full" if serial == "1" else "minimal"
+                        build_snapshot(self.repo, "HEAD", "none", level)
+                    self.assertTrue(load.called)
+                self.assertEqual(list(data.glob("snapshots/*/manifest.json")), [])
+                self.assertEqual((data / "graph.db").read_bytes(), ordinary)
+        result = json.loads(self.cli("build", "--ref", "HEAD", "--skip-flows"))
+        self.assertEqual(result["files_count"], 11)
+
+    def test_cli_reports_build_and_cleanup_failures_together(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        from code_review_graph.cli import main
+        from code_review_graph.git_snapshot import GitSnapshot, SnapshotError
+
+        stderr = io.StringIO()
+        argv = ["crg", "build", "--repo", str(self.repo), "--ref", "HEAD"]
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv), patch(
+            "code_review_graph.snapshot_store.shutil",
+        ) as cleanup, patch.object(
+            GitSnapshot, "materialize", side_effect=SnapshotError("missing blob"),
+        ), redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+            cleanup.rmtree.side_effect = OSError("cleanup denied")
+            main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertRegex(stderr.getvalue(), r"missing blob.*[0-9a-f]{64}.*cleanup denied")
+
+    def test_cleanup_error_keeps_original_failure(self) -> None:
+        from code_review_graph.git_snapshot import SnapshotError
+        from code_review_graph.snapshot_store import build_snapshot
+
+        with patch.dict(os.environ, self.env, clear=True), patch(
+            "code_review_graph.git_snapshot.GitSnapshot.materialize",
+            side_effect=SnapshotError("incomplete object"),
+        ), patch("code_review_graph.snapshot_store.shutil") as cleanup:
+            cleanup.rmtree.side_effect = OSError("cleanup denied")
+            with self.assertRaisesRegex(SnapshotError, "incomplete object") as error:
+                build_snapshot(self.repo, "HEAD", "none", "minimal")
+            cleanup.rmtree.assert_called_once()
+        self.assertIn("cleanup denied", str(error.exception.__notes__))
+        base = self.repo / ".code-review-graph/snapshots"
+        self.assertEqual(list(base.glob("*/manifest.json")), [])
+        self.assertIn("incomplete", self.cli("build", "--ref", "HEAD", "--skip-flows", code=1))
+
+    def test_concurrent_first_writers_see_a_complete_ignore_file(self) -> None:
+        from code_review_graph import incremental
+        from code_review_graph.snapshot_store import build_snapshot
+
+        base = self.repo / ".code-review-graph/snapshots"
+        original = incremental.open_no_follow
+        other = []
+
+        def open_file(path, *args, **kwargs):
+            fd = original(path, *args, **kwargs)
+            if Path(path).name == ".gitignore" and not other:
+                # Let another build finish while this writer has yet to write a byte.
+                try:
+                    with patch.object(incremental, "open_no_follow", original):
+                        other.append(build_snapshot(self.repo, "HEAD", "direct", "minimal"))
+                except BaseException:
+                    os.close(fd)
+                    raise
+            return fd
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(
+            incremental, "open_no_follow", side_effect=open_file,
+        ):
+            result = build_snapshot(self.repo, "HEAD", "none", "minimal")
+        self.assertNotEqual(other[0]["snapshot_id"], result["snapshot_id"])
+        self.assertEqual(len(list(base.glob("*/manifest.json"))), 2)
+        self.assertEqual((base / ".gitignore").read_text().splitlines()[-1], "*")
+
+    def test_snapshot_root_spelling_does_not_change_ownership(self) -> None:
+        from code_review_graph.snapshot_store import build_snapshot, snapshot_status
+        from code_review_graph.tools.query import semantic_search_nodes
+
+        relative = Path(os.path.relpath(self.repo))
+        with patch.dict(os.environ, self.env, clear=True):
+            result = build_snapshot(relative, "HEAD", "none", "minimal")
+            sid = result["snapshot_id"]
+            self.assertEqual(snapshot_status(self.repo, sid), result)
+            answer = semantic_search_nodes("first_parent", repo_root=str(relative), snapshot_id=sid)
+            self.assertEqual(answer["results"][0]["file_path"], "main.py")
+
+    def test_tree_and_batch_boundaries(self) -> None:
+        from code_review_graph.git_snapshot import (
+            Blob,
+            GitSnapshot,
+            SnapshotError,
+            _path,
+            _Repository,
+        )
+
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        repo = _Repository(self.repo, self.repo / ".git", head, "lib")
+        for ancestors in [(head,), ("other",) * 33]:
+            with self.assertRaisesRegex(SnapshotError, "Cyclic or deep"):
+                GitSnapshot(head, "recursive")._visit(repo, ancestors)
+        for name in ("/root", "./a", "a/../b", ".Git/config", "a\\b", "//host/share", "a::b"):
+            with self.assertRaisesRegex(SnapshotError, "Unsupported Git path"):
+                _path(name)
+
+        oid = self.git(self.repo, "rev-parse", "HEAD:main.py")
+        body = self.main.read_bytes()
+        item = Blob("main.py", "100644", oid, len(body))
+        frame = f"{oid} blob {len(body)}\n".encode() + body + b"\n"
+        for bad in [frame[:-1], frame.replace(body, b"x" * len(body)), frame + b"extra"]:
+            with patch.object(_Repository, "read", return_value=bad):
+                with self.assertRaises(SnapshotError):
+                    list(repo.blobs([item]))
+        for count, limit, sizes in [(1025, 8 * 1024 * 1024, [1024, 1]),
+                                    (3, 2 * len(body), [2, 1]), (2, 1, [1, 1])]:
+            batches = []
+
+            def reply(*args, data):
+                batches.append(len(data.splitlines()))
+                return frame * batches[-1]
+
+            with patch.object(_Repository, "read", side_effect=reply), patch(
+                "code_review_graph.git_snapshot._BATCH_BYTES", limit,
+            ):
+                self.assertEqual(list(repo.blobs([item] * count)), [(item, body)] * count)
+            self.assertEqual(batches, sizes)
+
+    def test_invalid_utf8_reports_the_source_commit(self) -> None:
+        from code_review_graph.git_snapshot import SnapshotError, _Repository
+
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        repo = _Repository(self.repo, self.repo / ".git", head, "")
+        for operation, raw in [
+            (repo.entries, b"100644 blob " + b"0" * 40 + b" 2\tbad-\xff.py\0"),
+            (repo.modules, b"submodule.x.path\nbad-\xff\0"),
+        ]:
+            with self.subTest(operation=operation.__name__), patch.object(
+                _Repository, "read", return_value=raw,
+            ):
+                with self.assertRaisesRegex(SnapshotError, head):
+                    list(operation())
+
+    def test_unavailable_module_at_boundary(self) -> None:
+        p1, c1, _ = self.pins()
+        self.git(self.repo, "submodule", "deinit", "-f", "lib")
+        args = ("build", "--ref", p1)
+        self.cli(*args, "--submodule", "lib")
+        module = self.repo / ".git/modules/engine"
+        module.rename(self.home / "absent")
+        result = json.loads(self.cli(*args))
+        self.assertEqual(result["submodules"], [{"path": "lib", "commit": c1, "expanded": False}])
+        message = self.cli(*args, "--submodules", code=1)
+        self.assertIn("lib", message)
+        self.assertIn(c1, message)
+
+    def test_git_overrides_cannot_hide_tracked_cache_files(self) -> None:
+        data = self.repo / ".code-review-graph"
+        data.mkdir()
+        (data / "ordinary.txt").write_text("keep\n", encoding="utf-8")
+        self.commit(self.repo, "tracked project data, not a private cache")
+        self.env["GIT_INDEX_FILE"] = str(self.home / "no-index")
+        message = self.cli("build", "--ref", "HEAD", code=1)
+        self.assertIn("tracks files", message)
+        self.assertNotIn("CRG_DATA_DIR", message)
+        self.assertFalse((data / "snapshots").exists())
+
+    def test_empty_tree_symlinks_and_git_overrides(self) -> None:
+        self.git(self.repo, "rm", "main.py")
+        empty = self.commit(self.repo, "empty tree")
+        self.main.write_text("def committed(): pass\n", encoding="utf-8")
+        self.main.chmod(0o755)
+        if os.name != "nt":
+            (self.repo / "alias.py").symlink_to("main.py")
+        head = self.commit(self.repo, "script and alias")
+        self.git(self.repo, "replace", empty, head)
+        self.env.update(GIT_DIR=str(self.home / "unrelated"), CRG_DATA_DIR=str(self.home / "out"))
+        result = json.loads(self.cli("build", "--ref", empty))
+        self.assertEqual(result["files_count"], 0)
+        self.assertEqual(result["resolved_commit"], empty)
+        second = json.loads(self.cli("build", "--ref", "HEAD"))
+        path = self.repo / ".code-review-graph/snapshots" / second["snapshot_id"]
+        self.assertEqual(self.functions(path / "graph.db"), {"committed"})
+        self.assertFalse((path / "source/main.py").stat().st_mode & 0o111)
+        self.assertFalse(os.path.lexists(path / "source/alias.py"))
+        self.assertFalse((self.home / "out").exists())
+
+    def test_read_only_snapshot_cannot_be_used_as_a_worktree_database(self) -> None:
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        path = self.repo / ".code-review-graph/snapshots" / sid
+        db = path / "graph.db"
+        original = db.read_bytes()
+        self.main.write_text("def local_only(): pass\n", encoding="utf-8")
+        self.env["CRG_DATA_DIR"] = str(path)
+        self.assertIn("snapshot", self.cli("build", code=1).lower())
+        self.assertEqual(db.read_bytes(), original)
+        self.assertEqual(self.functions(db), {"first_parent"})
+
+    def test_refusals_do_not_create_graph_state(self) -> None:
+        self.cli("build", "--submodules", code=2)
+        self.cli("build", "--ref", "HEAD", "--submodule", "lib", "--submodules", code=2)
+        self.cli("build", "--ref", "HEAD", "--data-dir", str(self.home / "cache"), code=2)
+        self.cli("build", "--ref", "HEAD", "--submodule", "bad-path", code=1)
+        self.cli("build", "--ref", "missing-version", code=1)
+        self.cli("status", "--snapshot", "../not-an-id", code=1)
+        self.cli("search", "f", "--snapshot", "a" * 64, code=1)
+        self.env["CRG_READ_ONLY"] = "1"
+        self.assertIn("READ_ONLY", self.cli("build", "--ref", "HEAD", code=1))
+        self.assertFalse((self.repo / ".code-review-graph").exists())
+        self.assertFalse((self.home / "cache").exists())
+        self.assertFalse((self.home / "state/registry.json").exists())
+
+    def test_snapshot_options_are_checked_before_data_directory_selection(self) -> None:
+        reserved = self.repo / ".code-review-graph/snapshots/pending"
+        for command in [("build", "--ref", "HEAD"), ("status", "--snapshot", "a" * 64)]:
+            with self.subTest(command=command):
+                error = self.cli(*command, "--data-dir", str(reserved), code=2)
+                self.assertIn("--data-dir", error)
+        for option in ["--follow-symlinks", "--enrich", "--skip-postprocess", "--wait"]:
+            with self.subTest(option=option):
+                self.assertIn("--ref", self.cli("build", "--ref", "HEAD", option, code=2))
+        self.assertIn("--ref", self.cli(
+            "build", "--ref", "HEAD", "--embedding-provider", "local",
+            "--embedding-model", "example", code=2,
+        ))
+        for args in [(), ("--snapshot", "a" * 64, "--detail-level", "terse")]:
+            self.assertIn("--include-source", self.cli(
+                "search", "x", "--include-source", *args, code=2,
+            ))
+        self.assertFalse(reserved.parent.parent.exists())
+        self.assertFalse((self.home / "state/registry.json").exists())
+
+    def test_snapshot_read_from_subdirectory(self) -> None:
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        self.repo = self.repo / "pkg"
+        self.repo.mkdir()
+        for args in [("status",), ("query", "callers_of", "first_parent"),
+                     ("search", "first_parent")]:
+            with self.subTest(command=args[0]):
+                answer = json.loads(self.cli(*args, "--snapshot", sid))
+                self.assertEqual(answer["snapshot_id"], sid)
+        self.assertFalse((self.repo / ".code-review-graph").exists())
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_imports_do_not_depend_on_links_outside_the_source_tree(self) -> None:
+        from code_review_graph.parser import CodeParser
+
+        source = self.repo / "source"
+        source.mkdir()
+        entry = source / "app.ts"
+        target = source / "target.ts"
+        target.write_text("export const x = 1;\n", encoding="utf-8")
+        (source / "tsconfig.json").write_text(json.dumps({
+            "compilerOptions": {"paths": {"alias": ["../external.ts"]}},
+        }), encoding="utf-8")
+        entry.write_text('import { x } from "../external.ts";\n', encoding="utf-8")
+
+        def imports() -> list[str]:
+            parser = CodeParser(source, snapshot=True)
+            _, edges = parser.parse_bytes(entry, entry.read_bytes())
+            return [edge.target for edge in edges if edge.kind == "IMPORTS_FROM"]
+
+        original = imports()
+        self.assertTrue(original)
+        (self.repo / "external.ts").symlink_to(target)
+        with self.subTest(kind="graph"):
+            self.assertEqual(imports(), original)
+        parser = CodeParser(source, snapshot=True)
+        self.assertEqual(parser._resolve_module_to_file(
+            "./target", str(entry), "typescript",
+        ), target.as_posix())
+        for language, name, suffix in [
+            ("typescript", "alias", ".ts"), ("dart", "../outside.dart", ".dart"),
+            ("java", "Outside", ".java"), ("kotlin", "Outside", ".kt"),
+        ]:
+            with self.subTest(language=language):
+                if language != "typescript":
+                    outside = "Outside" if name == "Outside" else "outside"
+                    inner = source / ("internal" + suffix)
+                    inner.touch()
+                    (self.repo / (outside + suffix)).symlink_to(inner)
+                self.assertIsNone(parser._resolve_module_to_file(name, str(entry), language))
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_composer_mapping_must_start_inside_snapshot(self) -> None:
+        from code_review_graph.parser import CodeParser
+
+        source = self.repo / "source"
+        lib = source / "lib"
+        lib.mkdir(parents=True)
+        target = lib / "Item.php"
+        target.write_text("<?php class Item {}", encoding="utf-8")
+        (self.repo / "external").symlink_to(lib, target_is_directory=True)
+        (source / "composer.json").write_text(json.dumps({
+            "autoload": {"psr-4": {"Local\\": "lib", "Outer\\": "../external"}},
+        }), encoding="utf-8")
+        entry = str(source / "app.php")
+        normal = CodeParser(source)
+        self.assertEqual(normal._resolve_module_to_file(
+            r"Outer\Item", entry, "php",
+        ), target.as_posix())
+        pinned = CodeParser(source, snapshot=True)
+        self.assertEqual(pinned._resolve_module_to_file(
+            r"Local\Item", entry, "php",
+        ), target.as_posix())
+        self.assertIsNone(pinned._resolve_module_to_file(r"Outer\Item", entry, "php"))
+
+    def test_dart_package_lookup_stops_at_snapshot_root(self) -> None:
+        from code_review_graph.parser import CodeParser
+
+        source = self.repo / "source"
+        source.mkdir()
+        entry = source / "main.dart"
+        entry.write_text('import "package:example/helper.dart";\n', encoding="utf-8")
+        outer = self.repo / "pubspec.yaml"
+        outer.write_text("name: example\n", encoding="utf-8")
+        for root in (self.repo, source):
+            (root / "lib").mkdir()
+            (root / "lib/helper.dart").write_text("int value() => 1;\n", encoding="utf-8")
+
+        def imports(*, snapshot: bool) -> list[str]:
+            parser = CodeParser(source, snapshot=snapshot)
+            _, edges = parser.parse_bytes(entry, entry.read_bytes())
+            return [edge.target for edge in edges if edge.kind == "IMPORTS_FROM"]
+
+        # A discarded target alone would not prove that the manifest went unread.
+        with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+            self.assertEqual(imports(snapshot=False), [(self.repo / "lib/helper.dart").as_posix()])
+            self.assertIn(outer, [call.args[0] for call in read.call_args_list])
+            read.reset_mock()
+            self.assertEqual(imports(snapshot=True), ["package:example/helper.dart"])
+            self.assertNotIn(outer, [call.args[0] for call in read.call_args_list])
+            outer.rename(source / "pubspec.yaml")
+            self.assertEqual(imports(snapshot=True), [(source / "lib/helper.dart").as_posix()])
+
+    def test_ancestor_typescript_config_is_not_part_of_a_snapshot(self) -> None:
+        (self.repo / "lib.ts").write_text("export type T = number;\n", encoding="utf-8")
+        (self.repo / "a.ts").write_text('import { type T } from "./lib";\n', encoding="utf-8")
+        self.commit(self.repo, "no tracked TypeScript config")
+        config = self.repo / "tsconfig.json"
+        config.write_text('{"compilerOptions":{"verbatimModuleSyntax":true}}', encoding="utf-8")
+
+        def import_context() -> str | None:
+            sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+            db = self.repo / ".code-review-graph/snapshots" / sid / "graph.db"
+            connection = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
+            try:
+                rows = connection.execute(
+                    "SELECT target_qualified, extra FROM edges WHERE kind='IMPORTS_FROM'"
+                ).fetchall()
+            finally:
+                connection.close()
+            # Both are imports. Only the committed config makes this a runtime edge.
+            self.assertEqual([Path(r[0]).name for r in rows], ["lib.ts"])
+            return json.loads(rows[0][1]).get("import_context")
+
+        self.assertEqual(import_context(), "type_only")
+        self.commit(self.repo, "record TypeScript config")
+        self.assertIsNone(import_context())
+        config.write_text('{"extends":"../../../../config.json"}', encoding="utf-8")
+        self.commit(self.repo, "external config is not a snapshot input")
+        (self.repo / "config.json").write_text(
+            '{"compilerOptions":{"verbatimModuleSyntax":true}}', encoding="utf-8",
+        )
+        self.assertEqual(import_context(), "type_only")
+
+    def test_parallel_parser_keeps_snapshot_boundary(self) -> None:
+        for i in range(10):
+            (self.repo / f"util{i}.py").write_text(f"def func_{i}(): pass\n", encoding="utf-8")
+        self.env.update(CRG_SERIAL_PARSE="0", CRG_PARSE_WORKERS="1", CRG_PARSE_EXECUTOR="thread")
+        self.test_ancestor_typescript_config_is_not_part_of_a_snapshot()
+
+    def test_process_pool_keeps_snapshot_boundary(self) -> None:
+        from concurrent.futures import ProcessPoolExecutor
+
+        from code_review_graph.snapshot_store import build_snapshot
+
+        for i in range(10):
+            (self.repo / f"util{i}.py").write_text(f"def func_{i}(): pass\n", encoding="utf-8")
+        self.commit(self.repo, "parallel inputs")
+        self.env.update(CRG_SERIAL_PARSE="0", CRG_PARSE_EXECUTOR="process")
+        with patch.dict(os.environ, self.env, clear=True), patch(
+            "concurrent.futures.ProcessPoolExecutor", wraps=ProcessPoolExecutor,
+        ) as pool:
+            result = build_snapshot(self.repo, "HEAD", "none", "minimal")
+            pool.assert_called_once()
+        self.assertEqual(result["files_count"], 11)
+        self.test_ancestor_typescript_config_is_not_part_of_a_snapshot()
+
+    def test_missing_grammar_in_process_worker(self) -> None:
+        from concurrent.futures import ProcessPoolExecutor
+
+        from code_review_graph.git_snapshot import SnapshotError
+        from code_review_graph.snapshot_store import build_snapshot
+
+        for i in range(10):
+            (self.repo / f"util{i}.py").write_text(f"def func_{i}(): pass\n", encoding="utf-8")
+        self.commit(self.repo, "worker inputs")
+        self.env.update(CRG_SERIAL_PARSE="0", CRG_PARSE_EXECUTOR="process")
+        with patch.dict(os.environ, self.env, clear=True), patch(
+            "concurrent.futures.ProcessPoolExecutor",
+            side_effect=lambda **kw: ProcessPoolExecutor(initializer=_disable_grammar, **kw),
+        ) as pool:
+            with self.assertRaisesRegex(SnapshotError, "grammar"):
+                build_snapshot(self.repo, "HEAD", "none", "minimal")
+            pool.assert_called_once()
+        base = self.repo / ".code-review-graph/snapshots"
+        self.assertEqual(list(base.glob("*/manifest.json")), [])
+
+    def test_linked_checkout_without_path_format_option(self) -> None:
+        from code_review_graph import git_snapshot
+
+        self.pins()
+        linked = self.home / "linked"
+        self.git(self.repo, "worktree", "add", "--detach", str(linked), "v1")
+        original = git_snapshot._git
+
+        def older_git(root, *args, **kwargs):
+            if "--path-format=absolute" in args:
+                raise git_snapshot.SnapshotError("unsupported option")
+            if "--git-common-dir" in args:
+                return os.fsencode(os.path.relpath(self.repo / ".git", root)) + b"\n"
+            return original(root, *args, **kwargs)
+
+        with patch.object(git_snapshot, "_git", side_effect=older_git):
+            snapshot = git_snapshot.resolve_snapshot(linked, "v1", "direct")
+        self.assertIn("lib/util.py", [blob.path for blob in snapshot.files])
+
+    def test_linked_checkout_reads_common_module_objects(self) -> None:
+        p1, c1, _ = self.pins()
+        linked = self.home / "review"
+        self.git(self.repo, "worktree", "add", "--detach", str(linked), p1)
+        self.repo = linked
+        result = json.loads(self.cli("build", "--ref", "HEAD", "--submodules"))
+        self.assertEqual(result["submodules"], [{"path": "lib", "commit": c1, "expanded": True}])
+        self.assertFalse((linked / "lib/util.py").exists())
+
+    def test_snapshot_rejects_sidecars_and_foreign_ownership(self) -> None:
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        folder = self.repo / ".code-review-graph/snapshots" / sid
+        marker = folder / "manifest.json"
+        self.assertIn("files", json.loads(marker.read_bytes())["identity"])
+        sidecar = folder / "graph.db-wal"
+        sidecar.touch()
+        self.assertIn("Unfinished", self.cli("status", "--snapshot", sid, code=1))
+        self.assertTrue(sidecar.exists())
+        sidecar.unlink()
+        from code_review_graph.graph import GraphStore
+
+        with GraphStore(folder / "graph.db") as store:
+            store.set_metadata("snapshot_owner", str(self.home / "other"))
+        self.assertIn("metadata", self.cli("status", "--snapshot", sid, code=1))
+
+    def test_embedded_module_and_failed_build_leave_both_checkouts_alone(self) -> None:
+        p1, c1, _ = self.pins()
+        child = self.repo / "lib"
+        (child / ".git").unlink()
+        (self.repo / ".git/modules/engine").rename(child / ".git")
+        self.git(self.repo, "config", "--file", str(child / ".git/config"),
+                 "--unset", "core.worktree")
+        self.cli("build", "--skip-flows")
+        graph = self.repo / ".code-review-graph/graph.db"
+        before = self.state(), graph.read_bytes()
+        result = json.loads(self.cli("build", "--ref", p1, "--submodules"))
+        self.assertEqual(result["submodules"][0]["commit"], c1)
+        self.cli("build", "--ref", p1, "--submodule", "absent", code=1)
+        self.assertEqual((self.state(), graph.read_bytes()), before)
+
+    def test_reader_and_second_writer_refuse_unpublished_graph(self) -> None:
+        from code_review_graph.git_snapshot import GitSnapshot, SnapshotError
+        from code_review_graph.snapshot_store import build_snapshot, snapshot_status
+
+        original = GitSnapshot.materialize
+        seen = []
+
+        def during_build(snapshot, root):
+            original(snapshot, root)
+            seen.append(root.parent.name)
+            with self.assertRaisesRegex(SnapshotError, "incomplete"):
+                snapshot_status(self.repo, seen[0])
+            with self.assertRaisesRegex(SnapshotError, "incomplete"):
+                build_snapshot(self.repo, "HEAD", "none", "minimal")
+            self.assertTrue((root / "main.py").is_file())
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(
+            GitSnapshot, "materialize", during_build,
+        ):
+            result = build_snapshot(self.repo, "HEAD", "none", "minimal")
+            self.assertEqual(seen, [result["snapshot_id"]])
+            self.assertEqual(build_snapshot(self.repo, "HEAD", "none", "minimal"), result)
+
+    def test_terse_submodule_paths_are_relative_to_parent(self) -> None:
+        self.pins()
+        result = json.loads(self.cli("build", "--ref", "v1", "--submodule", "lib"))
+        args = ("--snapshot", result["snapshot_id"], "--detail-level", "terse")
+        caller = self.cli("query", "callers_of", "old_function", *args)
+        self.assertEqual(caller.strip(), "lib/util.py:5  caller")
+        lines = self.cli("search", "old_function", *args).splitlines()
+        self.assertIn("lib/util.py:1  old_function", lines)
+        self.assertNotIn(".code-review-graph", "\n".join(lines))
+
+    @unittest.skipIf(os.name == "nt", "Windows does not allow colons in file names")
+    def test_posix_filename_with_colon(self) -> None:
+        directory = self.repo / "src"
+        directory.mkdir()
+        (directory / "a:b.py").write_text("def versioned(): pass\n", encoding="utf-8")
+        self.commit(self.repo, "colon in file name")
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        result = json.loads(self.cli("search", "versioned", "--snapshot", sid))
+        self.assertEqual(result["results"][0]["qualified_name"], "src/a:b.py::versioned")
+
+    def test_snapshot_search_preserves_literal_query(self) -> None:
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        text = (self.repo / ".code-review-graph/snapshots" / sid / "source/main.py").as_posix()
+        result = json.loads(self.cli("search", text, "--snapshot", sid))
+        self.assertEqual(result["query"], text)
+
+    def test_snapshot_tools_use_logical_paths_before_display_limits(self) -> None:
+        from code_review_graph.tools.query import query_graph, semantic_search_nodes
+
+        directory = self.repo / ("d" * 140) / ("m" * 115)
+        directory.mkdir(parents=True)
+        module = directory / "api.py"
+        module.write_text(
+            "def entry(): return 1\n\ndef client(): return entry()\n\ndef app(): return client()\n",
+            encoding="utf-8",
+        )
+        self.commit(self.repo, "deep call chain")
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        path = module.relative_to(self.repo).as_posix()
+        start, end = f"{path}::client", f"{path}::entry"
+        for level in ("standard", "minimal"):
+            with self.subTest(route=level):
+                route = json.loads(self.cli("query", "path_to", "client", "--to", "entry",
+                                            "--snapshot", sid, "--detail-level", level))
+                self.assertEqual((route["target"], route["to"]), (start, end))
+                for hop in (route["results"][0], route["weakest_hop"]):
+                    self.assertEqual((hop["from"], hop["to"]), (start, end))
+        with self.subTest(api="neighbors"):
+            answer = semantic_search_nodes(
+                "entry", repo_root=str(self.repo), snapshot_id=sid,
+                include_source=True, expand_neighbors=True,
+            )
+            hit = next(h for h in answer["results"] if h["name"] == "entry")
+            neighbor = hit["callers"][0]
+            self.assertEqual(neighbor["qualified_name"], start)
+            self.assertEqual((hit["file_path"], neighbor["file_path"]), (path, path))
+            self.assertIn("return entry()", neighbor["source"])
+            self.assertEqual(answer["snapshot_id"], sid)
+        with self.subTest(api="callers"):
+            calls = query_graph("callers_of", end, str(self.repo), depth=2, snapshot_id=sid)
+            self.assertEqual(calls["results"][1]["via"], start)
+            self.assertEqual(calls["edges"][0]["file_path"], path)
+            self.assertEqual(calls["snapshot_id"], sid)
+
+    def test_qualified_names_round_trip_below_long_checkout_path(self) -> None:
+        directory = self.repo / ("m" * 96)
+        directory.mkdir()
+        module = directory / "api.py"
+        module.write_text(
+            "def versioned_entry(): return 1\n\ndef client(): return versioned_entry()\n",
+            encoding="utf-8",
+        )
+        self.commit(self.repo, "deep module")
+        sid = json.loads(self.cli("build", "--ref", "main"))["snapshot_id"]
+        result = json.loads(self.cli("search", "versioned_entry", "--snapshot", sid))
+        hit = next(node for node in result["results"] if node["name"] == "versioned_entry")
+        self.assertEqual(hit["qualified_name"], f"{directory.name}/api.py::versioned_entry")
+        query = ("query", "callers_of", hit["qualified_name"], "--snapshot", sid)
+        result = json.loads(self.cli(*query))
+        caller = f"{directory.name}/api.py::client"
+        self.assertEqual(result["results"][0]["qualified_name"], caller)
+        self.assertEqual(result["edges"][0]["source"], caller)
+        self.assertEqual(result["edges"][0]["target"], hit["qualified_name"])
+        self.assertEqual(self.cli(*query, "--detail-level", "terse").strip(),
+                         f"{directory.name}/api.py:3  client")
+
+    def test_worktree_options_cannot_select_an_unpublished_snapshot(self) -> None:
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        folder = self.repo / ".code-review-graph/snapshots" / sid
+        marker = folder / "manifest.json"
+        marker.rename(marker.with_suffix(".tmp"))
+        for command in ["status", "build", "update"]:
+            self.assertIn("snapshot", self.cli(command, "--data-dir", str(folder), code=1))
+        self.assertFalse((self.home / "state/registry.json").exists())
+
+    def test_pinned_checkout(self) -> None:
+        p1, c1, c2 = self.pins()
+        self.assertEqual(self.git(self.repo, "rev-parse", "v1:lib"), c1)
+        self.assertNotEqual(c1, c2)
+        self.assertEqual(self.git(self.repo / "lib", "rev-parse", "HEAD"), c2)
+        self.env["CRG_RECURSE_SUBMODULES"] = "1"
+        self.cli("build", "--skip-flows")
+        db = self.repo / ".code-review-graph" / "graph.db"
+        current = self.functions(db)
+        self.assertEqual(current, {"dirty_parent", "new_function", "dirty_only"})
+        print(f"worktree: {sorted(current)}; v1:lib={c1[:10]}, lib HEAD={c2[:10]}", flush=True)
+        before = self.state(), db.read_bytes()
+        result = json.loads(self.cli("build", "--ref", "v1", "--submodule", "lib"))
+        sid = result["snapshot_id"]
+        self.assertEqual(result["resolved_commit"], p1)
+        self.assertEqual(result["submodules"], [{"path": "lib", "commit": c1, "expanded": True}])
+        snapshot = db.parent / "snapshots" / sid
+        found = self.functions(snapshot / "graph.db")
+        self.assertEqual(found, {"first_parent", "old_function", "caller"})
+        print(f"snapshot: {sorted(found)}; parent={p1[:10]}, pin={c1[:10]}", flush=True)
+        self.assertEqual((self.state(), db.read_bytes()), before)

@@ -142,6 +142,21 @@ def test_impact_options_cover_the_cli_ones():
     assert {"--files", "--targets", "--depth"} <= _options(impact(cli.build_parser()))
 
 
+@pytest.mark.parametrize("argv, forwarded", [
+    (["status"], ["status", "--json"]),
+    (["search", "f"], ["search", "f", "--limit", "20"]),
+    (["search", "f", "--include-source"], ["search", "f", "--limit", "20", "--include-source"]),
+    (["query", "callers_of", "f"], ["query", "callers_of", "f"]),
+])
+@pytest.mark.parametrize("snapshot", ["a" * 64, ""])
+def test_snapshot_selector_is_never_dropped(tmp_path, argv, forwarded, snapshot):
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args([*argv, "--snapshot", snapshot])
+    assert wrapper._command_args(args, tmp_path) == [
+        *forwarded, "--snapshot", snapshot, "--repo", str(tmp_path),
+    ]
+
+
 def test_path_to_forwards_its_to_argument(tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)

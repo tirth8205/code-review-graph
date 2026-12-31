@@ -43,7 +43,14 @@ code-review-graph uninstall --keep-user-configs  # Clean repositories only; leav
 code-review-graph uninstall -y                 # Apply without asking
 
 # Build and update
-code-review-graph build                        # Full build
+code-review-graph build                        # Full worktree build
+code-review-graph build --ref v1               # Separate graph of a commit, tag or branch
+code-review-graph build --ref v1 --submodule lib   # Also index the commit pinned at lib
+code-review-graph build --ref v1 --submodules      # All direct pins (add recursive for nested pins)
+# Set SID to the snapshot_id returned by the selected build.
+code-review-graph status --snapshot "$SID" --json
+code-review-graph search helper --snapshot "$SID" --include-source
+code-review-graph query callers_of helper --snapshot "$SID"
 code-review-graph build --data-dir /mnt/graphs/myrepo  # Keep graph.db outside the repo (or set CRG_DATA_DIR); also on update,
                                                 #   postprocess, embed, watch, status, context-history, forget, visualize, wiki, dead-code,
                                                 #   and detect-changes (reads only; the registry is not changed)
@@ -278,7 +285,13 @@ query ran, as before.
   full rebuild.
 - `update` prints a `Warning:` line on stderr naming files that failed to
   parse. Those files keep their previous graph rows.
-- `build` and `update` end with a short summary, only when it has something to
+- [Git snapshots](git-ref-snapshots.md) are opt-in. `build --ref` prints JSON
+  instead of the worktree summary. It uses only local Git objects and stores
+  a separate copy of the selected files under `.code-review-graph/snapshots/`.
+  This can include large files and files no parser reads. Do not publish that
+  directory. `--snapshot` selects a completed graph by its full identifier.
+  `--include-source` requires `search --snapshot` with standard detail.
+- Worktree `build` and `update` end with a short summary, only when it has something to
   say (`-q` hides it):
 
   ```

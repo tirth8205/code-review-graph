@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections import defaultdict, deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -22,7 +24,7 @@ from ..constants import (
 from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..embeddings import EmbeddingStore
-from ..errors import ChangeDiscoveryError
+from ..errors import ChangeDiscoveryError, GraphStoreError
 from ..graph import (
     IMPACT_RESOLUTIONS,
     QUERY_RESOLUTIONS,
@@ -355,13 +357,15 @@ def _node_for_target(store: GraphStore, root: Path, target: str) -> GraphNode | 
     return None
 
 
-def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
+def _selectable_qualified_name(node: GraphNode, root: Path, *, snapshot: bool = False) -> str:
     """Return a qualified name that still selects *node* when sent back.
 
     A long checkout path can push a name past the cut ``_sanitize_name`` makes,
     and a cut name selects nothing. ``query_graph`` also reads a name relative
     to the repo root, which is much shorter.
     """
+    if snapshot:
+        return _snapshot_name(node.qualified_name, root)
     qualified = node.qualified_name
     prefix = f"{normalize_file_path(root)}/"
     if (
@@ -391,13 +395,13 @@ def _ranked_candidates(candidates: list[GraphNode], target: str) -> list[GraphNo
 
 
 def _rank_disambiguation_candidates(
-    candidates: list[GraphNode], target: str, root: Path,
+    candidates: list[GraphNode], target: str, root: Path, *, snapshot: bool = False,
 ) -> list[dict[str, Any]]:
     """Return deterministic, sanitized candidates ordered by match quality."""
     return [
         {
             **node_to_dict(node),
-            "qualified_name": _selectable_qualified_name(node, root),
+            "qualified_name": _selectable_qualified_name(node, root, snapshot=snapshot),
         }
         for node in _ranked_candidates(candidates, target)
     ]
@@ -941,7 +945,9 @@ def _unresolved_route_endpoint(
             **_terse_ambiguous(name, candidates[:20], count, 20, root, which),
             "endpoint": which,
         }
-    ranked = _rank_disambiguation_candidates(candidates[:20], name, root)
+    ranked = _rank_disambiguation_candidates(
+        candidates[:20], name, root, snapshot=isinstance(getattr(store, "snapshot_id", None), str),
+    )
     if minimal:
         ranked = [
             {key: row[key] for key in ("qualified_name", "kind")} for row in ranked[:5]
@@ -985,7 +991,11 @@ def _query_route(
     start, finish = ends
     root_prefix = f"{normalize_file_path(root)}/"
 
+    snapshot = isinstance(getattr(store, "snapshot_id", None), str)
+
     def relative(path: str) -> str:
+        if snapshot:
+            return _snapshot_name(path, root)
         return _sanitize_name(path.removeprefix(root_prefix))
 
     def label(node: GraphNode) -> str:
@@ -998,8 +1008,8 @@ def _query_route(
     response: dict[str, Any] = {
         "status": "ok",
         "pattern": "path_to",
-        "target": _selectable_qualified_name(start, root),
-        "to": _selectable_qualified_name(finish, root),
+        "target": _selectable_qualified_name(start, root, snapshot=snapshot),
+        "to": _selectable_qualified_name(finish, root, snapshot=snapshot),
         "description": _QUERY_PATTERNS["path_to"],
         "result_count": 0,
         "results_omitted": 0,
@@ -1059,8 +1069,8 @@ def _query_route(
                 row["file"] = relative(edge.file_path)
             return row
         row = {
-            "from": _sanitize_name(source),
-            "to": _sanitize_name(destination),
+            "from": relative(source) if snapshot else _sanitize_name(source),
+            "to": relative(destination) if snapshot else _sanitize_name(destination),
             "kind": edge.kind,
             "file_path": edge.file_path,
             "line": edge.line,
@@ -1679,6 +1689,7 @@ def _caller_hops(
 
 def _callee_hops(
     store: GraphStore, node: GraphNode, lookup_node: Any, described_targets: set[str],
+    show_name: Callable[[str], str],
 ) -> list[_CallHop]:
     """Every call site in *node*, with a row for a callee no node has.
 
@@ -1720,7 +1731,7 @@ def _callee_hops(
                 )
                 result["resolution"] = candidate_resolution
                 result["candidates"] = [
-                    _sanitize_name(candidate)
+                    show_name(candidate)
                     for candidate in unresolved[:20]
                     if isinstance(candidate, str)
                 ]
@@ -1757,6 +1768,7 @@ def _walk_call_sites(
     depth: int,
     resolution: str,
     lookup_node: Any,
+    show_name: Callable[[str], str],
 ) -> _CallWalk:
     """Walk callers or callees out to *depth* hops from *node*.
 
@@ -1792,7 +1804,7 @@ def _walk_call_sites(
                     ),
                 )
                 if pattern == "callers_of"
-                else _callee_hops(store, current, lookup_node, described_targets)
+                else _callee_hops(store, current, lookup_node, described_targets, show_name)
             )
             for key, row, edge, certain, reached in hops:
                 hop = (key, row, edge, certain and chain_certain, reached)
@@ -1807,7 +1819,7 @@ def _walk_call_sites(
                 if first is not None and first < level:
                     continue
                 row["depth"] = level
-                row["via"] = _sanitize_name(current.qualified_name)
+                row["via"] = show_name(current.qualified_name)
                 index = row_index.get(key)
                 if index is None:
                     row_index[key] = len(level_hops)
@@ -1835,6 +1847,28 @@ def _walk_call_sites(
     return walk
 
 
+def _snapshot_name(qualified: str, root: Path) -> str:
+    return _sanitize_name(qualified.removeprefix(normalize_file_path(root) + "/"), max_len=None)
+
+
+def _query_answer(root: Path, snapshot_id: str | None, result: dict) -> dict:
+    if snapshot_id is None:
+        return result
+    from ..snapshot_store import snapshot_answer
+
+    return snapshot_answer(root, snapshot_id, result)
+
+
+def _query_store(repo_root: str | None, snapshot_id: str | None) -> tuple[GraphStore, Path]:
+    if snapshot_id is None:
+        return _get_store(repo_root)
+    from ..snapshot_store import open_snapshot
+    from ._common import _resolve_root
+
+    store, root, _ = open_snapshot(_resolve_root(repo_root), snapshot_id)
+    return store, root
+
+
 def query_graph(
     pattern: str,
     target: str,
@@ -1844,10 +1878,14 @@ def query_graph(
     resolution: str = RESOLUTION_ALL,
     to: str | None = None,
     depth: int = 1,
+    *,
+    snapshot_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a predefined graph query.
 
     Args:
+        snapshot_id: Read this immutable graph instead of the worktree graph.
+            Returned paths are relative to the parent checkout.
         pattern: Query pattern. One of: callers_of, references_to, callees_of,
                  imports_of, importers_of, children_of, tests_for, inheritors_of,
                  triggers_of, triggered_by, publishers_of, listeners_of,
@@ -1891,8 +1929,9 @@ def query_graph(
         raise ValueError("depth must be an integer greater than or equal to 1")
     call_depth = min(depth, _MAX_CALL_DEPTH)
 
-    store, root = _get_store(repo_root)
-    try:
+    store, root = _query_store(repo_root, snapshot_id)
+
+    def execute(target: str) -> dict[str, Any]:
         if pattern not in _QUERY_PATTERNS:
             return {
                 "status": "error",
@@ -1961,6 +2000,12 @@ def query_graph(
             spot = _EdgeSpot.of(edge) if isinstance(edge, GraphEdge) else None
             return _terse_query_row(store, stored_names, root, pattern, result, spot)
 
+        def show_name(name: str) -> str:
+            return _snapshot_name(name, root) if snapshot_id is not None else _sanitize_name(name)
+
+        def add_edge(edge: GraphEdge) -> None:
+            edges_out.append(edge_to_dict(edge, show_name=show_name))
+
         def add_result(result: dict[str, Any], edge: Any | None = None) -> None:
             """Count every logical result but retain only the bounded prefix."""
             nonlocal total_results, inferred_results
@@ -1975,11 +2020,19 @@ def query_graph(
                 seen_terse_rows.add(row)
             if len(results) >= response_limit:
                 return
+            if (
+                snapshot_id is not None and not terse
+                and "id" in result and "qualified_name" in result
+            ):
+                # A long cache prefix can consume the entire display budget.
+                stored_node = store.get_node_by_id(result["id"])
+                if stored_node:
+                    result["qualified_name"] = _snapshot_name(stored_node.qualified_name, root)
             results.append(result)
             if terse:
                 terse_rows.append(row if dedupe_terse_rows else terse_row_for(result, edge))
             if edge is not None:
-                edges_out.append(edge_to_dict(edge))
+                add_edge(edge)
 
         # One row per call site means the same node is looked up once per
         # call, so memoize what used to be deduplicated away.
@@ -2111,7 +2164,9 @@ def query_graph(
                             target, candidates, candidate_count, response_limit, root,
                             rank_by=lookup,
                         )
-                    ranked = _rank_disambiguation_candidates(candidates, lookup, root)
+                    ranked = _rank_disambiguation_candidates(
+                        candidates, lookup, root, snapshot=snapshot_id is not None,
+                    )
                     if minimal:
                         # Names only, once: the agent needs one of these to
                         # re-run the query, not a full row for each.
@@ -2174,7 +2229,7 @@ def query_graph(
 
         if pattern in _DEPTH_PATTERNS and node is not None:
             walk = _walk_call_sites(
-                store, pattern, node, call_depth, resolution, lookup_node,
+                store, pattern, node, call_depth, resolution, lookup_node, show_name,
             )
             for site_key, site_row, site_edge, certain in walk.sites:
                 add_call_site(site_key, site_row, site_edge, certain=certain)
@@ -2221,8 +2276,9 @@ def query_graph(
                 if e.kind == "IMPORTS_FROM":
                     row: dict[str, Any] = {
                         # A module path, escaped for display but not cut.
-                        "import_target": _sanitize_name(
-                            e.target_qualified, max_len=None,
+                        "import_target": (
+                            show_name(e.target_qualified) if snapshot_id is not None
+                            else _sanitize_name(e.target_qualified, max_len=None)
                         ),
                     }
                     scope = e.extra.get(IMPORT_SCOPE_KEY)
@@ -2405,9 +2461,8 @@ def query_graph(
                 # (#935).
                 unbound_inheritance = unbound_inheritance_edges(store, node)
                 room = max(0, response_limit - len(edges_out))
-                edges_out.extend(
-                    edge_to_dict(e) for e in (unbound_inheritance or [])[:room]
-                )
+                for unbound in (unbound_inheritance or [])[:room]:
+                    add_edge(unbound)
 
         elif pattern == "triggers_of":
             for edge in store.get_edges_by_source(qn):
@@ -2417,7 +2472,7 @@ def query_graph(
                 if triggered:
                     add_result(node_to_dict(triggered), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "triggered_by":
             for edge in store.get_edges_by_target(qn):
@@ -2427,7 +2482,7 @@ def query_graph(
                 if trigger:
                     add_result(node_to_dict(trigger), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern in ("publishers_of", "listeners_of"):
             edge_kind = "PUBLISHES" if pattern == "publishers_of" else "HANDLES"
@@ -2438,7 +2493,7 @@ def query_graph(
                 if source:
                     add_result(node_to_dict(source), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "advises":
             for edge in store.get_edges_by_source(qn):
@@ -2448,7 +2503,7 @@ def query_graph(
                 if target_node:
                     add_result(node_to_dict(target_node), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "advised_by":
             for edge in store.get_edges_by_target(qn):
@@ -2458,7 +2513,7 @@ def query_graph(
                 if advice_node:
                     add_result(node_to_dict(advice_node), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "handlers_of":
             for edge in store.get_edges_by_target(qn):
@@ -2468,7 +2523,7 @@ def query_graph(
                 if handler:
                     add_result(node_to_dict(handler), edge)
                 else:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "endpoints_for":
             for edge in store.get_edges_by_source(qn):
@@ -2478,7 +2533,7 @@ def query_graph(
                 if endpoint and endpoint.kind == "Endpoint":
                     add_result(node_to_dict(endpoint), edge)
                 elif endpoint is None:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "consumers_of":
             raw_key = node.name if node else target.removeprefix("config:")
@@ -2491,7 +2546,7 @@ def query_graph(
                     add_result(node_to_dict(consumer), edge)
                     seen_config_sources.add(consumer.qualified_name)
                 elif consumer is None:
-                    edges_out.append(edge_to_dict(edge))
+                    add_edge(edge)
 
         elif pattern == "file_summary":
             graph_paths = _resolve_graph_file_paths(store, root, [target])
@@ -2521,7 +2576,10 @@ def query_graph(
         result_count = len(seen_terse_rows) if dedupe_terse_rows else total_results
         results_omitted = max(0, result_count - len(results))
         # A resolved bare name leaves the stored qualified name in target.
-        shown_target = _sanitize_name(target, max_len=None)
+        shown_target = (
+            _snapshot_name(target, root) if snapshot_id is not None
+            else _sanitize_name(target, max_len=None)
+        )
         if terse:
             # Terse paths are from the root, so the target is spelled the same
             # way; <path>::<name> still selects the node when sent back.
@@ -2668,6 +2726,9 @@ def query_graph(
         if confidence:
             response["confidence"] = confidence
         return response
+
+    try:
+        return _query_answer(root, snapshot_id, execute(target))
     finally:
         store.close()
 
@@ -2687,7 +2748,9 @@ class _SourceBudget:
 
     def __init__(
         self, root: Path, total: int, per_node: int, followed: set[str] | None = None,
+        *, hashes: dict[str, str] | None = None,
     ) -> None:
+        self._hashes = hashes
         self._root = root
         self._followed = followed or set()
         self._left = total
@@ -2713,7 +2776,17 @@ class _SourceBudget:
             # a followed symlinked folder is read through its in-repo path.
             if not path_within_repo(self._root, path, self._followed):
                 raise ValueError("outside the repository")
-            text = path.read_text(encoding="utf-8", errors="replace")
+            if self._hashes is None:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            else:
+                key = normalize_file_path(path)
+                if key not in self._hashes or path.resolve() != path or not path.is_file():
+                    raise GraphStoreError(f"Invalid snapshot source: {raw_path!r}")
+                data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() != self._hashes[key]:
+                    raise GraphStoreError(f"Snapshot source changed: {raw_path!r}")
+                text = data.decode("utf-8", errors="replace")
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
             # Notebook nodes are numbered in the parser's joined-up code cells,
             # so slicing the file by those numbers returns the wrong text.
             if path.suffix.lower() == ".ipynb" or (
@@ -2725,6 +2798,8 @@ class _SourceBudget:
                 # which the parser does not count, so later lines would shift.
                 lines = text.split("\n")
         except (OSError, UnicodeDecodeError, ValueError) as exc:
+            if self._hashes is not None:
+                raise GraphStoreError(f"Cannot read snapshot source: {raw_path!r}") from exc
             logger.warning(
                 "Could not read %s for a source snippet: %s", raw_path, exc,
             )
@@ -2790,12 +2865,15 @@ class _StoredNames:
     lost one too (``auth\\x01.py`` shown as ``auth.py``).
     """
 
-    def __init__(self, store: GraphStore) -> None:
+    def __init__(self, store: GraphStore, *, exact: bool = False) -> None:
         self._store = store
+        self._exact = exact
         self._files: dict[str, dict[tuple[Any, str], str]] = {}
 
     def of(self, hit: dict[str, Any]) -> str | None:
         qname = hit.get("qualified_name")
+        if self._exact:
+            return qname
         file_path = hit.get("file_path") or ""
         if not qname or (
             len(qname) < _SANITIZED_NAME_MAX
@@ -2826,7 +2904,8 @@ def _attach_neighbors(
     plus what calls it and what it calls, so returning those here is what
     stops the caller opening the same files by hand.
     """
-    stored = _StoredNames(store)
+    snapshot = isinstance(getattr(store, "snapshot_id", None), str)
+    stored = _StoredNames(store, exact=snapshot)
     for hit in results[:_MAX_EXPANDED_HITS]:
         qname = stored.of(hit)
         if not qname:
@@ -2862,6 +2941,8 @@ def _attach_neighbors(
                 if node is None:
                     continue
                 entry = _neighbor_entry(node)
+                if snapshot:
+                    entry["qualified_name"] = _snapshot_name(node.qualified_name, budget._root)
                 if budget.attach(
                     entry, node.file_path, node.line_start, node.line_end,
                 ):
@@ -2882,6 +2963,8 @@ def semantic_search_nodes(
     include_source: bool = False,
     expand_neighbors: bool = False,
     max_source_lines: int = _MAX_SEARCH_SOURCE_LINES_PER_NODE,
+    *,
+    snapshot_id: str | None = None,
 ) -> dict[str, Any]:
     """Search for nodes by name, keyword, or semantic similarity.
 
@@ -2890,6 +2973,8 @@ def semantic_search_nodes(
     keyword matching.
 
     Args:
+        snapshot_id: Read this immutable graph and its source instead of the worktree.
+            Returned paths are relative to the parent checkout.
         query: Search string to match against node names and qualified names.
         kind: Optional filter by node kind (File, Class, Function, Type, Test).
         limit: Maximum results to return (default: 20, at most 100, or 5
@@ -2927,12 +3012,15 @@ def semantic_search_nodes(
     shown_limit = min(limit, ceiling)
     window = shown_limit * _SEARCH_WINDOW_FACTOR
 
-    store, root = _get_store(repo_root)
-    try:
+    store, root = _query_store(repo_root, snapshot_id)
+
+    def execute() -> dict[str, Any]:
         mode_out: list[str] = []
+        node_ids: list[int] = []
         ranked = hybrid_search(
             store, query, kind=kind, limit=window, context_files=context_files,
             model=model, provider=provider, _out_mode=mode_out, repo_root=root,
+            **({"_out_ids": node_ids} if snapshot_id is not None else {}),
         )
         results, total, truncated = _bounded(ranked, shown_limit, shown_limit)
         lower_bound = total >= window
@@ -2947,6 +3035,14 @@ def semantic_search_nodes(
 
         search_mode = mode_out[0] if mode_out else "keyword"
 
+        # A truncated display name can select another node on the same line.
+        # Keep exact lookup keys until neighbor expansion and terse rendering finish.
+        if snapshot_id is not None:
+            ids = node_ids[:len(results)]
+            names = {n.id: n.qualified_name for n in store.iter_nodes_by_ids(ids)}
+            for hit, node_id in zip(results, ids, strict=True):
+                hit["qualified_name"] = names[node_id]
+
         source_omitted = 0
         if include_source and results and detail_level not in ("minimal", DETAIL_TERSE):
             per_node = min(
@@ -2959,6 +3055,7 @@ def semantic_search_nodes(
                 else _MAX_SEARCH_SOURCE_LINES,
                 per_node,
                 followed_files(store),
+                hashes=store.get_file_hashes() if snapshot_id is not None else None,
             )
             # Expansion was asked for, so lower-ranked hits must not spend the
             # budget before the top hits' callers and callees get any of it.
@@ -2992,7 +3089,7 @@ def semantic_search_nodes(
             # The same shape as a terse query_graph answer: ``total`` and
             # ``truncated`` only repeat result_count and results_omitted.
             # ``search_mode`` stays, since it says how the hits were found.
-            stored_names = _StoredNames(store)
+            stored_names = _StoredNames(store, exact=snapshot_id is not None)
             terse_response: dict[str, Any] = {
                 "status": "ok",
                 "query": query,
@@ -3029,6 +3126,9 @@ def semantic_search_nodes(
                 minimal_response["confidence"] = confidence
             return minimal_response
 
+        if snapshot_id is not None:
+            for hit in results:
+                hit["qualified_name"] = _snapshot_name(hit["qualified_name"], root)
         result: dict[str, object] = {
             "status": "ok",
             "query": query,
@@ -3045,6 +3145,9 @@ def semantic_search_nodes(
             "semantic_search_nodes_tool", result, get_session()
         )
         return result
+
+    try:
+        return _query_answer(root, snapshot_id, execute())
     finally:
         store.close()
 

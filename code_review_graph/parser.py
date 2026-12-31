@@ -1267,6 +1267,7 @@ def _read_php_composer_psr4(
     repo_root: str,
     _mtime_ns: int,
     _size: int,
+    snapshot: bool = False,
 ) -> _PhpPsr4Mappings:
     """Read immutable, shape-safe PSR-4 mappings from one composer.json."""
     composer = Path(composer_path)
@@ -1302,7 +1303,10 @@ def _read_php_composer_psr4(
                 if not isinstance(raw_path, str):
                     continue
                 try:
-                    destination = (composer.parent / raw_path).resolve()
+                    candidate = composer.parent / raw_path
+                    if snapshot and not Path(os.path.abspath(candidate)).is_relative_to(root):
+                        continue
+                    destination = candidate.resolve()
                 except (OSError, RuntimeError, ValueError):
                     continue
                 if not _path_is_within(destination, root):
@@ -4441,8 +4445,9 @@ class CodeParser:
         "morphedByMany", "hasManyThrough", "hasOneThrough",
     })
 
-    def __init__(self, repo_root: Optional[Path] = None) -> None:
+    def __init__(self, repo_root: Optional[Path] = None, *, snapshot: bool = False) -> None:
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
+        self._snapshot_root = self._repo_root if snapshot else None
         self._dbt_model_paths_cache: dict[Path, tuple[Path, ...]] = {}
         self._parsers: dict[str, object] = {}
         # This thread's last parse; see :meth:`grammar_failed_to_load`.
@@ -4479,7 +4484,7 @@ class CodeParser:
         # JS/TS module file -> the file that holds its default export, and the
         # names that export mentions; see :meth:`_js_default_export`.
         self._default_export_cache: dict[str, tuple[str, Optional[frozenset[str]]]] = {}
-        self._tsconfig_resolver = TsconfigResolver()
+        self._tsconfig_resolver = TsconfigResolver(self._snapshot_root)
         self._workspace_resolver = WorkspaceResolver(
             repo_root=self._repo_root, file_exists=self._file_exists_exact,
         )
@@ -4591,7 +4596,7 @@ class CodeParser:
         self._default_export_cache.clear()
         self._dart_pubspec_cache.clear()
         self._rust_project_cache.clear()
-        self._tsconfig_resolver = TsconfigResolver()
+        self._tsconfig_resolver = TsconfigResolver(self._snapshot_root)
         if include_parsers:
             self._parsers.clear()
         with _PYTHON_STAR_EXPORT_CACHE_LOCK:
@@ -23500,6 +23505,9 @@ class CodeParser:
             resolved = self._module_file_cache[cache_key]
         else:
             resolved = self._do_resolve_module(module, file_path, language, form)
+            if resolved and self._snapshot_root is not None:
+                if not Path(resolved).resolve().is_relative_to(self._snapshot_root):
+                    resolved = None
             if resolved is not None:
                 # Resolution walks the real filesystem, so on Windows the
                 # raw result uses backslashes; identity must not (#774).
@@ -23522,6 +23530,15 @@ class CodeParser:
     ) -> Optional[str]:
         """Language-aware module-to-file resolution."""
         caller_dir = Path(file_path).parent
+        if self._snapshot_root is not None and (
+            language in ("bash", "nix", "zig", "php")
+            or language in ("javascript", "typescript", "tsx", "vue", "dart")
+            and module.startswith(".")
+        ):
+            # Reject external candidates before resolve() can follow a checkout
+            # link back into the snapshot and hide the source of the binding.
+            if not Path(os.path.abspath(caller_dir / module)).is_relative_to(self._snapshot_root):
+                return None
 
         if language == "go":
             # A Go import names a package -- a directory -- so there is no
@@ -23705,6 +23722,10 @@ class CodeParser:
                     )
                     if pubspec_root is not None:
                         target = pubspec_root / "lib" / sub_path
+                        if self._snapshot_root is not None and not Path(
+                            os.path.abspath(target)
+                        ).is_relative_to(self._snapshot_root):
+                            return None
                         if target.is_file():
                             return str(target.resolve())
                 except (OSError, ValueError):
@@ -23731,7 +23752,7 @@ class CodeParser:
                 target = current / rel_path
                 if target.is_file():
                     return str(target.resolve())
-                if current == current.parent:
+                if current == current.parent or current == self._snapshot_root:
                     break
                 current = current.parent
             for root in sibling_roots:
@@ -23748,7 +23769,7 @@ class CodeParser:
                     target = current / rel_path2
                     if target.is_file():
                         return str(target.resolve())
-                    if current == current.parent:
+                    if current == current.parent or current == self._snapshot_root:
                         break
                     current = current.parent
                 for root in sibling_roots:
@@ -23766,7 +23787,7 @@ class CodeParser:
                     target = current / f"{relative}{suffix}"
                     if target.is_file():
                         return str(target.resolve())
-                if current == current.parent:
+                if current == current.parent or current == self._snapshot_root:
                     break
                 current = current.parent
 
@@ -24678,7 +24699,12 @@ class CodeParser:
             relative_path = relative.replace("\\", "/") + ".php"
             for destination in destinations:
                 try:
-                    target = (Path(destination) / relative_path).resolve()
+                    candidate = Path(destination) / relative_path
+                    if self._snapshot_root is not None and not Path(
+                        os.path.abspath(candidate)
+                    ).is_relative_to(self._snapshot_root):
+                        continue
+                    target = candidate.resolve()
                 except (OSError, RuntimeError, ValueError):
                     continue
                 if not _path_is_within(target, boundary):
@@ -24720,6 +24746,7 @@ class CodeParser:
                     str(boundary),
                     composer_stat.st_mtime_ns,
                     composer_stat.st_size,
+                    snapshot=self._snapshot_root is not None,
                 )
             if current == boundary:
                 break
@@ -24751,7 +24778,7 @@ class CodeParser:
                 if m and m.group(1) == pkg_name:
                     self._dart_pubspec_cache[cache_key] = current
                     return current
-            if current.parent == current:
+            if current.parent == current or current == self._snapshot_root:
                 break
             current = current.parent
         self._dart_pubspec_cache[cache_key] = None

@@ -50,7 +50,8 @@ _ExtendsStep = tuple[tuple[str, ...], Optional[str]]
 class TsconfigResolver:
     """Resolves TypeScript path aliases (e.g., @/ -> src/) using tsconfig.json."""
 
-    def __init__(self) -> None:
+    def __init__(self, boundary: Path | None = None) -> None:
+        self._boundary = boundary
         self._cache: dict[str, Optional[dict]] = {}
 
     # ------------------------------------------------------------------
@@ -84,7 +85,7 @@ class TsconfigResolver:
             base_url_dir: Optional[str] = config.get("_base_url_dir")
             if base_url_dir and _stays_under_base_url(import_str):
                 joined = os.path.normpath(Path(base_url_dir) / import_str)
-                found = _probe_path(Path(joined).resolve())
+                found = self._probe(Path(joined))
                 return str(found) if found else None
             return None
         except (OSError, ValueError, TypeError):
@@ -179,7 +180,7 @@ class TsconfigResolver:
                     return config
 
             parent = current.parent
-            if parent == current:
+            if parent == current or current == self._boundary:
                 for visited_dir in visited:
                     self._cache[visited_dir] = None
                 return None
@@ -190,7 +191,7 @@ class TsconfigResolver:
         extends = data.get("extends") if data is not None else None
         if not (extends and isinstance(extends, str) and extends.startswith(".")):
             return (), None
-        tried, parent_path = _extends_target(tsconfig_path, extends)
+        tried, parent_path = _extends_target(tsconfig_path, extends, self._boundary)
         return tried, (str(parent_path) if parent_path is not None else None)
 
     def _read_config(self, tsconfig_path: Path) -> Optional[dict]:
@@ -255,7 +256,7 @@ class TsconfigResolver:
 
         extends: Optional[str] = data.get("extends")
         if extends and isinstance(extends, str) and extends.startswith("."):
-            tried, parent_path = _extends_target(tsconfig_path, extends)
+            tried, parent_path = _extends_target(tsconfig_path, extends, self._boundary)
             if consulted is not None:
                 consulted.extend(path for path in tried if path not in consulted)
             if parent_path is not None:
@@ -337,6 +338,16 @@ class TsconfigResolver:
         stripped = re.sub(r",\s*([\]}])", r"\1", stripped)
         return stripped
 
+    def _probe(self, path: Path) -> Path | None:
+        # Check the spelling before following links: a worktree link can point
+        # back into an otherwise independent snapshot.
+        if self._boundary is not None and not path.is_relative_to(self._boundary):
+            return None
+        resolved = path.resolve()
+        if self._boundary is not None and not resolved.is_relative_to(self._boundary):
+            return None
+        return _probe_path(resolved)
+
     def _match_and_probe(
         self,
         import_str: str,
@@ -364,8 +375,8 @@ class TsconfigResolver:
                 # Normalized before it is resolved, as tsc does: a ``..`` climbs
                 # from the anchor as written, not from where a symlink in it
                 # leads.
-                candidate_base = Path(os.path.normpath(base_dir / mapped)).resolve()
-                found = _probe_path(candidate_base)
+                candidate_base = Path(os.path.normpath(base_dir / mapped))
+                found = self._probe(candidate_base)
                 if found:
                     return str(found)
 
@@ -377,7 +388,9 @@ class TsconfigResolver:
 # ---------------------------------------------------------------------------
 
 
-def _extends_target(tsconfig_path: Path, extends: str) -> tuple[tuple[str, ...], Optional[Path]]:
+def _extends_target(
+    tsconfig_path: Path, extends: str, boundary: Path | None = None,
+) -> tuple[tuple[str, ...], Optional[Path]]:
     """The paths tsc tries for a relative ``extends``, and the one it opens.
 
     Both spellings are listed, found or not: creating the other one can
@@ -386,6 +399,10 @@ def _extends_target(tsconfig_path: Path, extends: str) -> tuple[tuple[str, ...],
     ``"../tsconfig.base"`` is found too.
     """
     parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
+    if boundary is not None and not parent_path.is_relative_to(boundary):
+        return (), None
+    if parent_path == boundary:
+        return (), None
     tried = [str(parent_path)]
     if not str(parent_path).endswith(".json"):
         tried.append(f"{parent_path}.json")
