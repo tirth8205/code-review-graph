@@ -7,10 +7,13 @@ module-level ``def`` annotations and ``@property`` getters were read.
 
 The method's own annotation is the only thing read: no method body is
 inspected for a return type. Everything else keeps the default: a
-method with no annotation, two answers for one method, a builtin return, a
-return that names no one class (``Any``, ``object``, ``Self``, a type
-variable, ``A | B``), a decorator that may wrap the method, and an ``async def`` all
-leave the call unresolved.
+method with no annotation, two answers for one method in different branches
+of an ``if`` or ``try``, a builtin return, a return that names no one class
+(``Any``, ``object``, ``Self``, a type variable, ``A | B``), a decorator that
+may wrap the method, and an ``async def`` all leave the call unresolved.
+
+Issue #1297 (PR #1317). A method or class written twice in the same block is
+not two answers: Python keeps the later one, so its return is read.
 
 Assertions go through ``query_graph``, the entry point the MCP tool calls,
 and name exact targets, as ``tests/test_python_receiver_shapes.py`` does.
@@ -316,7 +319,8 @@ def test_an_imported_return_class_from_another_file_is_typed(repo):
 
 
 # ---------------------------------------------------------------------------
-# (d)-(f) no answer, two answers, or a builtin answer: the call stays bare
+# (d)-(f) no answer or a builtin answer: the call stays bare. A method or
+# class written twice in one block: the later one wins
 # ---------------------------------------------------------------------------
 
 
@@ -324,14 +328,14 @@ def test_an_unannotated_method_types_nothing(pool_urlopen_callers):
     assert "through_unannotated_return" not in pool_urlopen_callers
 
 
-def test_two_definitions_that_disagree_type_nothing(repo, pool_urlopen_callers):
+def test_last_method_in_the_class_body_wins(repo, pool_urlopen_callers):
     assert "through_disagreeing_return" not in pool_urlopen_callers
-    assert "through_disagreeing_return" not in _callers(
+    assert "through_disagreeing_return" in _callers(
         repo, _qn(repo, "pkg/pool.py", "ProxyManager.urlopen"),
     )
 
 
-def test_two_same_named_classes_type_nothing(tmp_path):
+def test_last_class_in_the_module_supplies_the_method(tmp_path):
     (tmp_path / "models.py").write_text(
         "class Pool:\n"
         "    def urlopen(self, url):\n        return url\n\n"
@@ -344,10 +348,52 @@ def test_two_same_named_classes_type_nothing(tmp_path):
         "        return conn.urlopen(url)\n",
         encoding="utf-8",
     )
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+
+
+def test_last_class_in_the_module_wins_when_the_two_disagree(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Other:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Pool:\n        return Pool()\n\n"
+        "class Maker:\n"
+        "    def make(self) -> Other:\n        return Other()\n\n"
+        "    def use(self, url):\n"
+        "        conn = self.make()\n"
+        "        return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Other.urlopen"))
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+
+
+def test_classes_in_the_two_branches_of_an_if_still_type_nothing(tmp_path):
+    (tmp_path / "models.py").write_text(
+        "import os\n\n"
+        "class Pool:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "class Other:\n"
+        "    def urlopen(self, url):\n        return url\n\n"
+        "if os.getenv('FAST'):\n"
+        "    class Maker:\n"
+        "        def make(self) -> Pool:\n            return Pool()\n"
+        "else:\n"
+        "    class Maker:\n"
+        "        def make(self) -> Other:\n            return Other()\n\n"
+        "def use(maker: Maker, url):\n"
+        "    conn = maker.make()\n"
+        "    return conn.urlopen(url)\n",
+        encoding="utf-8",
+    )
     assert set(_bindings(tmp_path, "models.py", "conn").values()) == {"unknown"}
 
 
-def test_disagreeing_classes_in_another_module_type_nothing(tmp_path):
+def test_last_class_in_another_module_wins(tmp_path):
     (tmp_path / "models.py").write_text(
         "class Pool:\n"
         "    def urlopen(self, url):\n        return url\n\n"
@@ -366,7 +412,9 @@ def test_disagreeing_classes_in_another_module_type_nothing(tmp_path):
         "    return conn.urlopen(url)\n",
         encoding="utf-8",
     )
-    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Other.urlopen"))
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
 
 
 def test_a_builtin_return_stays_bare(repo):
@@ -525,6 +573,136 @@ def test_a_return_that_may_be_two_classes_adds_no_evidence(tmp_path, annotation)
     assert set(_bindings(tmp_path, "models.py", "raw").values()) == {"unknown"}
     assert set(_bindings(tmp_path, "models.py", "either").values()) == {"unknown"}
     assert set(_bindings(tmp_path, "use.py", "raw").values()) == {"unknown"}
+
+
+@pytest.mark.parametrize(("annotation", "single"), [
+    ("Pool | None", True),
+    ("None | Pool", True),
+    ("Union[Pool, None]", True),
+    ("typing.Union[None, Pool]", True),
+    ("'Union[Pool, None]'", True),
+    ("Optional[Union[Pool, None]]", True),
+    ("Pool | Spare", False),
+    ("Union[Pool, Spare]", False),
+    ("Optional[Pool | Spare]", False),
+])
+def test_union_parameter_and_factory_agree(tmp_path, annotation, single):
+    (tmp_path / "models.py").write_text(
+        "import typing\nfrom typing import Optional, Union\n\n"
+        "class Pool:\n    def urlopen(self): pass\n\n"
+        "class Spare:\n    def urlopen(self): pass\n\n"
+        f"def factory() -> {annotation}:\n    return Pool()\n\n"
+        f"def parameter(x: {annotation}):\n    if x is not None: x.urlopen()\n\n"
+        "def result():\n    x = factory()\n    if x is not None: x.urlopen()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    expected = {"parameter", "result"} if single else set()
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == expected
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+
+
+# Every place an annotation is read agrees on a union (#1303): a local, a
+# field, and the return of a method or of a def in another file.
+_UNION_EVERYWHERE = '''\
+import typing as t
+from typing import Optional, Union
+
+
+class Pool:
+    def urlopen(self):
+        pass
+
+
+class Spare:
+    def urlopen(self):
+        pass
+
+
+def load():
+    return None
+
+
+def factory() -> {annotation}:
+    return Pool()
+
+
+def local():
+    x: {annotation} = load()
+    if x is not None:
+        x.urlopen()
+
+
+class Holder:
+    def __init__(self):
+        self.conn: {annotation} = load()
+
+    def make(self) -> {annotation}:
+        return Pool()
+
+    def field(self):
+        if self.conn is not None:
+            self.conn.urlopen()
+
+    def method(self):
+        x = self.make()
+        if x is not None:
+            x.urlopen()
+'''
+
+_UNION_ELSEWHERE = '''\
+from models import Holder, factory
+
+
+def other_function():
+    x = factory()
+    if x is not None:
+        x.urlopen()
+
+
+def other_method(holder: Holder):
+    x = holder.make()
+    if x is not None:
+        x.urlopen()
+'''
+
+
+@pytest.mark.parametrize(("annotation", "single"), [
+    ("Optional[Pool]", True),
+    ("None | Pool", True),
+    ("Union[None, Pool]", True),
+    ("t.Union[Pool, None]", True),
+    ("'Pool | None'", True),
+    ("Pool | Spare", False),
+    ("Union[Pool, Spare]", False),
+    ("t.Optional[Pool | Spare]", False),
+])
+def test_union_locals_fields_and_other_files_agree(tmp_path, annotation, single):
+    (tmp_path / "models.py").write_text(
+        _UNION_EVERYWHERE.format(annotation=annotation), encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(_UNION_ELSEWHERE, encoding="utf-8")
+    _build(tmp_path)
+    expected = (
+        {"local", "field", "method", "other_function", "other_method"}
+        if single else set()
+    )
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == expected
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
+
+
+def test_a_union_split_over_lines_is_still_read(tmp_path):
+    """A parameter list may break ``Pool | None`` over two lines."""
+    (tmp_path / "models.py").write_text(
+        "class Pool:\n    def urlopen(self): pass\n\n"
+        "class Spare:\n    def urlopen(self): pass\n\n"
+        "def single(\n    x: Pool\n    | None,\n):\n    x.urlopen()\n\n"
+        "def either(\n    x: Pool\n    | Spare,\n):\n    x.urlopen()\n",
+        encoding="utf-8",
+    )
+    _build(tmp_path)
+    assert _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen")) == {"single"}
+    assert not _callers(tmp_path, _qn(tmp_path, "models.py", "Spare.urlopen"))
 
 
 # ``-> asyncio.Task`` is not the ``Task`` this file defines; ``-> models.Pool``
@@ -1190,7 +1368,7 @@ def test_a_return_class_a_package_re_exports_is_typed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# (k) cross-module guards: one method written twice, one class written twice
+# (k) across modules: one method written twice, one class written twice
 # ---------------------------------------------------------------------------
 
 
@@ -1211,14 +1389,32 @@ def _write_maker_and_use(tmp_path: Path, models: str) -> None:
     )
 
 
-def test_one_method_written_twice_in_another_module_types_nothing(tmp_path):
+def test_last_method_in_another_module_wins(tmp_path):
     _write_maker_and_use(
         tmp_path,
         "class Maker:\n"
         "    def make(self) -> Pool:\n        return Pool()\n\n"
         "    def make(self) -> Other:  # noqa: F811\n        return Other()\n",
     )
-    assert set(_bindings(tmp_path, "use.py", "conn").values()) == {"unknown"}
+    _build(tmp_path)
+    assert "use" in _callers(tmp_path, _qn(tmp_path, "models.py", "Other.urlopen"))
+    assert "use" not in _callers(tmp_path, _qn(tmp_path, "models.py", "Pool.urlopen"))
+
+
+def test_conditional_methods_still_have_two_possible_returns(tmp_path):
+    _write_maker_and_use(
+        tmp_path,
+        "import os\nclass Maker:\n"
+        "    if os.getenv('FAST'):\n"
+        "        def make(self) -> Pool: return Pool()\n"
+        "    else:\n"
+        "        def make(self) -> Other: return Other()\n"
+        "    def inside(self):\n"
+        "        conn = self.make()\n"
+        "        return conn.urlopen('/')\n",
+    )
+    for module in ("models.py", "use.py"):
+        assert set(_bindings(tmp_path, module, "conn").values()) == {"unknown"}
 
 
 def test_a_class_written_twice_in_another_module_types_nothing(tmp_path):

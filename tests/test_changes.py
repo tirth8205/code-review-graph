@@ -161,6 +161,40 @@ class TestChanges:
         assert "a.py" in result
         assert "b.py" in result
 
+    def test_parse_unified_diff_quoted_path_with_a_trailing_tab(self):
+        """Git adds a tab after a quoted name that has a space (PR #1340)."""
+        diff = (
+            "diff --git a/a.py b/a.py\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -2 +2 @@\n"
+            "+    return 2\n"
+            'diff --git "a/\\346\\227\\247 x.py" "b/\\346\\226\\260 x.py"\n'
+            'rename from "\\346\\227\\247 x.py"\n'
+            'rename to "\\346\\226\\260 x.py"\n'
+            '--- "a/\\346\\227\\247 x.py"\t\n'
+            '+++ "b/\\346\\226\\260 x.py"\t\n'
+            "@@ -2 +1,0 @@\n"
+            "-second = 2\n"
+        )
+        result = _parse_unified_diff(diff)
+        assert result == {"a.py": [(2, 2)], "新 x.py": [(1, 1)]}
+        assert result.deletions["新 x.py"].old_path == "旧 x.py"
+
+    def test_parse_unified_diff_added_line_like_a_header_stays_in_its_file(self):
+        """An added line ``++ b/other.py`` reads ``+++ b/other.py`` (PR #1340)."""
+        diff = (
+            "diff --git a/notes.txt b/notes.txt\n"
+            "--- a/notes.txt\n"
+            "+++ b/notes.txt\n"
+            "@@ -1,0 +2 @@\n"
+            "+++ b/other.py\n"
+            "@@ -5 +6 @@\n"
+            "+changed\n"
+        )
+        result = _parse_unified_diff(diff)
+        assert result == {"notes.txt": [(2, 2), (6, 6)]}
+
     def test_parse_git_diff_ranges_error_handling(self):
         """Returns empty dict when git command fails."""
         result = parse_git_diff_ranges("/nonexistent/path", base="HEAD~1")

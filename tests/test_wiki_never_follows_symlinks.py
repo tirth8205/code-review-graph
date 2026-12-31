@@ -16,6 +16,7 @@ Added in PR #1268.
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 from pathlib import Path
@@ -283,6 +284,18 @@ def test_read_through_a_linked_wiki_folder_returns_nothing(tmp_path, outside):
 
 def test_read_of_a_missing_wiki_folder_returns_nothing(tmp_path):
     assert get_wiki_page(tmp_path / "absent", "core") is None
+
+
+def test_a_failed_read_keeps_the_page_name_out_of_the_log(wiki, caplog):
+    """The caller picks the page name, so a read that fails does not log it."""
+    name = "private-name-7f3a.md"
+
+    with caplog.at_level(logging.DEBUG, logger="code_review_graph.wiki"):
+        assert get_wiki_page(wiki, name) is None
+
+    reads = [r.getMessage() for r in caplog.records if "cannot read" in r.getMessage()]
+    assert reads, "a missing page should still log that the read failed"
+    assert "private-name" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

@@ -644,10 +644,10 @@ def test_rows_an_older_copy_writes_are_parsed_again_by_the_recorded_one(repo, mo
     recorded = parser_epoch.PARSER_EPOCH
     with monkeypatch.context() as older:
         older.setattr(parser_epoch, "PARSER_EPOCH", recorded - 1)
-        _commit(repo, "a.py", "def a():\n    return 10\n")
+        _commit(repo, "a.py", "def a(n=10):\n    return n\n")
         build_or_update_graph(full_rebuild=False, repo_root=str(repo), postprocess="none")
         assert _state(repo) == NEWER
-    # pkg/b.py imports a.py, so its edges were parsed again too.
+    # pkg/b.py imports a.py, whose signature changed, so its edges were parsed again too.
     assert json.loads(_metadata(repo)[parser_epoch.PENDING_KEY]) == ["a.py", "pkg/b.py"]
     assert _metadata(repo)[parser_epoch.EPOCH_KEY] == str(recorded)
 
