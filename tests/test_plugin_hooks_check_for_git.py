@@ -127,6 +127,10 @@ def _worktree_command() -> str:
     return group["hooks"][0]["command"]
 
 
+def _logged_a_line(log: Path) -> bool:
+    return log.exists() and log.read_text(encoding="utf-8").endswith("\n")
+
+
 def test_worktree_hook_builds_nothing_outside_git(tmp_path):
     env, log = _cli_env(tmp_path, status_exit=0)
     work = tmp_path / "work"
@@ -147,8 +151,10 @@ def test_worktree_hook_builds_in_a_git_checkout(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)
 
     proc = _run(_worktree_command(), work, env)
+    # The build runs in the background, and its shell makes the log before
+    # ``echo`` writes to it, so wait for the whole line and not just the file.
     deadline = time.monotonic() + 10
-    while not log.exists() and time.monotonic() < deadline:
+    while not _logged_a_line(log) and time.monotonic() < deadline:
         time.sleep(0.05)
 
     assert proc.returncode == 0, proc.stderr
