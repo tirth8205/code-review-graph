@@ -27376,15 +27376,21 @@ class CodeParser:
                         continue
                     bases.append(sub.text.decode("utf-8", errors="replace"))
         elif language == "kotlin":
-            # Look for superclass/interfaces in extends/implements clauses
+            # Each supertype is a delegation_specifier: ``Base(n)``, ``Iface``
+            # or ``Iface by impl``. Keep only the type; the class's own name is
+            # a type_identifier beside them, not a base.
             for child in node.children:
-                if child.type in (
-                    "superclass", "super_interfaces", "extends_type",
-                    "implements_type", "type_identifier", "supertype",
-                    "delegation_specifier",
-                ):
-                    text = child.text.decode("utf-8", errors="replace")
-                    bases.append(text)
+                if child.type != "delegation_specifier":
+                    continue
+                for sub in child.named_children:
+                    if sub.type in ("constructor_invocation", "explicit_delegation"):
+                        sub = next(
+                            (part for part in sub.named_children if part.type == "user_type"),
+                            sub,
+                        )
+                    if sub.type == "user_type":
+                        bases.append(sub.text.decode("utf-8", errors="replace"))
+                        break
         elif language == "scala":
             for child in node.children:
                 if child.type == "extends_clause":

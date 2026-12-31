@@ -194,6 +194,13 @@
   `skip`, not an import of that name. A parameter's decorator, such as
   `@body() body`, still calls the import.
   Files take this up when they next change, or on a full build.
+- A Kotlin class is no longer stored as inheriting from itself, and a base
+  written with a call or a delegate, such as `Base(n)` or `Repo by impl`, is
+  stored as `Base` or `Repo`. `inheritors_of` used to answer with the class
+  itself and leave out the subclasses that call its constructor, and
+  `dead-code` never listed a Kotlin class. Type arguments stay as written, so
+  `Box<Int>()` is stored as `Box<Int>`. Graphs you already have pick this up
+  when `update` or `build` parses the files again.
 - A `write.lock` that is a link, or has a second name, is no longer opened.
   Taking the graph's write lock used to empty the file the link pointed to,
   and a repository can ship that file in `.code-review-graph`. The command now
