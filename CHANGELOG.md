@@ -305,6 +305,22 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- Python: a parameter annotated with a dotted name, such as `task: asyncio.Task`
+  or `task: pkg.shapes.Task`, is no longer linked to a same-named class of the
+  caller's file. The type is read in the module its prefix names, so
+  `asyncio.Task` links to no repository method and `pkg.shapes.Task`,
+  `shapes.Task` and `sh.Task` link to `pkg/shapes.py`. A return annotation
+  such as `-> pkg.shapes.Task`, and a variable or class field annotation, is
+  read the same way. A longer path is read under the module its first name
+  is bound to, so after `import other as pkg`, `pkg.shapes.Task` is in
+  `other/shapes.py`, and after `from sqlalchemy import orm`,
+  `orm.session.Session` is no repository class. A package that only
+  re-exports the class, as `falcon.Request` does, names the file that
+  defines it, also through `from .shapes import *` or `Task = shapes.Task`,
+  and a namespace package with no `__init__.py` works too. A module the
+  import reader cannot place, as from `tests/` beside a `src/` layout, or
+  one that makes the class in a way not read, as a lazy `__getattr__`, is
+  still read by the last name, unless it is in the standard library (#1296).
 - Python: a receiver typed with the built-in `type[Pool]` now links its calls
   to `Pool`, as `Type[Pool]` already did, also when quoted, with `| None` or
   inside `Optional[...]` (#1302).
