@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
 
-from .tsconfig_resolver import _PROBE_EXTENSIONS
+from .tsconfig_resolver import _PROBE_EXTENSIONS, _SOURCE_SUBSTITUTIONS
 
 try:
     import yaml as _yaml
@@ -57,15 +57,6 @@ _COMPILED_SUFFIXES = (".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"
 
 # The source extension that keeps a compiled file's module format, tried first.
 _NATIVE_SOURCE_SUFFIXES = {".d.mts": ".mts", ".mjs": ".mts", ".d.cts": ".cts", ".cjs": ".cts"}
-
-# NodeNext spells a TypeScript file with its compiled extension. Same mapping
-# as the parser's relative-import branch.
-_SOURCE_SUBSTITUTIONS = {
-    ".js": (".ts", ".tsx", ".jsx"),
-    ".jsx": (".ts", ".tsx"),
-    ".mjs": (".mts", ".ts", ".tsx"),
-    ".cjs": (".cts", ".ts", ".tsx"),
-}
 
 # Preferred order when flattening an ``exports`` conditions object. Every
 # reachable target is tried; the order decides which wins when several

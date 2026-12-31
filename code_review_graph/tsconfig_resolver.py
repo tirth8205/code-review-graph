@@ -23,6 +23,16 @@ logger = logging.getLogger(__name__)
 # Extensions probed when resolving an alias target
 _PROBE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".vue", ".mts", ".cts"]
 
+# ESM/NodeNext spells a TypeScript file with its compiled extension: ``pay.js``
+# for a file that is ``pay.ts`` on disk. Relative, alias and workspace imports
+# all read this table.
+_SOURCE_SUBSTITUTIONS = {
+    ".js": (".ts", ".tsx", ".jsx"),
+    ".jsx": (".ts", ".tsx"),
+    ".mjs": (".mts", ".ts", ".tsx"),
+    ".cjs": (".cts", ".ts", ".tsx"),
+}
+
 # Config filenames to look for when walking up the directory tree.
 # Order defines precedence within a directory: tsconfig.json wins over
 # tsconfig.app.json, and both win over jsconfig.json (issue #776).
@@ -413,11 +423,15 @@ def _stays_under_base_url(import_str: str) -> bool:
 
 
 def _probe_path(base: Path) -> Optional[Path]:
-    """Probe base and base + extensions for an existing file."""
+    """Probe base, base + extensions, then the source a ``.js`` name stands for."""
     if base.is_file():
         return base
     for ext in _PROBE_EXTENSIONS:
         candidate = base.with_suffix(ext) if not base.suffix else Path(str(base) + ext)
+        if candidate.is_file():
+            return candidate
+    for ext in _SOURCE_SUBSTITUTIONS.get(base.suffix, ()):
+        candidate = base.with_suffix(ext)
         if candidate.is_file():
             return candidate
     if base.is_dir():

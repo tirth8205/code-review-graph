@@ -336,6 +336,53 @@ def test_resolve_alias_probes_mts_and_cts(tmp_path):
     assert legacy is not None and legacy.endswith("legacy.cts")
 
 
+class TestCompiledExtensions:
+    """ESM/NodeNext spells ``pay.ts`` as ``pay.js``; aliases and baseUrl accept it too."""
+
+    @staticmethod
+    def _project(root: Path, *files: str) -> Path:
+        _write_config(root, "tsconfig.json", {"@/*": ["./*"]}, base_url="./src")
+        for name in files:
+            path = root / "src" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("export const value = 1;\n", encoding="utf-8")
+        return root / "src" / "app.ts"
+
+    @pytest.mark.parametrize("prefix", ["@/", "", "./"], ids=["paths", "baseUrl", "relative"])
+    @pytest.mark.parametrize(("spec", "files", "want"), [
+        ("lib/pay.js", ["lib/pay.ts"], "lib/pay.ts"),
+        ("lib/view.js", ["lib/view.tsx"], "lib/view.tsx"),
+        ("lib/old.js", ["lib/old.jsx"], "lib/old.jsx"),
+        ("lib/card.jsx", ["lib/card.tsx"], "lib/card.tsx"),
+        ("lib/mod.mjs", ["lib/mod.mts"], "lib/mod.mts"),
+        ("lib/com.cjs", ["lib/com.cts"], "lib/com.cts"),
+        ("lib/user.entity.js", ["lib/user.entity.ts", "lib/user.ts"], "lib/user.entity.ts"),
+        ("lib/dir/index.js", ["lib/dir/index.ts"], "lib/dir/index.ts"),
+        # A file that exists as written still wins.
+        ("lib/both.js", ["lib/both.js", "lib/both.ts"], "lib/both.js"),
+        # ``dir.js`` names a file, never the index of ``dir``.
+        ("lib/dir.js", ["lib/dir/index.ts"], None),
+        ("lib/data.json", ["lib/data.ts"], None),
+    ])
+    def test_resolves_like_a_relative_import(self, tmp_path, prefix, spec, files, want):
+        app = self._project(tmp_path, *files)
+        resolved = CodeParser(tmp_path)._resolve_module_to_file(
+            prefix + spec, str(app), "typescript",
+        )
+        expected = (tmp_path / "src" / want).resolve().as_posix() if want else None
+        assert resolved == expected
+
+    @pytest.mark.parametrize("spec", ["@/lib/pay.js", "lib/pay.js"])
+    def test_changed_file_reaches_its_importer(self, tmp_path, spec):
+        app = self._project(tmp_path, "lib/pay.ts")
+        app.write_text(f"import {{ value }} from '{spec}';\nexport const x = value;\n",
+                       encoding="utf-8")
+        with GraphStore(tmp_path / "graph.db") as store:
+            assert full_build(tmp_path, store)["errors"] == []
+            impact = store.get_impact_radius([str(tmp_path / "src" / "lib" / "pay.ts")])
+        assert impact["impacted_files"] == [app.as_posix()]
+
+
 # ---------------------------------------------------------------------------
 # Edge cases for anchoring inherited baseUrl/paths (PR #1111, issue #1110)
 # ---------------------------------------------------------------------------
