@@ -8145,14 +8145,16 @@ class CodeParser:
     @classmethod
     def _sql_dollar_statement_ends(
         cls, root: Any, source: bytes,
-    ) -> dict[int, _DollarProcedure]:
-        """Read dollar-quoted procedures in source order, keyed by CREATE offset.
+    ) -> tuple[dict[int, _DollarProcedure], dict[int, int]]:
+        """Return procedures and the ranges to skip in the dialect fallback.
 
         The SQL grammar recovers CREATE PROCEDURE as an ERROR. It still identifies
         comments and the argument list, even when their punctuation occurs inside
         a quoted name. Only parse the header once the body has a closing delimiter.
         """
         procedures: dict[int, _DollarProcedure] = {}
+        body_ends: dict[int, int] = {}
+        is_function = False
         stack = [root]
         header: list[bytes] = []
         create_byte: int | None = None
@@ -8184,6 +8186,7 @@ class CodeParser:
                     )
                 pending = None
                 create_byte = node.start_byte if node.type == "keyword_create" else None
+                is_function = False
                 part_start = node.start_byte
                 header.clear()
                 arguments = as_end = 0
@@ -8208,6 +8211,8 @@ class CodeParser:
                     part_start = skip_until
                 elif as_end and not source[as_end:node.start_byte].strip():
                     as_end = skip_until
+            elif not arguments and node.type == "keyword_function":
+                is_function = True
             elif not arguments and node.type == "(":
                 header.append(source[part_start:node.start_byte])
                 arguments = node.start_byte
@@ -8232,8 +8237,12 @@ class CodeParser:
                         name, char_offset(arguments), char_offset(close),
                         node.end_point[0] + 1 + source.count(b"\n", node.end_byte, skip_until),
                     )
+                    body_ends[pending] = procedures[pending].body_end
+                elif is_function and arguments:
+                    start = char_offset(node.start_byte)
+                    body_ends[start] = char_offset(skip_until)
                 create_byte = None
-        return procedures
+        return procedures, body_ends
 
     def _parse_sql(
         self, path: Path, source: bytes,
@@ -8312,13 +8321,16 @@ class CodeParser:
         # --- tree-sitter pass ---
         parser = self._get_parser("sql")
         dollar_procedures: dict[int, _DollarProcedure] = {}
+        body_ends: dict[int, int] = {}
         if parser:
             tree = parser.parse(source)
             self._walk_sql_tree(
                 tree.root_node, source, file_path_str, nodes, edges,
             )
             if b"$" in source and b"procedure" in source.lower():
-                dollar_procedures = self._sql_dollar_statement_ends(tree.root_node, source)
+                dollar_procedures, body_ends = self._sql_dollar_statement_ends(
+                    tree.root_node, source,
+                )
 
         # Whether the PL/SQL-specific passes below (body-span computation
         # and CALLS extraction) should run at all. Plain ANSI/T-SQL/MySQL
@@ -8368,16 +8380,16 @@ class CodeParser:
         }
 
         # Keep the existing dialect fallback outside known dollar-quoted
-        # procedures. A CREATE in a body comment or string is not a declaration.
+        # routines. A CREATE in a body comment or string is not a declaration.
         def procedure_headers() -> Iterator[tuple[int, int, str]]:
             offset = 0
-            for start in (*dollar_procedures, len(clean_text)):
+            for start in (*body_ends, len(clean_text)):
                 for match in self._SQL_PROC_RE.finditer(clean_text, offset, start):
                     yield match.start(), match.end(), match.group(1).rsplit(".", 1)[-1]
                 if start in dollar_procedures:
                     proc = dollar_procedures[start]
                     yield start, proc.arguments, proc.name
-                    offset = proc.body_end
+                offset = body_ends.get(start, start)
 
         for start, arguments, name in procedure_headers():
             line = line_at(start)
