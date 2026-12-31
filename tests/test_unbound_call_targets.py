@@ -806,3 +806,56 @@ def test_rust_inline_module_call_needs_the_item_in_that_module(tmp_path):
         store.close()
 
     assert f"{root}/src/helper.rs::bar" not in targets
+
+
+@pytest.mark.parametrize("ext", ["ts", "tsx"])
+def test_collection_calls_do_not_belong_to_an_imported_class(tmp_path, ext):
+    store = _build(tmp_path, {
+        "cache.ts": "export class Cache { get(k: string) {} map(f: unknown) {} }\n",
+        f"main.{ext}": (
+            "import { Cache } from './cache';\n"
+            "function lookup(m: Map<string, string>) { m.get('x'); }\n"
+            "function list(xs: number[]) { xs.map(x => x); }\n"
+            "function literal() { const xs = [1]; xs.map(x => x); }\n"
+            "function headers() { const h = new Headers(); h.get('x'); }\n"
+            "function typed(c: Cache) { c.get('x'); }\n"
+            "function made() { const c = new Cache(); c.get('x'); }\n"
+        ),
+    })
+    try:
+        calls = {
+            row["source"].split("::")[-1]: row["target"].split("::")[-1]
+            for row in _edges(store) if row["extra"].get("receiver")
+        }
+        assert calls == {
+            "lookup": "get", "list": "map", "literal": "map", "headers": "get",
+            "typed": "Cache.get", "made": "Cache.get",
+        }
+    finally:
+        store.close()
+
+
+def test_collection_field_and_inherited_new_in_typescript(tmp_path):
+    """A ``Map`` field is not the imported class, and ``new Sub()`` finds the
+    method ``Sub`` inherits. Added in PR #1380."""
+    store = _build(tmp_path, {
+        "base.ts": "export class Base { get(k: string) {} }\n",
+        "sub.ts": "import { Base } from './base';\nexport class Sub extends Base {}\n",
+        "main.ts": (
+            "import { Base } from './base';\n"
+            "import { Sub } from './sub';\n"
+            "class Holder {\n"
+            "  private seen: Map<string, Base> = new Map();\n"
+            "  look() { this.seen.get('x'); }\n"
+            "}\n"
+            "function made() { const s = new Sub(); s.get('x'); }\n"
+        ),
+    })
+    try:
+        calls = {
+            row["source"].split("::")[-1]: row["target"].split("::")[-1]
+            for row in _edges(store) if row["extra"].get("receiver")
+        }
+        assert calls == {"Holder.look": "get", "made": "Base.get"}
+    finally:
+        store.close()

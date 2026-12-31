@@ -361,6 +361,94 @@ class TestSearchBehaviour:
             graph_store.close()
             Path(tmp.name).unlink(missing_ok=True)
 
+    def test_test_heavy_fts_window_still_has_source_candidates(self, tmp_path):
+        with GraphStore(tmp_path / "graph.db") as store:
+            source = "src/long_component_path/session.py"
+            store.store_file_nodes_edges(
+                source,
+                [NodeInfo(
+                    kind="Function", name="auth", file_path=source,
+                    line_start=1, line_end=3, language="python",
+                )],
+                [],
+            )
+            for index in range(12):
+                path = f"tests/auth/auth_{index}.py"
+                store.store_file_nodes_edges(
+                    path,
+                    [NodeInfo(
+                        kind="Test", name="auth", file_path=path,
+                        line_start=1, line_end=3, language="python", is_test=True,
+                    )],
+                    [],
+                )
+            rebuild_fts_index(store)
+
+            mode: list[str] = []
+            results = hybrid_search(store, "auth", limit=3, _out_mode=mode)
+            assert mode == ["fts"]
+            assert results[0]["file_path"] == source
+            assert any(result["kind"] == "Test" for result in results)
+            assert hybrid_search(store, "auth test", limit=3)[0]["kind"] == "Test"
+            assert hybrid_search(store, "auth", kind="Test", limit=1)[0]["kind"] == "Test"
+
+    @pytest.mark.parametrize("language", ["markdown", "rst"])
+    def test_search_past_both_doc_sections_and_tests(self, tmp_path, language):
+        with GraphStore(tmp_path / "graph.db") as graph:
+            for index in range(24):
+                for kind, lang in [("DocSection", language), ("Test", "python")]:
+                    path = f"auth/{kind}/auth_{index}.{lang}"
+                    graph.store_file_nodes_edges(path, [NodeInfo(
+                        kind=kind, name="auth", file_path=path, line_start=1,
+                        line_end=2, language=lang, is_test=kind == "Test",
+                    )], [])
+            source = "src/long_component_path/session.py"
+            graph.store_file_nodes_edges(source, [NodeInfo(
+                kind="Function", name="auth", file_path=source, line_start=1,
+                line_end=2, language="python",
+            )], [])
+            rebuild_fts_index(graph)
+            assert hybrid_search(graph, "auth", limit=1)[0]["file_path"] == source
+            for kind in ("Test", "DocSection"):
+                assert hybrid_search(graph, "auth", kind=kind, limit=1)[0]["kind"] == kind
+
+    @pytest.mark.parametrize(
+        ("query", "source", "test", "keys", "limit", "expected"),
+        [
+            ("auth session", "auth_helper", "test_auth_session", 0, 1, ["Test"]),
+            ("cookie signature", "cookie", None, 10, 1, ["Function"]),
+            ("translation", None, "test_translation_fallback", 5, 1, ["Test"]),
+            ("translation", "translation_loader", "test_translation", 40, 5,
+             ["Function", "Test", "Test", "Test", "Test"]),
+        ],
+    )
+    def test_full_fts_windows_preserve_match_quality(
+        self, tmp_path, query, source, test, keys, limit, expected,
+    ):
+        with GraphStore(tmp_path / "graph.db") as graph:
+            def add(kind, name, path):
+                graph.store_file_nodes_edges(path, [NodeInfo(
+                    kind=kind, name=name, file_path=path, line_start=1, line_end=3,
+                    language="json" if kind == "JsonPath" else "python", is_test=kind == "Test",
+                )], [])
+
+            for i in range(keys):
+                key = query.replace(" ", "_")
+                add("JsonPath", f"$.{key}_{i}", f"config/{key}_{i}.json")
+            if test:
+                # Tests in a folder named after the query rank above the
+                # function, so with 40 keys the second window holds only
+                # tests and the function comes back only from the third.
+                folder = query.replace(" ", "_")
+                for i in range(40 if keys == 40 else 5):
+                    add("Test", f"{test}_{i}", f"tests/{folder}/test_{i}.py")
+            if source:
+                add("Function", source, "src/production/component.py")
+            rebuild_fts_index(graph)
+
+            rows = hybrid_search(graph, query, limit=limit)
+            assert [row["kind"] for row in rows] == expected
+
     def test_operator_words_do_not_raise_or_act_as_operators(self, store):
         for query in ("OR", "NOT", "NEAR", "token NEAR store"):
             hybrid_search(store, query, limit=10)

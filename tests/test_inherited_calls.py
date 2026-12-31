@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import get_db_path
 from code_review_graph.parser import CodeParser
@@ -111,7 +113,7 @@ TS_BASE = {
 
 def test_inherited_self_call_through_a_subclass_binds(tmp_path):
     store = _build(tmp_path, TS_BASE)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "ExportService.run", "onError")
     finally:
@@ -128,7 +130,7 @@ def test_inherited_self_call_through_a_subclass_binds(tmp_path):
 
 def test_two_levels_up_through_a_generic_abstract_class(tmp_path):
     store = _build(tmp_path, TS_BASE)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "ImportService.load", "onError")
     finally:
@@ -152,7 +154,7 @@ def test_a_method_the_class_declares_itself_stays_put(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "OwnService.run", "onError")
     finally:
@@ -181,7 +183,7 @@ def test_php_this_binds_to_its_own_method_and_to_an_inherited_one(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         inherited = _call_from(store, "Repo.run", "execute")
         own = _call_from(store, "Repo.run", "own")
@@ -213,7 +215,7 @@ def test_php_interface_is_not_where_the_body_comes_from(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Job.run", "execute")
     finally:
@@ -238,7 +240,7 @@ def test_java_test_under_another_source_root_reaches_the_ancestor(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "PetTests.name", "getName")
     finally:
@@ -257,7 +259,7 @@ def test_php_this_still_reaches_a_method_of_its_own_class(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Repo.run", "execute")
     finally:
@@ -294,7 +296,7 @@ JAVA_MODEL = {
 
 def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_path):
     store = _build(tmp_path, JAVA_MODEL)
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         inherited = _call_from(store, "Owner.addVisit", "getName")
         direct = _call_from(store, "Owner.addVisit", "addVisit")
@@ -310,6 +312,197 @@ def test_java_receiver_type_in_the_same_package_finds_the_inherited_method(tmp_p
     assert direct["target"] == f"{root}/src/owner/Pet.java::Pet.addVisit"
 
 
+def test_java_bare_call_uses_own_or_inherited_method(tmp_path):
+    store = _build(tmp_path, {
+        "Use.java": (
+            "package p;\n"
+            "import static p.Util.ping;\n"
+            "class Util { static void ping() {} }\n"
+            "class Use { void run() { ping(); } }\n"
+            "class Decoy { void signal() {} }\n"
+            "class Outer {\n"
+            "    void signal() {}\n"
+            "    class Inner { void relay() { signal(); } }\n"
+            "}\n"
+            "class Json { String write() { return \"json\"; } }\n"
+            "class Sink {\n"
+            "    String all() { return write(); }\n"
+            "    String write() { return \"sink\"; }\n"
+            "    String other(Json j) { return j.write(); }\n"
+            "    String expr() { return new Json().write(); }\n"
+            "}\n"
+            "class Tee extends Sink { String both() { return write(); } }\n"
+        ),
+    })
+    try:
+        for caller in ("Sink.all", "Tee.both"):
+            assert _call_from(store, caller, "write")["target"].endswith("::Sink.write")
+        assert _call_from(store, "Sink.other", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Sink.expr", "write")["target"].endswith("::Json.write")
+        assert _call_from(store, "Use.run", "ping")["target"].endswith("::Util.ping")
+        assert _call_from(store, "Outer.Inner.relay", "signal")["target"].endswith("::Outer.signal")
+    finally:
+        store.close()
+
+
+def test_java_inner_class_with_a_parent_still_calls_the_outer_method(tmp_path):
+    # An inner class that extends a library class (AsyncTask, a Swing adapter)
+    # or a base in this file still calls its outer class's method by name.
+    store = _build(tmp_path, {
+        "a/Act.java": (
+            "package a;\n"
+            "import android.os.AsyncTask;\n"
+            "class Decoy { void updateUi() {} }\n"
+            "class Base { void other() {} }\n"
+            "class Act {\n"
+            "    void updateUi() {}\n"
+            "    class Task extends AsyncTask { void work() { updateUi(); } }\n"
+            "    class Step extends Base { void work() { updateUi(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("Act.Task.work", "Act.Step.work"):
+            assert _call_from(store, caller, "updateUi")["target"].endswith("::Act.updateUi")
+    finally:
+        store.close()
+
+
+def test_swift_bare_call_uses_the_enclosing_type(tmp_path):
+    store = _build(tmp_path, {
+        "main.swift": (
+            "class Doc { func save() -> String { return \"doc\" } }\n"
+            "class Img {\n"
+            "    func done() -> String { return save() }\n"
+            "    func save() -> String { return \"img\" }\n"
+            "    func info() -> String { return label() }\n"
+            "}\n"
+            "class Icon: Img {\n"
+            "    func render() -> String { return save() }\n"
+            "    func subInfo() -> String { return label() }\n"
+            "}\n"
+            "func label() -> String { return \"label\" }\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "Img.done", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Icon.render", "save")["target"].endswith("::Img.save")
+        assert _call_from(store, "Img.info", "label")["target"].endswith("::label")
+        assert _call_from(store, "Icon.subInfo", "label")["target"].endswith("::label")
+    finally:
+        store.close()
+
+
+def test_java_bare_call_reaches_an_interface_default_method(tmp_path):
+    # The graph pass does not walk into interfaces, so the parser must pick
+    # the default method itself. A bare call to a method the outer class gets
+    # from a parent in this file finds it too.
+    store = _build(tmp_path, {
+        "p/S.java": (
+            "package p;\n"
+            "import javax.swing.AbstractAction;\n"
+            "class Decoy { void greet() {} void ping() {} }\n"
+            "interface P { default void greet() {} }\n"
+            "class S implements P { void run() { greet(); } }\n"
+            "class Outer {\n"
+            "    interface Q<T> { default void greet() {} }\n"
+            "    static class Base {}\n"
+            "    class Kid extends Base implements Q<String> { void run() { greet(); } }\n"
+            "}\n"
+            "class Root { void ping() {} }\n"
+            "class Mid extends Root {\n"
+            "    class Act extends AbstractAction { void go() { ping(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        assert _call_from(store, "S.run", "greet")["target"].endswith("::P.greet")
+        assert _call_from(store, "Outer.Kid.run", "greet")["target"].endswith(
+            "::Outer.Q.greet",
+        )
+        assert _call_from(store, "Mid.Act.go", "ping")["target"].endswith("::Root.ping")
+    finally:
+        store.close()
+
+
+def test_swift_bare_call_reaches_a_protocol_extension(tmp_path):
+    store = _build(tmp_path, {
+        "main.swift": (
+            "class Decoy { func greet() {} }\n"
+            "protocol P { }\n"
+            "extension P { func greet() {} }\n"
+            "struct S: P {\n"
+            "    func run() { greet() }\n"
+            "    func viaSelf() { self.greet() }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("S.run", "S.viaSelf"):
+            assert _call_from(store, caller, "greet")["target"].endswith("::P.greet")
+    finally:
+        store.close()
+
+
+def test_java_static_import_wins_in_a_class_with_a_parent(tmp_path):
+    # A parent, in this file or not, must not take a statically imported call.
+    store = _build(tmp_path, {
+        "p/Use.java": (
+            "package p;\n"
+            "import static p.Util.ping;\n"
+            "import android.app.Activity;\n"
+            "class Decoy { void ping() {} }\n"
+            "class Util { static void ping() {} }\n"
+            "class Base { void other() {} }\n"
+            "class Use extends Base { void run() { ping(); } }\n"
+            "class Job implements Runnable { public void run() { ping(); } }\n"
+            "class Screen extends Activity { void run() { ping(); } }\n"
+        ),
+        "p/Star.java": (
+            "package p;\n"
+            "import static p.Tools.*;\n"
+            "class Decoy2 { void ping() {} }\n"
+            "class Tools { static void ping() {} }\n"
+            "class Base2 {}\n"
+            "class Star extends Base2 { void run() { ping(); } }\n"
+        ),
+        "p/Outer.java": (
+            "package p;\n"
+            "import static p.Outer.Helpers.ping;\n"
+            "class Decoy3 { void ping() {} }\n"
+            "class Outer {\n"
+            "    static class Helpers { static void ping() {} }\n"
+            "    static class Base3 {}\n"
+            "    class Kid extends Base3 { void run() { ping(); } }\n"
+            "}\n"
+        ),
+    })
+    try:
+        for caller in ("Use.run", "Job.run", "Screen.run"):
+            assert _call_from(store, caller, "ping")["target"].endswith("Use.java::Util.ping")
+        assert _call_from(store, "Star.run", "ping")["target"].endswith("::Tools.ping")
+        assert _call_from(store, "Outer.Kid.run", "ping")["target"].endswith(
+            "::Outer.Helpers.ping",
+        )
+    finally:
+        store.close()
+
+
+def test_java_static_imports_read_from_the_file():
+    parser = CodeParser()
+    tree = parser._get_parser("java").parse(
+        b"package p;\n"
+        b"import static p.Util.ping;\n"
+        b"import static p.Outer.Helpers.*;\n"
+        b"import static java.util.Objects.requireNonNull;\n"
+        b"import static org.junit.Assert.*;\n"
+        b"import p.Other;\n"
+    )
+    members, on_demand = parser._java_static_imports(tree.root_node, "p")
+    assert members == {"ping": "Util", "requireNonNull": None}
+    assert on_demand == ("Outer.Helpers",)
+
+
 def test_java_this_call_reaches_the_ancestor(tmp_path):
     store = _build(tmp_path, {
         **JAVA_MODEL,
@@ -320,7 +513,7 @@ def test_java_this_call_reaches_the_ancestor(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "Cat.label", "getName")
     finally:
@@ -340,7 +533,7 @@ def test_a_test_through_a_subclass_is_a_test_of_the_ancestor(tmp_path):
             "        assert self.shared() == 1\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         mirrors = [
             row for row in _calls(store, "TESTED_BY")
@@ -390,7 +583,7 @@ def test_a_homonym_class_in_another_file_does_not_bind(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith(".run")]
         by_file = {row["source"].split("::")[0].rsplit("/", 1)[-1]: row for row in rows}
@@ -424,7 +617,7 @@ def test_same_package_class_that_is_not_an_ancestor_does_not_bind(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith("A.run")]
     finally:
@@ -708,7 +901,7 @@ def test_an_untyped_receiver_does_not_land_on_the_callers_own_method(tmp_path):
             "declare function make(): any;\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [row for row in _calls(store) if row["source"].endswith("Widget.equals")]
     finally:
@@ -731,7 +924,7 @@ def test_setting_aside_the_callers_own_method_does_not_crown_another(tmp_path):
             "}\n"
         ),
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         rows = [
             row for row in _calls(store)
@@ -788,6 +981,153 @@ def test_python_parent_outside_the_graph_stops_the_walk(tmp_path):
     assert row["target"] == "other"
 
 
+def test_python_instance_of_a_subclass_reaches_the_inherited_method(tmp_path):
+    """``manager.request()`` on a ``PoolManager()`` runs the base class's
+    ``request``; the receiver's own methods still bind to themselves. See: #1261"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n"
+            "    def urlopen(self, url):\n        return url\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n\n"
+            "def run():\n"
+            "    manager = PoolManager()\n"
+            "    manager.urlopen('/')\n"
+            "    return manager.request('/')\n\n\n"
+            "def typed(manager: PoolManager):\n"
+            "    return manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve().as_posix()
+    try:
+        inherited = _call_from(store, "use.py::run", "request")
+        own = _call_from(store, "use.py::run", "urlopen")
+        typed = _call_from(store, "use.py::typed", "request")
+    finally:
+        store.close()
+
+    assert inherited["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert inherited["tier"] == "INFERRED"
+    assert inherited["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+    assert own["target"] == f"{root}/net/pool.py::PoolManager.urlopen"
+    assert typed["target"] == inherited["target"]
+
+
+def test_python_instance_keeps_the_method_its_class_overrides(tmp_path):
+    """``child.ping()`` runs ``Child.ping`` when both ``Child`` and its base
+    declare ``ping``; the base's ``ping`` is never the answer. See: #1281"""
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Child(Base):\n    def ping(self):\n        return 2\n\n\n"
+            "def run():\n    child = Child()\n    return child.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve().as_posix()
+    try:
+        row = _call_from(store, "tree.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/tree.py::Child.ping"
+    assert "inherited_through" not in row["extra"]
+
+
+def test_python_module_level_instance_reaches_the_inherited_method(tmp_path):
+    """A call outside any function has the file as its caller, which has no
+    language of its own; it still reaches the inherited method. See: #1281"""
+    store = _build(tmp_path, {
+        "net/pool.py": (
+            "class RequestMethods:\n    def request(self, url):\n        return url\n\n\n"
+            "class PoolManager(RequestMethods):\n    pass\n"
+        ),
+        "use.py": (
+            "from net.pool import PoolManager\n\n"
+            "manager = PoolManager()\n"
+            "manager.request('/')\n"
+        ),
+    })
+    root = tmp_path.resolve().as_posix()
+    try:
+        row = _call_from(store, "use.py", "request")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/net/pool.py::RequestMethods.request"
+    assert row["extra"]["inherited_through"] == f"{root}/net/pool.py::PoolManager"
+
+
+def test_python_instance_with_two_declaring_parents_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "tree.py": (
+            "class A:\n    def m(self):\n        return 0\n\n\n"
+            "class B:\n    def m(self):\n        return 1\n\n\n"
+            "class C(A, B):\n    pass\n\n\n"
+            "def run():\n    c = C()\n    return c.m()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "tree.py::run", "m")
+    finally:
+        store.close()
+
+    assert row["target"] == "m"
+    assert row["tier"] == "UNRESOLVED"
+
+
+def test_python_instance_whose_base_is_outside_the_graph_does_not_bind(tmp_path):
+    store = _build(tmp_path, {
+        "base.py": "class Base:\n    def other(self):\n        return 1\n",
+        "child.py": (
+            "from base import Base\n"
+            "from somewhere import Mixin\n\n\n"
+            "class Child(Base, Mixin):\n    pass\n\n\n"
+            "def run():\n    child = Child()\n    return child.other()\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "child.py::run", "other")
+    finally:
+        store.close()
+
+    # Mixin may declare ``other`` too, and Python would look there first.
+    assert row["target"] == "other"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "from lib import x\n\n\ndef build():\n    return x.Foo()\n",
+        "from lib.x import make\n\n\ndef build():\n    return make()\n",
+    ],
+    ids=["dotted-constructor", "return-annotation"],
+)
+def test_python_instance_of_a_same_named_class_keeps_its_own_method(tmp_path, setup):
+    """A local ``Foo`` must not take a call away from the imported ``Foo``."""
+    head, _, body = setup.partition("\n\n\ndef build():\n    return ")
+    store = _build(tmp_path, {
+        "lib/x.py": (
+            "class Foo:\n    def ping(self):\n        return 2\n\n\n"
+            "def make() -> Foo:\n    return Foo()\n"
+        ),
+        "use.py": (
+            f"{head}\n\n\n"
+            "class Base:\n    def ping(self):\n        return 1\n\n\n"
+            "class Foo(Base):\n    pass\n\n\n"
+            f"def run():\n    s = {body.strip()}\n    return s.ping()\n"
+        ),
+    })
+    root = tmp_path.resolve().as_posix()
+    try:
+        row = _call_from(store, "use.py::run", "ping")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/lib/x.py::Foo.ping"
+
+
 # -- Updates, cost and other readers -------------------------------------------
 
 
@@ -830,9 +1170,11 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     """E -> D -> C -> B -> A. B gains ``m`` and loses it again, and only b.ts
     is parsed each time; e.ts's call follows, and equals a fresh build."""
     root = (tmp_path / "repo").resolve()
+    # Names in the graph use forward slashes on every system, Windows too.
+    ident = root.as_posix()
     store = _build(root, CHAIN)
     try:
-        assert _call_from(store, "E.run", "m")["target"] == f"{root}/a.ts::A.m"
+        assert _call_from(store, "E.run", "m")["target"] == f"{ident}/a.ts::A.m"
 
         _write(root, {"b.ts": (
             "import { A } from './a';\n\n"
@@ -840,7 +1182,7 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
         )})
         _parse_into(store, root, "b.ts")
         run_post_processing(store)
-        assert _call_from(store, "E.run", "m")["target"] == f"{root}/b.ts::B.m"
+        assert _call_from(store, "E.run", "m")["target"] == f"{ident}/b.ts::B.m"
         updated = _snapshot(store)
     finally:
         store.close()
@@ -854,7 +1196,7 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     finally:
         fresh.close()
     assert [row[1:] for row in updated] == [
-        tuple(part.replace(str(fresh_root.resolve()), str(root)) if isinstance(part, str)
+        tuple(part.replace(fresh_root.resolve().as_posix(), ident) if isinstance(part, str)
               else part for part in row[1:])
         for row in rebuilt
     ]
@@ -871,17 +1213,18 @@ def test_an_update_moves_the_call_as_a_rebuild_would(tmp_path):
     # Nothing declares ``m`` now: back to what a fresh parse and the settle
     # pass write, and labelled so.
     assert row["target"] == "m"
-    assert row["extra"]["claimed_endpoint"] == f"{root}/e.ts::E.m"
+    assert row["extra"]["claimed_endpoint"] == f"{ident}/e.ts::E.m"
     assert "inherited_endpoint" not in row["extra"]
     assert row["tier"] == "UNRESOLVED"
 
 
 def test_a_settled_call_is_taken_up_once_the_ancestor_appears(tmp_path):
     root = tmp_path.resolve()
+    ident = root.as_posix()
     store = _build(root, {**CHAIN, "a.ts": "export class A {\n}\n"})
     try:
         settled = _call_from(store, "E.run", "m")
-        assert settled["extra"]["claimed_endpoint"] == f"{root}/e.ts::E.m"
+        assert settled["extra"]["claimed_endpoint"] == f"{ident}/e.ts::E.m"
 
         _write(root, {"a.ts": CHAIN["a.ts"]})
         _parse_into(store, root, "a.ts")
@@ -890,7 +1233,7 @@ def test_a_settled_call_is_taken_up_once_the_ancestor_appears(tmp_path):
     finally:
         store.close()
 
-    assert row["target"] == f"{root}/a.ts::A.m"
+    assert row["target"] == f"{ident}/a.ts::A.m"
     assert "claimed_endpoint" not in row["extra"]
 
 
@@ -923,7 +1266,7 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
         "util.py": "from base import Base\n\n\nclass Util(Base):\n    pass\n",
         "app.py": "from util import Util\n\n\ndef run():\n    return Util.make()\n",
     })
-    root = tmp_path.resolve()
+    root = tmp_path.resolve().as_posix()
     try:
         row = _call_from(store, "app.py::run", "make")
         dead = {node["name"] for node in find_dead_code(store)}
