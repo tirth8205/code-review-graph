@@ -207,6 +207,10 @@
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
   pick this up in a graph you already have.
+- Elixir impact now follows module directives and calls such as `Money.round()`
+  across files. ExUnit tests calling a public function appear in `tests_for`.
+  Dead-code checks recognize captures, public macros and `__MODULE__` aliases.
+  Run `update` once to pick this up in an existing graph (#1322).
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.

@@ -11,7 +11,7 @@ rebuild without that file would produce:
 
 ``forget_files`` therefore removes the files, re-parses the surviving referrers
 so their cross-file edges are re-derived exactly as a build would, re-runs the
-repository-wide Python import resolver and shared post-processing pipeline
+repository-wide Python import and Elixir module resolvers and shared post-processing pipeline
 (which fully recomputes flows, communities, signatures, and FTS and re-resolves
 bare endpoints), and purges embedding vectors whose node is gone. The result is
 equivalent to building the graph without the forgotten files.
@@ -99,6 +99,7 @@ def forget_files(
         A summary dict with the forgotten files, the referrer files that were
         re-parsed, and the number of orphaned embedding vectors purged.
     """
+    from .elixir_resolver import resolve_elixir_modules
     from .parser import CodeParser
     from .postprocessing import run_post_processing
     from .python_resolver import resolve_python_imports
@@ -173,6 +174,13 @@ def forget_files(
         resolve_python_imports(store)
     except Exception as exc:  # noqa: BLE001 - resolver failure is non-fatal
         logger.warning("Python import resolver failed after forget: %s", exc)
+
+    #    A re-parsed Elixir referrer links only calls inside its own file, so
+    #    bind its module names to the files still in the graph (#1385).
+    try:
+        resolve_elixir_modules(store)
+    except Exception as exc:  # noqa: BLE001 - resolver failure is non-fatal
+        logger.warning("Elixir module resolver failed after forget: %s", exc)
 
     #    Re-parsed C#, PHP and Rust referrers hold raw scoped calls again, even
     #    for same-file targets, so bind them the way a build does (#964).

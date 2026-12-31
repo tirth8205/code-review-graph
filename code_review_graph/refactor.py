@@ -2081,14 +2081,17 @@ def find_dead_code(
         f"WHEN instr(e.extra, '\"{INHERITED_ENDPOINT_KEY}\"') AND json_valid(e.extra) "
         f"THEN json_extract(e.extra, '$.{INHERITED_ENDPOINT_KEY}') END, "
         f"CASE WHEN instr(e.extra, '\"{INHERITED_THROUGH_KEY}\"') AND json_valid(e.extra) "
-        f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END "
+        f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END, "
+        "CASE WHEN e.kind = 'CALLS' AND instr(e.extra, '\"elixir_function\"') "
+        "AND instr(e.target_qualified, '::') = 0 AND json_valid(e.extra) "
+        "THEN json_extract(e.extra, '$.elixir_function') END "
         "FROM edges e LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
         "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES') "
         # A doc that names a symbol does not run it, so it keeps nothing alive.
         "AND NOT (e.kind = 'REFERENCES' AND instr(e.extra, ?) > 0)",
         (f'"{DOC_CITE_KEY}"',),
     ):
-        edge_kind, source, target, file_path, language, claimed, through = row
+        edge_kind, source, target, file_path, language, claimed, through, elixir_function = row
         # The class hierarchy and import graph describe the code, not its use,
         # so a story still counts here. Only liveness evidence skips stories.
         if edge_kind == "INHERITS":
@@ -2103,6 +2106,13 @@ def find_dead_code(
             bare_files_by_language.setdefault((edge_kind, target, language), set()).add(file_path)
             bare_files_all.setdefault((edge_kind, target), set()).add(file_path)
         if edge_kind == "CALLS":
+            # An unbound Mod.fun still provides the old bare-name evidence
+            # for liveness, without claiming a direct edge to a declaration.
+            if isinstance(elixir_function, str) and elixir_function:
+                bare_files_by_language.setdefault(
+                    (edge_kind, elixir_function, language), set(),
+                ).add(file_path)
+                bare_files_all.setdefault((edge_kind, elixir_function), set()).add(file_path)
             # ``Util.make()`` with ``make`` inherited names no node, so its
             # target went back to ``make``, or on to ``Base.make`` when the
             # graph knows the ancestor. It still shows ``Util`` is in use.
