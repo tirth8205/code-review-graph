@@ -23,6 +23,7 @@ import pytest
 
 from code_review_graph.changes import (
     DiffRanges,
+    _old_side_ref,
     _parse_unified_diff,
     analyze_changes,
 )
@@ -438,6 +439,22 @@ def test_scoping_a_diff_keeps_the_marks_of_the_kept_files(make_repo, monkeypatch
     )
     assert seen and seen[0] is not None
     assert seen[0].additions_only == {normalize_file_path(repo / "two.py")}
+
+
+def test_old_side_ref_does_not_guess_between_two_merge_bases(make_repo):
+    repo, _ = make_repo({"lib.py": "x = 1\n"})
+    # Each tip merges the first commit on the opposite branch. Both first
+    # commits are then equally good merge bases for the three-dot diff.
+    _git(repo, "checkout", "-q", "-b", "left")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "left change")
+    _git(repo, "checkout", "-q", "-b", "right", "HEAD^")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "right change")
+    _git(repo, "merge", "-q", "--no-edit", "-s", "ours", "left")
+    _git(repo, "checkout", "-q", "left")
+    _git(repo, "merge", "-q", "--no-edit", "-s", "ours", "right^1")
+
+    assert _old_side_ref(str(repo), "left...right") == ""
+    assert _old_side_ref(str(repo), "left..right")  # the left endpoint is unambiguous
 
 
 @pytest.mark.parametrize(
