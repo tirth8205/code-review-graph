@@ -24,6 +24,7 @@ from code_review_graph.changes import (
     clear_churn_cache,
     compute_file_churn,
     compute_file_churn_with_status,
+    review_churn_counts,
 )
 from code_review_graph.graph import GraphStore, NodeInfo
 from code_review_graph.tools.context import get_minimal_context
@@ -78,6 +79,24 @@ def _seeded_graph(root: Path) -> None:
             language="python",
         ))
         store.commit()
+
+
+def test_churn_is_counted_when_the_root_is_a_subfolder(tmp_path):
+    """Commit counts use the paths the graph of the subfolder stores."""
+    repo = tmp_path / "repo"
+    service = repo / "svc"
+    service.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    for value in (1, 2):
+        (service / "app.py").write_text(f"a = {value}\n", encoding="utf-8")
+        (repo / "outside.py").write_text(f"b = {value}\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", f"c{value}")
+
+    assert compute_file_churn(str(service)) == {"app.py": 2}
+    counts, status = review_churn_counts(str(service), include_churn=True)
+    assert status == changes_mod.CHURN_OK
+    assert counts == {"app.py": 2, (service / "app.py").as_posix(): 2}
 
 
 class TestChurnCache:

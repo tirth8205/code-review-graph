@@ -613,7 +613,8 @@ exit `75` (`EX_TEMPFAIL`).
 ## Large repositories
 
 - The first `build` parses every file. Later `update` runs parse only changed
-  files and their dependents.
+  files, and their dependents when the edit is one they can see. An edit inside
+  a function is not, in Python, JavaScript, TypeScript, Go and Rust.
 - Files go to the parse workers in chunks of up to 20, with at most two chunks
   waiting per worker, so memory stays flat however big the repository is.
   Releases before 2.4.0.1 sent every file at once and could run out of memory
@@ -665,6 +666,12 @@ exit `75` (`EX_TEMPFAIL`).
   `Warning: no source files found under <root>. Is this the project root?`
   on stderr. Run it from the project root, or pass `--repo`.
 - Look for a parse warning (next entry) after `update`.
+- `Skipping unavailable tree-sitter parser for <language>` means that the run
+  parsed no file of that language. A build leaves them out; an update and
+  `watch` keep what the graph holds for them. If it says the parser `did not
+  load within 20 seconds` (or the limit you set), the machine was probably
+  busy: run `build` again, or set `CRG_PARSER_LOAD_TIMEOUT_SECONDS` to a longer
+  limit.
 - After upgrading to 2.4.0, run `code-review-graph build` once. `update` parses
   only changed files, so files of the new types (HTML, XSLT, Liquid, JSON,
   plain YAML, `.cjs` and `.kts`) that have not changed since reach the graph
@@ -755,6 +762,7 @@ and exits 1, instead of raising a SQLite traceback:
 
 ```
 Error: the graph database at <path> is unreadable (file is not a database). Run `code-review-graph build` to rebuild it from scratch.
+Error: the graph database is damaged (database disk image is malformed). Run `code-review-graph build` to rebuild it from scratch.
 Error: <path> is a SQLite database but not a code-review-graph graph (it holds invoices). Point --data-dir somewhere else, or delete the file and run `code-review-graph build`.
 Error: the graph database at <path> was written by a newer code-review-graph (schema v99; this build understands v15). This is code-review-graph <version> at <dir>. Upgrade this copy, or delete the file and run `code-review-graph build`. Your MCP entry and hooks may run a different copy: `code-review-graph doctor` lists each one and its version.
 Error: the graph at <path> was built for a different repository root: none of its 12 file(s), such as /other/repo/lib.py, are under /this/repo. Run `code-review-graph build` here, or point --repo at the root it was built for.
@@ -770,7 +778,12 @@ question with the other repository's symbols and paths.
 file, including a valid SQLite file whose tables are the wrong shape) `build`
 discards the unusable database and its `-wal`/`-shm` sidecars itself, and
 logs one warning saying so; this is what lets the GitHub Action recover from
-a restored cache without anyone clearing it by hand. The others are never
+a restored cache without anyone clearing it by hand. A file can also open
+and be damaged further in, because SQLite reads a page only when it needs it;
+that is the second line. `build` then discards it and starts over once, and
+`update` and every other command only report it and leave the file alone. If
+`build` meets damage again after starting over, it names the file: stop every
+process that uses it, delete it, and run `build` again. The others are never
 discarded for you, because deleting somebody else's SQLite file, or a graph
 this build is merely too old to read, is not a recovery: delete the file
 yourself, or point `--repo` / `--data-dir` at the pair that belongs together.
