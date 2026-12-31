@@ -329,7 +329,7 @@ def test_multi_worktree_child_ignores_modules_in_its_worktree(tmp_path, monkeypa
         raise _StartedError
 
     router = SimpleNamespace(
-        authorizer=SimpleNamespace(authorize=Path, root_named=True),
+        authorizer=SimpleNamespace(authorize=Path, root_named=True, trusts=lambda root: True),
         tools=None,
         auto_watch=False,
         initialize_params=None,
