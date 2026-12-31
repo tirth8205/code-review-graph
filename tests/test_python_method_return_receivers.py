@@ -981,6 +981,53 @@ def test_a_dotted_parameter_keeps_its_link_when_the_package_is_hard_to_place(
     }
 
 
+@pytest.mark.parametrize(
+    ("imports", "annotation"),
+    [
+        ("from pkg import shapes\nfrom pkg.shapes import Task\n", "shapes.Task"),
+        ("import pkg.shapes\nfrom pkg.shapes import Task\n", "pkg.shapes.Task"),
+    ],
+    ids=["from-import", "plain-import"],
+)
+def test_a_dotted_parameter_keeps_its_link_beside_an_import_of_the_same_class(
+    tmp_path, imports, annotation,
+):
+    """``from pkg.shapes import Task`` is the ``Task`` of ``shapes.Task`` (#1318)."""
+    _write(tmp_path, {
+        "src/pkg/__init__.py": "",
+        "src/pkg/shapes.py": _SHAPES,
+        "tests/test_runner.py": (
+            f"{imports}\n\n"
+            f"def stop(task: {annotation}):\n"
+            "    return task.cancel()\n"
+        ),
+    })
+    _build(tmp_path)
+    assert _callers(
+        tmp_path, _qn(tmp_path, "src/pkg/shapes.py", "Task.cancel"),
+        resolution="direct",
+    ) == {"stop"}
+
+
+def test_a_dotted_parameter_is_not_another_class_imported_by_that_name(tmp_path):
+    """``Task`` from another module does not answer for ``shapes.Task`` (#1318)."""
+    _write(tmp_path, {
+        "src/pkg/__init__.py": "",
+        "src/pkg/shapes.py": _SHAPES,
+        "other.py": _SHAPES,
+        "tests/test_runner.py": (
+            "from other import Task\n"
+            "from pkg import shapes\n\n\n"
+            "def stop(task: shapes.Task):\n"
+            "    return task.cancel()\n"
+        ),
+    })
+    _build(tmp_path)
+    assert not _callers(
+        tmp_path, _qn(tmp_path, "other.py", "Task.cancel"), resolution="direct",
+    )
+
+
 def test_a_dotted_variable_annotation_is_read_as_a_parameter_is(tmp_path):
     package = tmp_path / "pkg"
     package.mkdir()
@@ -1139,12 +1186,10 @@ def test_a_dotted_annotation_follows_a_star_or_alias_re_export(tmp_path, init):
         "use.py": _USE_PKG_TASK,
     })
     _build(tmp_path)
-    assert _callers(tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel")) == {
-        "stop", "stop_variable",
-    }
-    assert not _callers(
-        tmp_path, _qn(tmp_path, "other/tasks.py", "Task.cancel"), resolution="direct",
-    )
+    assert _callers(
+        tmp_path, _qn(tmp_path, "pkg/shapes.py", "Task.cancel"), resolution="direct",
+    ) == {"stop", "stop_variable"}
+    assert not _callers(tmp_path, _qn(tmp_path, "other/tasks.py", "Task.cancel"))
 
 
 def test_a_dotted_parameter_keeps_its_name_when_the_package_makes_it_lazily(

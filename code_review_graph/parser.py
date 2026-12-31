@@ -11754,6 +11754,12 @@ class CodeParser:
             )
             if definition is not None:
                 return "class", _python_qualified_class_identity(*definition)
+        # ``from pkg.shapes import Task`` beside ``shapes.Task`` is the same
+        # class, so that import does not stand in the way of the last name.
+        imported_elsewhere = type_name in context.imported_names and (
+            context.import_paths.get(type_name)
+            != {f"{path}.{rest}" for path in context.import_paths.get(root, ())}
+        )
         if not modules:
             # An import from outside the repository is no class of it.
             if "." in rest and context.import_paths.get(root) != {root}:
@@ -11764,7 +11770,7 @@ class CodeParser:
                 unplaced_by_name
                 and root not in sys.stdlib_module_names
                 and type_name not in context.class_names
-                and type_name not in context.imported_names
+                and not imported_elsewhere
             ):
                 return "class", type_name
             return "unknown", ""
@@ -11784,7 +11790,7 @@ class CodeParser:
             if (
                 unplaced_by_name
                 and type_name not in context.class_names
-                and type_name not in context.imported_names
+                and not imported_elsewhere
             ):
                 return "class", type_name
             return "unknown", ""
