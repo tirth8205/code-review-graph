@@ -8244,6 +8244,20 @@ class CodeParser:
                 create_byte = None
         return procedures, body_ends
 
+    @classmethod
+    def _sql_procedure_headers(
+        cls, text: str, procedures: dict[int, _DollarProcedure], body_ends: dict[int, int],
+    ) -> Iterator[tuple[int, int, str]]:
+        """Interleave recovered procedures with fallback headers outside quoted bodies."""
+        offset = 0
+        for start in (*body_ends, len(text)):
+            for match in cls._SQL_PROC_RE.finditer(text, offset, start):
+                yield match.start(), match.end(), match.group(1).rsplit(".", 1)[-1]
+            if start in procedures:
+                proc = procedures[start]
+                yield start, proc.arguments, proc.name
+            offset = body_ends.get(start, start)
+
     def _parse_sql(
         self, path: Path, source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -8379,19 +8393,9 @@ class CodeParser:
             if n.kind == "Function" and n.extra.get("sql_kind") == "function"
         }
 
-        # Keep the existing dialect fallback outside known dollar-quoted
-        # routines. A CREATE in a body comment or string is not a declaration.
-        def procedure_headers() -> Iterator[tuple[int, int, str]]:
-            offset = 0
-            for start in (*body_ends, len(clean_text)):
-                for match in self._SQL_PROC_RE.finditer(clean_text, offset, start):
-                    yield match.start(), match.end(), match.group(1).rsplit(".", 1)[-1]
-                if start in dollar_procedures:
-                    proc = dollar_procedures[start]
-                    yield start, proc.arguments, proc.name
-                offset = body_ends.get(start, start)
-
-        for start, arguments, name in procedure_headers():
+        for start, arguments, name in self._sql_procedure_headers(
+            clean_text, dollar_procedures, body_ends,
+        ):
             line = line_at(start)
             qualified = f"{file_path_str}::{name}"
             line_end = line
