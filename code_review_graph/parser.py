@@ -2086,6 +2086,10 @@ _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
+#: ``Outer.Inner``: a Java class, or a class nested in one, by name alone.
+_JAVA_CLASS_PATH = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)*")
+#: ``RED``, ``INSTANCE``: a name in capitals, the way a constant is written.
+_CONSTANT_NAME = re.compile(r"[A-Z][A-Z0-9_$]*")
 #: The start of a dotted type name in an annotation, in any script.
 _TYPE_PATH_START = re.compile(r"[\"']?([^\W\d][\w.]*)")
 #: More of a dotted type name, after a combining mark.
@@ -19214,15 +19218,12 @@ class CodeParser:
                     # In PHP, ``$this->service->run()`` inside a test named
                     # ``run`` was bound to that test itself (#850).
                     call_extra["receiver_form"] = "expression"
-                elif (
-                    method_name
-                    and language == "java"
-                    and self._java_expression_receiver(child)
-                    and self._is_test_path(file_path)
-                ):
-                    # The same, for a Java test, where a wrong match is a false
-                    # claim of coverage. Production calls keep their old path.
-                    call_extra["receiver_form"] = "expression"
+                elif method_name and language in ("java", "javascript", "typescript", "tsx"):
+                    call_extra.update(
+                        self._expression_receiver_extra(
+                            child, language, file_path, import_map or {}, defined_names or set(),
+                        ),
+                    )
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
@@ -19309,6 +19310,24 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
+            elif call_extra.get("receiver_form") == "expression" and "receiver_type" in call_extra:
+                receiver_type = call_extra["receiver_type"]
+                if "::" in receiver_type:
+                    # The namespace import already identified the exported class.
+                    resolved = f"{receiver_type}.{call_name}"
+                elif "." in receiver_type:
+                    # Resolve Java packages and nested classes by their full path
+                    # once every file is in the graph.
+                    resolved = None
+                else:
+                    resolved = self._resolve_typed_method_target(
+                        receiver_type, call_name, file_path, language,
+                        import_map or {}, defined_names or set(),
+                    )
+                call_extra["receiver_resolution"] = (
+                    "typed_receiver" if resolved else "typed_receiver_unresolved"
+                )
+                target = resolved or call_name
             elif receiver_name or call_extra.get("receiver_form") == "expression":
                 target = call_name
             elif language == "python" and enclosing_class and (
@@ -20864,22 +20883,75 @@ class CodeParser:
         owner = receiver.child_by_field_name("object")
         return owner is not None and owner.type == "this"
 
-    @classmethod
-    def _java_expression_receiver(cls, node) -> bool:
-        """Whether a Java call is made on an expression with no name or type.
+    def _expression_receiver_extra(
+        self, node, language: str, file_path: str,
+        import_map: dict[str, str], defined_names: set[str],
+    ) -> dict:
+        """Keep unnamed Java and JS/TS receivers out of bare-name lookup (#1370).
 
-        ``items.stream().count()`` and ``"x".length()`` say nothing about which
-        class answers them. ``new Cart().total()`` and ``this.x()`` do.
+        A direct construction supplies a class. A literal, chained call or
+        subscript alone says nothing about which class owns the method.
+        Java can name a class in a dotted receiver too: ``Outer.Inner.make()``,
+        ``new Outer.Inner().run()``, ``Outer.this.run()``, ``Face.super.run()``.
+        A constant such as ``Color.RED`` or ``Config.INSTANCE`` is not a class,
+        so its call keeps the path it had before.
         """
-        if node.type != "method_invocation":
-            return False
-        receiver = node.child_by_field_name("object")
-        return (
-            receiver is not None
-            and receiver.type
-            not in ("identifier", "this", "super", "object_creation_expression")
-            and not cls._java_this_field_call(node)
-        )
+        callee = node if language == "java" else node.child_by_field_name("function")
+        if callee is None or callee.type not in ("method_invocation", "member_expression"):
+            return {}
+        obj = callee.child_by_field_name("object")
+        if obj is None or obj.type in ("identifier", "this", "super"):
+            return {}
+        if obj.type in ("field_access", "member_expression"):
+            last = obj.child_by_field_name("field" if language == "java" else "property")
+            if last is not None and _CONSTANT_NAME.fullmatch(
+                last.text.decode("utf-8", errors="replace"),
+            ):
+                # ``Color.RED.describe()``: the constant's class is not written
+                # here. A lookup by name found it before, and still does. A Java
+                # test makes no such guess, as before.
+                if language == "java" and self._is_test_path(file_path):
+                    return {"receiver_form": "expression"}
+                return {}
+        class_node = None
+        if obj.type in ("object_creation_expression", "new_expression"):
+            class_node = obj.child_by_field_name("type" if language == "java" else "constructor")
+            if class_node is not None and class_node.type == "generic_type":
+                # Both new Box<T>() and new Box<>() construct Box.
+                class_node = next((
+                    part for part in class_node.named_children
+                    if part.type in ("type_identifier", "scoped_type_identifier")
+                ), None)
+            if class_node is not None and class_node.type == "member_expression":
+                # Reuse the constructor's import evidence. A bare lookup for
+                # new lib.Foo().bar() can otherwise pick a local Other.bar.
+                owner = self._resolve_js_constructor_target(
+                    obj, file_path, language, import_map, defined_names,
+                )
+                if owner:
+                    return {"receiver_form": "expression", "receiver_type": owner}
+            if class_node is not None and class_node.type not in (
+                "identifier", "type_identifier", "scoped_type_identifier",
+            ):
+                class_node = None
+        elif language == "java" and obj.type == "field_access":
+            last = obj.child_by_field_name("field")
+            qualified_self = last is not None and last.type in ("this", "super")
+            class_node = obj.child_by_field_name("object") if qualified_self else obj
+        if class_node is not None:
+            class_name = class_node.text.decode("utf-8", errors="replace")
+            if language == "java" and _java_package_qualified_type(class_name) == class_name:
+                # When the exact package is absent, callers_of must not fall
+                # back to a different class with the same short name.
+                return {
+                    "receiver_form": "expression", "receiver_type": class_name,
+                    "receiver_binding": "class", "receiver_class": class_name,
+                }
+            if class_node.type in ("identifier", "type_identifier") or (
+                language == "java" and _JAVA_CLASS_PATH.fullmatch(class_name)
+            ):
+                return {"receiver_form": "expression", "receiver_type": class_name}
+        return {"receiver_form": "expression", "receiver_binding": "unknown"}
 
     def _extract_jsx_component_call(
         self,

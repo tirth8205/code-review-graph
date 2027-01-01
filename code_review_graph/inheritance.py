@@ -195,6 +195,18 @@ class InheritanceIndex:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
         candidates = self._by_name.get(name, [])
+        head, _, rest = text.partition(".")
+        class_path = language == "java" and bool(rest) and head[:1].isupper()
+        if language == "java" and rest and not class_path:
+            # A fully qualified name takes precedence over a local class or import.
+            return self._java_fqcn.get(text)
+        if class_path:
+            # ``Outer.Inner`` is the ``Inner`` declared in an ``Outer``; a
+            # top-level ``Inner`` is another class.
+            candidates = [
+                c for c in candidates
+                if f".{c.rpartition('::')[2]}".endswith(f".{text}")
+            ]
         if not candidates:
             return None
         if namespace:
@@ -218,10 +230,10 @@ class InheritanceIndex:
         same_file = [c for c in candidates if self._classes[c][1] == context_file]
         if same_file:
             return self._only(same_file)
-        full_name = self._raw_imports.get(context_file, {}).get(name)
+        full_name = self._raw_imports.get(context_file, {}).get(head if class_path else name)
         if full_name is not None and language == "java":
             # None when the class is outside the graph (``java.util.Date``).
-            return self._java_fqcn.get(full_name)
+            return self._java_fqcn.get(f"{full_name}.{rest}" if class_path else full_name)
         if full_name is not None and language == "php":
             return self._php_fqn.get(full_name.strip("\\"))
         imported_files = self._imports.get(context_file, set())
