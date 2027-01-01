@@ -9707,13 +9707,14 @@ class CodeParser:
 
     _TYPED_CALL_LANGUAGES = frozenset({
         "python", "kotlin", "java", "javascript", "typescript", "tsx", "php",
-        "csharp",
+        "csharp", "swift",
     })
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
-    # package needs no import. The graph-wide resolver finds the class.
+    # package and a Swift type in the same target need no import. The
+    # graph-wide resolver finds the class.
     _UNRESOLVED_TYPE_LANGUAGES = frozenset({
-        "java", "kotlin", "javascript", "typescript", "tsx",
+        "java", "kotlin", "javascript", "typescript", "tsx", "swift",
     })
     _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type", "type"})
     _NON_RECEIVER_TYPE_NAMES = frozenset({
@@ -9759,6 +9760,7 @@ class CodeParser:
             "tsx": {"statement_block"},
             "php": {"compound_statement"},
             "csharp": {"block"},
+            "swift": {"statements"},
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
@@ -10018,6 +10020,7 @@ class CodeParser:
             "typescript": {"required_parameter", "optional_parameter"},
             "tsx": {"required_parameter", "optional_parameter"},
             "csharp": {"parameter"},
+            "swift": {"parameter"},
         }.get(language, set())
 
         stop_types = set(self._function_types.get(language, []))
@@ -10108,6 +10111,43 @@ class CodeParser:
                 None,
             )
             self._store_typed_binding(result, name_node, type_node)
+
+        elif language == "swift" and node.type == "parameter":
+            name_node = node.child_by_field_name("name")
+            type_node = next(
+                (
+                    child for child in node.named_children
+                    if child.type in ("user_type", "optional_type")
+                ),
+                None,
+            )
+            type_name = self._swift_type_name(type_node)
+            if name_node is not None and name_node.type == "simple_identifier" and type_name:
+                result[name_node.text.decode("utf-8", errors="replace")] = type_name
+
+        elif language == "swift" and node.type == "property_declaration":
+            pattern = node.child_by_field_name("name")
+            annotation = next(
+                (
+                    child for child in node.named_children
+                    if child.type == "type_annotation"
+                ),
+                None,
+            )
+            identifier = (
+                next(
+                    (
+                        child for child in pattern.named_children
+                        if child.type == "simple_identifier"
+                    ),
+                    None,
+                )
+                if pattern is not None
+                else None
+            )
+            type_name = self._swift_type_name(annotation)
+            if identifier is not None and type_name:
+                result[identifier.text.decode("utf-8", errors="replace")] = type_name
 
         elif language == "java" and node.type in (
             "formal_parameter", "spread_parameter",
@@ -10251,6 +10291,27 @@ class CodeParser:
                     result[name] = _PhpContainerBinding(looked_up)
 
         return result
+
+    @classmethod
+    def _swift_type_name(cls, type_node) -> str:
+        """The type a Swift parameter or property annotation names, if simple.
+
+        ``Img`` and ``Img?`` name ``Img``. A qualified name such as
+        ``Other.Img``, a collection such as ``[Img]``, or an inferred type
+        names no receiver class this file can attribute: the call stays bare.
+        """
+        if type_node is None:
+            return ""
+        if type_node.type == "type_annotation":
+            type_node = type_node.child_by_field_name("name")
+        if type_node is not None and type_node.type == "optional_type":
+            type_node = type_node.child_by_field_name("wrapped")
+        if type_node is None or type_node.type != "user_type":
+            return ""
+        if any(child.type == "." for child in type_node.children):
+            return ""
+        annotation = type_node.text.decode("utf-8", errors="replace")
+        return cls._base_type_name(annotation) or ""
 
     @staticmethod
     def _php_assigned_variables(node) -> set[str]:
@@ -19586,6 +19647,30 @@ class CodeParser:
             callee = node.children[0]
         if callee is None:
             return None, None
+
+        if language == "swift" and callee.type == "navigation_expression":
+            # ``image.save()`` names its receiver; ``self.flush()`` keeps the
+            # unqualified-method path, and a chained or constructed receiver
+            # keeps only the method name.
+            target = callee.child_by_field_name("target")
+            method = None
+            for child in callee.children:
+                if child.type != "navigation_suffix":
+                    continue
+                method = next(
+                    (
+                        part.text.decode("utf-8", errors="replace")
+                        for part in child.children
+                        if part.type == "simple_identifier"
+                    ),
+                    None,
+                )
+            receiver = (
+                target.text.decode("utf-8", errors="replace")
+                if target is not None and target.type == "simple_identifier"
+                else None
+            )
+            return receiver, method
 
         if language == "kotlin" and callee.type == "navigation_expression":
             receiver = next(

@@ -12,7 +12,8 @@ This index answers both questions from the stored graph:
   files may each declare a ``Widget``.
 * A name in an ``extends`` clause, or a declared receiver type, means a class
   only when the file says which one: the same file, a file it imports, a Java
-  ``java_type`` or same-package class, or a PHP class in the same namespace.
+  ``java_type`` or same-package class, a PHP class in the same namespace, or a
+  Swift type in another file of the same target.
 * An inherited method is the nearest one up the superclass chain. Where a class
   has more than one parent that could hold code (Python), it must be the only
   declaration among all ancestors, so no lookup order can pick another. A
@@ -68,6 +69,24 @@ def _strip_type(raw: str) -> str:
     return text.strip()
 
 
+def _swift_module(file_path: str) -> str:
+    """The Swift target a file's path places it in, or ``""`` when unknown.
+
+    Swift needs no import for a type declared in another file of the same
+    target. SwiftPM keeps each target's sources in ``Sources/<Target>`` and
+    each test target's in ``Tests/<Target>``. Two different target
+    directories are two modules. Files outside that layout (a graph built on
+    a single target directory, or an Xcode project with its own groups) share
+    the empty module, so the graph built over them is treated as one module.
+    """
+    parts = file_path.replace("\\", "/").split("/")
+    module = ""
+    for index, part in enumerate(parts[:-2]):
+        if part in ("Sources", "Tests"):
+            module = "/".join(parts[:index + 2])
+    return module
+
+
 class InheritanceIndex:
     """Class identities, their parents and their methods, read once from a graph.
 
@@ -92,6 +111,7 @@ class InheritanceIndex:
         self._by_name: dict[str, list[str]] = {}
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
+        self._swift_extensions: set[str] = set()
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,6 +124,8 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            if language == "swift" and extra.get("swift_kind") == "extension":
+                self._swift_extensions.add(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
@@ -194,7 +216,22 @@ class InheritanceIndex:
         else:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
+        if language == "swift":
+            text = text.rstrip("?!")
+            if "." in text:
+                # A module- or type-qualified name says nothing this index
+                # can check; a bare same-named type is not evidence for it.
+                return None
+            name = text
         candidates = self._by_name.get(name, [])
+        if language == "swift":
+            # An extension is the same type as its declaration, not another
+            # declaration of it. A name seen only in extensions is declared
+            # outside the graph.
+            candidates = [
+                candidate for candidate in candidates
+                if candidate not in self._swift_extensions
+            ]
         if not candidates:
             return None
         if namespace:
@@ -243,6 +280,13 @@ class InheritanceIndex:
                     if self._php_namespaces.get(self._classes[c][1], set())
                     & namespaces
                 ])
+        if language == "swift":
+            # A type in another file of the same target needs no import.
+            module = _swift_module(context_file)
+            return self._only([
+                c for c in candidates
+                if _swift_module(self._classes[c][1]) == module
+            ])
         return None
 
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
