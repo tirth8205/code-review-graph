@@ -18503,27 +18503,6 @@ class CodeParser:
         if docstring:
             extra["docstring"] = docstring
 
-        # A Swift extension shares the qualified name of the type it extends,
-        # so a class and its extension in one file collapse onto one stored
-        # row (the last one wins). Record on the extension whether this file
-        # already declared the type, so the graph-wide index keeps the name as
-        # a declared type instead of treating it as an extension-only name.
-        if language == "swift" and extra.get("swift_kind") == "extension":
-            declared = next(
-                (
-                    other for other in nodes
-                    if other.kind == "Class"
-                    and other.file_path == file_path
-                    and other.name == name
-                    and other.parent_name == class_parent
-                    and other.extra.get("swift_kind") != "extension"
-                ),
-                None,
-            )
-            if declared is not None:
-                extra["swift_extension_of_declared"] = True
-                extra["swift_declared_kind"] = declared.extra.get("swift_kind")
-
         node = NodeInfo(
             kind="Class",
             name=name,

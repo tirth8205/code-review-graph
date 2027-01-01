@@ -53,10 +53,7 @@ def _is_interface(language: str, extra: dict) -> bool:
     if language == "java":
         return extra.get("java_kind") == "interface"
     if language == "swift":
-        return (
-            extra.get("swift_kind") == "protocol"
-            or extra.get("swift_declared_kind") == "protocol"
-        )
+        return extra.get("swift_kind") == "protocol"
     if language in ("typescript", "tsx"):
         return extra.get("typescript_kind") in (
             "interface_declaration", "type_alias_declaration",
@@ -136,11 +133,7 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
-            if (
-                language == "swift"
-                and extra.get("swift_kind") == "extension"
-                and not extra.get("swift_extension_of_declared")
-            ):
+            if language == "swift" and extra.get("swift_kind") == "extension":
                 self._swift_extensions.add(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
