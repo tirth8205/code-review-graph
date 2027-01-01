@@ -71,9 +71,14 @@ def test_quoted_text_is_not_a_relation():
 
 
 @pytest.mark.parametrize("target", ['"Orders"', 'public."Orders"', 'ONLY public."Orders"'])
-def test_delete_from_quoted_target(target):
-    sql = f'-- café\nDELETE FROM {target} WHERE id IN (SELECT id FROM "stale ids");'
-    assert references(sql) == [("Orders", 2), ("stale ids", 2)]
+@pytest.mark.parametrize("nested", [False, True])
+def test_delete_from_quoted_target(target, nested):
+    sql = f"DELETE FROM {target}"
+    if nested:
+        sql = f'-- café\n{sql} WHERE id IN (SELECT id FROM "stale ids");'
+        assert references(sql) == [("Orders", 2), ("stale ids", 2)]
+    else:
+        assert references(sql) == [("Orders", 1)]
 
 
 def test_incremental_update_replaces_quoted_target(tmp_path):
