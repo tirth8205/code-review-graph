@@ -130,7 +130,11 @@ class _Repository:
         name = names.get(rel)
         if not name:
             raise SnapshotError(f"No module name for {link.path!r} at {link.oid}")
-        module = _below(self.git_dir, "modules/" + name)
+        try:
+            module = _below(self.git_dir, "modules/" + name)
+        except SnapshotError as exc:
+            message = f"Invalid .gitmodules for {link.path!r} at {link.oid}: {exc}"
+            raise SnapshotError(message) from exc
         if not module.is_dir():
             # A linked worktree can borrow objects already present in the main clone.
             raw = self.read("rev-parse", "--git-common-dir")

@@ -153,8 +153,11 @@ class GitSnapshotTest(unittest.TestCase):
         self.assertFalse((snapshot.parent.parent / "graph.db").exists())
         self.assertEqual(set(p.name for p in snapshot.iterdir()),
                          {"manifest.json", "source", "graph.db"})
-        (snapshot / "source/lib/util.py").write_text("def wrong(): pass\n", encoding="utf-8")
-        self.assertIn("source", self.cli(*search, code=1))
+        source = snapshot / "source/lib/util.py"
+        source.write_text("def wrong(): pass\n", encoding="utf-8")
+        self.assertIn("Snapshot source changed", self.cli(*search, code=1))
+        source.unlink()
+        self.assertIn("Invalid snapshot source", self.cli(*search, code=1))
 
     def test_nested_pins_and_unavailable_object(self) -> None:
         self.pins()
@@ -295,6 +298,29 @@ class GitSnapshotTest(unittest.TestCase):
             self.assertEqual(list(base.glob("*/manifest.json")), [])
             build_snapshot(self.repo, "HEAD", "none", "minimal")
             self.assertEqual(len(list(base.glob("*/manifest.json"))), 1)
+
+    def test_resolver_warnings_are_fatal_only_for_snapshots(self) -> None:
+        from code_review_graph import incremental
+        from code_review_graph.git_snapshot import SnapshotError
+        from code_review_graph.graph import GraphStore
+
+        with GraphStore(self.home / "test.db") as store:
+            for run, target, failure in [
+                (incremental._run_python_resolver, "python_resolver.resolve_python_imports",
+                 RuntimeError("resolver fault")),
+                (incremental._run_helm_resolver, "helm.resolve_helm_values",
+                 sqlite3.OperationalError("resolver fault")),
+            ]:
+                with self.subTest(target=target), patch(
+                    "code_review_graph." + target, side_effect=failure,
+                ):
+                    store.snapshot_id = None
+                    with self.assertLogs(incremental.logger, level="WARNING") as logged:
+                        self.assertIsNone(run(store))
+                    self.assertIn("resolver fault", logged.output[0])
+                    store.snapshot_id = "a" * 64
+                    with self.assertRaisesRegex(SnapshotError, "resolver fault"):
+                        run(store)
 
     def test_missing_grammar_prevents_publication(self) -> None:
         from code_review_graph.git_snapshot import SnapshotError
@@ -452,6 +478,23 @@ class GitSnapshotTest(unittest.TestCase):
                 with self.assertRaisesRegex(SnapshotError, head):
                     list(operation())
 
+    def test_invalid_module_configuration_identifies_mount_and_pin(self) -> None:
+        _, _, pin = self.pins()
+        config = self.repo / ".gitmodules"
+        for name in ("bad::name", None):
+            with self.subTest(name=name):
+                if name is None:
+                    config.unlink()
+                else:
+                    config.write_text(f'[submodule "{name}"]\npath = lib\n', encoding="utf-8")
+                self.git(self.repo, "add", "--", ".gitmodules")
+                self.git(self.repo, "commit", "-m", "invalid module configuration")
+                error = self.cli("build", "--ref", "HEAD", "--submodules", code=1)
+                self.assertIn(f"Invalid .gitmodules for 'lib' at {pin}", error)
+                if name is not None:
+                    self.assertIn(f"Unsupported Git path: 'modules/{name}'", error)
+                self.assertFalse((self.repo / ".code-review-graph/snapshots").exists())
+
     def test_unavailable_module_at_boundary(self) -> None:
         p1, c1, _ = self.pins()
         self.git(self.repo, "submodule", "deinit", "-f", "lib")
@@ -581,15 +624,25 @@ class GitSnapshotTest(unittest.TestCase):
         self.assertFalse((self.home / "state/registry.json").exists())
 
     def test_snapshot_read_from_subdirectory(self) -> None:
+        self.main.write_text("def live_only(): pass\n", encoding="utf-8")
+        self.cli("build", "--skip-flows")
+        working = self.repo / ".code-review-graph/graph.db"
+        self.assertEqual(self.functions(working), {"live_only"})
+        before = working.read_bytes()
         sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
         self.repo = self.repo / "pkg"
         self.repo.mkdir()
         for args in [("status",), ("query", "callers_of", "first_parent"),
-                     ("search", "first_parent")]:
-            with self.subTest(command=args[0]):
+                     ("query", "file_summary", "main.py"), ("search", "first_parent")]:
+            with self.subTest(command=args):
                 answer = json.loads(self.cli(*args, "--snapshot", sid))
                 self.assertEqual(answer["snapshot_id"], sid)
+                if args[0] == "search" or "file_summary" in args:
+                    names = {row["name"] for row in answer["results"]}
+                    self.assertIn("first_parent", names)
+                    self.assertNotIn("live_only", names)
         self.assertFalse((self.repo / ".code-review-graph").exists())
+        self.assertEqual(working.read_bytes(), before)
 
     @unittest.skipIf(os.name == "nt", "requires symlink creation")
     def test_imports_do_not_depend_on_links_outside_the_source_tree(self) -> None:
@@ -688,6 +741,31 @@ class GitSnapshotTest(unittest.TestCase):
             outer.rename(source / "pubspec.yaml")
             self.assertEqual(imports(snapshot=True), [(source / "lib/helper.dart").as_posix()])
 
+    def test_nested_tsconfig_inheritance_and_dependency_scan_stop_at_the_same_root(self) -> None:
+        from code_review_graph.tsconfig_resolver import TsconfigResolver
+
+        outside = self.home / "outside.json"
+        outside.write_text('{"compilerOptions":{"verbatimModuleSyntax":true}}', encoding="utf-8")
+        base = self.repo / "base.json"
+        base.write_text(json.dumps({
+            "extends": "../outside.json", "compilerOptions": {"paths": {"local": ["./lib"]}},
+        }), encoding="utf-8")
+        target = self.repo / "lib.ts"
+        target.touch()
+        config = self.repo / "tsconfig.json"
+        config.write_text('{"extends":"./base.json"}', encoding="utf-8")
+        entry = str(self.repo / "app.ts")
+        for boundary in (None, self.repo):
+            with self.subTest(boundary=boundary):
+                resolver = TsconfigResolver(boundary)
+                self.assertEqual(resolver.resolve_alias("local", entry), str(target))
+                self.assertEqual(resolver.keeps_empty_imports(entry), boundary is None)
+                expected = (str(config), str(base))
+                if boundary is None:
+                    expected += (str(outside),)
+                self.assertEqual(resolver.files_read_by(config), expected)
+                self.assertEqual(resolver.config_files_for(entry), (str(self.repo), expected))
+
     def test_ancestor_typescript_config_is_not_part_of_a_snapshot(self) -> None:
         (self.repo / "lib.ts").write_text("export type T = number;\n", encoding="utf-8")
         (self.repo / "a.ts").write_text('import { type T } from "./lib";\n', encoding="utf-8")
@@ -785,16 +863,52 @@ class GitSnapshotTest(unittest.TestCase):
         p1, c1, _ = self.pins()
         linked = self.home / "review"
         self.git(self.repo, "worktree", "add", "--detach", str(linked), p1)
+        module = self.repo / ".git/modules/engine"
         self.repo = linked
-        result = json.loads(self.cli("build", "--ref", "HEAD", "--submodules"))
+        args = ("build", "--ref", "HEAD", "--submodules")
+        absent = module.rename(self.home / "absent")
+        self.assertIn(f"Missing local module 'lib' at {c1}", self.cli(*args, code=1))
+        self.assertFalse((linked / ".code-review-graph/snapshots").exists())
+        absent.rename(module)
+        result = json.loads(self.cli(*args))
         self.assertEqual(result["submodules"], [{"path": "lib", "commit": c1, "expanded": True}])
         self.assertFalse((linked / "lib/util.py").exists())
+
+    def test_invalid_manifest_stops_before_opening_the_database(self) -> None:
+        from code_review_graph import snapshot_store
+
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        marker = self.repo / ".code-review-graph/snapshots" / sid / "manifest.json"
+        record = json.loads(marker.read_bytes())
+        identity = record["identity"]
+        invalid = ({"complete": False}, {"identity": {**identity, "resolved_commit": "0" * 40}})
+        for change in invalid:
+            with self.subTest(field=next(iter(change))), patch.object(
+                snapshot_store, "GraphStore",
+            ) as db:
+                marker.write_text(json.dumps({**record, **change}), encoding="utf-8")
+                with self.assertRaisesRegex(snapshot_store.SnapshotError, "incompatible"):
+                    snapshot_store.open_snapshot(self.repo, sid)
+                db.assert_not_called()
+        marker.write_text(json.dumps(record), encoding="utf-8")
+        with patch.object(snapshot_store, "_SNAPSHOT_FORMAT", identity["format"] + 1):
+            with self.assertRaisesRegex(snapshot_store.SnapshotError, "incompatible"):
+                snapshot_store.open_snapshot(self.repo, sid)
+        self.assertEqual(snapshot_store.snapshot_status(self.repo, sid)["snapshot_id"], sid)
 
     def test_snapshot_rejects_sidecars_and_foreign_ownership(self) -> None:
         sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
         folder = self.repo / ".code-review-graph/snapshots" / sid
         marker = folder / "manifest.json"
         self.assertIn("files", json.loads(marker.read_bytes())["identity"])
+        db = folder / "graph.db"
+        link = self.home / "second-name.db"
+        os.link(db, link)
+        self.assertIn("missing or linked", self.cli("status", "--snapshot", sid, code=1))
+        db.unlink()
+        self.assertIn("missing or linked", self.cli("status", "--snapshot", sid, code=1))
+        link.rename(db)
+        self.assertEqual(json.loads(self.cli("status", "--snapshot", sid))["snapshot_id"], sid)
         sidecar = folder / "graph.db-wal"
         sidecar.touch()
         self.assertIn("Unfinished", self.cli("status", "--snapshot", sid, code=1))
@@ -956,6 +1070,44 @@ class GitSnapshotTest(unittest.TestCase):
                         hop, = route["results"]
                         self.assertEqual((hop["from"], hop["to"]), (name, "b.py::finish"))
                         self.assertEqual(hop["file_path"], "b.py")
+
+        for endpoint, status in (("shared", "ambiguous"), ("not_here_xyz", "not_found")):
+            result = query_graph(
+                "path_to", "finish", str(self.repo), to=endpoint,
+                detail_level="terse", snapshot_id=sid,
+            )
+            self.assertEqual((result["status"], result["endpoint"]), (status, "to"))
+            if status == "ambiguous":
+                paths = {row.split(":", 1)[0] for row in result["candidates"]}
+                self.assertEqual(paths, {"a.py", "b.py"})
+
+    def test_edge_candidates_use_the_same_logical_names_as_endpoints(self) -> None:
+        from code_review_graph.graph import GraphEdge, edge_to_dict
+        from code_review_graph.tools.query import _snapshot_name
+
+        caller = (self.repo / "caller.py").as_posix()
+        candidates = [f"{self.repo.as_posix()}/lib{i}.py::f" for i in range(21)]
+        for kind in ("ambiguous", "unresolved"):
+            key = f"{kind}_targets"
+            edge = GraphEdge(1, "CALLS", caller + "::run", "f", caller, 2, {key: candidates})
+            row = edge_to_dict(edge, show_name=lambda name: _snapshot_name(name, self.repo))
+            self.assertEqual(row["source"], "caller.py::run")
+            self.assertEqual(row[key], [f"lib{i}.py::f" for i in range(20)])
+            self.assertEqual(row[f"{kind}_target_count"], 21)
+            self.assertTrue(row[f"{kind}_targets_truncated"])
+
+    def test_snapshot_callees_keep_long_unresolved_names(self) -> None:
+        from code_review_graph.tools.query import query_graph
+
+        name = "unresolved_" + "x" * 280
+        self.main.write_text(f"def caller(): return {name}()\n", encoding="utf-8")
+        self.commit(self.repo, "long unresolved call")
+        sid = json.loads(self.cli("build", "--ref", "HEAD", "--skip-flows"))["snapshot_id"]
+        answer = query_graph("callees_of", "caller", str(self.repo), snapshot_id=sid)
+        row, = answer["results"]
+        edge, = answer["edges"]
+        self.assertEqual(row["qualified_name"], name)
+        self.assertEqual((edge["source"], edge["target"]), ("main.py::caller", name))
 
     def test_snapshot_tools_use_logical_paths_before_display_limits(self) -> None:
         from code_review_graph.tools.query import query_graph, semantic_search_nodes
