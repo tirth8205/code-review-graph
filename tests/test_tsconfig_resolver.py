@@ -922,3 +922,17 @@ class TestExtendsAnchoringMatchesTsc:
 
         result = TsconfigResolver().resolve_alias("@x", str(importer))
         assert result == str(local.resolve())
+
+
+def test_extends_target_equal_to_boundary_is_not_consulted(tmp_path):
+    root = tmp_path / "repo"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    config = sub / "tsconfig.json"
+    config.write_text(json.dumps({"extends": ".."}), encoding="utf-8")
+    entry = str(sub / "app.ts")
+    resolver = TsconfigResolver(root)
+    assert resolver.files_read_by(config) == (str(config),)
+    assert resolver.config_files_for(entry) == (str(sub), (str(config),))
+    control = TsconfigResolver()
+    assert control.files_read_by(config) == (str(config), str(root), f"{root}.json")

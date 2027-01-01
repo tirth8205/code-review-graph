@@ -641,6 +641,11 @@ class GitSnapshotTest(unittest.TestCase):
                     names = {row["name"] for row in answer["results"]}
                     self.assertIn("first_parent", names)
                     self.assertNotIn("live_only", names)
+        for args in [("status",), ("query", "file_summary", "main.py"),
+                     ("search", "first_parent")]:
+            with self.subTest(command=args, snapshot=""):
+                error = self.cli(*args, "--snapshot", "", code=1)
+                self.assertIn("snapshot identifier", error)
         self.assertFalse((self.repo / ".code-review-graph").exists())
         self.assertEqual(working.read_bytes(), before)
 
@@ -1069,16 +1074,20 @@ class GitSnapshotTest(unittest.TestCase):
             self.assertEqual(root, self.repo / ".code-review-graph/snapshots" / sid / "source")
             path = (root / "main.py").as_posix()
             other = (root.parent / "source-copy/main.py").as_posix()
-            hit = {"file_path": path, "source": path, "call_site": {"file": other}}
+            site = {"file": path, "via_package": path, "importer": path}
+            hit = {"file_path": path, "source": path, "call_site": {"file": other},
+                   "nested": [site]}
             result = {"query": path, "results": [hit]}
+            original = json.loads(json.dumps(result))
             answer = _query_answer(root, sid, result)
             self.assertEqual(answer["snapshot_id"], sid)
             self.assertEqual(answer["query"], path)
             self.assertEqual(answer["results"], [
-                {"file_path": "main.py", "source": path, "call_site": {"file": other}},
+                {"file_path": "main.py", "source": path, "call_site": {"file": other},
+                 "nested": [{"file": "main.py", "via_package": "main.py", "importer": "main.py"}]},
             ])
-            self.assertEqual(hit["file_path"], path)
-            self.assertEqual(_query_answer(root, None, result), result)
+            self.assertEqual(result, original)
+            self.assertEqual(_query_answer(root, None, result), original)
 
     def test_snapshot_route_candidates_select_distinct_callers(self) -> None:
         from code_review_graph.tools.query import query_graph
@@ -1246,6 +1255,62 @@ class GitSnapshotTest(unittest.TestCase):
         for command in ["status", "build", "update"]:
             self.assertIn("snapshot", self.cli(command, "--data-dir", str(folder), code=1))
         self.assertFalse((self.home / "state/registry.json").exists())
+
+    def test_snapshot_metadata_pins_commit_and_completion(self) -> None:
+        from code_review_graph.build_state import (
+            BUILD_COMPLETE,
+            BUILD_IN_PROGRESS,
+            BUILD_STATE_KEY,
+        )
+        from code_review_graph.graph import GraphStore
+
+        result = json.loads(self.cli("build", "--ref", "HEAD"))
+        sid = result["snapshot_id"]
+        db = self.repo / ".code-review-graph" / "snapshots" / sid / "graph.db"
+        self.assertEqual(
+            json.loads(self.cli("status", "--snapshot", sid))["snapshot_id"], sid,
+        )
+        cases = [
+            ("git_head_sha", "0" * 40, result["resolved_commit"]),
+            (BUILD_STATE_KEY, BUILD_IN_PROGRESS, BUILD_COMPLETE),
+        ]
+        for key, bad, good in cases:
+            with self.subTest(key=key):
+                with GraphStore(db) as store:
+                    store.set_metadata(key, bad)
+                self.assertIn(
+                    "metadata", self.cli("status", "--snapshot", sid, code=1),
+                )
+                with GraphStore(db) as store:
+                    store.set_metadata(key, good)
+                self.assertEqual(
+                    json.loads(self.cli("status", "--snapshot", sid))["snapshot_id"], sid,
+                )
+
+    def test_ambiguous_module_path_refuses_selection(self) -> None:
+        from code_review_graph.git_snapshot import SnapshotError, resolve_snapshot
+
+        p1, _, c2 = self.pins()
+        self.cli("build", "--ref", p1, "--submodule", "lib")
+        base = self.repo / ".code-review-graph" / "snapshots"
+        before = set(base.glob("*/manifest.json"))
+        self.assertTrue(before)
+        config = self.repo / ".gitmodules"
+        config.write_text(
+            '[submodule "engine"]\n\tpath = lib\n'
+            '[submodule "other"]\n\tpath = lib\n',
+            encoding="utf-8",
+        )
+        self.git(self.repo, "add", "--", ".gitmodules")
+        self.git(self.repo, "commit", "-m", "duplicate module path")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        error = self.cli("build", "--ref", head, "--submodules", code=1)
+        self.assertIn(f"Invalid .gitmodules for 'lib' at {c2}", error)
+        with patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaises(SnapshotError) as raised:
+                resolve_snapshot(self.repo, head, "direct")
+        self.assertEqual(str(raised.exception.__cause__), "Ambiguous module path 'lib'")
+        self.assertEqual(set(base.glob("*/manifest.json")), before)
 
     def test_pinned_checkout(self) -> None:
         p1, c1, c2 = self.pins()

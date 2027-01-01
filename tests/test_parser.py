@@ -31,6 +31,23 @@ class TestCodeParser:
     def test_detect_language_unknown(self):
         assert self.parser.detect_language(Path("foo.txt")) is None
 
+    def test_dart_pubspec_cache_reuses_hit_and_keys_package_name(self, tmp_path):
+        from unittest.mock import patch
+
+        source = tmp_path / "source"
+        source.mkdir()
+        pubspec = source / "pubspec.yaml"
+        pubspec.write_text("name: example\n", encoding="utf-8")
+        parser = CodeParser(source, snapshot=True)
+        with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+            first = parser._find_dart_pubspec_root(source, "example")
+            second = parser._find_dart_pubspec_root(source, "example")
+            reads = [c.args[0] for c in read.call_args_list if c.args[0] == pubspec]
+            assert first == source
+            assert second == source
+            assert len(reads) == 1
+            assert parser._find_dart_pubspec_root(source, "other") is None
+
     def test_parse_robot_and_resource_files(self, tmp_path):
         robot = tmp_path / "sample.robot"
         robot.write_text(
