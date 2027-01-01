@@ -6498,7 +6498,6 @@ class CodeParser:
         # Track offsets per language for cell_index tagging.
         # Each language group is parsed independently by Tree-sitter,
         # so line numbers restart at 1 for each group.
-        all_cell_offsets: list[tuple[int, int, int]] = []
         max_line = 1
 
         for lang, lang_group in lang_cells.items():
@@ -6527,18 +6526,14 @@ class CodeParser:
             # Line numbers start at 1 for each language group because
             # Tree-sitter parses each concatenation independently.
             code_chunks: list[str] = []
-            cell_offsets: list[tuple[int, int, int]] = []
+            cell_starts: list[int] = []
             current_line = 1
 
             for cell in lang_group:
-                cell_line_count = cell.source.count("\n") + (
-                    1 if not cell.source.endswith("\n") else 0
-                )
-                cell_offsets.append((
-                    cell.cell_index, current_line, current_line + cell_line_count - 1,
-                ))
+                cell_starts.append(current_line)
                 code_chunks.append(cell.source)
-                current_line += cell_line_count + 1
+                # join inserts exactly one newline, even after an unterminated cell.
+                current_line += cell.source.count("\n") + 1
 
             concatenated = "\n".join(code_chunks)
             concat_bytes = concatenated.encode("utf-8")
@@ -6552,14 +6547,19 @@ class CodeParser:
                 self._expand_python_star_imports(
                     tree.root_node, file_path_str, import_map,
                 )
+            first_node = len(all_nodes)
             self._extract_from_tree(
                 tree.root_node, concat_bytes, lang,
                 file_path_str, all_nodes, all_edges,
                 import_map=import_map, defined_names=defined_names,
             )
 
-            all_cell_offsets.extend(cell_offsets)
-            max_line = max(max_line, current_line)
+            # Positions start over in every language. Tag only this group's nodes.
+            for node in all_nodes[first_node:]:
+                index = bisect_right(cell_starts, node.line_start) - 1
+                if index >= 0:
+                    node.extra["cell_index"] = lang_group[index].cell_index
+            max_line = max(max_line, current_line - 1)
 
         # Create File node
         file_node = NodeInfo(
@@ -6577,15 +6577,6 @@ class CodeParser:
         all_edges = self._resolve_call_targets(
             all_nodes, all_edges, file_path_str,
         )
-
-        # Tag nodes with cell_index
-        for node in all_nodes:
-            if node.kind == "File":
-                continue
-            for cell_idx, start, end in all_cell_offsets:
-                if start <= node.line_start <= end:
-                    node.extra["cell_index"] = cell_idx
-                    break
 
         # Generate TESTED_BY edges
         if test_file:
