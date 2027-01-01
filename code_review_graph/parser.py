@@ -6627,10 +6627,7 @@ class CodeParser:
 
         # Classify each cell
         cells: list[CellInfo] = []
-        magic_lang_map = {
-            "# MAGIC %sql": "sql",
-            "# MAGIC %r": "r",
-        }
+        magic_lang_map = {"%sql": "sql", "%r": "r", "%python": "python"}
         skip_prefixes = ("# MAGIC %md", "# MAGIC %sh")
 
         for cell_idx, chunk in enumerate(cell_chunks):
@@ -6641,28 +6638,20 @@ class CodeParser:
             first_line = non_empty[0]
 
             # Check if all non-empty lines are MAGIC lines
-            all_magic = all(ln.startswith("# MAGIC ") for ln in non_empty)
+            all_magic = all(
+                ln.startswith("# MAGIC ") or ln.rstrip() == "# MAGIC" for ln in non_empty
+            )
 
             # Detect language from the first MAGIC line (e.g. "# MAGIC %sql")
-            cell_lang = None
-            if all_magic:
-                for prefix, lang in magic_lang_map.items():
-                    if first_line.startswith(prefix):
-                        cell_lang = lang
-                        break
+            directive = first_line[8:].split(maxsplit=1) if all_magic else []
+            cell_lang = magic_lang_map.get(directive[0]) if directive else None
 
             if cell_lang:
-                # Strip "# MAGIC " prefix (8 chars) then skip the %lang directive line
-                stripped = [
-                    ln[8:] if ln.startswith("# MAGIC ") else ln
-                    for ln in chunk
-                ]
-                # Remove the first non-empty line if it's just the %lang directive
-                stripped_non_empty = [ln for ln in stripped if ln.strip()]
-                if stripped_non_empty and stripped_non_empty[0].strip().startswith("%"):
-                    # Drop the directive line from the source
-                    first_directive = stripped_non_empty[0]
-                    stripped = [ln for ln in stripped if ln != first_directive]
+                # Remove the directive once, retaining any inline code and
+                # empty MAGIC lines within the exported cell.
+                stripped = [ln[8:] if ln.startswith("# MAGIC ") else "" for ln in chunk]
+                index = chunk.index(first_line)
+                stripped[index:index + 1] = directive[1:]
                 cell_source = "\n".join(stripped)
                 cells.append(CellInfo(
                     cell_index=cell_idx, language=cell_lang, source=cell_source,
