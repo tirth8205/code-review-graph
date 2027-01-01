@@ -18311,6 +18311,16 @@ class CodeParser:
                     )
             return True
 
+        if (
+            language in ("c", "cpp")
+            and child.type in ("struct_specifier", "class_specifier")
+            and child.child_by_field_name("body") is None
+            and (child.next_sibling is None or child.next_sibling.type != ";")
+        ):
+            # ``struct node *head`` only uses the type. A forward declaration
+            # (``class Widget;``) is its own statement and keeps its node.
+            return False
+
         name = self._get_name(child, language, "class")
         if not name:
             return False

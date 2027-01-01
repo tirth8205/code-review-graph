@@ -104,7 +104,7 @@ from .graph import _sanitize_name
 #: and ``JAVA_RECORD_IDENTITY_VERSION`` (Java files that may declare a record)
 #: re-parse only those files; ``CPP_IDENTITY_VERSION`` rebuilds a graph that
 #: holds C++.
-PARSER_EPOCH = 3
+PARSER_EPOCH = 4
 
 EPOCH_KEY = "parser_epoch"
 GRAMMAR_KEY = "parser_grammar_version"
