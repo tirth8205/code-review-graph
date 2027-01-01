@@ -153,6 +153,85 @@ def test_swift_protocol_conformance_does_not_hide_an_inherited_method(tmp_path):
     assert save["resolution"] == "direct"
 
 
+def test_swift_protocol_requirement_is_not_a_superclass_method(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/P.swift": (
+            "protocol P {\n"
+            "    func save()\n"
+            "}\n"
+        ),
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Icon.swift": (
+            "class Icon: Img, P {\n"
+            "    func render() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func draw(_ icon: Icon) { icon.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::draw", "save")
+    assert save["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert save["resolution"] == "direct"
+    assert not any(
+        row["target"].endswith("P.swift::P.save") for row in calls
+    )
+
+
+def test_swift_protocol_requirement_is_not_inherited_code(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/P.swift": (
+            "protocol P {\n"
+            "    func greet()\n"
+            "}\n"
+        ),
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Icon.swift": (
+            "class Icon: Img, P {\n"
+            "    func render() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func use(_ icon: Icon) { icon.greet() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    greet = _call_from(calls, "::use", "greet")
+    assert greet["target"] == "greet"
+    assert greet["resolution"] == "unresolved"
+    assert query_graph(
+        "callees_of", "use", str(tmp_path), resolution="direct",
+    )["results"] == []
+
+
+def test_swift_parameter_external_label_binds_the_internal_name(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func persist(from image: Img) { image.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::persist", "save")
+    assert save["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert save["resolution"] == "direct"
+    assert save["extra"]["receiver"] == "image"
+    assert save["extra"]["receiver_type"] == "Img"
+
+
 def test_swift_extension_does_not_make_its_type_ambiguous(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (

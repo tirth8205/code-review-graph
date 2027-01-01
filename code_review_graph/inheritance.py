@@ -52,6 +52,8 @@ def _is_interface(language: str, extra: dict) -> bool:
     """Does this Class node hold no code a subclass inherits through extends?"""
     if language == "java":
         return extra.get("java_kind") == "interface"
+    if language == "swift":
+        return extra.get("swift_kind") == "protocol"
     if language in ("typescript", "tsx"):
         return extra.get("typescript_kind") in (
             "interface_declaration", "type_alias_declaration",
