@@ -2228,6 +2228,17 @@ _PY_MODULE_BINDING_KEY = "__crg_py_module_binding__:"
 # ``name::item()`` means ``<file>::item``. A name the module only re-exports
 # with ``pub use`` is not one of them.
 _RUST_INLINE_MODULE_KEY = "__crg_rust_inline_module__:"
+# Standard library macros whose arguments are plain expressions. Any other macro
+# may take its own syntax (``cfg!(any(unix, windows))``) or code that does not
+# run there (``quote!``), so ``name(...)`` in it is no evidence of a call.
+_RUST_EXPRESSION_MACROS = frozenset({
+    "assert", "assert_eq", "assert_ne", "dbg", "debug_assert", "debug_assert_eq",
+    "debug_assert_ne", "eprint", "eprintln", "format", "format_args", "panic", "pin",
+    "print", "println", "ready", "todo", "unimplemented", "unreachable", "vec", "write",
+    "writeln",
+})
+# These take an expression, then a pattern and its optional guard.
+_RUST_PATTERN_MACROS = frozenset({"assert_matches", "debug_assert_matches", "matches"})
 # How a local binding hides an imported or file-level name a bare call uses
 # (#1355). A parameter or variable is a value no node holds; a nested
 # function or class has a node of its own in the same file; a Python
@@ -14226,6 +14237,15 @@ class CodeParser:
                 ):
                     continue
 
+            # --- Rust macro arguments ---
+            if language == "rust" and node_type == "macro_invocation":
+                self._extract_rust_macro_arguments(
+                    child, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+                continue
+
             # --- JSX component invocations ---
             if (
                 language in ("javascript", "typescript", "tsx")
@@ -21772,6 +21792,61 @@ class CodeParser:
             defined_names=defined_names,
             _depth=depth + 1,
         )
+
+    def _extract_rust_macro_arguments(
+        self,
+        macro_node,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        depth: int,
+    ) -> None:
+        """Walk the arguments of a macro that takes plain expressions.
+
+        The grammar keeps them as a flat ``token_tree``, so their text is
+        parsed again on its own: as an array, which covers ``a, b`` and
+        ``x; n``, or as a ``match`` with one arm when the macro takes a
+        pattern. Text that does not parse that way is left out.
+        """
+        path = self._rust_path_segments(macro_node.child_by_field_name("macro"))
+        name = path[-1] if path else ""
+        arguments = macro_node.children[-1]
+        text = arguments.text
+        if name in _RUST_EXPRESSION_MACROS:
+            source = b"[" + text[1:-1] + b"];"
+        elif name in _RUST_PATTERN_MACROS:
+            # Where the value and the pattern end. A message may follow.
+            ends = [
+                child.start_byte - arguments.start_byte
+                for child in arguments.children if child.type in (",", ")")
+            ]
+            if len(ends) < 2:
+                return
+            value, arm = text[1:ends[0]], text[ends[0] + 1:ends[1]]
+            source = b"match (" + value + b") {" + arm + b"=> ()}"
+        else:
+            return
+        root = self._get_parser("rust").parse(source).root_node
+        if root.has_error:
+            return
+
+        first_node, first_edge = len(nodes), len(edges)
+        self._extract_from_tree(
+            root, source, "rust", file_path, nodes, edges,
+            enclosing_class=enclosing_class, enclosing_func=enclosing_func,
+            import_map=import_map, defined_names=defined_names,
+            _depth=depth + 1,
+        )
+        line_offset = arguments.start_point[0]
+        for node in nodes[first_node:]:
+            node.line_start += line_offset
+            node.line_end += line_offset
+        for edge in edges[first_edge:]:
+            edge.line += line_offset
 
     def _extract_verilog_constructs(
         self,

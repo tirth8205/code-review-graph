@@ -104,6 +104,41 @@ def test_scoped_call_edge_is_tagged_inferred(tmp_path: Path) -> None:
     assert resolved[0]["confidence_tier"] == "INFERRED"
 
 
+def test_call_in_a_macro_resolves_like_one_outside(tmp_path: Path) -> None:
+    # Only the macro used to be recorded, so a method that only an assertion
+    # calls looked untested (#1432).
+    store = _build(
+        tmp_path,
+        {
+            "src/mailer.rs": (
+                "pub struct Mailer;\n"
+                "impl Mailer {\n"
+                "    pub fn dispatch(to: &str) -> bool { true }\n"
+                "}\n"
+            ),
+            "src/signup.rs": (
+                "use crate::mailer::Mailer;\n"
+                "pub fn register(email: &str) -> bool {\n"
+                "    Mailer::dispatch(email)\n"
+                "}\n"
+                "#[test]\n"
+                "fn registers() {\n"
+                "    assert!(Mailer::dispatch(\"a@b.c\"));\n"
+                "}\n"
+            ),
+        },
+    )
+    tiers = {
+        c["source_qualified"].rsplit("::", 1)[-1]: c["confidence_tier"]
+        for c in _calls(store)
+        if c["target_qualified"].endswith("Mailer.dispatch")
+    }
+    assert tiers == {"register": "INFERRED", "registers": "INFERRED"}
+
+    result = query_graph("tests_for", "dispatch", repo_root=str(tmp_path))
+    assert [r["name"] for r in result["results"]] == ["registers"]
+
+
 def test_constructor_new_call_resolves(tmp_path: Path) -> None:
     # ``Type::new()`` is the idiomatic Rust constructor form.
     _build(

@@ -330,6 +330,142 @@ class TestRustParsing:
                 assert n.kind == "Function"
 
 
+class TestRustMacroArguments:
+    """A call in the arguments of a standard macro is an ordinary call (#1432).
+
+    The grammar keeps those arguments as a flat ``token_tree`` with no
+    ``call_expression`` in it, so only the macro itself was recorded.
+    """
+
+    PATH = Path("src/lib.rs")
+
+    def _edges(self, source, kind="CALLS"):
+        """(source, target, line) of each edge between two symbols of the file."""
+        _, edges = CodeParser().parse_bytes(self.PATH, source.encode("utf-8"))
+        prefix = f"{self.PATH.as_posix()}::"
+        return {
+            (e.source.removeprefix(prefix), e.target.removeprefix(prefix), e.line)
+            for e in edges
+            if e.kind == kind and e.source.startswith(prefix) and e.target.startswith(prefix)
+        }
+
+    def test_calls_in_macro_arguments_are_recorded(self):
+        source = (
+            "fn add(a: i32, b: i32) -> i32 { a + b }\n"
+            'fn text() -> String { format!("{}", add(1, 2)) }\n'
+            "fn list() -> Vec<i32> { vec![add(1, 2), 4] }\n"
+            'fn main() { println!("{} {:?}", text(), list()); }\n'
+            "#[test]\n"
+            "fn adds() { assert_eq!(add(1, 2), 3); }\n"
+        )
+        assert self._edges(source) == {
+            ("text", "add", 2),
+            ("list", "add", 3),
+            ("main", "text", 4),
+            ("main", "list", 4),
+            ("adds", "add", 6),
+        }
+        assert self._edges(source, "TESTED_BY") == {("add", "adds", 6)}
+
+    @pytest.mark.parametrize("macro", [
+        "assert_eq!({}, 0)",
+        'println!("{{}}", {})',
+        'std::format!("{{n}}", n = {})',
+        "vec![{}; 2]",
+        "assert!(matches!({}, 1))",
+    ])
+    @pytest.mark.parametrize("call", [
+        "add(1, 2)",
+        "Pile::make(1)",
+        "Self::make(1)",
+        "self.size()",
+        "self.parts.iter().map(|p| add(*p, 1)).sum::<u32>()",
+        "crate::other::run::<u8>(1)",
+        "apply(add)",
+        "if let Pile(n) = find(1) { add(n, 1) } else { 0 }",
+    ])
+    def test_same_edges_as_outside_a_macro(self, macro, call):
+        def edges(expression):
+            _, found = CodeParser().parse_bytes(self.PATH, (
+                "fn add(a: u32, b: u32) -> u32 { a + b }\n"
+                "impl Pile {\n"
+                "    fn make(n: u32) -> u32 { n }\n"
+                "    fn size(&self) -> u32 { 0 }\n"
+                f"    fn check(&self) {{ let _ = {expression}; }}\n"
+                "}\n"
+            ).encode("utf-8"))
+            macros = {"assert", "assert_eq", "matches", "println", "std::format", "vec"}
+            return [
+                (e.kind, e.source, e.target, e.line, e.extra) for e in found
+                if e.target not in macros
+            ]
+
+        outside = edges(call)
+        assert any(kind == "CALLS" for kind, *_ in outside)
+        assert edges(macro.format(call)) == outside
+
+    def test_lines_are_those_of_the_file(self):
+        source = (
+            "fn first() -> u8 { 1 }\n"
+            "fn second() -> u8 { 2 }\n"
+            "fn report() {\n"
+            "    println!(\n"
+            '        "{} {}",\n'
+            "        first(),\n"
+            "        format!(\n"
+            '            "{}", // the other one\n'
+            "            second(),\n"
+            "        ),\n"
+            "    );\n"
+            "    assert!({\n"
+            "        fn third() -> bool { second() == 2 }\n"
+            "        third()\n"
+            "    });\n"
+            "}\n"
+        )
+        assert self._edges(source) == {
+            ("report", "first", 6),
+            ("report", "second", 9),
+            ("third", "second", 13),
+            ("report", "third", 14),
+        }
+        nodes, _ = CodeParser().parse_bytes(self.PATH, source.encode("utf-8"))
+        assert [(n.line_start, n.line_end) for n in nodes if n.name == "third"] == [(13, 13)]
+
+    def test_matches_links_the_value_and_guard_but_not_the_pattern(self):
+        source = (
+            "struct Even(u32);\n"
+            "fn read(a: u32, b: u32) -> Even { todo!() }\n"
+            "fn small(n: u32) -> bool { n < 9 }\n"
+            "fn check() {\n"
+            "    matches!(read(1, 2), Even(n) if small(n));\n"
+            '    assert_matches!(read(1, 2), Even(_), "got {}", 1);\n'
+            "}\n"
+        )
+        assert self._edges(source) == {
+            ("check", "read", 5),
+            ("check", "small", 5),
+            ("check", "read", 6),
+        }
+
+    @pytest.mark.parametrize("code", [
+        "macro_rules! twice { ($x:expr) => { assert_eq!(add($x), add($x)) }; }",
+        "fn f() { quote! { assert_eq!(add(1), 1) }; }",
+        "fn f() { quote!(add(1)); }",
+        "fn f() { html! { <p>{ add(1) }</p> }; }",
+        "fn f() { tokio::select! { n = add(1) => n }; }",
+        "fn f() { stringify!(add(1)); }",
+        "fn f() -> bool { cfg!(add(unix)) }",
+        'fn f() { println!("add(1) {add}"); }',
+        "fn f() { vec![#[add(1)] 2]; }",
+        "#[add(1)] #[doc = concat!(add(1))] fn f() {}",
+        "fn f() { if false { assert_eq!(add(1), 1); } }",
+        "fn f() { vec! { add(1) => 2 }; }",
+    ])
+    def test_other_macro_text_records_no_call(self, code):
+        assert self._edges(f"fn add(n: u8) -> u8 {{ n }}\n{code}\n") == set()
+
+
 class TestJavaParsing:
     def setup_method(self):
         self.parser = CodeParser()
