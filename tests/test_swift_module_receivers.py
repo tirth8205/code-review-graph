@@ -153,6 +153,38 @@ def test_swift_extension_does_not_make_its_type_ambiguous(tmp_path):
     assert save["resolution"] == "direct"
 
 
+def test_swift_method_local_typed_var_does_not_leak_to_other_methods(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Queue.swift": (
+            "class Queue {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Holder.swift": (
+            "class Holder {\n"
+            "    func make() {\n"
+            "        var local: Queue = Queue()\n"
+            "        local.save()\n"
+            "    }\n"
+            "    func other(_ image: Img) { local.save() }\n"
+            "}\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    inside = _call_from(calls, "Holder.make", "save")
+    assert inside["target"].endswith("Sources/App/Queue.swift::Queue.save")
+    assert inside["resolution"] == "direct"
+    other = _call_from(calls, "Holder.other", "save")
+    assert other["target"] == "save"
+    assert other["resolution"] == "unresolved"
+    assert "receiver_type" not in other["extra"]
+
+
 def test_swift_types_without_a_swiftpm_target_directory_resolve_when_unique(tmp_path):
     with _build(tmp_path, {
         "RxSwift/Img.swift": (

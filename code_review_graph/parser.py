@@ -10305,10 +10305,14 @@ class CodeParser:
         if type_node.type == "type_annotation":
             type_node = type_node.child_by_field_name("name")
         if type_node is not None and type_node.type == "optional_type":
-            type_node = type_node.child_by_field_name("wrapped")
+            type_node = type_node.child_by_field_name("wrapped") or next(
+                (
+                    child for child in type_node.named_children
+                    if child.type == "user_type"
+                ),
+                None,
+            )
         if type_node is None or type_node.type != "user_type":
-            return ""
-        if any(child.type == "." for child in type_node.children):
             return ""
         annotation = type_node.text.decode("utf-8", errors="replace")
         if "." in annotation:
@@ -19667,9 +19671,15 @@ class CodeParser:
                     ),
                     None,
                 )
+            if method is None:
+                return None, None
             receiver = (
                 target.text.decode("utf-8", errors="replace")
-                if target is not None and target.type == "simple_identifier"
+                if (
+                    target is not None
+                    and target.type == "simple_identifier"
+                    and target.text not in (b"self", b"Self")
+                )
                 else None
             )
             return receiver, method
