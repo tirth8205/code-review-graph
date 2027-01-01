@@ -197,6 +197,9 @@ class InheritanceIndex:
         candidates = self._by_name.get(name, [])
         head, _, rest = text.partition(".")
         class_path = language == "java" and bool(rest) and head[:1].isupper()
+        if language == "java" and rest and not class_path:
+            # A fully qualified name takes precedence over a local class or import.
+            return self._java_fqcn.get(text)
         if class_path:
             # ``Outer.Inner`` is the ``Inner`` declared in an ``Outer``; a
             # top-level ``Inner`` is another class.

@@ -709,6 +709,61 @@ def _caller_names(root: Path, target: str) -> list[str]:
     )
 
 
+@pytest.mark.parametrize("type_args", ["<String>", "<>"])
+def test_java_new_generic_receiver_keeps_its_class(tmp_path, type_args):
+    root = tmp_path.resolve()
+    _build(root, {
+        "Use.java": (
+            "class Box<T> { T get() { return null; } }\n"
+            f"class Use {{ void run() {{ new Box{type_args}().get(); }} }}\n"
+        ),
+    }).close()
+
+    assert _caller_names(root, "Use.java::Box.get") == ["Use.java::Use.run"]
+
+
+def test_typescript_new_namespace_receiver_keeps_its_class(tmp_path):
+    root = tmp_path.resolve()
+    _build(root, {
+        "lib.ts": "export class Foo { bar() {} }\n",
+        "use.ts": (
+            "import * as lib from './lib';\n"
+            "class Other { bar() {} }\n"
+            "export function run() { new lib.Foo().bar(); }\n"
+        ),
+    }).close()
+
+    assert _caller_names(root, "lib.ts::Foo.bar") == ["use.ts::run"]
+    assert _caller_names(root, "use.ts::Other.bar") == []
+
+
+def test_java_package_qualified_receivers_override_local_names(tmp_path):
+    root = tmp_path.resolve()
+    _build(root, {
+        "com/acme/Util.java": (
+            "package com.acme;\npublic class Util { public static void make() {} }\n"
+        ),
+        "com/acme/Cart.java": (
+            "package com.acme;\npublic class Cart { public void total() {} }\n"
+        ),
+        "app/Use.java": (
+            "package app;\n"
+            "class Util { static void make() {} }\n"
+            "class Cart { void total() {} }\n"
+            "class Use {\n"
+            "    void create() { com.acme.Util.make(); }\n"
+            "    void sum() { new com.acme.Cart().total(); }\n"
+            "    void missing() { new outside.Cart().total(); }\n"
+            "}\n"
+        ),
+    }).close()
+
+    assert _caller_names(root, "com/acme/Util.java::Util.make") == ["app/Use.java::Use.create"]
+    assert _caller_names(root, "com/acme/Cart.java::Cart.total") == ["app/Use.java::Use.sum"]
+    assert _caller_names(root, "app/Use.java::Util.make") == []
+    assert _caller_names(root, "app/Use.java::Cart.total") == []
+
+
 def test_java_calls_on_a_constant_still_find_their_method(tmp_path):
     # ``Color.RED`` and ``Config.INSTANCE`` are constants, not classes, so the
     # call keeps the lookup it had before #1370 instead of a type nothing has.

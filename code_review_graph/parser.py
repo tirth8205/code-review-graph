@@ -19220,7 +19220,9 @@ class CodeParser:
                     call_extra["receiver_form"] = "expression"
                 elif method_name and language in ("java", "javascript", "typescript", "tsx"):
                     call_extra.update(
-                        self._expression_receiver_extra(child, language, file_path),
+                        self._expression_receiver_extra(
+                            child, language, file_path, import_map or {}, defined_names or set(),
+                        ),
                     )
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
@@ -19310,13 +19312,18 @@ class CodeParser:
                 )
             elif call_extra.get("receiver_form") == "expression" and "receiver_type" in call_extra:
                 receiver_type = call_extra["receiver_type"]
-                # ``Outer.Inner`` is not just any class named ``Inner``, so a
-                # dotted class is left for the graph-wide pass, which reads the
-                # whole path once every file is in.
-                resolved = None if "." in receiver_type else self._resolve_typed_method_target(
-                    receiver_type, call_name, file_path, language,
-                    import_map or {}, defined_names or set(),
-                )
+                if "::" in receiver_type:
+                    # The namespace import already identified the exported class.
+                    resolved = f"{receiver_type}.{call_name}"
+                elif "." in receiver_type:
+                    # Resolve Java packages and nested classes by their full path
+                    # once every file is in the graph.
+                    resolved = None
+                else:
+                    resolved = self._resolve_typed_method_target(
+                        receiver_type, call_name, file_path, language,
+                        import_map or {}, defined_names or set(),
+                    )
                 call_extra["receiver_resolution"] = (
                     "typed_receiver" if resolved else "typed_receiver_unresolved"
                 )
@@ -20876,7 +20883,10 @@ class CodeParser:
         owner = receiver.child_by_field_name("object")
         return owner is not None and owner.type == "this"
 
-    def _expression_receiver_extra(self, node, language: str, file_path: str) -> dict:
+    def _expression_receiver_extra(
+        self, node, language: str, file_path: str,
+        import_map: dict[str, str], defined_names: set[str],
+    ) -> dict:
         """Keep unnamed Java and JS/TS receivers out of bare-name lookup (#1370).
 
         A direct construction supplies a class. A literal, chained call or
@@ -20906,6 +20916,20 @@ class CodeParser:
         class_node = None
         if obj.type in ("object_creation_expression", "new_expression"):
             class_node = obj.child_by_field_name("type" if language == "java" else "constructor")
+            if class_node is not None and class_node.type == "generic_type":
+                # Both new Box<T>() and new Box<>() construct Box.
+                class_node = next((
+                    part for part in class_node.named_children
+                    if part.type in ("type_identifier", "scoped_type_identifier")
+                ), None)
+            if class_node is not None and class_node.type == "member_expression":
+                # Reuse the constructor's import evidence. A bare lookup for
+                # new lib.Foo().bar() can otherwise pick a local Other.bar.
+                owner = self._resolve_js_constructor_target(
+                    obj, file_path, language, import_map, defined_names,
+                )
+                if owner:
+                    return {"receiver_form": "expression", "receiver_type": owner}
             if class_node is not None and class_node.type not in (
                 "identifier", "type_identifier", "scoped_type_identifier",
             ):
@@ -20916,6 +20940,13 @@ class CodeParser:
             class_node = obj.child_by_field_name("object") if qualified_self else obj
         if class_node is not None:
             class_name = class_node.text.decode("utf-8", errors="replace")
+            if language == "java" and _java_package_qualified_type(class_name) == class_name:
+                # When the exact package is absent, callers_of must not fall
+                # back to a different class with the same short name.
+                return {
+                    "receiver_form": "expression", "receiver_type": class_name,
+                    "receiver_binding": "class", "receiver_class": class_name,
+                }
             if class_node.type in ("identifier", "type_identifier") or (
                 language == "java" and _JAVA_CLASS_PATH.fullmatch(class_name)
             ):
