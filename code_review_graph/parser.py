@@ -6409,8 +6409,13 @@ class CodeParser:
             "%python": "python",
             "%sql": "sql",
             "%r": "r",
+            "%%sql": "sql",
+            "%%R": "r",
         }
-        skip_magics = {"%scala", "%md", "%sh"}
+        skip_magics = {
+            "%scala", "%md", "%sh", "%%bash", "%%sh", "%%html", "%%markdown",
+            "%%javascript", "%%latex", "%%ruby", "%%perl",
+        }
 
         raw_cells = nb.get("cells")
         for cell_idx, cell in enumerate(raw_cells if isinstance(raw_cells, list) else []):
@@ -6420,28 +6425,29 @@ class CodeParser:
             if isinstance(raw_source, str):
                 lines = raw_source.splitlines(keepends=True)
             elif isinstance(raw_source, list):
-                lines = [ln for ln in raw_source if isinstance(ln, str)]
+                # Notebook source lists hold chunks that may contain several lines.
+                joined = "".join(ln for ln in raw_source if isinstance(ln, str))
+                lines = joined.splitlines(keepends=True)
             else:
                 lines = []
             if not lines:
                 continue
 
             # Check first line for language-switching magic
-            first_line = lines[0].strip()
+            directive = lines[0].split(maxsplit=1)
+            magic = directive[0] if directive else ""
+            if magic in skip_magics:
+                continue
             cell_lang = kernel_lang
             cell_lines = lines
 
-            for magic, lang in magic_lang_map.items():
-                if first_line == magic or first_line.startswith(magic + " "):
-                    cell_lang = lang
-                    cell_lines = lines[1:]  # strip magic line
-                    break
-            else:
-                # Check for skip magics
-                for skip in skip_magics:
-                    if first_line == skip or first_line.startswith(skip + " "):
-                        cell_lines = []
-                        break
+            if magic in magic_lang_map:
+                cell_lang = magic_lang_map[magic]
+                cell_lines = lines[1:]
+                # A line magic can carry the query itself. Cell magic arguments
+                # select the connection or options, separate from the body.
+                if magic == "%sql" and len(directive) == 2:
+                    cell_lines.insert(0, directive[1])
 
             # Filter %pip, ! lines from Python/R content (not SQL)
             if cell_lang in ("python", "r"):
