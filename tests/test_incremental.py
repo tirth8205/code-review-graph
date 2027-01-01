@@ -3680,3 +3680,25 @@ class TestIncrementalDirectHelpers:
             )
             daemon._initial_build(WatchRepo(path=str(tmp_path), alias="demo"))
             assert mock_run.called
+
+
+def test_resolver_pass_respects_exception_filter(caplog):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from code_review_graph.git_snapshot import SnapshotError
+
+    store = SimpleNamespace(snapshot_id=None)
+    with caplog.at_level(logging.WARNING, logger=incremental_module.logger.name):
+        with incremental_module._resolver_pass(store, "stage", sqlite3.OperationalError):
+            raise sqlite3.OperationalError("db fault")
+    assert "db fault" in caplog.text
+    store.snapshot_id = "a" * 64
+    with pytest.raises(SnapshotError, match="db fault"):
+        with incremental_module._resolver_pass(store, "stage", sqlite3.OperationalError):
+            raise sqlite3.OperationalError("db fault")
+    for snapshot_id in (None, "a" * 64):
+        store.snapshot_id = snapshot_id
+        with pytest.raises(ValueError, match="other fault"):
+            with incremental_module._resolver_pass(store, "stage", sqlite3.OperationalError):
+                raise ValueError("other fault")

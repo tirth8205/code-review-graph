@@ -529,6 +529,9 @@ def _staleness(
     when a check actually ran and passed, so callers never confuse "checked
     and fresh" with "could not check".
     """
+    if isinstance(getattr(store, "snapshot_id", None), str):
+        # The surrounding checkout is not the source of an immutable snapshot.
+        return None, False
     stored_sha = store.get_metadata("git_head_sha")
     live_sha = _live_git_head(root) if stored_sha else None
     if stored_sha and live_sha and live_sha != stored_sha:

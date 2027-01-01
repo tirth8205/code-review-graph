@@ -467,6 +467,106 @@ class TestTools:
         )["results"][0]
         assert [c["name"] for c in hit["callees"]] == ["callee"]
 
+    @pytest.mark.parametrize("hidden", ["\u202e", "\U000e0041"])
+    def test_expansion_recovers_names_cut_before_a_whole_escape(
+        self, monkeypatch, tmp_path, hidden,
+    ):
+        from code_review_graph.graph import EdgeInfo
+        from code_review_graph.tools.query import semantic_search_nodes
+
+        src = tmp_path / "clipped.py"
+        prefix = src.as_posix() + "::"
+        escape = f"\\u{{{ord(hidden):04X}}}"
+        name = "a" * (257 - len(escape) - len(prefix)) + hidden + "tail"
+        assert len(_sanitize_name(prefix + name)) == 257 - len(escape)
+        assert "\\u{" not in _sanitize_name(prefix + name)
+        src.write_text(
+            f"def {name}():\n    return callee()\n\ndef callee():\n    return 1\n",
+            encoding="utf-8",
+        )
+
+        def build(store):
+            store.upsert_node(self._fn(src, name, 1, 2))
+            store.upsert_node(self._fn(src, "callee", 4, 5))
+            store.upsert_edge(EdgeInfo(
+                kind="CALLS", source=prefix + name, target=prefix + "callee",
+                file_path=str(src), line=2,
+            ))
+
+        self._search_store(monkeypatch, tmp_path, build)
+        terse = semantic_search_nodes("aaa", detail_level="terse")["results"]
+        hit = semantic_search_nodes("aaa", include_source=True, expand_neighbors=True)["results"][0]
+        assert (terse, [callee["name"] for callee in hit.get("callees", [])]) == (
+            [f"clipped.py:1  {_sanitize_name(name)}"], ["callee"],
+        )
+
+    def test_callee_hops_describes_ambiguous_candidates_once(self):
+        from types import SimpleNamespace
+
+        from code_review_graph.graph import GraphEdge
+        from code_review_graph.tools.query import _callee_hops
+
+        source = "pkg/a.py::caller"
+        edges = [
+            GraphEdge(1, "CALLS", source, "missing", "pkg/a.py", 2, {
+                "ambiguous_targets": ["/snap/source/pkg/b.py::one", "/snap/source/pkg/c.py::two"],
+                "ambiguous_target_count": 3,
+                "ambiguous_targets_truncated": True,
+            }),
+            GraphEdge(2, "CALLS", source, "missing", "pkg/a.py", 3, {
+                "ambiguous_targets": ["/snap/source/pkg/b.py::one"],
+            }),
+            GraphEdge(3, "CALLS", source, "other", "pkg/a.py", 4, {
+                "unresolved_targets": ["/snap/source/pkg/d.py::x"],
+            }),
+        ]
+        store = SimpleNamespace(iter_edges_by_source=lambda _name: edges)
+        node = SimpleNamespace(qualified_name=source, language="python")
+        hops = _callee_hops(
+            store, node, lambda _name: None, set(),
+            lambda name: name.removeprefix("/snap/source/"),
+        )
+        assert len(hops) == 3
+        first = hops[0][1]
+        assert first["resolution"] == "ambiguous"
+        assert first["candidates"] == ["pkg/b.py::one", "pkg/c.py::two"]
+        assert first["candidate_count"] == 3
+        assert first["candidates_truncated"] is True
+        second = hops[1][1]
+        assert "candidates" not in second and "resolution" not in second
+        assert second["qualified_name"] == "missing"
+        third = hops[2][1]
+        assert third["resolution"] == "unresolved"
+        assert third["candidates"] == ["pkg/d.py::x"]
+        assert third["candidate_count"] == 1
+        assert third["candidates_truncated"] is False
+
+    def test_route_hop_retains_confidence_and_cross_file_site(self, monkeypatch, tmp_path):
+        src = tmp_path / "a.py"
+        other = tmp_path / "b.py"
+        dst = tmp_path / "c.py"
+
+        def build(store):
+            store.upsert_node(self._fn(src, "caller", 1, 2))
+            store.upsert_node(self._fn(dst, "callee", 1, 2))
+            store.upsert_edge(EdgeInfo(
+                kind="CALLS", source=f"{src.as_posix()}::caller",
+                target=f"{dst.as_posix()}::callee", file_path=str(other), line=7,
+                extra={"confidence": 0.73},
+            ))
+
+        self._search_store(monkeypatch, tmp_path, build)
+        args = ("path_to", f"{src.as_posix()}::caller", str(tmp_path))
+        standard = query_graph(*args, to=f"{dst.as_posix()}::callee")
+        assert standard["status"] == "ok"
+        assert standard["results"][0]["confidence"] == 0.73
+        assert standard["results"][0]["file_path"] == other.as_posix()
+        minimal = query_graph(*args, to=f"{dst.as_posix()}::callee", detail_level="minimal")
+        assert minimal["status"] == "ok"
+        hop = minimal["results"][0]
+        assert (hop["from"], hop["to"]) == ("a.py::caller", "c.py::callee")
+        assert hop["file"] == "b.py"
+
     def test_search_edges_by_target_name(self):
         """Search for edges by unqualified target name."""
         # Add an edge with bare target name

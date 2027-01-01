@@ -142,24 +142,43 @@ def test_impact_options_cover_the_cli_ones():
     assert {"--files", "--targets", "--depth"} <= _options(impact(cli.build_parser()))
 
 
-def test_path_to_forwards_its_to_argument(tmp_path):
+@pytest.mark.parametrize("argv, forwarded", [
+    (["status"], ["status", "--json"]),
+    (["search", "f"], ["search", "f", "--limit", "20"]),
+    (["search", "f", "--include-source"], ["search", "f", "--limit", "20", "--include-source"]),
+    (["query", "callers_of", "f"], ["query", "callers_of", "f"]),
+])
+@pytest.mark.parametrize("snapshot", ["a" * 64, ""])
+def test_snapshot_selector_is_never_dropped(tmp_path, argv, forwarded, snapshot):
+    wrapper = _load_wrapper()
+    args = wrapper._build_parser().parse_args([*argv, "--snapshot", snapshot])
+    assert wrapper._command_args(args, tmp_path) == [
+        *forwarded, "--snapshot", snapshot, "--repo", str(tmp_path),
+    ]
+
+
+@pytest.mark.parametrize("selector", [[], ["--snapshot", "a" * 64]])
+def test_path_to_forwards_its_to_argument(tmp_path, selector):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
+    nested = repo / "pkg" / "sub"
+    nested.mkdir(parents=True)
     fake_cli, captured = _capture_cli(tmp_path)
 
     result = subprocess.run(
         [
             sys.executable, str(WRAPPER), "query", "path_to", "start",
-            "--to", "finish", "--repo", str(repo),
+            "--to", "finish", *selector, "--repo", str(nested if selector else repo),
         ],
         env={**os.environ, "CRG_BIN": str(fake_cli), "CAPTURE_ARGV": str(captured)},
         capture_output=True,
         text=True,
+        timeout=20,
     )
 
     assert result.returncode == 0, result.stderr
     assert json.loads(captured.read_text()) == [
-        "query", "path_to", "start", "--to", "finish", "--repo", str(repo.resolve())
+        "query", "path_to", "start", "--to", "finish", *selector, "--repo", str(repo.resolve())
     ]
 
 

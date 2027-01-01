@@ -1318,11 +1318,13 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
 
     root = str(repo_root)
     detail = getattr(args, "detail_level", None) if args.command in _HIT_COMMANDS else None
+    sid = getattr(args, "snapshot", None)
     if args.command == "query":
         result = tools.query_graph(
             pattern=args.pattern,
             target=args.target,
             repo_root=root,
+            **({"snapshot_id": sid} if sid is not None else {}),
             **({"to": args.to} if args.to else {}),
             **({"detail_level": detail} if detail else {}),
             **({"depth": args.depth} if args.depth is not None else {}),
@@ -1344,6 +1346,8 @@ def _run_graph_tool_command(args, repo_root: Path) -> None:
             kind=args.kind,
             limit=args.limit,
             repo_root=root,
+            **({"snapshot_id": sid} if sid is not None else {}),
+            **({"include_source": True} if getattr(args, "include_source", False) else {}),
             **({"detail_level": detail} if detail else {}),
         )
     elif args.command == "flows":
@@ -1518,6 +1522,42 @@ _BUILD_NEXT_STEP = (
     "Next: code-review-graph detect-changes --brief, "
     'or ask your assistant "Review my changes".'
 )
+
+
+def _run_snapshot_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    from .incremental import find_project_root
+    from .snapshot_store import build_snapshot, snapshot_status
+    from .tools._common import _validate_repo_root, trusted_repo_root
+
+    if args.command == "build" and (
+        args.follow_symlinks or args.enrich or args.skip_postprocess or args.wait
+        or args.embedding_provider is not None or args.embedding_model is not None
+    ):
+        parser.error("--ref supports --skip-flows but not link following, enrichment, "
+                     "embeddings, --skip-postprocess or --wait")
+    try:
+        root = Path(args.repo) if args.repo else find_project_root()
+        if args.repo and args.command != "build":
+            root = _find_explicit_repo_root(root) or root
+        with trusted_repo_root(root):
+            root = _validate_repo_root(root)
+            if args.command in _HIT_COMMANDS:
+                _run_graph_tool_command(args, root)
+                return
+            if args.command == "build":
+                scope = args.submodule or args.submodules or "none"
+                level = "minimal" if args.skip_flows else "full"
+                result = build_snapshot(root, args.ref, scope, level)
+            else:
+                result = snapshot_status(root, args.snapshot)
+        if not args.quiet:
+            print(json.dumps(result))
+    except (CodeReviewGraphError, OSError, ValueError, sqlite3.Error) as exc:
+        notes = getattr(exc, "__notes__", ())
+        if isinstance(exc, CodeReviewGraphError) and not notes:
+            raise
+        reason = "; ".join((str(exc), *notes))
+        raise CodeReviewGraphError(f"Cannot use Git snapshot: {reason}") from exc
 
 
 def _handle_build_update(args, repo_root: Path, embedding_refresh_kwargs) -> None:
@@ -2155,6 +2195,16 @@ def build_parser() -> argparse.ArgumentParser:
     # build
     build_cmd = sub.add_parser("build", help="Full graph build (re-parse all files)")
     build_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    build_cmd.add_argument("--ref", help="Build a separate snapshot of a local Git commit")
+    selection = build_cmd.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--submodule", action="append", metavar="PATH",
+        help="Include this direct submodule at its pinned commit (repeatable; needs --ref)",
+    )
+    selection.add_argument(
+        "--submodules", nargs="?", const="direct", choices=("direct", "recursive"),
+        help="Include pinned submodules (default: direct children; needs --ref)",
+    )
     build_cmd.add_argument("-q", "--quiet", action="store_true", help="Suppress output")
     build_cmd.add_argument(
         "--skip-flows",
@@ -2315,6 +2365,7 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     status_cmd = sub.add_parser("status", help="Show graph statistics")
     status_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    status_cmd.add_argument("--snapshot", metavar="ID", help="Show an immutable Git snapshot")
     status_cmd.add_argument("-q", "--quiet", action="store_true", help="Suppress output")
     status_cmd.add_argument(
         "--json",
@@ -2770,6 +2821,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="For callers_of and callees_of: hops to walk (default 1; more than 5 is cut to 5)",
     )
     query_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    query_cmd.add_argument("--snapshot", metavar="ID", help="Query a Git snapshot by ID")
 
     impact_cmd = sub.add_parser("impact", help="Analyse the blast radius of changes")
     impact_cmd.add_argument(
@@ -2816,6 +2868,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=_QUERY_DETAIL_HELP,
     )
     search_cmd.add_argument("--repo", default=None, help="Repository root (auto-detected)")
+    search_cmd.add_argument("--snapshot", metavar="ID", help="Search a Git snapshot by ID")
+    search_cmd.add_argument(
+        "--include-source", action="store_true", help="Include snippets in standard snapshot hits",
+    )
 
     flows_cmd = sub.add_parser("flows", help="List stored execution flows")
     flows_cmd.add_argument(
@@ -3105,6 +3161,15 @@ def _dispatch() -> None:
         return
 
     _canonicalize_repo_argument(args)
+    snapshot_command = (
+        getattr(args, "ref", None) is not None or getattr(args, "snapshot", None) is not None
+    )
+    if snapshot_command and getattr(args, "data_dir", None) is not None:
+        ap.error("--data-dir cannot be used with Git snapshots")
+    if getattr(args, "data_dir", None):
+        from .data_links import refuse_snapshot_data_dir
+
+        refuse_snapshot_data_dir(Path(args.data_dir).expanduser().resolve())
 
     if (
         args.command == "refactor"
@@ -3168,6 +3233,16 @@ def _dispatch() -> None:
             hook_update.run_update_hook(existing_only=args.existing_only)
         else:
             hook_update.run_status_hook()
+        return
+
+    if args.command == "search" and args.include_source and (
+        args.snapshot is None or args.detail_level not in (None, "standard")
+    ):
+        ap.error("--include-source requires --snapshot and standard detail")
+    if args.command == "build" and (args.submodule or args.submodules) and args.ref is None:
+        ap.error("--submodule and --submodules require --ref")
+    if snapshot_command:
+        _run_snapshot_command(args, ap)
         return
 
     if args.command in _GRAPH_TOOL_COMMANDS:

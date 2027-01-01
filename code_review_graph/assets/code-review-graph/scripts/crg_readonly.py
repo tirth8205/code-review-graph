@@ -132,6 +132,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="For callers_of and callees_of: hops to walk (default 1)",
     )
     _add_common(query)
+    for reader in (status, search, query):
+        reader.add_argument("--snapshot", metavar="ID", help="Read an immutable Git snapshot")
+    search.add_argument("--include-source", action="store_true", help="Include snapshot snippets")
     impact = sub.add_parser("impact", help="Analyze change blast radius")
     impact.add_argument("--files", nargs="+", default=None)
     impact.add_argument(
@@ -210,6 +213,8 @@ def _command_args(args: argparse.Namespace, root: Path) -> list[str]:
         result.extend(("--limit", str(args.limit)))
         if args.detail_level:
             result.extend(("--detail-level", args.detail_level))
+        if args.include_source:
+            result.append("--include-source")
     elif command == "query":
         result.extend((args.pattern, args.target))
         if args.to:
@@ -278,6 +283,8 @@ def _command_args(args: argparse.Namespace, root: Path) -> list[str]:
         ):
             if value:
                 result.extend((option, value))
+    if getattr(args, "snapshot", None) is not None:
+        result.extend(("--snapshot", args.snapshot))
     result.extend(("--repo", str(root)))
     return result
 
