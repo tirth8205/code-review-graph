@@ -5641,7 +5641,8 @@ class GraphStore:
             )
         )
 
-        impacted_files = list({n.file_path for n in impacted_nodes})
+        # Best-first, like the nodes: callers cut this list to a display limit.
+        impacted_files = list(dict.fromkeys(n.file_path for n in impacted_nodes))
 
         relevant_edges: list[GraphEdge] = []
         all_qns = seeds | {n.qualified_name for n in impacted_nodes}
@@ -5768,7 +5769,8 @@ class GraphStore:
         if truncated:
             impacted_nodes = impacted_nodes[:max_nodes]
 
-        impacted_files = list({n.file_path for n in impacted_nodes})
+        # Best-first, like the nodes: callers cut this list to a display limit.
+        impacted_files = list(dict.fromkeys(n.file_path for n in impacted_nodes))
 
         relevant_edges: list[GraphEdge] = []
         all_qns = seeds | {n.qualified_name for n in impacted_nodes}
