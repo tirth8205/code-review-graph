@@ -713,6 +713,52 @@ def test_impact_accuracy_joins_paths_under_the_resolved_root(tmp_path):
     assert graph_row["predicted_files"] >= 2
 
 
+def test_impact_accuracy_counts_the_files_of_affected_flows(tmp_path):
+    """A file reached only through an affected flow is part of the prediction."""
+    from code_review_graph.eval.benchmarks import impact_accuracy
+    from code_review_graph.eval.runner import build_graph
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=str(repo), capture_output=True, check=True)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("config", "commit.gpgsign", "false")
+    app = "from service import handle\n\n\ndef main():\n    return handle({arg})\n"
+    storage = "def save(x):\n    return x + {n}\n"
+    (repo / "app.py").write_text(app.format(arg=1), encoding="utf-8")
+    (repo / "service.py").write_text(
+        "from storage import save\n\n\ndef handle(x):\n    return save(x)\n", encoding="utf-8",
+    )
+    (repo / "storage.py").write_text(storage.format(n=1), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "initial")
+    (repo / "app.py").write_text(app.format(arg=2), encoding="utf-8")
+    (repo / "storage.py").write_text(storage.format(n=2), encoding="utf-8")
+    git("commit", "-qam", "second")
+
+    store = build_graph(repo)
+    try:
+        results = impact_accuracy.run(repo, store, _mock_config())
+    finally:
+        store.close()
+
+    # Nothing calls app.py, so only the flow main -> handle -> save leads from
+    # the seed to storage.py.
+    [co] = [r for r in results if r["ground_truth_mode"] == impact_accuracy.MODE_CO_CHANGE]
+    assert co["seed_file"] == "app.py"
+    assert co["predicted_files"] == 2
+    assert co["true_positives"] == 1
+    assert co["recall"] == 1.0
+    [graph_row] = [
+        r for r in results if r["ground_truth_mode"] == impact_accuracy.MODE_GRAPH_DERIVED
+    ]
+    assert graph_row["predicted_files"] == 3
+
+
 def test_impact_accuracy_co_change_skipped_for_single_file_commit():
     from code_review_graph.eval.benchmarks import impact_accuracy
 

@@ -305,6 +305,9 @@
   often a changelog or a docs page with no nodes, so the commit scored 0
   whatever the graph knew. Markdown and RST docs never count as the seed.
   A commit with no such file is marked `no_seed` and counted, never scored.
+- The `impact_accuracy` benchmark now counts the files of affected flows as
+  predicted. It looked for them under the wrong key and found none, so a file
+  that a change reaches only through a flow was scored as a miss.
 - Python: a receiver typed with the built-in `type[Pool]` now links its calls
   to `Pool`, as `Type[Pool]` already did, also when quoted, with `| None` or
   inside `Optional[...]` (#1302).
