@@ -6,12 +6,15 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from code_review_graph.communities import get_communities
 from code_review_graph.flows import get_flows
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
-from code_review_graph.parser import EdgeInfo, NodeInfo
+from code_review_graph.parser import CodeParser, EdgeInfo, NodeInfo
 from code_review_graph.postprocessing import run_post_processing
+from code_review_graph.tools.build import build_or_update_graph
 
 
 def _get_signature(store, qualified_name):
@@ -131,6 +134,30 @@ class TestRunPostProcessing:
 
         sig = _get_signature(self.store, "/repo/app.py::Service.handle")
         assert sig == "def handle(request) -> Response"
+
+    @pytest.mark.parametrize(
+        ("file_name", "source", "name", "expected"),
+        [
+            ("a.py", "def pay(cart, percent=5) -> int:\n    return 1\n", "pay",
+             "def pay(cart, percent=5) -> int"),
+            ("b.py", "def stop():\n    return 1\n", "stop", "def stop()"),
+            ("c.ts", "export function label(cents: number): string {\n  return '';\n}\n", "label",
+             "def label(cents: number) -> string"),
+            ("d.go", "package d\n\nfunc check(id string) bool {\n\treturn true\n}\n", "check",
+             "def check(id string) -> bool"),
+        ],
+        ids=["python", "no-parameters", "typescript", "go"],
+    )
+    def test_signature_of_parsed_source(self, tmp_path, file_name, source, name, expected):
+        """Parsed parameters carry their own parentheses, so none are added."""
+        path = tmp_path / file_name
+        path.write_text(source, encoding="utf-8")
+        nodes, edges = CodeParser().parse_file(path)
+        self.store.store_file_nodes_edges(path.as_posix(), nodes, edges)
+
+        run_post_processing(self.store)
+
+        assert _get_signature(self.store, f"{path.as_posix()}::{name}") == expected
 
     def test_class_signature_format(self):
         run_post_processing(self.store)
@@ -301,6 +328,19 @@ class TestToolBuildUsesSharedPipeline:
             assert len(unsigned_after_pp) == 0
         finally:
             store.close()
+
+    def test_build_tool_stores_the_signature_as_written(self, tmp_path):
+        """The build tool has its own signature step, separate from the one above."""
+        (tmp_path / "pay.py").write_text("def pay(cart, percent=5) -> int:\n    return 1\n")
+        (tmp_path / ".git").mkdir()
+        with patch(
+            "code_review_graph.incremental.get_all_tracked_files", return_value=["pay.py"]
+        ):
+            build_or_update_graph(full_rebuild=True, repo_root=str(tmp_path))
+
+        with GraphStore(tmp_path / ".code-review-graph" / "graph.db") as store:
+            sig = _get_signature(store, f"{(tmp_path / 'pay.py').as_posix()}::pay")
+        assert sig == "def pay(cart, percent=5) -> int"
 
     def test_src_layout_imports_resolve_before_test_coverage(self, tmp_path):
         runner = tmp_path / "src" / "mypkg" / "runner.py"

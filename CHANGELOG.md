@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- The `signature` of a search result is written as in the source: `def
+  pay(cart, percent)`, not `def pay((cart, percent))`, and a TypeScript return
+  type no longer keeps its colon (`-> string`, not `-> : string`). Run `build`
+  once to rewrite the signatures of an existing graph.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
