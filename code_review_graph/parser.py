@@ -18503,6 +18503,27 @@ class CodeParser:
         if docstring:
             extra["docstring"] = docstring
 
+        # A Swift extension shares the qualified name of the type it extends,
+        # so a class and its extension in one file collapse onto one stored
+        # row (the last one wins). Record on the extension whether this file
+        # already declared the type, so the graph-wide index keeps the name as
+        # a declared type instead of treating it as an extension-only name.
+        if language == "swift" and extra.get("swift_kind") == "extension":
+            declared = next(
+                (
+                    other for other in nodes
+                    if other.kind == "Class"
+                    and other.file_path == file_path
+                    and other.name == name
+                    and other.parent_name == class_parent
+                    and other.extra.get("swift_kind") != "extension"
+                ),
+                None,
+            )
+            if declared is not None:
+                extra["swift_extension_of_declared"] = True
+                extra["swift_declared_kind"] = declared.extra.get("swift_kind")
+
         node = NodeInfo(
             kind="Class",
             name=name,
@@ -18514,42 +18535,24 @@ class CodeParser:
             modifiers=class_modifiers,
             extra=extra,
         )
-        # An extension shares the qualified name of the type it extends, so a
-        # class and its extension in one file collapse onto one row. Keep the
-        # declaration's node (its kind and protocol flag) rather than letting
-        # the extension overwrite it; the extension's methods still attach to
-        # the same qualified owner.
-        extension_of_declared = (
-            language == "swift"
-            and extra.get("swift_kind") == "extension"
-            and any(
-                other.kind == "Class"
-                and other.file_path == file_path
-                and other.name == name
-                and other.parent_name == class_parent
-                and other.extra.get("swift_kind") != "extension"
-                for other in nodes
-            )
-        )
-        if not extension_of_declared:
-            nodes.append(node)
+        nodes.append(node)
 
-            # CONTAINS edge: a nested class is contained by its enclosing class,
-            # which is always emitted as a node on the same scope chain (#934).
-            # Python's collision-only identities are addressed by their own
-            # container below, so they keep the file-level edge here.
-            class_container = (
-                self._qualify(enclosing_class, file_path, None)
-                if enclosing_class and language not in ("python", "cpp")
-                else file_path
-            )
-            edges.append(EdgeInfo(
-                kind="CONTAINS",
-                source=class_container,
-                target=self._qualify(name, file_path, class_parent),
-                file_path=file_path,
-                line=child.start_point[0] + 1,
-            ))
+        # CONTAINS edge: a nested class is contained by its enclosing class,
+        # which is always emitted as a node on the same scope chain (#934).
+        # Python's collision-only identities are addressed by their own
+        # container below, so they keep the file-level edge here.
+        class_container = (
+            self._qualify(enclosing_class, file_path, None)
+            if enclosing_class and language not in ("python", "cpp")
+            else file_path
+        )
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=class_container,
+            target=self._qualify(name, file_path, class_parent),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
 
         # Inheritance edges
         bases = self._get_bases(child, language, source)
@@ -19337,6 +19340,7 @@ class CodeParser:
                     # same-named method; ``self.flush()`` keeps the unqualified
                     # path.
                     call_extra["receiver_form"] = "expression"
+                    call_extra["receiver_binding"] = "unknown"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
