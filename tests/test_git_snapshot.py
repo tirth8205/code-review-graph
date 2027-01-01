@@ -1312,6 +1312,115 @@ class GitSnapshotTest(unittest.TestCase):
         self.assertEqual(str(raised.exception.__cause__), "Ambiguous module path 'lib'")
         self.assertEqual(set(base.glob("*/manifest.json")), before)
 
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_read_only_status_refuses_replaced_snapshot_links(self) -> None:
+        from code_review_graph import snapshot_store
+        from code_review_graph.errors import DataFolderError
+
+        sid = json.loads(self.cli("build", "--ref", "HEAD"))["snapshot_id"]
+        data = self.repo / ".code-review-graph"
+        base = data / "snapshots"
+        folder = base / sid
+        db = folder / "graph.db"
+        marker = folder / "manifest.json"
+        source = folder / "source"
+        before = (db.read_bytes(), marker.read_bytes(), (source / "main.py").read_bytes())
+        self.assertEqual(
+            json.loads(self.cli("status", "--snapshot", sid))["snapshot_id"], sid,
+        )
+        cases = [
+            ("base", base, self.home / "moved-snapshots"),
+            ("folder", folder, self.home / "moved-snapshot"),
+            ("manifest", marker, self.home / "moved-manifest.json"),
+            ("source", source, self.home / "moved-source"),
+            ("database", db, self.home / "moved-graph.db"),
+        ]
+        for name, path, moved in cases:
+            with self.subTest(component=name):
+                path.rename(moved)
+                try:
+                    path.symlink_to(moved, target_is_directory=moved.is_dir())
+                    error = self.cli("status", "--snapshot", sid, code=1)
+                    self.assertTrue(error.startswith(
+                        f"Error: {path} is a link, so code-review-graph will not use it",
+                    ), error)
+                    if name == "database":
+                        with patch.dict(os.environ, self.env, clear=True), patch.object(
+                            snapshot_store, "GraphStore", side_effect=AssertionError(
+                                "snapshot database opened before link refusal",
+                            ),
+                        ) as opened:
+                            with self.assertRaisesRegex(DataFolderError, "is a link"):
+                                snapshot_store.open_snapshot(self.repo, sid)
+                            opened.assert_not_called()
+                finally:
+                    if os.path.lexists(path):
+                        path.unlink()
+                    if os.path.lexists(moved):
+                        moved.rename(path)
+                self.assertEqual(
+                    json.loads(self.cli("status", "--snapshot", sid))["snapshot_id"], sid,
+                )
+        self.assertEqual(
+            (db.read_bytes(), marker.read_bytes(), (source / "main.py").read_bytes()), before,
+        )
+        hits = json.loads(self.cli("search", "first_parent", "--snapshot", sid))
+        self.assertIn("first_parent", [hit["name"] for hit in hits["results"]])
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_snapshot_source_symlinks_are_refused_with_matching_hashes(self) -> None:
+        body = "def first_parent():\n    return 1\n"
+        (self.repo / "copy.py").write_text(body, encoding="utf-8")
+        self.commit(self.repo, "identical source copy")
+        sid = json.loads(self.cli("build", "--ref", "HEAD", "--skip-flows"))["snapshot_id"]
+        snapshot = self.repo / ".code-review-graph" / "snapshots" / sid
+        source = snapshot / "source"
+        target = source / "main.py"
+        db = snapshot / "graph.db"
+        search = ("search", "first_parent", "--include-source", "--snapshot", sid)
+
+        def snippet() -> str:
+            hits = json.loads(self.cli(*search))
+            hit = next(n for n in hits["results"] if n["file_path"] == "main.py")
+            return hit["source"]
+
+        self.assertEqual(snippet(), "def first_parent():\n    return 1")
+        original = target.read_bytes()
+        db_before = db.read_bytes()
+        worktree_before = (self.repo / "main.py").read_bytes()
+        outside = self.home / "outside_main.py"
+        outside.write_bytes(original)
+        try:
+            for link_to, expected in [
+                ("copy.py", "Invalid snapshot source"),
+                (outside, "Cannot read snapshot source"),
+            ]:
+                with self.subTest(link=str(link_to)):
+                    target.unlink()
+                    target.symlink_to(link_to)
+                    try:
+                        self.assertTrue(target.is_symlink())
+                        self.assertEqual(target.read_bytes(), original)
+                        if isinstance(link_to, str):
+                            self.assertEqual(target.resolve(), (source / "copy.py").resolve())
+                        else:
+                            self.assertEqual(target.resolve(), outside.resolve())
+                        error = self.cli(*search, code=1)
+                        self.assertTrue(error.startswith(f"Error: {expected}: "), error)
+                        self.assertIn("main.py", error)
+                    finally:
+                        if os.path.lexists(target):
+                            target.unlink()
+                        target.write_bytes(original)
+        finally:
+            outside.unlink(missing_ok=True)
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(snippet(), "def first_parent():\n    return 1")
+        self.assertEqual(db.read_bytes(), db_before)
+        self.assertEqual((self.repo / "main.py").read_bytes(), worktree_before)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+
     def test_pinned_checkout(self) -> None:
         p1, c1, c2 = self.pins()
         self.assertEqual(self.git(self.repo, "rev-parse", "v1:lib"), c1)
