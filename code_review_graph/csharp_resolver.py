@@ -147,6 +147,7 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
     types: dict[str, list[str]] = {}
     methods: dict[tuple[str, str], list[str]] = {}
     static_methods: set[str] = set()
+    method_arities: dict[str, int] = {}
     parents: dict[str, str] = {}
     partial_types: dict[str, str] = {}
     type_files: dict[str, str] = {}
@@ -178,6 +179,7 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             methods.setdefault(method_key, []).append(qualified)
             if extra.get("csharp_static"):
                 static_methods.add(qualified)
+            method_arities[qualified] = extra.get("csharp_arity", 0)
 
     # Types with a base list. Inherited members are not modelled, so a type
     # that may inherit the called name ends outward lookup unresolved.
@@ -315,6 +317,9 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
         kind = extra.get("csharp_call_kind")
         method = extra["csharp_raw_target"].rsplit("::", 1)[-1]
         receiver = extra.get("receiver_scope", "")
+        # ``Get<int>()`` can only call a method with one type parameter. Without
+        # type arguments a call may still infer them, so every arity counts.
+        type_arguments = extra.get("csharp_type_arguments")
         for enclosing in (_parents(owner) if kind == "unqualified" else (owner,)):
             if kind == "unqualified" and enclosing == scopes[0][0]:
                 break  # Only containing types, never namespaces or imported static members.
@@ -345,7 +350,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                     return []
             if kind == "constructor":
                 return candidates
-            found = [qn for c in candidates for qn in methods.get((c, method), [])]
+            found = [
+                qn for c in candidates for qn in methods.get((c, method), [])
+                if not type_arguments or method_arities[qn] == type_arguments
+            ]
             if found:
                 if enclosing != owner and (len(found) != 1 or found[0] not in static_methods):
                     return []

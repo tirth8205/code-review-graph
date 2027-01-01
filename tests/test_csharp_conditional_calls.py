@@ -20,7 +20,7 @@ from code_review_graph.parser import CodeParser
 
 @pytest.mark.parametrize(("statement", "expected"), [
     ("x?.Run();", {("x", "Run")}),
-    ("x?.Run<int>();", {("x", "Run<int>")}),
+    ("x?.Run<int>();", {("x", "Run")}),
     ("x?.Run(y?.Stop());", {("x", "Run"), ("y", "Stop")}),
     # The first call hangs from ``x``; the next ones from its result.
     ("x?.Run()?.Stop();", {("x", "Run"), (None, "Stop")}),
