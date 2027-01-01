@@ -9,6 +9,38 @@ from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 
 
+def test_sql_table_refs_keeps_fallback_offsets_and_filters_keywords():
+    sql = "-- café\nSELECT * FROM app.users JOIN orders ON true; SELECT * FROM (SELECT 1);"
+    assert list(CodeParser._sql_table_refs(sql)) == [
+        (sql.index("FROM"), 0, "users"),
+        (sql.index("JOIN"), 0, "orders"),
+    ]
+    assert not list(CodeParser._sql_table_refs("SELECT EXTRACT(year FROM DATE '2025-01-01')"))
+    assert list(CodeParser._sql_table_refs("FROM date JOIN app.date")) == [
+        (0, 0, "date"), (10, 0, "date"),
+    ]
+
+
+def test_sql_quoted_relations_reserves_only_identifier_spans():
+    parser = CodeParser()
+    sql = '-- café\nSELECT * FROM app."Été JOIN old" t JOIN "a""b" b ON true;'
+    source = sql.encode()
+    root = parser._get_parser("sql").parse(source).root_node
+    assert list(parser._sql_quoted_relations(root, source, sql)) == [
+        (sql.index("FROM"), sql.index(" t JOIN"), "Été JOIN old"),
+        (sql.rindex("JOIN"), sql.index(" b ON"), 'a"b'),
+    ]
+
+
+def test_parse_sql_quoted_relation_wins_over_prefix_and_later_duplicate():
+    sql = ('SELECT * FROM app."orders JOIN old"\n'
+           'JOIN app.users ON true\nJOIN "users" ON true;')
+    _, edges = CodeParser()._parse_sql(Path("query.sql"), sql.encode())
+    assert [(e.target, e.line) for e in edges if e.kind == "IMPORTS_FROM"] == [
+        ("orders JOIN old", 1), ("users", 2),
+    ]
+
+
 def references(sql):
     _, edges = CodeParser().parse_bytes(Path("query.sql"), sql.encode())
     return [(e.target, e.line) for e in edges if e.kind == "IMPORTS_FROM"]

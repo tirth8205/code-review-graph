@@ -8611,17 +8611,12 @@ class CodeParser:
         if parser and b'"' in source:
             quoted = self._sql_quoted_relations(tree.root_node, source, text)
 
-        def table_refs() -> Iterator[tuple[int, int, str]]:
-            for m in _SQL_TABLE_RE.finditer(clean_text):
-                ref = m.group(1).strip("`").split(".")[-1]
-                if ref.upper() not in _SQL_KEYWORDS:
-                    yield m.start(), 0, ref
-
+        fallback = self._sql_table_refs(clean_text)
         seen_refs: set[str] = set()
         skip_until = 0
         # At equal offsets the tree wins. Ignore fallback matches both for a
         # schema prefix and inside a name such as "orders JOIN archive".
-        for offset, end, ref in heapq.merge(quoted, table_refs(), key=lambda item: item[0]):
+        for offset, end, ref in heapq.merge(quoted, fallback, key=lambda item: item[0]):
             if offset < skip_until:
                 continue
             skip_until = end
@@ -8637,6 +8632,20 @@ class CodeParser:
                 ))
 
         return nodes, edges
+
+    _SQL_LITERAL_START = re.compile(r"\s*'")
+
+    @classmethod
+    def _sql_table_refs(cls, text: str) -> Iterator[tuple[int, int, str]]:
+        """Yield fallback references in order. Only AST matches reserve a span."""
+        for match in _SQL_TABLE_RE.finditer(text):
+            ref = match.group(1).strip("`").split(".")[-1]
+            # EXTRACT(year FROM DATE '...') contains a typed literal. Keep
+            # ordinary references to tables named date, including app.date.
+            if match.group(1).upper() == "DATE" and cls._SQL_LITERAL_START.match(text, match.end()):
+                continue
+            if ref.upper() not in _SQL_KEYWORDS:
+                yield match.start(), 0, ref
 
     def _sql_quoted_relations(
         self, root: Any, source: bytes, text: str,
