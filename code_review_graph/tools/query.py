@@ -2876,7 +2876,9 @@ class _StoredNames:
             return qname
         file_path = hit.get("file_path") or ""
         if not qname or (
-            len(qname) < _SANITIZED_NAME_MAX
+            # A whole escape can be dropped before the cap, leaving a shorter
+            # display name that still needs its original lookup key.
+            len(qname) <= _SANITIZED_NAME_MAX - len(r"\u{10FFFF}")
             and "\\u{" not in qname
             and _sanitize_name(file_path, max_len=None) == file_path
         ):

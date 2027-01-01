@@ -766,6 +766,48 @@ class GitSnapshotTest(unittest.TestCase):
                 self.assertEqual(resolver.files_read_by(config), expected)
                 self.assertEqual(resolver.config_files_for(entry), (str(self.repo), expected))
 
+    def test_snapshot_base_url_fallback_does_not_escape_the_source_root(self) -> None:
+        from code_review_graph.tsconfig_resolver import TsconfigResolver
+
+        root = self.repo / "source"
+        root.mkdir()
+        local = root / "local.ts"
+        local.touch()
+        outside = self.repo / "external.ts"
+        outside.touch()
+        config = root / "tsconfig.json"
+        importer = str(root / "app.ts")
+        for base in (".", ".."):
+            config.write_text(json.dumps({"compilerOptions": {"baseUrl": base}}), encoding="utf-8")
+            for boundary in (None, root):
+                with self.subTest(base=base, boundary=boundary):
+                    resolver = TsconfigResolver(boundary)
+                    if base == ".":
+                        self.assertEqual(resolver.resolve_alias("local", importer), str(local))
+                    else:
+                        expected = str(outside) if boundary is None else None
+                        self.assertEqual(resolver.resolve_alias("external", importer), expected)
+
+    @unittest.skipIf(os.name == "nt", "requires symlink creation")
+    def test_snapshot_base_url_rejects_resolved_paths_outside_the_root(self) -> None:
+        from code_review_graph.tsconfig_resolver import TsconfigResolver
+
+        root = self.repo / "source"
+        root.mkdir()
+        outside = self.repo / "outside"
+        outside.mkdir()
+        target = outside / "item.ts"
+        target.touch()
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+        (root / "tsconfig.json").write_text(
+            '{"compilerOptions":{"baseUrl":"."}}', encoding="utf-8",
+        )
+        importer = str(root / "app.ts")
+        self.assertEqual(
+            TsconfigResolver().resolve_alias("linked/item", importer), str(target),
+        )
+        self.assertIsNone(TsconfigResolver(root).resolve_alias("linked/item", importer))
+
     def test_ancestor_typescript_config_is_not_part_of_a_snapshot(self) -> None:
         (self.repo / "lib.ts").write_text("export type T = number;\n", encoding="utf-8")
         (self.repo / "a.ts").write_text('import { type T } from "./lib";\n', encoding="utf-8")
@@ -1041,8 +1083,13 @@ class GitSnapshotTest(unittest.TestCase):
     def test_snapshot_route_candidates_select_distinct_callers(self) -> None:
         from code_review_graph.tools.query import query_graph
 
-        (self.repo / "a.py").write_text("def shared(): return 0\n", encoding="utf-8")
-        (self.repo / "b.py").write_text(
+        directory = self.repo / ("d" * 140) / ("m" * 115)
+        directory.mkdir(parents=True)
+        prefix = directory.relative_to(self.repo).as_posix()
+        paths = [f"{prefix}/{name}.py" for name in ("a", "b")]
+        self.assertTrue(all(len(path) > 256 for path in paths))
+        (directory / "a.py").write_text("def shared(): return 0\n", encoding="utf-8")
+        (directory / "b.py").write_text(
             "def finish(): return 1\n\ndef shared(): return finish()\n", encoding="utf-8",
         )
         self.commit(self.repo, "two functions with the same name")
@@ -1057,7 +1104,13 @@ class GitSnapshotTest(unittest.TestCase):
                 self.assertEqual(result["endpoint"], "target")
                 self.assertEqual(result["snapshot_id"], sid)
                 names = [row["qualified_name"] for row in result["candidates"]]
-                self.assertEqual(names, ["a.py::shared", "b.py::shared"])
+                self.assertEqual(names, [f"{path}::shared" for path in paths])
+                if level == "standard":
+                    self.assertEqual([row["file_path"] for row in result["candidates"]], paths)
+                else:
+                    self.assertTrue(all(
+                        set(row) == {"qualified_name", "kind"} for row in result["candidates"]
+                    ))
                 self.assertNotIn(".code-review-graph", json.dumps(result))
                 for name, count in zip(names, (0, 1), strict=True):
                     route = query_graph(
@@ -1068,8 +1121,8 @@ class GitSnapshotTest(unittest.TestCase):
                     self.assertEqual(route["result_count"], count)
                     if count:
                         hop, = route["results"]
-                        self.assertEqual((hop["from"], hop["to"]), (name, "b.py::finish"))
-                        self.assertEqual(hop["file_path"], "b.py")
+                        self.assertEqual((hop["from"], hop["to"]), (name, f"{paths[1]}::finish"))
+                        self.assertEqual(hop["file_path"], paths[1])
 
         for endpoint, status in (("shared", "ambiguous"), ("not_here_xyz", "not_found")):
             result = query_graph(
@@ -1078,8 +1131,8 @@ class GitSnapshotTest(unittest.TestCase):
             )
             self.assertEqual((result["status"], result["endpoint"]), (status, "to"))
             if status == "ambiguous":
-                paths = {row.split(":", 1)[0] for row in result["candidates"]}
-                self.assertEqual(paths, {"a.py", "b.py"})
+                candidate_paths = {row.split(":", 1)[0] for row in result["candidates"]}
+                self.assertEqual(candidate_paths, set(paths))
 
     def test_edge_candidates_use_the_same_logical_names_as_endpoints(self) -> None:
         from code_review_graph.graph import GraphEdge, edge_to_dict
@@ -1140,12 +1193,28 @@ class GitSnapshotTest(unittest.TestCase):
             self.assertEqual(neighbor["qualified_name"], start)
             self.assertEqual((hit["file_path"], neighbor["file_path"]), (path, path))
             self.assertIn("return entry()", neighbor["source"])
+            self.assertEqual(hit["qualified_name"], end)
             self.assertEqual(answer["snapshot_id"], sid)
-        with self.subTest(api="callers"):
-            calls = query_graph("callers_of", end, str(self.repo), depth=2, snapshot_id=sid)
-            self.assertEqual(calls["results"][1]["via"], start)
-            self.assertEqual(calls["edges"][0]["file_path"], path)
-            self.assertEqual(calls["snapshot_id"], sid)
+        for level in ("standard", "minimal"):
+            with self.subTest(api="callers", level=level):
+                calls = query_graph(
+                    "callers_of", end, str(self.repo), depth=2,
+                    snapshot_id=sid, detail_level=level,
+                )
+                self.assertEqual(calls["target"], end)
+                self.assertEqual(calls["results"][1]["via"], start)
+                if level == "standard":
+                    self.assertEqual(
+                        [row["qualified_name"] for row in calls["results"]],
+                        [start, f"{path}::app"],
+                    )
+                    self.assertEqual(calls["edges"][0]["file_path"], path)
+                self.assertEqual(calls["snapshot_id"], sid)
+        minimal = semantic_search_nodes(
+            "entry", repo_root=str(self.repo), snapshot_id=sid, detail_level="minimal",
+        )
+        self.assertEqual(minimal["results"][0]["file_path"], path)
+        self.assertNotIn(".code-review-graph", json.dumps(minimal))
 
     def test_qualified_names_round_trip_below_long_checkout_path(self) -> None:
         directory = self.repo / ("m" * 96)

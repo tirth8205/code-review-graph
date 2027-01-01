@@ -467,6 +467,39 @@ class TestTools:
         )["results"][0]
         assert [c["name"] for c in hit["callees"]] == ["callee"]
 
+    @pytest.mark.parametrize("hidden", ["\u202e", "\U000e0041"])
+    def test_expansion_recovers_names_cut_before_a_whole_escape(
+        self, monkeypatch, tmp_path, hidden,
+    ):
+        from code_review_graph.graph import EdgeInfo
+        from code_review_graph.tools.query import semantic_search_nodes
+
+        src = tmp_path / "clipped.py"
+        prefix = src.as_posix() + "::"
+        escape = f"\\u{{{ord(hidden):04X}}}"
+        name = "a" * (257 - len(escape) - len(prefix)) + hidden + "tail"
+        assert len(_sanitize_name(prefix + name)) == 257 - len(escape)
+        assert "\\u{" not in _sanitize_name(prefix + name)
+        src.write_text(
+            f"def {name}():\n    return callee()\n\ndef callee():\n    return 1\n",
+            encoding="utf-8",
+        )
+
+        def build(store):
+            store.upsert_node(self._fn(src, name, 1, 2))
+            store.upsert_node(self._fn(src, "callee", 4, 5))
+            store.upsert_edge(EdgeInfo(
+                kind="CALLS", source=prefix + name, target=prefix + "callee",
+                file_path=str(src), line=2,
+            ))
+
+        self._search_store(monkeypatch, tmp_path, build)
+        terse = semantic_search_nodes("aaa", detail_level="terse")["results"]
+        hit = semantic_search_nodes("aaa", include_source=True, expand_neighbors=True)["results"][0]
+        assert (terse, [callee["name"] for callee in hit.get("callees", [])]) == (
+            [f"clipped.py:1  {_sanitize_name(name)}"], ["callee"],
+        )
+
     def test_search_edges_by_target_name(self):
         """Search for edges by unqualified target name."""
         # Add an edge with bare target name
