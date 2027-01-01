@@ -10036,7 +10036,7 @@ class CodeParser:
                 bindings.update(self._typed_bindings_from_node(node, language))
                 return
             # Function bodies cannot contain parameters of this function.
-            if node.type in ("block", "statement_block", "function_body"):
+            if node.type in ("block", "statement_block", "function_body", "statements"):
                 return
             for child in node.children:
                 visit(child, depth + 1)
@@ -10142,7 +10142,7 @@ class CodeParser:
                     ),
                     None,
                 )
-                if pattern is not None
+                if pattern is not None and len(pattern.named_children) == 1
                 else None
             )
             type_name = self._swift_type_name(annotation)
@@ -10311,6 +10311,8 @@ class CodeParser:
         if any(child.type == "." for child in type_node.children):
             return ""
         annotation = type_node.text.decode("utf-8", errors="replace")
+        if "." in annotation:
+            return ""
         return cls._base_type_name(annotation) or ""
 
     @staticmethod

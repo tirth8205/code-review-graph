@@ -251,6 +251,52 @@ def test_swift_type_declared_twice_in_one_target_stays_unresolved(tmp_path):
     assert query_graph("callees_of", "persist", root, resolution="direct")["results"] == []
 
 
+def test_swift_mixed_layout_with_unknown_caller_stays_unresolved(tmp_path):
+    with _build(tmp_path, {
+        "Scripts/Use.swift": (
+            "func persist(_ image: Img) { image.save() }\n"
+        ),
+        "Shared/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/Other/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::persist", "save")
+    assert save["target"] == "save"
+    assert save["resolution"] == "unresolved"
+    assert save["extra"]["receiver_type"] == "Img"
+    assert query_graph(
+        "callees_of", "persist", str(tmp_path), resolution="direct",
+    )["results"] == []
+
+
+def test_swift_known_target_does_not_use_type_outside_targets(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Use.swift": (
+            "func persist(_ image: Img) { image.save() }\n"
+        ),
+        "Shared/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::persist", "save")
+    assert save["target"] == "save"
+    assert save["resolution"] == "unresolved"
+    assert query_graph(
+        "callees_of", "persist", str(tmp_path), resolution="direct",
+    )["results"] == []
+
+
 def test_swift_qualified_and_collection_types_stay_unresolved(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (

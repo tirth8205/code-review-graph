@@ -78,6 +78,8 @@ def _swift_module(file_path: str) -> str:
     directories are two modules. Files outside that layout (a graph built on
     a single target directory, or an Xcode project with its own groups) share
     the empty module, so the graph built over them is treated as one module.
+    A file placed directly in ``Sources`` or ``Tests`` without a target
+    directory has no inferred target and also belongs to the empty module.
     """
     parts = file_path.replace("\\", "/").split("/")
     module = ""
@@ -283,6 +285,13 @@ class InheritanceIndex:
         if language == "swift":
             # A type in another file of the same target needs no import.
             module = _swift_module(context_file)
+            if not module and any(
+                _swift_module(self._classes[c][1]) for c in candidates
+            ):
+                # Mixed layout: some same-named types sit in known SwiftPM
+                # targets while this caller's target is unknown. An empty
+                # module is not evidence that one of them is this caller's.
+                return None
             return self._only([
                 c for c in candidates
                 if _swift_module(self._classes[c][1]) == module
