@@ -131,6 +131,28 @@ def test_swift_typed_property_and_optional_parameter_resolve(tmp_path):
     assert optional["extra"]["receiver_type"] == "Img"
 
 
+def test_swift_protocol_conformance_does_not_hide_an_inherited_method(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Icon.swift": (
+            "class Icon: Img, Codable {\n"
+            "    func render() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func draw(_ icon: Icon) { icon.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::draw", "save")
+    assert save["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert save["resolution"] == "direct"
+
+
 def test_swift_extension_does_not_make_its_type_ambiguous(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (

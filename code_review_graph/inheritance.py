@@ -30,10 +30,10 @@ import sqlite3
 from typing import Optional
 
 #: Languages where a class has one superclass and its other parents are
-#: interfaces. A parent the graph cannot name is then taken to be an interface
-#: when another parent is a known class.
+#: interfaces (Swift: protocols). A parent the graph cannot name is then taken
+#: to be an interface when another parent is a known class.
 _SINGLE_SUPERCLASS = frozenset({
-    "java", "csharp", "typescript", "tsx", "javascript", "php",
+    "java", "csharp", "typescript", "tsx", "javascript", "php", "swift",
 })
 
 #: How far up a chain to walk before giving up.
