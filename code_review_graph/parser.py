@@ -10311,13 +10311,7 @@ class CodeParser:
         if type_node.type == "type_annotation":
             type_node = type_node.child_by_field_name("name")
         while type_node is not None and type_node.type == "optional_type":
-            type_node = type_node.child_by_field_name("wrapped") or next(
-                (
-                    child for child in type_node.named_children
-                    if child.type in ("user_type", "optional_type")
-                ),
-                None,
-            )
+            type_node = type_node.child_by_field_name("wrapped")
         if type_node is None or type_node.type != "user_type":
             return ""
         annotation = type_node.text.decode("utf-8", errors="replace")
@@ -18520,24 +18514,42 @@ class CodeParser:
             modifiers=class_modifiers,
             extra=extra,
         )
-        nodes.append(node)
-
-        # CONTAINS edge: a nested class is contained by its enclosing class,
-        # which is always emitted as a node on the same scope chain (#934).
-        # Python's collision-only identities are addressed by their own
-        # container below, so they keep the file-level edge here.
-        class_container = (
-            self._qualify(enclosing_class, file_path, None)
-            if enclosing_class and language not in ("python", "cpp")
-            else file_path
+        # An extension shares the qualified name of the type it extends, so a
+        # class and its extension in one file collapse onto one row. Keep the
+        # declaration's node (its kind and protocol flag) rather than letting
+        # the extension overwrite it; the extension's methods still attach to
+        # the same qualified owner.
+        extension_of_declared = (
+            language == "swift"
+            and extra.get("swift_kind") == "extension"
+            and any(
+                other.kind == "Class"
+                and other.file_path == file_path
+                and other.name == name
+                and other.parent_name == class_parent
+                and other.extra.get("swift_kind") != "extension"
+                for other in nodes
+            )
         )
-        edges.append(EdgeInfo(
-            kind="CONTAINS",
-            source=class_container,
-            target=self._qualify(name, file_path, class_parent),
-            file_path=file_path,
-            line=child.start_point[0] + 1,
-        ))
+        if not extension_of_declared:
+            nodes.append(node)
+
+            # CONTAINS edge: a nested class is contained by its enclosing class,
+            # which is always emitted as a node on the same scope chain (#934).
+            # Python's collision-only identities are addressed by their own
+            # container below, so they keep the file-level edge here.
+            class_container = (
+                self._qualify(enclosing_class, file_path, None)
+                if enclosing_class and language not in ("python", "cpp")
+                else file_path
+            )
+            edges.append(EdgeInfo(
+                kind="CONTAINS",
+                source=class_container,
+                target=self._qualify(name, file_path, class_parent),
+                file_path=file_path,
+                line=child.start_point[0] + 1,
+            ))
 
         # Inheritance edges
         bases = self._get_bases(child, language, source)
@@ -19239,6 +19251,24 @@ class CodeParser:
                 and child.children
                 else None
             )
+            swift_self_call = False
+            if (
+                swift_callee is not None
+                and swift_callee.type == "navigation_expression"
+            ):
+                swift_target = swift_callee.child_by_field_name("target")
+                swift_suffixes = [
+                    part for part in swift_callee.children
+                    if part.type == "navigation_suffix"
+                ]
+                swift_self_call = (
+                    len(swift_suffixes) == 1
+                    and swift_target is not None
+                    and (
+                        swift_target.type == "self_expression"
+                        or swift_target.text in (b"self", b"Self")
+                    )
+                )
             if enclosing_class and (
                 (language == "java" and child.type == "method_invocation"
                  and child.child_by_field_name("object") is None)
@@ -19295,6 +19325,17 @@ class CodeParser:
                 ):
                     # The same, for a Java test, where a wrong match is a false
                     # claim of coverage. Production calls keep their old path.
+                    call_extra["receiver_form"] = "expression"
+                elif (
+                    method_name
+                    and language == "swift"
+                    and not swift_self_call
+                ):
+                    # A receiver that is not a plain name (``factory().save()``
+                    # or ``image.wrapper.save()``) is still a member call. Mark
+                    # it so the bare-call resolvers do not bind it to a
+                    # same-named method; ``self.flush()`` keeps the unqualified
+                    # path.
                     call_extra["receiver_form"] = "expression"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
@@ -19670,20 +19711,23 @@ class CodeParser:
                 if child.type == "navigation_suffix"
                 and any(part.type == "simple_identifier" for part in child.children)
             ]
-            if len(suffixed) != 1:
-                # A chain with more than one named member (``a.b.c()``) does
-                # not name one receiver here; leave it to the usual path.
+            if not suffixed:
                 return None, None
             method = next(
                 (
                     part.text.decode("utf-8", errors="replace")
-                    for part in suffixed[0].children
+                    for part in suffixed[-1].children
                     if part.type == "simple_identifier"
                 ),
                 None,
             )
             if method is None:
                 return None, None
+            if len(suffixed) != 1:
+                # A chain with more than one named member (``a.b.c()``) does
+                # not name one simple receiver here; keep its method name for
+                # the ordinary call path but attach no typed receiver.
+                return None, method
             receiver = (
                 target.text.decode("utf-8", errors="replace")
                 if (

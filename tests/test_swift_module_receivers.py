@@ -175,6 +175,61 @@ def test_swift_double_optional_parameter_keeps_its_type(tmp_path):
     assert save["extra"]["receiver_type"] == "Img"
 
 
+def test_swift_nested_tests_directory_stays_in_its_target(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Tests/Helper.swift": (
+            "class Helper {\n"
+            "    func run() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func persist(_ helper: Helper) { helper.run() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    run = _call_from(calls, "::persist", "run")
+    assert run["target"].endswith("Sources/App/Tests/Helper.swift::Helper.run")
+    assert run["resolution"] == "direct"
+
+
+def test_swift_same_file_class_and_extension_keep_the_declaration(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+            "extension Img {\n"
+            "    func extra() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func persist(_ image: Img) { image.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::persist", "save")
+    assert save["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert save["resolution"] == "direct"
+    assert save["extra"]["receiver_type"] == "Img"
+
+
+def test_swift_expression_receiver_is_not_a_bare_call(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Holder.swift": (
+            "class Holder {\n"
+            "    func save() {}\n"
+            "    func make() -> Holder { return Holder() }\n"
+            "    func use() { make().save() }\n"
+            "}\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    call = _call_from(calls, "Holder.use", "save")
+    assert call["target"] == "save"
+    assert call["resolution"] == "unresolved"
+    assert "receiver_type" not in call["extra"]
+
+
 def test_swift_chained_member_call_carries_no_typed_receiver(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (

@@ -86,13 +86,14 @@ def _swift_module(file_path: str) -> str:
     exercises: this index does not map Swift ``import`` module names to a
     target directory, so a type under ``Sources/<T>`` is not attributed to a
     caller under ``Tests/<Other>`` by name alone.
+    The outermost ``Sources``/``Tests`` directory names the target; a
+    directory called ``Tests`` inside a target does not start another module.
     """
     parts = file_path.replace("\\", "/").split("/")
-    module = ""
     for index, part in enumerate(parts[:-2]):
         if part in ("Sources", "Tests"):
-            module = "/".join(parts[:index + 2])
-    return module
+            return "/".join(parts[:index + 2])
+    return ""
 
 
 class InheritanceIndex:
@@ -218,19 +219,20 @@ class InheritanceIndex:
         name comes from outside the graph.
         """
         text = _strip_type(raw)
-        if language == "php":
+        if language == "swift":
+            # Swift names no namespace here: a module- or type-qualified name
+            # says nothing this index can check, and a bare same-named type is
+            # not evidence for it.
+            text = text.rstrip("?!")
+            if "." in text:
+                return None
+            absolute, namespace, name = False, "", text
+        elif language == "php":
             absolute = text.startswith("\\")
             namespace, _, name = text.strip("\\").rpartition("\\")
         else:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
-        if language == "swift":
-            text = text.rstrip("?!")
-            if "." in text:
-                # A module- or type-qualified name says nothing this index
-                # can check; a bare same-named type is not evidence for it.
-                return None
-            name = text
         candidates = self._by_name.get(name, [])
         if language == "swift":
             # An extension is the same type as its declaration, not another
@@ -296,7 +298,8 @@ class InheritanceIndex:
             ):
                 # Mixed layout: some same-named types sit in known SwiftPM
                 # targets while this caller's target is unknown. An empty
-                # module is not evidence that one of them is this caller's.
+                # module is not evidence that one of them is this caller's:
+                # the call stays unresolved rather than guessed.
                 return None
             return self._only([
                 c for c in candidates
