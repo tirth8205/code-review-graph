@@ -10296,6 +10296,10 @@ class CodeParser:
     def _swift_type_name(cls, type_node) -> str:
         """The type a Swift parameter or property annotation names, if simple.
 
+        Accepts a ``user_type``, an ``optional_type`` or a ``type_annotation``
+        wrapper around either; wrappers are unwrapped here so callers can pass
+        the node the grammar gives them.
+
         ``Img`` and ``Img?`` name ``Img``. A qualified name such as
         ``Other.Img``, a collection such as ``[Img]``, or an inferred type
         names no receiver class this file can attribute: the call stays bare.
@@ -19659,18 +19663,23 @@ class CodeParser:
             # unqualified-method path, and a chained or constructed receiver
             # keeps only the method name.
             target = callee.child_by_field_name("target")
-            method = None
-            for child in callee.children:
-                if child.type != "navigation_suffix":
-                    continue
-                method = next(
-                    (
-                        part.text.decode("utf-8", errors="replace")
-                        for part in child.children
-                        if part.type == "simple_identifier"
-                    ),
-                    None,
-                )
+            suffixed = [
+                child for child in callee.children
+                if child.type == "navigation_suffix"
+                and any(part.type == "simple_identifier" for part in child.children)
+            ]
+            if len(suffixed) != 1:
+                # A chain with more than one named member (``a.b.c()``) does
+                # not name one receiver here; leave it to the usual path.
+                return None, None
+            method = next(
+                (
+                    part.text.decode("utf-8", errors="replace")
+                    for part in suffixed[0].children
+                    if part.type == "simple_identifier"
+                ),
+                None,
+            )
             if method is None:
                 return None, None
             receiver = (

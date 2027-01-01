@@ -131,6 +131,53 @@ def test_swift_typed_property_and_optional_parameter_resolve(tmp_path):
     assert optional["extra"]["receiver_type"] == "Img"
 
 
+def test_swift_optional_generic_and_property_initializer_resolve(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Holder.swift": (
+            "class Holder {\n"
+            "    let image: Img = Img()\n"
+            "    func use() { image.save() }\n"
+            "}\n"
+            "func handle(_ image: Optional<Img>) { image?.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    property_call = _call_from(calls, "Holder.use", "save")
+    assert property_call["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert property_call["resolution"] == "direct"
+    assert property_call["extra"]["receiver_type"] == "Img"
+    generic = _call_from(calls, "::handle", "save")
+    assert generic["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert generic["resolution"] == "direct"
+    assert generic["extra"]["receiver_type"] == "Img"
+
+
+def test_swift_chained_member_call_carries_no_typed_receiver(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func persist(_ image: Img) { image.wrapper.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    chained = _call_from(calls, "::persist", "save")
+    assert chained["target"] == "save"
+    assert chained["resolution"] == "unresolved"
+    assert "receiver_type" not in chained["extra"]
+    assert query_graph(
+        "callees_of", "persist", str(tmp_path), resolution="direct",
+    )["results"] == []
+
+
 def test_swift_protocol_conformance_does_not_hide_an_inherited_method(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (
