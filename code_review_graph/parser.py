@@ -8351,6 +8351,9 @@ class CodeParser:
             if not is_plsql:
                 clean_text = text
 
+        if parser and not is_plsql and b"trigger" in source.lower():
+            self._sql_triggers(tree.root_node, source, file_path_str, nodes, edges)
+
         # Indexed once from clean_text, the text every offset below comes from:
         # recounting the prefix per match is quadratic on a large schema dump.
         newlines = [m.start() for m in re.finditer("\n", clean_text)]
@@ -8902,6 +8905,64 @@ class CodeParser:
                 line=line,
                 extra={"receiver": receiver} if receiver else {},
             ))
+
+    def _sql_triggers(
+        self, root: Any, source: bytes, path: str, nodes: list[NodeInfo], edges: list[EdgeInfo],
+    ) -> None:
+        """Link PostgreSQL triggers to unique, explicitly matching local trigger functions.
+
+        Trigger names are local to their table. Keep the table in the stored
+        identity and the declared name for display. Never infer a search path.
+        """
+        functions: dict[bytes, str] = {}
+        names: Counter[str] = Counter()
+        triggers = []
+        for statement in root.named_children:
+            if statement.type != "statement":
+                continue
+            for ddl in statement.named_children:
+                if ddl.type == "create_trigger" and not ddl.has_error:
+                    triggers.append(ddl)
+                if ddl.type != "create_function":
+                    continue
+                ref = next((c for c in ddl.children if c.type == "object_reference"), None)
+                if not ref:
+                    continue
+                name = self._sql_ddl_name(ref, source)
+                names[name] += 1
+                args = next((c for c in ddl.children if c.type == "function_arguments"), None)
+                if (not ddl.has_error and args and not args.named_child_count
+                        and any(c.type == "keyword_trigger" for c in ddl.children)):
+                    functions[ref.text] = name
+
+        for ddl in triggers:
+            refs = [c for c in ddl.children if c.type == "object_reference"]
+            if len(refs) != 3:
+                continue
+            trigger, table, target = refs
+            kind = target.prev_sibling
+            if not kind or kind.type not in ("keyword_function", "keyword_procedure"):
+                continue
+            if not kind.prev_sibling or kind.prev_sibling.type != "keyword_execute":
+                continue
+            name = self._sql_ddl_name(trigger, source)
+            identity = f"{table.text.decode('utf-8', 'replace')}.{name}"
+            qualified = f"{path}::{identity}"
+            line = ddl.start_point[0] + 1
+            nodes.append(NodeInfo(
+                kind="Function", name=name, identity_name=identity, file_path=path,
+                line_start=line, line_end=ddl.end_point[0] + 1, language="sql",
+                extra={"sql_kind": "trigger"},
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS", source=path, target=qualified, file_path=path, line=line,
+            ))
+            function = functions.get(target.text)
+            if function and names[function] == 1:
+                edges.append(EdgeInfo(
+                    kind="CALLS", source=qualified, target=f"{path}::{function}",
+                    file_path=path, line=target.start_point[0] + 1,
+                ))
 
     def _walk_sql_tree(
         self,
