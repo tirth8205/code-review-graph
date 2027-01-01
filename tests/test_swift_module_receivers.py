@@ -157,6 +157,24 @@ def test_swift_optional_generic_and_property_initializer_resolve(tmp_path):
     assert generic["extra"]["receiver_type"] == "Img"
 
 
+def test_swift_double_optional_parameter_keeps_its_type(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Sources/App/Use.swift": (
+            "func handle(_ image: Img??) { image?.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::handle", "save")
+    assert save["target"].endswith("Sources/App/Img.swift::Img.save")
+    assert save["resolution"] == "direct"
+    assert save["extra"]["receiver_type"] == "Img"
+
+
 def test_swift_chained_member_call_carries_no_typed_receiver(tmp_path):
     with _build(tmp_path, {
         "Sources/App/Img.swift": (
@@ -175,6 +193,27 @@ def test_swift_chained_member_call_carries_no_typed_receiver(tmp_path):
     assert "receiver_type" not in chained["extra"]
     assert query_graph(
         "callees_of", "persist", str(tmp_path), resolution="direct",
+    )["results"] == []
+
+
+def test_swift_test_target_caller_stays_separate_from_source_target(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": (
+            "class Img {\n"
+            "    func save() {}\n"
+            "}\n"
+        ),
+        "Tests/AppTests/ImgTests.swift": (
+            "func check(_ image: Img) { image.save() }\n"
+        ),
+    }) as store:
+        calls = _calls(store)
+    save = _call_from(calls, "::check", "save")
+    assert save["target"] == "save"
+    assert save["resolution"] == "unresolved"
+    assert save["extra"]["receiver_type"] == "Img"
+    assert query_graph(
+        "callees_of", "check", str(tmp_path), resolution="direct",
     )["results"] == []
 
 

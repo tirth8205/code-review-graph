@@ -146,9 +146,9 @@
   including a superclass method when the class also declares protocols
   (protocols are not treated as superclasses), so `callees_of` and
   `callers_of` follow it and its callees. A type in another target, a
-  qualified or collection type, and two same-named types in one target stay
-  unresolved. The parser epoch is now 3, so the next `update` parses every
-  file again once.
+  test target, a qualified or collection type, and two same-named types in
+  one target stay unresolved. The parser epoch is now 3, so the next `update`
+  parses every file again once.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`

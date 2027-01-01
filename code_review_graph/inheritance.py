@@ -82,6 +82,10 @@ def _swift_module(file_path: str) -> str:
     the empty module, so the graph built over them is treated as one module.
     A file placed directly in ``Sources`` or ``Tests`` without a target
     directory has no inferred target and also belongs to the empty module.
+    A test target stays a separate module from the source target it
+    exercises: this index does not map Swift ``import`` module names to a
+    target directory, so a type under ``Sources/<T>`` is not attributed to a
+    caller under ``Tests/<Other>`` by name alone.
     """
     parts = file_path.replace("\\", "/").split("/")
     module = ""
