@@ -70,6 +70,12 @@ def test_quoted_text_is_not_a_relation():
     assert references("""SELECT 'FROM "fake"'; -- JOIN "wrong" """) == []
 
 
+@pytest.mark.parametrize("target", ['"Orders"', 'public."Orders"', 'ONLY public."Orders"'])
+def test_delete_from_quoted_target(target):
+    sql = f'-- café\nDELETE FROM {target} WHERE id IN (SELECT id FROM "stale ids");'
+    assert references(sql) == [("Orders", 2), ("stale ids", 2)]
+
+
 def test_incremental_update_replaces_quoted_target(tmp_path):
     (tmp_path / ".git").mkdir()
     path = tmp_path / "query.sql"

@@ -8655,15 +8655,20 @@ class CodeParser:
         byte = offset = 0
         while stack:
             node = stack.pop()
-            if node.type != "relation":
-                stack.extend(reversed(node.children))
-                continue
-            obj = node.child(0)
-            if not obj or obj.type != "object_reference":
+            # SELECT wraps the reference in a relation. DELETE places it
+            # directly under FROM, optionally after ONLY.
+            if node.type == "object_reference" and node.parent.type == "from":
+                obj = node
+            elif node.type == "relation" and node.child_count:
+                obj = node.child(0)
+                if obj.type != "object_reference":
+                    stack.extend(reversed(node.children))
+                    continue
+            else:
                 stack.extend(reversed(node.children))
                 continue
             keyword = node.prev_sibling
-            while keyword and keyword.type in ("comment", "marginalia"):
+            while keyword and keyword.type in ("comment", "marginalia", "keyword_only"):
                 keyword = keyword.prev_sibling
             if not keyword or keyword.type not in ("keyword_from", "keyword_join"):
                 continue
