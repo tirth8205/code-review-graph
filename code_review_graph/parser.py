@@ -3164,6 +3164,39 @@ _DECORATOR_SIBLINGS = {
 _MAX_DECORATOR_SIBLINGS = 50
 
 
+def _dart_function_body(signature) -> Any:
+    """The body of a Dart ``function_signature``, or None if it has none.
+
+    tree-sitter-dart puts the body beside the signature, not inside it; for a
+    method it sits beside the ``method_signature`` that wraps the signature.
+    """
+    if signature.type != "function_signature":
+        return None
+    outer = signature
+    if signature.parent is not None and signature.parent.type == "method_signature":
+        outer = signature.parent
+    sibling = outer.next_named_sibling
+    while sibling is not None and "comment" in sibling.type:
+        sibling = sibling.next_named_sibling
+    if sibling is not None and sibling.type == "function_body":
+        return sibling
+    return None
+
+
+def _is_dart_named_function_body(node) -> bool:
+    """Whether *node* is a body that is read with the function it belongs to."""
+    if node.type != "function_body":
+        return False
+    sibling = node.prev_named_sibling
+    while sibling is not None and "comment" in sibling.type:
+        sibling = sibling.prev_named_sibling
+    if sibling is not None and sibling.type == "method_signature":
+        sibling = next(
+            (c for c in sibling.named_children if c.type == "function_signature"), None,
+        )
+    return sibling is not None and sibling.type == "function_signature"
+
+
 def _lines_above_definition(node, language: str) -> int:
     """How many lines above *node* belong to the definition it holds.
 
@@ -14126,6 +14159,9 @@ class CodeParser:
             # the parent.  Scan child's children here and emit CALLS edges
             # for any we find; nested calls are handled by the main recursion.
             if language == "dart":
+                # The body of a named function was read with its signature.
+                if _is_dart_named_function_body(child):
+                    continue
                 self._extract_dart_calls_from_children(
                     child, source, file_path, edges,
                     enclosing_class, enclosing_func,
@@ -18818,12 +18854,15 @@ class CodeParser:
         if docstring:
             method_extra["docstring"] = docstring
 
+        dart_body = _dart_function_body(child) if language == "dart" else None
+        end_node = child if dart_body is None else dart_body
+
         node = NodeInfo(
             kind=kind,
             name=name,
             file_path=file_path,
             line_start=child.start_point[0] + 1,
-            line_end=child.end_point[0] + 1,
+            line_end=end_node.end_point[0] + 1,
             language=language,
             parent_name=parent_name,
             params=params,
@@ -18889,6 +18928,17 @@ class CodeParser:
             _depth=_depth + 1,
             _go_receiver_bindings=go_receiver_bindings,
         )
+        if dart_body is not None:
+            # ``=> f()`` has its call directly under the body.
+            self._extract_dart_calls_from_children(
+                dart_body, source, file_path, edges, enclosing_class, identity_name,
+            )
+            self._extract_from_tree(
+                dart_body, source, language, file_path, nodes, edges,
+                enclosing_class=enclosing_class, enclosing_func=identity_name,
+                import_map=import_map, defined_names=defined_names,
+                _depth=_depth + 1,
+            )
         return True
 
     def _extract_imports(

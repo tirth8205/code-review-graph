@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- In Dart, a call made inside a function or method now comes from that
+  function, not from the file, so `callees_of` and `callers_of` answer, and an
+  edit inside a body is reported as a change to its function. Getters,
+  setters and constructors still have no node of their own.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
