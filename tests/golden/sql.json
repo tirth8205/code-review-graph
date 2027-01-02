@@ -1,0 +1,59 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.sql": {
+   "sha256": "8d030108e5eb5280ea36fe360bee79dce7ca7afdbe5dd4875fe83b717a1f62c9",
+   "nodes": [
+    {"kind": "File", "name": "sample.sql", "lines": [1, 38], "language": "sql"},
+    {"kind": "Class", "name": "users", "lines": [3, 7], "language": "sql", "extra": {"sql_kind": "table"}},
+    {"kind": "Class", "name": "orders", "lines": [9, 14], "language": "sql", "extra": {"sql_kind": "table"}},
+    {"kind": "Class", "name": "active_orders", "lines": [16, 20], "language": "sql", "extra": {"sql_kind": "view"}},
+    {"kind": "Function", "name": "get_user_total", "lines": [22, 27], "language": "sql", "extra": {"sql_kind": "function"}},
+    {"kind": "Function", "name": "archive_old_orders", "lines": [29, 37], "language": "sql", "extra": {"sql_kind": "procedure"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample.sql", "target": "sample.sql::users", "line": 3},
+    {"kind": "IMPORTS_FROM", "source": "sample.sql", "target": "users", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.sql", "target": "sample.sql::orders", "line": 9},
+    {"kind": "IMPORTS_FROM", "source": "sample.sql", "target": "orders", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.sql", "target": "sample.sql::active_orders", "line": 16},
+    {"kind": "IMPORTS_FROM", "source": "sample.sql", "target": "active_orders", "line": 16},
+    {"kind": "CONTAINS", "source": "sample.sql", "target": "sample.sql::get_user_total", "line": 22},
+    {"kind": "CONTAINS", "source": "sample.sql", "target": "sample.sql::archive_old_orders", "line": 29},
+    {"kind": "IMPORTS_FROM", "source": "sample.sql", "target": "orders_archive", "line": 32}
+   ]
+  },
+  "sample_plsql.sql": {
+   "sha256": "c0156fbdcb9d035b0adca6633601e4bb4a89f12eef900bfb84b3e00005046e85",
+   "nodes": [
+    {"kind": "File", "name": "sample_plsql.sql", "lines": [1, 65], "language": "sql"},
+    {"kind": "Class", "name": "employees", "lines": [3, 5], "language": "sql", "extra": {"sql_kind": "table"}},
+    {"kind": "Function", "name": "give_raise", "lines": [9, 20], "language": "sql", "extra": {"sql_kind": "procedure"}},
+    {"kind": "Function", "name": "get_salary", "lines": [23, 30], "language": "sql", "extra": {"sql_kind": "function"}},
+    {"kind": "Function", "name": "trg_employees_audit", "lines": [33, 38], "language": "sql", "extra": {"sql_kind": "trigger"}},
+    {"kind": "Class", "name": "payroll_pkg", "lines": [41, 44], "language": "sql", "extra": {"sql_kind": "package"}},
+    {"kind": "Class", "name": "payroll_pkg", "lines": [47, 63], "language": "sql", "identity_name": "payroll_pkg$body", "extra": {"sql_kind": "package_body"}},
+    {"kind": "Function", "name": "calculate_bonus", "lines": [49, 54], "language": "sql", "parent_name": "payroll_pkg$body", "identity_name": "calculate_bonus(p_emp_id IN NUMBER)", "extra": {"sql_kind": "function"}},
+    {"kind": "Function", "name": "process_payroll", "lines": [56, 61], "language": "sql", "parent_name": "payroll_pkg$body", "identity_name": "process_payroll(p_emp_id IN NUMBER)", "extra": {"sql_kind": "procedure"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::employees", "line": 3},
+    {"kind": "IMPORTS_FROM", "source": "sample_plsql.sql", "target": "employees", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::give_raise", "line": 9},
+    {"kind": "CALLS", "source": "sample_plsql.sql::give_raise", "target": "log_salary_change", "line": 18},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::get_salary", "line": 23},
+    {"kind": "IMPORTS_FROM", "source": "sample_plsql.sql", "target": "v_salary", "line": 28},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::trg_employees_audit", "line": 33},
+    {"kind": "CALLS", "source": "sample_plsql.sql::trg_employees_audit", "target": "log_change", "line": 37, "extra": {"receiver": "audit_pkg"}},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::payroll_pkg", "line": 41},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql", "target": "sample_plsql.sql::payroll_pkg$body", "line": 47},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql::payroll_pkg$body", "target": "sample_plsql.sql::payroll_pkg$body.calculate_bonus(p_emp_id IN NUMBER)", "line": 49},
+    {"kind": "CALLS", "source": "sample_plsql.sql::payroll_pkg$body.calculate_bonus(p_emp_id IN NUMBER)", "target": "get_salary", "line": 52},
+    {"kind": "CONTAINS", "source": "sample_plsql.sql::payroll_pkg$body", "target": "sample_plsql.sql::payroll_pkg$body.process_payroll(p_emp_id IN NUMBER)", "line": 56},
+    {"kind": "CALLS", "source": "sample_plsql.sql::payroll_pkg$body.process_payroll(p_emp_id IN NUMBER)", "target": "calculate_bonus", "line": 59},
+    {"kind": "CALLS", "source": "sample_plsql.sql::payroll_pkg$body.process_payroll(p_emp_id IN NUMBER)", "target": "give_raise", "line": 60}
+   ]
+  }
+ }
+}

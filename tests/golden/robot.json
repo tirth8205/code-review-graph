@@ -1,0 +1,49 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "golden/robot/login.robot": {
+   "sha256": "b41c64bdd471a69c9dab02dd38c7b65fb6ea03ae02e5b9cb1e78426dbedf75dc",
+   "nodes": [
+    {"kind": "File", "name": "golden/robot/login.robot", "lines": [1, 16], "language": "robot"},
+    {"kind": "Test", "name": "User Can Log In", "lines": [6, 10], "language": "robot", "is_test": true},
+    {"kind": "Function", "name": "Log In", "lines": [12, 16], "language": "robot"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/robot/login.robot", "target": "golden/robot/shared.resource", "line": 2, "extra": {"robot_setting": "resource"}},
+    {"kind": "IMPORTS_FROM", "source": "golden/robot/login.robot", "target": "Collections", "line": 3, "extra": {"robot_setting": "library"}},
+    {"kind": "CONTAINS", "source": "golden/robot/login.robot", "target": "golden/robot/login.robot::User Can Log In", "line": 6},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::User Can Log In", "target": "Open Login Page", "line": 7},
+    {"kind": "TESTED_BY", "source": "Open Login Page", "target": "golden/robot/login.robot::User Can Log In", "line": 7},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::User Can Log In", "target": "golden/robot/login.robot::Log In", "line": 8},
+    {"kind": "TESTED_BY", "source": "golden/robot/login.robot::Log In", "target": "golden/robot/login.robot::User Can Log In", "line": 8},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::User Can Log In", "target": "Page Should Show", "line": 9},
+    {"kind": "TESTED_BY", "source": "Page Should Show", "target": "golden/robot/login.robot::User Can Log In", "line": 9},
+    {"kind": "CONTAINS", "source": "golden/robot/login.robot", "target": "golden/robot/login.robot::Log In", "line": 12},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::Log In", "target": "Type Into", "line": 14},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::Log In", "target": "Type Into", "line": 15},
+    {"kind": "CALLS", "source": "golden/robot/login.robot::Log In", "target": "Press Button", "line": 16}
+   ]
+  },
+  "golden/robot/shared.resource": {
+   "sha256": "512006e45e9e602564cc27c642eca1594b364c74dfd9130280997ad3824bc1f9",
+   "nodes": [
+    {"kind": "File", "name": "golden/robot/shared.resource", "lines": [1, 15], "language": "robot"},
+    {"kind": "Function", "name": "Open Login Page", "lines": [2, 4], "language": "robot"},
+    {"kind": "Function", "name": "Type Into", "lines": [5, 8], "language": "robot"},
+    {"kind": "Function", "name": "Press Button", "lines": [9, 12], "language": "robot"},
+    {"kind": "Function", "name": "Page Should Show", "lines": [13, 15], "language": "robot"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/robot/shared.resource", "target": "golden/robot/shared.resource::Open Login Page", "line": 2},
+    {"kind": "CALLS", "source": "golden/robot/shared.resource::Open Login Page", "target": "Go To", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/robot/shared.resource", "target": "golden/robot/shared.resource::Type Into", "line": 5},
+    {"kind": "CALLS", "source": "golden/robot/shared.resource::Type Into", "target": "Input Text", "line": 7},
+    {"kind": "CONTAINS", "source": "golden/robot/shared.resource", "target": "golden/robot/shared.resource::Press Button", "line": 9},
+    {"kind": "CALLS", "source": "golden/robot/shared.resource::Press Button", "target": "Click Button", "line": 11},
+    {"kind": "CONTAINS", "source": "golden/robot/shared.resource", "target": "golden/robot/shared.resource::Page Should Show", "line": 13},
+    {"kind": "CALLS", "source": "golden/robot/shared.resource::Page Should Show", "target": "Page Should Contain", "line": 15}
+   ]
+  }
+ }
+}

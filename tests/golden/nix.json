@@ -1,0 +1,58 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.nix": {
+   "sha256": "18f79f7533099d964085c0242a2185ad5aa926b8027460f8aa9439e647b6fcb8",
+   "nodes": [
+    {"kind": "File", "name": "sample.nix", "lines": [1, 18], "language": "nix"},
+    {"kind": "Function", "name": "description", "lines": [2, 2], "language": "nix"},
+    {"kind": "Function", "name": "inputs", "lines": [4, 7], "language": "nix"},
+    {"kind": "Function", "name": "nixpkgs.url", "lines": [5, 5], "language": "nix"},
+    {"kind": "Function", "name": "flake-utils.url", "lines": [6, 6], "language": "nix"},
+    {"kind": "Function", "name": "outputs", "lines": [9, 16], "language": "nix"},
+    {"kind": "Function", "name": "pkgs", "lines": [12, 12], "language": "nix"},
+    {"kind": "Function", "name": "packages.default", "lines": [14, 14], "language": "nix"},
+    {"kind": "Function", "name": "devShells.default", "lines": [15, 15], "language": "nix"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::description", "line": 2},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::inputs", "line": 4},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::nixpkgs.url", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::flake-utils.url", "line": 6},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::outputs", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::pkgs", "line": 12},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::packages.default", "line": 14},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./default.nix", "line": 14},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./default.nix", "line": 14},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./default.nix", "line": 14},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./default.nix", "line": 14},
+    {"kind": "CONTAINS", "source": "sample.nix", "target": "sample.nix::devShells.default", "line": 15},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./shell.nix", "line": 15},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./shell.nix", "line": 15},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./shell.nix", "line": 15},
+    {"kind": "IMPORTS_FROM", "source": "sample.nix", "target": "./shell.nix", "line": 15}
+   ]
+  },
+  "sample_module.nix": {
+   "sha256": "93f1e912803e66f9e528ba6a17c3ee9fdc92562edd3b7a7e7f62b0be9f960731",
+   "nodes": [
+    {"kind": "File", "name": "sample_module.nix", "lines": [1, 13], "language": "nix"},
+    {"kind": "Function", "name": "helper", "lines": [4, 4], "language": "nix"},
+    {"kind": "Function", "name": "environment.systemPackages", "lines": [6, 6], "language": "nix"},
+    {"kind": "Function", "name": "services.myservice", "lines": [8, 11], "language": "nix"},
+    {"kind": "Function", "name": "enable", "lines": [9, 9], "language": "nix"},
+    {"kind": "Function", "name": "greeting", "lines": [10, 10], "language": "nix"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_module.nix", "target": "sample_module.nix::helper", "line": 4},
+    {"kind": "IMPORTS_FROM", "source": "sample_module.nix", "target": "./foo.nix", "line": 4},
+    {"kind": "IMPORTS_FROM", "source": "sample_module.nix", "target": "./foo.nix", "line": 4},
+    {"kind": "CONTAINS", "source": "sample_module.nix", "target": "sample_module.nix::environment.systemPackages", "line": 6},
+    {"kind": "CONTAINS", "source": "sample_module.nix", "target": "sample_module.nix::services.myservice", "line": 8},
+    {"kind": "CONTAINS", "source": "sample_module.nix", "target": "sample_module.nix::enable", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_module.nix", "target": "sample_module.nix::greeting", "line": 10}
+   ]
+  }
+ }
+}

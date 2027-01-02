@@ -1,0 +1,16 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "MarkdownMsg.tsx": {
+   "sha256": "15a8c3b94880a06b5b87c8dcbee0d14dbeed23d09b177557cdad3c01a0c6d2c1",
+   "nodes": [
+    {"kind": "Function", "name": "MarkdownMsg", "lines": [1, 3], "language": "tsx", "params": "()"},
+    {"kind": "File", "name": "MarkdownMsg.tsx", "lines": [1, 4], "language": "tsx", "extra": {"interface": "8f787cfae75899ba3596d062e8b9069c"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "MarkdownMsg.tsx", "target": "MarkdownMsg.tsx::MarkdownMsg", "line": 1}
+   ]
+  }
+ }
+}

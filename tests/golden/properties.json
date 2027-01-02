@@ -1,0 +1,18 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "golden/properties/application.properties": {
+   "sha256": "be6f265e62f3be7af2f12477a892bc10a06b87fe6e0cc8651281cfb22b41f30b",
+   "nodes": [
+    {"kind": "File", "name": "golden/properties/application.properties", "lines": [1, 7], "language": "properties", "extra": {"config_format": "properties"}},
+    {"kind": "ConfigProperty", "name": "server.port", "lines": [2, 2], "language": "properties", "extra": {"raw_key": "server.port", "source_file": "application.properties", "value_type": "scalar"}},
+    {"kind": "ConfigProperty", "name": "spring.application.name", "lines": [3, 3], "language": "properties", "extra": {"raw_key": "spring.application.name", "source_file": "application.properties", "value_type": "scalar"}},
+    {"kind": "ConfigProperty", "name": "spring.config.import", "lines": [4, 4], "language": "properties", "extra": {"raw_key": "spring.config.import", "source_file": "application.properties", "value_type": "scalar"}},
+    {"kind": "ConfigProperty", "name": "shop.cart.maxItems", "lines": [5, 5], "language": "properties", "extra": {"raw_key": "shop.cart.max-items", "source_file": "application.properties", "value_type": "scalar"}},
+    {"kind": "ConfigProperty", "name": "shop.cart.currency", "lines": [6, 6], "language": "properties", "extra": {"raw_key": "shop.cart.currency", "source_file": "application.properties", "value_type": "scalar"}}
+   ],
+   "edges": []
+  }
+ }
+}

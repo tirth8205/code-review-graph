@@ -1,0 +1,35 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.pl": {
+   "sha256": "55664ebcb1ef715f5633b911bda3c9549b4ef87e7453c8547401df30543fbd12",
+   "nodes": [
+    {"kind": "File", "name": "sample.pl", "lines": [1, 34], "language": "perl"},
+    {"kind": "Class", "name": "Animal", "lines": [5, 5], "language": "perl"},
+    {"kind": "Function", "name": "new", "lines": [7, 10], "language": "perl"},
+    {"kind": "Function", "name": "speak", "lines": [12, 15], "language": "perl"},
+    {"kind": "Class", "name": "Dog", "lines": [17, 17], "language": "perl"},
+    {"kind": "Function", "name": "new", "lines": [19, 23], "language": "perl"},
+    {"kind": "Function", "name": "fetch", "lines": [25, 28], "language": "perl"},
+    {"kind": "Function", "name": "bark", "lines": [30, 33], "language": "perl"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.pl", "target": "use strict;", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample.pl", "target": "use warnings;", "line": 2},
+    {"kind": "IMPORTS_FROM", "source": "sample.pl", "target": "use File::Basename;", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::Animal", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::new", "line": 7},
+    {"kind": "CALLS", "source": "sample.pl::new", "target": "bless", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::speak", "line": 12},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::Dog", "line": 17},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::new", "line": 19},
+    {"kind": "CALLS", "source": "sample.pl::new", "target": "Animal::new", "line": 21},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::fetch", "line": 25},
+    {"kind": "CONTAINS", "source": "sample.pl", "target": "sample.pl::bark", "line": 30},
+    {"kind": "CALLS", "source": "sample.pl::bark", "target": "print", "line": 32},
+    {"kind": "CALLS", "source": "sample.pl::bark", "target": "sample.pl::speak", "line": 32}
+   ]
+  }
+ }
+}

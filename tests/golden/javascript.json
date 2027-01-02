@@ -1,0 +1,39 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "golden/javascript/cart.js": {
+   "sha256": "d45ac2128921a9d7964eade6391a57624f83af724ddf11463a481be980fe0cb2",
+   "nodes": [
+    {"kind": "File", "name": "golden/javascript/cart.js", "lines": [1, 20], "language": "javascript", "extra": {"interface": "910c744f044cd40485a28d651cca97a4"}},
+    {"kind": "Class", "name": "Cart", "lines": [3, 15], "language": "javascript"},
+    {"kind": "Function", "name": "constructor", "lines": [4, 6], "language": "javascript", "parent_name": "Cart", "params": "()"},
+    {"kind": "Function", "name": "add", "lines": [8, 10], "language": "javascript", "parent_name": "Cart", "params": "(item)"},
+    {"kind": "Function", "name": "total", "lines": [12, 14], "language": "javascript", "parent_name": "Cart", "params": "()"},
+    {"kind": "Function", "name": "emptyCart", "lines": [17, 19], "language": "javascript", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/javascript/cart.js", "target": "golden/javascript/price.js", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/javascript/cart.js", "target": "golden/javascript/cart.js::Cart", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/javascript/cart.js::Cart", "target": "golden/javascript/cart.js::Cart.constructor", "line": 4},
+    {"kind": "CONTAINS", "source": "golden/javascript/cart.js::Cart", "target": "golden/javascript/cart.js::Cart.add", "line": 8},
+    {"kind": "CALLS", "source": "golden/javascript/cart.js::Cart.add", "target": "push", "line": 9, "extra": {"member_call": "this.items.push", "receiver": "items"}},
+    {"kind": "CONTAINS", "source": "golden/javascript/cart.js::Cart", "target": "golden/javascript/cart.js::Cart.total", "line": 12},
+    {"kind": "CALLS", "source": "golden/javascript/cart.js::Cart.total", "target": "reduce", "line": 13, "extra": {"member_call": "this.items.reduce", "receiver": "items"}},
+    {"kind": "CALLS", "source": "golden/javascript/cart.js::Cart.total", "target": "golden/javascript/price.js::priceOf", "line": 13},
+    {"kind": "CONTAINS", "source": "golden/javascript/cart.js", "target": "golden/javascript/cart.js::emptyCart", "line": 17},
+    {"kind": "CALLS", "source": "golden/javascript/cart.js::emptyCart", "target": "golden/javascript/cart.js::Cart", "line": 18}
+   ]
+  },
+  "golden/javascript/price.js": {
+   "sha256": "3aca432e868a444bde2cfe6209bee807e3aa7801ed7140a17d5195fb6f94ac08",
+   "nodes": [
+    {"kind": "File", "name": "golden/javascript/price.js", "lines": [1, 6], "language": "javascript", "extra": {"interface": "393f0c92c49ee89c26777b2e6cd82048"}},
+    {"kind": "Function", "name": "priceOf", "lines": [3, 5], "language": "javascript", "params": "(item)"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/javascript/price.js", "target": "golden/javascript/price.js::priceOf", "line": 3}
+   ]
+  }
+ }
+}

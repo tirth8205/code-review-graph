@@ -1,0 +1,51 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample_zig.zig": {
+   "sha256": "ef3914b426daeb1657cc1deba6d118894fa9bbc107986cb45a4acd67b6f177fa",
+   "nodes": [
+    {"kind": "File", "name": "sample_zig.zig", "lines": [1, 39], "language": "zig"},
+    {"kind": "Function", "name": "main", "lines": [4, 9], "language": "zig"},
+    {"kind": "Function", "name": "helper", "lines": [11, 13], "language": "zig"},
+    {"kind": "Class", "name": "Point", "lines": [15, 27], "language": "zig", "extra": {"zig_kind": "struct"}},
+    {"kind": "Function", "name": "init", "lines": [19, 21], "language": "zig", "parent_name": "Point"},
+    {"kind": "Function", "name": "distance", "lines": [23, 26], "language": "zig", "parent_name": "Point"},
+    {"kind": "Class", "name": "Color", "lines": [29, 29], "language": "zig", "extra": {"zig_kind": "enum"}},
+    {"kind": "Class", "name": "Shape", "lines": [31, 34], "language": "zig", "extra": {"zig_kind": "union"}},
+    {"kind": "Test", "name": "test:helper increments@L36", "lines": [36, 38], "language": "zig", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_zig.zig", "target": "std", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_zig.zig", "target": "sample_zig_util.zig", "line": 2},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::main", "line": 4},
+    {"kind": "CALLS", "source": "sample_zig.zig::main", "target": "print", "line": 5},
+    {"kind": "CALLS", "source": "sample_zig.zig::main", "target": "sample_zig.zig::helper", "line": 6},
+    {"kind": "CALLS", "source": "sample_zig.zig::main", "target": "noop", "line": 8},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::helper", "line": 11},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::Point", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_zig.zig::Point", "target": "sample_zig.zig::Point.init", "line": 19},
+    {"kind": "CONTAINS", "source": "sample_zig.zig::Point", "target": "sample_zig.zig::Point.distance", "line": 23},
+    {"kind": "CALLS", "source": "sample_zig.zig::Point.distance", "target": "@intCast", "line": 25},
+    {"kind": "CALLS", "source": "sample_zig.zig::Point.distance", "target": "sample_zig.zig::helper", "line": 25},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::Color", "line": 29},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::Shape", "line": 31},
+    {"kind": "CONTAINS", "source": "sample_zig.zig", "target": "sample_zig.zig::test:helper increments@L36", "line": 36},
+    {"kind": "CALLS", "source": "sample_zig.zig::test:helper increments@L36", "target": "expect", "line": 37},
+    {"kind": "CALLS", "source": "sample_zig.zig::test:helper increments@L36", "target": "sample_zig.zig::helper", "line": 37},
+    {"kind": "TESTED_BY", "source": "expect", "target": "sample_zig.zig::test:helper increments@L36", "line": 37},
+    {"kind": "TESTED_BY", "source": "sample_zig.zig::helper", "target": "sample_zig.zig::test:helper increments@L36", "line": 37}
+   ]
+  },
+  "sample_zig_util.zig": {
+   "sha256": "475043c1b6e2388e1d6cfa295b0935e7f7c4236091dd2a73e4daf7f2aa8c9515",
+   "nodes": [
+    {"kind": "Function", "name": "noop", "lines": [1, 1], "language": "zig"},
+    {"kind": "File", "name": "sample_zig_util.zig", "lines": [1, 2], "language": "zig"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_zig_util.zig", "target": "sample_zig_util.zig::noop", "line": 1}
+   ]
+  }
+ }
+}

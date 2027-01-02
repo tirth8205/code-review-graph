@@ -1,0 +1,47 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.dart": {
+   "sha256": "3540f63e1e3d7455256e6a41c37fed3e23b5407707df4095afb58d16ac26b84c",
+   "nodes": [
+    {"kind": "File", "name": "sample.dart", "lines": [1, 43], "language": "dart"},
+    {"kind": "Class", "name": "Animal", "lines": [4, 7], "language": "dart"},
+    {"kind": "Function", "name": "speak", "lines": [6, 6], "language": "dart", "parent_name": "Animal", "params": "()"},
+    {"kind": "Class", "name": "SwimmingMixin", "lines": [9, 11], "language": "dart"},
+    {"kind": "Function", "name": "swim", "lines": [10, 10], "language": "dart", "parent_name": "SwimmingMixin", "params": "()"},
+    {"kind": "Class", "name": "PetType", "lines": [13, 13], "language": "dart"},
+    {"kind": "Class", "name": "Dog", "lines": [15, 38], "language": "dart"},
+    {"kind": "Function", "name": "speak", "lines": [22, 22], "language": "dart", "parent_name": "Dog", "params": "()", "extra": {"lines_above": 1}},
+    {"kind": "Function", "name": "fetch", "lines": [26, 26], "language": "dart", "parent_name": "Dog", "params": "(String item)"},
+    {"kind": "Function", "name": "_run", "lines": [31, 31], "language": "dart", "parent_name": "Dog", "params": "()"},
+    {"kind": "Function", "name": "create", "lines": [35, 35], "language": "dart", "parent_name": "Dog", "params": "(String name)"},
+    {"kind": "Function", "name": "createDog", "lines": [40, 40], "language": "dart", "params": "(String name)"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.dart", "target": "dart:async", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample.dart", "target": "package:flutter/material.dart", "line": 2},
+    {"kind": "CONTAINS", "source": "sample.dart", "target": "sample.dart::Animal", "line": 4},
+    {"kind": "CONTAINS", "source": "sample.dart::Animal", "target": "sample.dart::Animal.speak", "line": 6},
+    {"kind": "CONTAINS", "source": "sample.dart", "target": "sample.dart::SwimmingMixin", "line": 9},
+    {"kind": "CALLS", "source": "sample.dart", "target": "print", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.dart::SwimmingMixin", "target": "sample.dart::SwimmingMixin.swim", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.dart", "target": "sample.dart::PetType", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.dart", "target": "sample.dart::Dog", "line": 15},
+    {"kind": "INHERITS", "source": "sample.dart::Dog", "target": "Animal", "line": 15},
+    {"kind": "INHERITS", "source": "sample.dart::Dog", "target": "SwimmingMixin", "line": 15},
+    {"kind": "CONTAINS", "source": "sample.dart::Dog", "target": "sample.dart::Dog.speak", "line": 22},
+    {"kind": "CALLS", "source": "sample.dart", "target": "print", "line": 23},
+    {"kind": "CONTAINS", "source": "sample.dart::Dog", "target": "sample.dart::Dog.fetch", "line": 26},
+    {"kind": "CALLS", "source": "sample.dart", "target": "sample.dart::Dog._run", "line": 27},
+    {"kind": "CALLS", "source": "sample.dart", "target": "print", "line": 28},
+    {"kind": "CONTAINS", "source": "sample.dart::Dog", "target": "sample.dart::Dog._run", "line": 31},
+    {"kind": "CALLS", "source": "sample.dart", "target": "print", "line": 32},
+    {"kind": "CONTAINS", "source": "sample.dart::Dog", "target": "sample.dart::Dog.create", "line": 35},
+    {"kind": "CALLS", "source": "sample.dart", "target": "sample.dart::Dog", "line": 36},
+    {"kind": "CONTAINS", "source": "sample.dart", "target": "sample.dart::createDog", "line": 40},
+    {"kind": "CALLS", "source": "sample.dart", "target": "sample.dart::Dog", "line": 41}
+   ]
+  }
+ }
+}

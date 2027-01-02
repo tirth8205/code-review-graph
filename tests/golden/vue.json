@@ -1,0 +1,32 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample_vue.vue": {
+   "sha256": "3d6c1286a3b85996c9d5ba08cdcc8095c87b04c4eca60df6e6af91e2965cdd1c",
+   "nodes": [
+    {"kind": "File", "name": "sample_vue.vue", "lines": [1, 36], "language": "vue"},
+    {"kind": "Class", "name": "User", "lines": [13, 16], "language": "vue", "extra": {"typescript_kind": "interface_declaration"}},
+    {"kind": "Function", "name": "increment", "lines": [22, 24], "language": "vue", "params": "()"},
+    {"kind": "Function", "name": "onSelectUser", "lines": [26, 28], "language": "vue", "params": "(user: User)"},
+    {"kind": "Function", "name": "fetchUsers", "lines": [32, 34], "language": "vue", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_vue.vue", "target": "vue", "line": 10},
+    {"kind": "IMPORTS_FROM", "source": "sample_vue.vue", "target": "./UserList.vue", "line": 11},
+    {"kind": "CONTAINS", "source": "sample_vue.vue", "target": "sample_vue.vue::User", "line": 13},
+    {"kind": "CALLS", "source": "sample_vue.vue", "target": "ref", "line": 18},
+    {"kind": "CALLS", "source": "sample_vue.vue", "target": "ref", "line": 19},
+    {"kind": "CALLS", "source": "sample_vue.vue", "target": "ref", "line": 20},
+    {"kind": "REFERENCES", "source": "sample_vue.vue", "target": "sample_vue.vue::User", "line": 20},
+    {"kind": "CONTAINS", "source": "sample_vue.vue", "target": "sample_vue.vue::increment", "line": 22},
+    {"kind": "CONTAINS", "source": "sample_vue.vue", "target": "sample_vue.vue::onSelectUser", "line": 26},
+    {"kind": "REFERENCES", "source": "sample_vue.vue::onSelectUser", "target": "sample_vue.vue::User", "line": 26},
+    {"kind": "CALLS", "source": "sample_vue.vue::onSelectUser", "target": "log", "line": 27, "extra": {"member_call": "console.log", "receiver": "console"}},
+    {"kind": "CALLS", "source": "sample_vue.vue", "target": "computed", "line": 30},
+    {"kind": "CONTAINS", "source": "sample_vue.vue", "target": "sample_vue.vue::fetchUsers", "line": 32},
+    {"kind": "CALLS", "source": "sample_vue.vue::fetchUsers", "target": "fetch", "line": 33}
+   ]
+  }
+ }
+}

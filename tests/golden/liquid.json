@@ -1,0 +1,23 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.liquid": {
+   "sha256": "dfce0f4349a3905a3045d17e98629a293fe1f84d21b9046d5b0f3df9d94432c5",
+   "nodes": [
+    {"kind": "File", "name": "sample.liquid", "lines": [1, 20], "language": "liquid"},
+    {"kind": "Variable", "name": "heading", "lines": [4, 4], "language": "liquid"},
+    {"kind": "Output", "name": "output:heading", "lines": [5, 5], "language": "liquid"},
+    {"kind": "Variable", "name": "items", "lines": [13, 13], "language": "liquid"},
+    {"kind": "Output", "name": "output:item.title | escape", "lines": [17, 17], "language": "liquid"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample.liquid", "target": "sample.liquid::heading", "line": 4},
+    {"kind": "CONTAINS", "source": "sample.liquid", "target": "sample.liquid::output:heading", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.liquid", "target": "sample.liquid::items", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.liquid", "target": "sample.liquid::output:item.title | escape", "line": 17},
+    {"kind": "IMPORTS_FROM", "source": "sample.liquid", "target": "product-card", "line": 18, "extra": {"liquid_directive": "render"}}
+   ]
+  }
+ }
+}

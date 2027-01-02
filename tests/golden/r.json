@@ -1,0 +1,53 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.R": {
+   "sha256": "3e3d48a842d2fcf26d288fda088a1fe0f218165b8f1a01b1b899fbf401e7613b",
+   "nodes": [
+    {"kind": "File", "name": "sample.R", "lines": [1, 31], "language": "r"},
+    {"kind": "Function", "name": "add", "lines": [5, 7], "language": "r", "params": "(x, y)"},
+    {"kind": "Function", "name": "multiply", "lines": [9, 11], "language": "r", "params": "(a, b)"},
+    {"kind": "Class", "name": "MyClass", "lines": [13, 23], "language": "r"},
+    {"kind": "Function", "name": "greet", "lines": [16, 18], "language": "r", "parent_name": "MyClass", "params": "()"},
+    {"kind": "Function", "name": "get_age", "lines": [19, 21], "language": "r", "parent_name": "MyClass", "params": "()"},
+    {"kind": "Function", "name": "process_data", "lines": [25, 30], "language": "r", "params": "(data)"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.R", "target": "dplyr", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample.R", "target": "ggplot2", "line": 2},
+    {"kind": "IMPORTS_FROM", "source": "sample.R", "target": "utils.R", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.R", "target": "sample.R::add", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.R", "target": "sample.R::multiply", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.R", "target": "sample.R::MyClass", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.R::MyClass", "target": "sample.R::MyClass.greet", "line": 16},
+    {"kind": "CALLS", "source": "sample.R::MyClass.greet", "target": "cat", "line": 17},
+    {"kind": "CALLS", "source": "sample.R::MyClass.greet", "target": "paste", "line": 17},
+    {"kind": "CONTAINS", "source": "sample.R::MyClass", "target": "sample.R::MyClass.get_age", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.R", "target": "sample.R::process_data", "line": 25},
+    {"kind": "CALLS", "source": "sample.R::process_data", "target": "dplyr::filter", "line": 26},
+    {"kind": "CALLS", "source": "sample.R::process_data", "target": "dplyr::summarize", "line": 27},
+    {"kind": "CALLS", "source": "sample.R::process_data", "target": "mean", "line": 27},
+    {"kind": "CALLS", "source": "sample.R::process_data", "target": "sample.R::add", "line": 28}
+   ]
+  },
+  "test_sample.R": {
+   "sha256": "2c643bf1eb0749fe0af797b46c119325f62169bb06763f42054b81f1fa0fb702",
+   "nodes": [
+    {"kind": "File", "name": "test_sample.R", "lines": [1, 10], "language": "r", "is_test": true},
+    {"kind": "Test", "name": "test_add", "lines": [7, 9], "language": "r", "params": "()", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "test_sample.R", "target": "testthat", "line": 1},
+    {"kind": "CALLS", "source": "test_sample.R", "target": "test_that", "line": 3},
+    {"kind": "CALLS", "source": "test_sample.R", "target": "add", "line": 4},
+    {"kind": "CALLS", "source": "test_sample.R", "target": "expect_equal", "line": 4},
+    {"kind": "CONTAINS", "source": "test_sample.R", "target": "test_sample.R::test_add", "line": 7},
+    {"kind": "CALLS", "source": "test_sample.R::test_add", "target": "add", "line": 8},
+    {"kind": "CALLS", "source": "test_sample.R::test_add", "target": "stopifnot", "line": 8},
+    {"kind": "TESTED_BY", "source": "add", "target": "test_sample.R::test_add", "line": 8},
+    {"kind": "TESTED_BY", "source": "stopifnot", "target": "test_sample.R::test_add", "line": 8}
+   ]
+  }
+ }
+}

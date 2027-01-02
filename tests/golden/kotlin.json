@@ -1,0 +1,39 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample.kt": {
+   "sha256": "180bdcfdeff23ed345486520b3a6dda038b2a87c736fd46cfb6961ea1b4e86d6",
+   "nodes": [
+    {"kind": "File", "name": "sample.kt", "lines": [1, 28], "language": "kotlin"},
+    {"kind": "Class", "name": "UserRepository", "lines": [5, 8], "language": "kotlin"},
+    {"kind": "Function", "name": "findById", "lines": [6, 6], "language": "kotlin", "parent_name": "UserRepository"},
+    {"kind": "Function", "name": "save", "lines": [7, 7], "language": "kotlin", "parent_name": "UserRepository"},
+    {"kind": "Class", "name": "User", "lines": [10, 10], "language": "kotlin"},
+    {"kind": "Class", "name": "InMemoryRepo", "lines": [12, 21], "language": "kotlin"},
+    {"kind": "Function", "name": "findById", "lines": [15, 15], "language": "kotlin", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "save", "lines": [17, 20], "language": "kotlin", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "createUser", "lines": [23, 27], "language": "kotlin"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.kt", "target": "java.util.UUID", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.kt", "target": "sample.kt::UserRepository", "line": 5},
+    {"kind": "INHERITS", "source": "sample.kt::UserRepository", "target": "UserRepository", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.kt::UserRepository", "target": "sample.kt::UserRepository.findById", "line": 6},
+    {"kind": "CONTAINS", "source": "sample.kt::UserRepository", "target": "sample.kt::UserRepository.save", "line": 7},
+    {"kind": "CONTAINS", "source": "sample.kt", "target": "sample.kt::User", "line": 10},
+    {"kind": "INHERITS", "source": "sample.kt::User", "target": "User", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.kt", "target": "sample.kt::InMemoryRepo", "line": 12},
+    {"kind": "INHERITS", "source": "sample.kt::InMemoryRepo", "target": "InMemoryRepo", "line": 12},
+    {"kind": "INHERITS", "source": "sample.kt::InMemoryRepo", "target": "UserRepository", "line": 12},
+    {"kind": "CALLS", "source": "sample.kt", "target": "mutableMapOf", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.kt::InMemoryRepo", "target": "sample.kt::InMemoryRepo.findById", "line": 15},
+    {"kind": "CONTAINS", "source": "sample.kt::InMemoryRepo", "target": "sample.kt::InMemoryRepo.save", "line": 17},
+    {"kind": "CALLS", "source": "sample.kt::InMemoryRepo.save", "target": "println", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.kt", "target": "sample.kt::createUser", "line": 23},
+    {"kind": "CALLS", "source": "sample.kt::createUser", "target": "sample.kt::User", "line": 24},
+    {"kind": "CALLS", "source": "sample.kt::createUser", "target": "sample.kt::UserRepository.save", "line": 25, "extra": {"receiver": "repo", "receiver_type": "UserRepository", "receiver_resolution": "typed_receiver"}}
+   ]
+  }
+ }
+}

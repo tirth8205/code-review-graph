@@ -1,0 +1,47 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "golden/helm/Chart.yaml": {
+   "sha256": "f959f4ea285bde56f60c9b94aa371d97644f9042c93d70834263784dbacdd919",
+   "nodes": [
+    {"kind": "YamlPath", "name": "$.apiVersion", "lines": [1, 1], "language": "yaml", "identity_name": "yaml:0:$.apiVersion", "extra": {"document_index": 0, "path": "$.apiVersion", "schema_path": "$.apiVersion", "example_path": "$.apiVersion", "source_file": "Chart.yaml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 1]], "lines_truncated": false, "is_alias": false, "raw_key": "apiVersion", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$", "lines": [1, 3], "language": "yaml", "identity_name": "yaml:0:$", "extra": {"document_index": 0, "path": "$", "schema_path": "$", "example_path": "$", "source_file": "Chart.yaml", "value_type": "mapping", "value_types": ["mapping"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 3]], "lines_truncated": false, "is_alias": false, "document_root": true}},
+    {"kind": "File", "name": "golden/helm/Chart.yaml", "lines": [1, 4], "language": "yaml", "extra": {"config_format": "yaml", "yaml_document_count": 1, "yaml_duplicate_key_count": 0, "yaml_duplicate_keys": [], "yaml_unsupported_key_count": 0, "yaml_truncated": false, "values_indexed": false}},
+    {"kind": "YamlPath", "name": "$.name", "lines": [2, 2], "language": "yaml", "identity_name": "yaml:0:$.name", "extra": {"document_index": 0, "path": "$.name", "schema_path": "$.name", "example_path": "$.name", "source_file": "Chart.yaml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [2], "range_samples": [[2, 2]], "lines_truncated": false, "is_alias": false, "raw_key": "name", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$.version", "lines": [3, 3], "language": "yaml", "identity_name": "yaml:0:$.version", "extra": {"document_index": 0, "path": "$.version", "schema_path": "$.version", "example_path": "$.version", "source_file": "Chart.yaml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [3], "range_samples": [[3, 3]], "lines_truncated": false, "is_alias": false, "raw_key": "version", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/helm/Chart.yaml", "target": "golden/helm/Chart.yaml::yaml:0:$", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/helm/Chart.yaml::yaml:0:$", "target": "golden/helm/Chart.yaml::yaml:0:$.apiVersion", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/helm/Chart.yaml::yaml:0:$", "target": "golden/helm/Chart.yaml::yaml:0:$.name", "line": 2},
+    {"kind": "CONTAINS", "source": "golden/helm/Chart.yaml::yaml:0:$", "target": "golden/helm/Chart.yaml::yaml:0:$.version", "line": 3}
+   ]
+  },
+  "golden/helm/templates/deployment.yaml": {
+   "sha256": "15e94aebca90597d822e3d20ca8cbda305c46197772d301c5785055279a3cd48",
+   "nodes": [
+    {"kind": "File", "name": "golden/helm/templates/deployment.yaml", "lines": [1, 12], "language": "yaml", "extra": {"helm_values_line": 6}}
+   ],
+   "edges": []
+  },
+  "golden/helm/values.yaml": {
+   "sha256": "59033e26ca0a7eebc445d14bc1f2c3d756580e79f9cb168d10d382d06eb1df2b",
+   "nodes": [
+    {"kind": "YamlPath", "name": "$.replicaCount", "lines": [1, 1], "language": "yaml", "identity_name": "yaml:0:$.replicaCount", "extra": {"document_index": 0, "path": "$.replicaCount", "schema_path": "$.replicaCount", "example_path": "$.replicaCount", "source_file": "values.yaml", "value_type": "int", "value_types": ["int"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 1]], "lines_truncated": false, "is_alias": false, "raw_key": "replicaCount", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$", "lines": [1, 4], "language": "yaml", "identity_name": "yaml:0:$", "extra": {"document_index": 0, "path": "$", "schema_path": "$", "example_path": "$", "source_file": "values.yaml", "value_type": "mapping", "value_types": ["mapping"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 4]], "lines_truncated": false, "is_alias": false, "document_root": true}},
+    {"kind": "File", "name": "golden/helm/values.yaml", "lines": [1, 5], "language": "yaml", "extra": {"config_format": "yaml", "yaml_document_count": 1, "yaml_duplicate_key_count": 0, "yaml_duplicate_keys": [], "yaml_unsupported_key_count": 0, "yaml_truncated": false, "values_indexed": false}},
+    {"kind": "YamlPath", "name": "$.image", "lines": [2, 4], "language": "yaml", "identity_name": "yaml:0:$.image", "extra": {"document_index": 0, "path": "$.image", "schema_path": "$.image", "example_path": "$.image", "source_file": "values.yaml", "value_type": "mapping", "value_types": ["mapping"], "occurrence_count": 1, "line_samples": [2], "range_samples": [[2, 4]], "lines_truncated": false, "is_alias": false, "raw_key": "image", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$.image.repository", "lines": [3, 3], "language": "yaml", "identity_name": "yaml:0:$.image.repository", "extra": {"document_index": 0, "path": "$.image.repository", "schema_path": "$.image.repository", "example_path": "$.image.repository", "source_file": "values.yaml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [3], "range_samples": [[3, 3]], "lines_truncated": false, "is_alias": false, "raw_key": "repository", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$.image.tag", "lines": [4, 4], "language": "yaml", "identity_name": "yaml:0:$.image.tag", "extra": {"document_index": 0, "path": "$.image.tag", "schema_path": "$.image.tag", "example_path": "$.image.tag", "source_file": "values.yaml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [4], "range_samples": [[4, 4]], "lines_truncated": false, "is_alias": false, "raw_key": "tag", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/helm/values.yaml", "target": "golden/helm/values.yaml::yaml:0:$", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/helm/values.yaml::yaml:0:$", "target": "golden/helm/values.yaml::yaml:0:$.replicaCount", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/helm/values.yaml::yaml:0:$", "target": "golden/helm/values.yaml::yaml:0:$.image", "line": 2},
+    {"kind": "CONTAINS", "source": "golden/helm/values.yaml::yaml:0:$.image", "target": "golden/helm/values.yaml::yaml:0:$.image.repository", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/helm/values.yaml::yaml:0:$.image", "target": "golden/helm/values.yaml::yaml:0:$.image.tag", "line": 4}
+   ]
+  }
+ }
+}

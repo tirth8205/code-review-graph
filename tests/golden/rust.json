@@ -1,0 +1,113 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample_dead_guard.rs": {
+   "sha256": "68d38c405d2f4bdf2b66b4ebc113fc7d87deee8690cf3d56028adce540ca1c4c",
+   "nodes": [
+    {"kind": "File", "name": "sample_dead_guard.rs", "lines": [1, 52], "language": "rust", "extra": {"interface": "fcd0459d52686b7832753c048dfa3b37"}},
+    {"kind": "Function", "name": "live_helper", "lines": [7, 7], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "dead_false_call", "lines": [9, 9], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "live_in_else", "lines": [11, 11], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "dead_in_consequence", "lines": [13, 13], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "live_final_else", "lines": [15, 15], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "some_condition", "lines": [17, 19], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "caller", "lines": [21, 27], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "else_branch", "lines": [29, 35], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "elif_chain", "lines": [37, 43], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "live_in_if_true", "lines": [45, 45], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "true_guard", "lines": [47, 51], "language": "rust", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::live_helper", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::dead_false_call", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::live_in_else", "line": 11},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::dead_in_consequence", "line": 13},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::live_final_else", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::some_condition", "line": 17},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::caller", "line": 21},
+    {"kind": "CALLS", "source": "sample_dead_guard.rs::caller", "target": "sample_dead_guard.rs::live_helper", "line": 22},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::else_branch", "line": 29},
+    {"kind": "CALLS", "source": "sample_dead_guard.rs::else_branch", "target": "sample_dead_guard.rs::live_in_else", "line": 33},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::elif_chain", "line": 37},
+    {"kind": "CALLS", "source": "sample_dead_guard.rs::elif_chain", "target": "sample_dead_guard.rs::some_condition", "line": 40},
+    {"kind": "CALLS", "source": "sample_dead_guard.rs::elif_chain", "target": "sample_dead_guard.rs::live_final_else", "line": 41},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::live_in_if_true", "line": 45},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.rs", "target": "sample_dead_guard.rs::true_guard", "line": 47},
+    {"kind": "CALLS", "source": "sample_dead_guard.rs::true_guard", "target": "sample_dead_guard.rs::live_in_if_true", "line": 49}
+   ]
+  },
+  "sample_dead_guard_impl.rs": {
+   "sha256": "cad7a4a4d2a11079e5858ddbebe7d7b5aebe2497ee3380e95744478f2e67755d",
+   "nodes": [
+    {"kind": "File", "name": "sample_dead_guard_impl.rs", "lines": [1, 19], "language": "rust", "extra": {"interface": "1197991c0d8c4fad2226b355a257fba1"}},
+    {"kind": "Class", "name": "S", "lines": [5, 5], "language": "rust"},
+    {"kind": "Function", "name": "live_helper", "lines": [7, 7], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "main", "lines": [9, 18], "language": "rust", "params": "()"},
+    {"kind": "Function", "name": "run", "lines": [12, 14], "language": "rust", "parent_name": "S", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_dead_guard_impl.rs", "target": "sample_dead_guard_impl.rs::S", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_dead_guard_impl.rs", "target": "sample_dead_guard_impl.rs::live_helper", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_dead_guard_impl.rs", "target": "sample_dead_guard_impl.rs::main", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_dead_guard_impl.rs::S", "target": "sample_dead_guard_impl.rs::S.run", "line": 12},
+    {"kind": "CALLS", "source": "sample_dead_guard_impl.rs::S.run", "target": "sample_dead_guard_impl.rs::live_helper", "line": 13},
+    {"kind": "CALLS", "source": "sample_dead_guard_impl.rs::main", "target": "sample_dead_guard_impl.rs::S.run", "line": 17}
+   ]
+  },
+  "sample_rust.rs": {
+   "sha256": "7ace408aa2d2a2ba27bd5a758c079c1061400ee94151b940f50a056ed75ac4e2",
+   "nodes": [
+    {"kind": "File", "name": "sample_rust.rs", "lines": [1, 70], "language": "rust", "extra": {"interface": "481387c9a83323d2c6840c9882ce5d83"}},
+    {"kind": "Class", "name": "Repository", "lines": [3, 6], "language": "rust"},
+    {"kind": "Function", "name": "find_by_id", "lines": [4, 4], "language": "rust", "parent_name": "Repository", "params": "(&self, id: u64)"},
+    {"kind": "Function", "name": "save", "lines": [5, 5], "language": "rust", "parent_name": "Repository", "params": "(&mut self, user: User)"},
+    {"kind": "Class", "name": "User", "lines": [9, 13], "language": "rust", "extra": {"lines_above": 1}},
+    {"kind": "Class", "name": "InMemoryRepo", "lines": [15, 17], "language": "rust"},
+    {"kind": "Function", "name": "new", "lines": [20, 24], "language": "rust", "parent_name": "InMemoryRepo", "params": "()"},
+    {"kind": "Function", "name": "find_by_id", "lines": [28, 30], "language": "rust", "parent_name": "InMemoryRepo", "params": "(&self, id: u64)"},
+    {"kind": "Function", "name": "save", "lines": [32, 35], "language": "rust", "parent_name": "InMemoryRepo", "params": "(&mut self, user: User)"},
+    {"kind": "Function", "name": "create_user", "lines": [38, 46], "language": "rust", "params": "(repo: &mut impl Repository, name: &str, email: &str)"},
+    {"kind": "Test", "name": "new_repo_is_empty", "lines": [53, 56], "language": "rust", "params": "()", "modifiers": "test", "is_test": true, "extra": {"decorators": ["test"], "lines_above": 1}},
+    {"kind": "Test", "name": "create_user_saves_to_repo", "lines": [59, 63], "language": "rust", "params": "()", "modifiers": "test", "is_test": true, "extra": {"decorators": ["test"], "lines_above": 1}},
+    {"kind": "Test", "name": "async_test_is_detected", "lines": [66, 68], "language": "rust", "params": "()", "modifiers": "tokio::test", "is_test": true, "extra": {"decorators": ["tokio::test"], "lines_above": 1}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_rust.rs", "target": "std::collections::HashMap", "line": 1},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::Repository", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_rust.rs::Repository", "target": "sample_rust.rs::Repository.find_by_id", "line": 4},
+    {"kind": "CONTAINS", "source": "sample_rust.rs::Repository", "target": "sample_rust.rs::Repository.save", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::User", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::InMemoryRepo", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_rust.rs::InMemoryRepo", "target": "sample_rust.rs::InMemoryRepo.new", "line": 20},
+    {"kind": "CALLS", "source": "sample_rust.rs::InMemoryRepo.new", "target": "HashMap::new", "line": 22},
+    {"kind": "IMPLEMENTS", "source": "sample_rust.rs::InMemoryRepo", "target": "sample_rust.rs::Repository", "line": 27},
+    {"kind": "CONTAINS", "source": "sample_rust.rs::InMemoryRepo", "target": "sample_rust.rs::InMemoryRepo.find_by_id", "line": 28},
+    {"kind": "CALLS", "source": "sample_rust.rs::InMemoryRepo.find_by_id", "target": "get", "line": 29, "extra": {"receiver": "self.users"}},
+    {"kind": "CONTAINS", "source": "sample_rust.rs::InMemoryRepo", "target": "sample_rust.rs::InMemoryRepo.save", "line": 32},
+    {"kind": "CALLS", "source": "sample_rust.rs::InMemoryRepo.save", "target": "println", "line": 33},
+    {"kind": "CALLS", "source": "sample_rust.rs::InMemoryRepo.save", "target": "insert", "line": 34, "extra": {"receiver": "self.users"}},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::create_user", "line": 38},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user", "target": "to_string", "line": 41, "extra": {"receiver": "name"}},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user", "target": "to_string", "line": 42, "extra": {"receiver": "email"}},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user", "target": "save", "line": 44, "extra": {"receiver": "repo"}},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user", "target": "clone", "line": 44, "extra": {"receiver": "user"}},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::new_repo_is_empty", "line": 53},
+    {"kind": "CALLS", "source": "sample_rust.rs::new_repo_is_empty", "target": "sample_rust.rs::InMemoryRepo.new", "line": 54},
+    {"kind": "TESTED_BY", "source": "sample_rust.rs::InMemoryRepo.new", "target": "sample_rust.rs::new_repo_is_empty", "line": 54},
+    {"kind": "CALLS", "source": "sample_rust.rs::new_repo_is_empty", "target": "assert", "line": 55},
+    {"kind": "TESTED_BY", "source": "assert", "target": "sample_rust.rs::new_repo_is_empty", "line": 55},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::create_user_saves_to_repo", "line": 59},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user_saves_to_repo", "target": "sample_rust.rs::InMemoryRepo.new", "line": 60},
+    {"kind": "TESTED_BY", "source": "sample_rust.rs::InMemoryRepo.new", "target": "sample_rust.rs::create_user_saves_to_repo", "line": 60},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user_saves_to_repo", "target": "sample_rust.rs::create_user", "line": 61},
+    {"kind": "TESTED_BY", "source": "sample_rust.rs::create_user", "target": "sample_rust.rs::create_user_saves_to_repo", "line": 61},
+    {"kind": "CALLS", "source": "sample_rust.rs::create_user_saves_to_repo", "target": "assert_eq", "line": 62},
+    {"kind": "TESTED_BY", "source": "assert_eq", "target": "sample_rust.rs::create_user_saves_to_repo", "line": 62},
+    {"kind": "CONTAINS", "source": "sample_rust.rs", "target": "sample_rust.rs::async_test_is_detected", "line": 66},
+    {"kind": "CALLS", "source": "sample_rust.rs::async_test_is_detected", "target": "assert", "line": 67},
+    {"kind": "TESTED_BY", "source": "assert", "target": "sample_rust.rs::async_test_is_detected", "line": 67}
+   ]
+  }
+ }
+}

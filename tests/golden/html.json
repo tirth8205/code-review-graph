@@ -1,0 +1,32 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "sample_html.html": {
+   "sha256": "4f1e5d837a45dfba40be0c96b0161f11cab0bd0666ba17dc50167c8f01da87c3",
+   "nodes": [
+    {"kind": "File", "name": "sample_html.html", "lines": [1, 43], "language": "html"},
+    {"kind": "DocSection", "name": "#cover", "lines": [11, 14], "language": "html", "extra": {"html_id": "cover", "html_tag": "div", "html_id_occurrences": 1, "docstring": "Project overview"}},
+    {"kind": "DocSection", "name": "#s1", "lines": [15, 29], "language": "html", "extra": {"html_id": "s1", "html_tag": "section", "html_id_occurrences": 1, "docstring": "Scope of the work"}},
+    {"kind": "Function", "name": "openSearch", "lines": [21, 23], "language": "html", "params": "(tab)"},
+    {"kind": "Function", "name": "renderTabs", "lines": [25, 27], "language": "html", "params": "(tab)"},
+    {"kind": "DocSection", "name": "#appendix", "lines": [30, 40], "language": "html", "extra": {"html_id": "appendix", "html_tag": "article", "html_id_occurrences": 1, "docstring": "Appendix"}},
+    {"kind": "Class", "name": "Tracker", "lines": [33, 37], "language": "html"},
+    {"kind": "Function", "name": "update", "lines": [34, 36], "language": "html", "parent_name": "Tracker", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_html.html", "target": "./helpers/nav.js", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::#cover", "line": 11},
+    {"kind": "CALLS", "source": "sample_html.html", "target": "sample_html.html::openSearch", "line": 13, "extra": {"html_event": "onclick"}},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::#s1", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::openSearch", "line": 21},
+    {"kind": "CALLS", "source": "sample_html.html::openSearch", "target": "sample_html.html::renderTabs", "line": 22},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::renderTabs", "line": 25},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::#appendix", "line": 30},
+    {"kind": "CONTAINS", "source": "sample_html.html", "target": "sample_html.html::Tracker", "line": 33},
+    {"kind": "CONTAINS", "source": "sample_html.html::Tracker", "target": "sample_html.html::Tracker.update", "line": 34},
+    {"kind": "CALLS", "source": "sample_html.html::Tracker.update", "target": "sample_html.html::renderTabs", "line": 35}
+   ]
+  }
+ }
+}

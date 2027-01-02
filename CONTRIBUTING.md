@@ -61,6 +61,23 @@ a respelled qualified name, other line spans), add one to `PARSER_EPOCH` in
 `code_review_graph/parser_epoch.py` in the same pull request. The next `update` on every
 existing graph then parses each file again once, so old and new rows do not mix.
 
+`tests/test_golden_graphs.py` shows such a change. It compares every node and edge the
+parser gives for the files under `tests/fixtures` with the rows recorded in
+`tests/golden/<language>.json`, and prints the rows that differ. When the change is meant,
+record the rows again and commit the files, so the pull request shows it as a diff:
+
+```bash
+CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py
+```
+
+Never edit a recorded file by hand. The same command records a new fixture; a folder
+under `tests/fixtures/golden/` is one small project and gets a recorded file of its own.
+The test also compares with the newest release tag, fixture by fixture: when a fixture
+is the same as in that release but its rows are not, `PARSER_EPOCH` must be higher than
+it was there. A fixture you add, change or remove in the same pull request does not
+excuse the others. One limit: a new file that an old fixture imports gives the old
+fixture other rows too, so give a new fixture a name that no old one imports.
+
 ## Linting and Type Checking
 
 ```bash
@@ -101,6 +118,7 @@ What every change is held to:
 12. Generated files are never edited by hand. Change the source and run the script that writes them.
 13. Every job and every test has a time limit, and every job works with a fork's read-only token. No job that runs a pull request's code gets a secret or write access.
 14. Actions are pinned to a full commit, with the version after it. The weekly dependency pull requests keep them fresh.
+15. What the parser gives for each language is recorded. A change shows as a diff in the pull request, and needs a `PARSER_EPOCH` above the last release's.
 
 ### Review comments
 
@@ -291,6 +309,7 @@ If you only need a language for your own repository, you may not need to change 
 2. Add the tree-sitter node types to `_CLASS_TYPES`, `_FUNCTION_TYPES`, `_IMPORT_TYPES` and `_CALL_TYPES`.
 3. Add a sample file in `tests/fixtures/`.
 4. Add parsing tests in `tests/test_multilang.py`.
+5. Record what the parser gives for the sample (see [Running Tests](#running-tests)).
 
 Robot Framework is a built-in structural fallback rather than a Tree-sitter
 grammar. Its `.robot` and `.resource` files are handled in `parser.py`, where

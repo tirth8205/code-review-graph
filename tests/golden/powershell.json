@@ -1,0 +1,38 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
+ "fixtures": {
+  "golden/powershell/Disks.ps1": {
+   "sha256": "78705d96a73bf901a6f523b0f0feedaf898d5a4db75b11023c206b60b93310f1",
+   "nodes": [
+    {"kind": "File", "name": "golden/powershell/Disks.ps1", "lines": [1, 21], "language": "powershell"},
+    {"kind": "Class", "name": "Disk", "lines": [3, 10], "language": "powershell"},
+    {"kind": "Function", "name": "Label", "lines": [7, 9], "language": "powershell", "parent_name": "Disk"},
+    {"kind": "Function", "name": "Get-LargeDisk", "lines": [12, 15], "language": "powershell"},
+    {"kind": "Function", "name": "Show-LargeDisk", "lines": [17, 20], "language": "powershell"}
+   ],
+   "edges": [
+    {"kind": "CALLS", "source": "golden/powershell/Disks.ps1", "target": "Import-Module", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/powershell/Disks.ps1", "target": "golden/powershell/Disks.ps1::Disk", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/powershell/Disks.ps1::Disk", "target": "golden/powershell/Disks.ps1::Disk.Label", "line": 7},
+    {"kind": "CALLS", "source": "golden/powershell/Disks.ps1::Disk.Label", "target": "Format-Size", "line": 8},
+    {"kind": "CONTAINS", "source": "golden/powershell/Disks.ps1", "target": "golden/powershell/Disks.ps1::Get-LargeDisk", "line": 12},
+    {"kind": "CALLS", "source": "golden/powershell/Disks.ps1::Get-LargeDisk", "target": "Where-Object", "line": 14},
+    {"kind": "CONTAINS", "source": "golden/powershell/Disks.ps1", "target": "golden/powershell/Disks.ps1::Show-LargeDisk", "line": 17},
+    {"kind": "CALLS", "source": "golden/powershell/Disks.ps1::Show-LargeDisk", "target": "Write-Output", "line": 19},
+    {"kind": "CALLS", "source": "golden/powershell/Disks.ps1::Show-LargeDisk", "target": "golden/powershell/Disks.ps1::Get-LargeDisk", "line": 19}
+   ]
+  },
+  "golden/powershell/Units.psm1": {
+   "sha256": "76f5632902ac238418d101552725de7529dafa30c9880ea52addec02a3ae356c",
+   "nodes": [
+    {"kind": "Function", "name": "Format-Size", "lines": [1, 4], "language": "powershell"},
+    {"kind": "File", "name": "golden/powershell/Units.psm1", "lines": [1, 7], "language": "powershell"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/powershell/Units.psm1", "target": "golden/powershell/Units.psm1::Format-Size", "line": 1},
+    {"kind": "CALLS", "source": "golden/powershell/Units.psm1", "target": "Export-ModuleMember", "line": 6}
+   ]
+  }
+ }
+}
