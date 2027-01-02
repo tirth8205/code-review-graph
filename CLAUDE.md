@@ -96,7 +96,7 @@ uv run code-review-graph --help             # full command list
 - Windows: `test_windows_compat.py`, `test_windows_path_identity.py`, `test_windows_watch_handles_close_once.py`.
 - Docs and GitHub Action: `test_documentation.py`, `test_readme_parity.py` (README.md and its four translations must keep the same heading levels, code blocks, links, table rows and language switcher), `test_action_render.py`.
 - Distribution gate: `test_packaging.py`, marked `packaging` and **skipped by default**. Builds a wheel and an sdist with `python -m build`, installs each into its own virtual environment, and drives the installed program with the checkout out of reach. Needs network and takes a couple of minutes. The `release-checks` job runs it on every pull request; by hand, `uv run --python 3.13 python -m pytest tests/test_packaging.py -m packaging`.
-- The checks themselves: `test_every_opt_in_suite_runs_in_ci.py`, `test_ci_result_covers_every_job.py`, `test_dependency_floors.py` (floors, locked installs), `test_environment_does_not_reach_tests.py` (the caller's settings and API keys are cleared before any test or shared fixture), `test_changed_lines.py` and `test_test_proof.py` (the two scripts behind the jobs of those names).
+- The checks themselves: `test_every_opt_in_suite_runs_in_ci.py`, `test_ci_result_covers_every_job.py`, `test_dependency_floors.py` (floors, locked installs), `test_environment_does_not_reach_tests.py` (the caller's settings and API keys are cleared before any test or shared fixture), `test_changed_lines.py` and `test_test_proof.py` (the two scripts behind the jobs of those names), `test_workflow_rules.py` (in every workflow: actions pinned to a full commit SHA, a time limit on each job, no write access or secret for a job that runs a pull request's code; plus the rules of the nightly, mutation, eval and promote workflows), `test_flaky_report.py` (`scripts/flaky_report.py`), `test_promotion_gate.py` (the gate's script and workflow, and the checks before a release is uploaded), `test_publish_only_from_main.py` (runs the publish workflow's own check steps).
 - `tests/fixtures/`: sample files per supported language.
 
 ## CI Pipeline
@@ -119,6 +119,15 @@ uv run code-review-graph --help             # full command list
 - minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt`, with everything else held by `.github/constraints-minimum.txt`, on the same three Pythons. Raise a floor in `pyproject.toml` and those files together; `tests/test_dependency_floors.py` checks they match.
 - google-embeddings: with the `all` extra, constructs the Google provider and runs the local-model tests that need sentence-transformers.
 - windows-native: a subset of the suite on windows-latest.
+
+Other workflows, none of which runs on a pull request:
+
+- `promotion-gate.yml` (a push to `testing`): upgrade, packaging, determinism, the suite at the same 89% floor, e2e, corpus and browser, from `uv.lock`. Its `Gate result` job is the check `publish.yml` reads.
+- `publish.yml` (a published release): uploads to PyPI only if the tag is on `main`, the tag is the version in `pyproject.toml`, `Gate result` succeeded on the merge commit's second parent (`scripts/promotion_gate.py release`), and `twine check --strict` passes.
+- `promote.yml` (by hand): opens a promotion pull request with a QA note to fill in. It never merges.
+- `nightly.yml` (each night on `staging`, main repository only): the suite on the newest versions of every package on Python 3.13 and 3.14; the suite three times in random order, then `scripts/flaky_report.py`; the whole suite on macOS and Windows; the pinned outside repositories; `pip-audit`, `npm audit` and a build of the `Dockerfile`. Only its last job has `issues: write`: it keeps the issue "Nightly run on staging" up to date and comments when the result changes.
+- `mutation.yml` (weekly, main repository only): cosmic-ray on `http_origin_guard.py`, `tools/_common.py`, `locking.py`, `multi_worktree.py` and `git_runner.py`, one job each, only when the module or its tests changed that week. Lists survivors and the changes not tried; a survivor never fails it.
+- `eval.yml` (weekly): the two smallest benchmarks; red when the eval command fails.
 
 ## Branching Model
 
