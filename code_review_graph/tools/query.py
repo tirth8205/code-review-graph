@@ -2203,8 +2203,12 @@ def query_graph(
                     kind="REFERENCES",
                     language=node.language or None,
                 ):
+                    # A binder that left the name unbound on purpose (a C#
+                    # type outside the repository, or one a base may declare)
+                    # marks it ``unresolved_targets``, as callers_of reads it.
                     if (
                         "ambiguous_targets" in e.extra
+                        or "unresolved_targets" in e.extra
                         or e.source_qualified in seen_reference_sources
                         or not store.receiver_evidence_admits(e.extra, node)
                     ):

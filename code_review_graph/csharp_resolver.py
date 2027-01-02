@@ -1,8 +1,11 @@
-"""Bind C# calls using declaration identity and lexical namespace evidence.
+"""Bind C# calls and type references using declaration identity and lexical namespace evidence.
 
 Raw references survive binding: every pass can revoke a previously inferred
 edge when declarations or usings change. This is a structural binder, not a
 C# compiler; unsupported type expressions and ambiguous declarations stay raw.
+A ``REFERENCES`` edge (a type named in a signature) binds through the same type
+lookup as a constructor call, and stays on its normalized name when it binds to
+nothing, to more than one declaration, or past a base that may declare the name.
 """
 
 from __future__ import annotations
@@ -79,6 +82,19 @@ def _split(text: str, separator: str) -> list[str] | None:
     return parts
 
 
+def _base_last_name(target: str) -> str | None:
+    """The last name a base list entry spells, or ``None`` if it cannot be read.
+
+    The name is read past any type arguments: ``Lib.Base<int>`` and ``X::Base``
+    give ``Base``, and ``Outer<int>.Inner`` gives ``Inner``.
+    """
+    segments = _split(target, ".")
+    if segments is None:
+        return None
+    name = segments[-1].partition("<")[0].rpartition("::")[2].strip()
+    return name if name.isidentifier() else None
+
+
 def _arity(arguments: str) -> int | None:
     """Return how many type arguments *arguments* supplies, ``<`` excluded."""
     if not arguments.endswith(">"):
@@ -150,6 +166,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
     parents: dict[str, str] = {}
     partial_types: dict[str, str] = {}
     type_files: dict[str, str] = {}
+    nested_names: set[str] = set()
+    # Type paths leave out arity, so ``Base`` and ``Base<T>`` share one.
+    nested_by_path: dict[str, set[str]] = {}
+    paths_by_name: dict[str, set[str]] = {}
     namespaces = {""}
     for node in nodes:
         extra = _extra(node["extra"])
@@ -171,6 +191,10 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             type_key = _join(parent, name)
             types.setdefault(type_key, []).append(qualified)
             type_files[qualified] = node["file_path"]
+            paths_by_name.setdefault(node["name"], set()).add(_join(parent, node["name"]))
+            if parent != namespace:
+                nested_names.add(name)
+                nested_by_path.setdefault(parent, set()).add(name)
             if extra.get("csharp_partial"):
                 partial_types[qualified] = type_key
         elif node["kind"] in ("Function", "Method", "Test"):
@@ -181,15 +205,19 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
 
     # Types with a base list. Inherited members are not modelled, so a type
     # that may inherit the called name ends outward lookup unresolved.
-    based = {
-        row[0] for row in conn.execute(
-            "SELECT DISTINCT e.source_qualified FROM edges e "
-            "JOIN nodes n ON n.qualified_name = e.source_qualified "
-            "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
-        )
-    }
+    base_rows = conn.execute(
+        "SELECT DISTINCT e.source_qualified, e.target_qualified, n.file_path FROM edges e "
+        "JOIN nodes n ON n.qualified_name = e.source_qualified "
+        "WHERE e.kind IN ('INHERITS', 'IMPLEMENTS') AND n.language = 'csharp'",
+    ).fetchall()
+    based = {row[0] for row in base_rows}
+
     imports: dict[tuple[str, int], list[tuple[str, dict]]] = {}
     global_imports: dict[str, list[tuple[str, dict]]] = {}
+    # What each using alias names, in any scope of a file or, for a global one,
+    # of a project: only base lists read these.
+    file_aliases: dict[str, dict[str, set[str]]] = {}
+    project_aliases: dict[str, dict[str, set[str]]] = {}
     csharp_files_sql = "SELECT file_path FROM nodes WHERE kind = 'File' AND language = 'csharp'"
     for row in conn.execute(
         f"SELECT * FROM edges WHERE kind = 'IMPORTS_FROM' AND file_path IN ({csharp_files_sql})",
@@ -200,12 +228,80 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             continue
         directive = (row["target_qualified"], extra)
         scope = scopes[0][1]
+        alias = extra.get("csharp_alias")
         if extra.get("csharp_global") and scope == -1:
             # Ambiguous project ownership never exports a using to other files.
             key = projects[row["file_path"]] or row["file_path"]
             global_imports.setdefault(key, []).append(directive)
+            aliases_here = project_aliases.setdefault(key, {})
         else:
             imports.setdefault((row["file_path"], scope), []).append(directive)
+            aliases_here = file_aliases.setdefault(row["file_path"], {})
+        if isinstance(alias, str):
+            aliases_here.setdefault(alias, set()).add(row["target_qualified"])
+
+    def base_names(target: str, file: str) -> set[str | None]:
+        """The last names a base of a type in *file* may have; ``None`` if unreadable.
+
+        A lone name may be a using alias, so the last name of what the alias
+        names counts too: with ``using B = Lib.Base;``, a base ``B`` gives ``B``
+        and ``Base``.
+        """
+        aliases = (
+            file_aliases.get(file, {}),
+            project_aliases.get(projects.get(file) or file, {}),
+        )
+        found: set[str | None] = set()
+        seen: set[str] = set()
+        pending = [target]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            name = _base_last_name(current)
+            found.add(name)
+            if name is not None and name == current:
+                for known in aliases:
+                    pending.extend(known.get(name, ()))
+        return found
+
+    # Each base's last names, by path, so a base list on any part or arity of a
+    # type counts.
+    node_paths = {n["qualified_name"]: _join(n["parent_name"] or "", n["name"]) for n in nodes}
+    bases_by_path: dict[str, set[str | None]] = {}
+    for source, target, file in base_rows:
+        if source in node_paths:
+            bases_by_path.setdefault(node_paths[source], set()).update(base_names(target, file))
+    inherited: dict[str, frozenset[str]] = {}
+
+    def inherited_nested(path: str) -> frozenset[str]:
+        """Names of the nested types the bases of the type at *path* may declare.
+
+        Bases are followed to any depth. A base matches every type of its last
+        name, in any namespace and of any arity, so one it may mean counts. A
+        base that cannot be read may be any type, so it may declare any name.
+        """
+        if path not in inherited:
+            found: set[str] = set()
+            seen = {path}
+            pending = [path]
+            while pending:
+                for base in bases_by_path.get(pending.pop(), ()):
+                    if base is None:
+                        found.update(nested_names)
+                        continue
+                    for base_path in paths_by_name.get(base, ()):
+                        if base_path in seen:
+                            continue
+                        seen.add(base_path)
+                        found.update(nested_by_path.get(base_path, ()))
+                        if base_path in inherited:
+                            found.update(inherited[base_path])
+                        else:
+                            pending.append(base_path)
+            inherited[path] = frozenset(found)
+        return inherited[path]
 
     def import_target(raw: str, extra: dict) -> str | None:
         absolute = raw.startswith("global::")
@@ -227,7 +323,9 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return local + global_imports.get(projects[file] or file, [])
         return local
 
-    def type_targets(raw: str, owner: str, scopes: list, file: str) -> list[str]:
+    def type_targets(
+        raw: str, owner: str, scopes: list, file: str, *, signature: bool = False,
+    ) -> list[str]:
         absolute = raw.startswith("global::")
         # Nullable receivers use the underlying declaration for member lookup;
         # the original annotation remains in the call's stored evidence.
@@ -263,6 +361,11 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 break
             if _join(enclosing, first) in types:
                 return types.get(_join(enclosing, raw), [])
+            if signature and first in nested_names and first in inherited_nested(enclosing):
+                # An inherited nested type hides an outer one. Bases are not
+                # searched, so a name a base may declare ends the lookup unresolved.
+                # A base no type here can be (``IDisposable``) declares nothing.
+                return []
         scope_by_namespace = {name: scope for name, scope in scopes}
         for enclosing in _parents(namespace):
             visible = (
@@ -356,6 +459,28 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 return []
         return []
 
+    lookups: dict[tuple, list[str]] = {}
+
+    def reference_targets(row, extra: dict) -> list[str]:
+        scopes = extra.get("csharp_scopes")
+        if not scopes:
+            return []
+        owner = extra.get("csharp_containing_type") or parents.get(
+            row["source_qualified"], scopes[0][0],
+        )
+        # Signatures repeat the same few types, so a file's lookups are shared.
+        key = (extra["csharp_raw_target"], owner, row["file_path"],
+               tuple(tuple(scope) for scope in scopes))
+        if key not in lookups:
+            # Only the number of type arguments matters to the lookup, and a
+            # ``::`` in one (``Box<global::Order>``) does not qualify the type.
+            name, separator, arguments = key[0].partition("<")
+            lookups[key] = type_targets(
+                name + separator + arguments.replace("::", "."),
+                owner, scopes, row["file_path"], signature=True,
+            )
+        return lookups[key]
+
     resolved = 0
     changed = False
     with _binding_transaction(store):
@@ -382,20 +507,46 @@ def resolve_csharp_calls(store: GraphStore, repo_root: Path | None = None) -> di
             if _set_call(store, row, target, extra):
                 resolved += len(candidates) == 1
                 changed = True
+        for row in conn.execute(
+            f"SELECT * FROM edges WHERE kind = 'REFERENCES' AND file_path IN ({csharp_files_sql})",
+        ).fetchall():
+            extra = _extra(row["extra"])
+            raw = extra.get("csharp_raw_target")
+            if row["file_path"] not in files or not isinstance(raw, str):
+                continue
+            candidates = reference_targets(row, extra)
+            # A type that names no declaration, or several, keeps its name.
+            target = candidates[0] if len(candidates) == 1 else raw
+            for key in ("unresolved_targets", "scoped_resolved", "scoped_via"):
+                extra.pop(key, None)
+            if len(candidates) == 1:
+                extra.update(scoped_resolved=True, scoped_via="csharp_namespace")
+            else:
+                extra["unresolved_targets"] = []
+            changed = _write_binding(store, row, target, extra) is not None or changed
     if changed:
         store._invalidate_cache()
     return {"files_indexed": len(files), "calls_resolved": resolved}
 
 
-def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
+def _write_binding(store: GraphStore, row, target: str, extra: dict) -> tuple[str, str] | None:
+    """Store an edge's binding; ``(serialized extra, tier)``, or ``None`` if unchanged."""
     if target == row["target_qualified"] and extra == _extra(row["extra"]):
-        return False
+        return None
     serialized = json.dumps(extra, sort_keys=True)
     tier = "INFERRED" if extra.get("scoped_resolved") else "EXTRACTED"
     store._conn.execute(
         "UPDATE edges SET target_qualified = ?, extra = ?, confidence_tier = ? WHERE id = ?",
         (target, serialized, tier, row["id"]),
     )
+    return serialized, tier
+
+
+def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
+    written = _write_binding(store, row, target, extra)
+    if written is None:
+        return False
+    serialized, tier = written
     # Match old endpoint and evidence: two calls on one line can have mirrors.
     store._conn.execute(
         "UPDATE edges SET source_qualified = ?, extra = ?, confidence_tier = ? "
@@ -414,14 +565,14 @@ def _set_call(store: GraphStore, row, target: str, extra: dict) -> bool:
 
 
 def restore_csharp_references(store: GraphStore, deleted_files: list[str]) -> None:
-    """Restore raw incoming calls before permanent deletion removes their targets."""
+    """Restore raw incoming calls and references before deletion removes their targets."""
     if not deleted_files:
         return
     deleted = set(deleted_files)
     rows = store._conn.execute(
         "SELECT e.*, n.file_path AS target_file FROM edges e "
         "JOIN nodes n ON e.target_qualified = n.qualified_name "
-        "WHERE e.kind = 'CALLS' AND n.language = 'csharp'",
+        "WHERE e.kind IN ('CALLS', 'REFERENCES') AND n.language = 'csharp'",
     ).fetchall()
     changed = False
     with _binding_transaction(store):
@@ -433,6 +584,9 @@ def restore_csharp_references(store: GraphStore, deleted_files: list[str]) -> No
             extra.pop("scoped_resolved", None)
             extra.pop("scoped_via", None)
             extra["unresolved_targets"] = []
-            changed = _set_call(store, row, raw, extra) or changed
+            if row["kind"] == "REFERENCES":
+                changed = _write_binding(store, row, raw, extra) is not None or changed
+            else:
+                changed = _set_call(store, row, raw, extra) or changed
     if changed:
         store._invalidate_cache()
