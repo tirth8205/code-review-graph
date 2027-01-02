@@ -586,6 +586,29 @@ def test_watch_save_reads_the_saved_file_at_most_twice(built, monkeypatch):
     assert reads.count('unrelated.ts') <= 2, reads
 
 
+def test_deleting_untracked_module_retargets_unchanged_importer(tmp_path):
+    """Git reports no deletion, but ./service now resolves to service/index.ts."""
+    files = {
+        'service/index.ts': 'export function load() { return 1; }\n',
+        'use.ts': 'import { load } from "./service";\nexport function run() { return load(); }\n',
+    }
+    repo = _repo(tmp_path / 'repo', files, commit=True)
+    override = repo / 'service.ts'
+    override.write_text('export function load() { return 2; }\n', encoding='utf-8')
+    caller = (repo / 'use.ts').as_posix() + '::run'
+    with GraphStore(tmp_path / 'graph.db') as store:
+        assert not full_build(repo, store)['errors']
+        assert _callers(store, repo, 'service.ts', 'load') == {caller}
+        override.unlink()
+
+        result = incremental_update(repo, store, base=store.get_metadata('git_head_sha'))
+
+        assert not result['errors']
+        assert result['changed_files'] == []
+        assert _callers(store, repo, 'service/index.ts', 'load') == {caller}
+        _assert_matches_full_build(repo, store)
+
+
 def test_deleted_seed_through_update_keeps_importer_edges(committed):
     """The watch path is covered above; this is ``update`` after ``git rm``."""
     repo, store = committed
@@ -707,6 +730,27 @@ def test_only_an_edit_its_importers_can_see_reparses_them(tmp_path, case):
             _assert_matches_full_build(repo, store)
     finally:
         store.close()
+
+
+def test_duplicate_path_keeps_pending_importer_recheck(tmp_path):
+    """A body-only edit via ./mod.ts must not cancel the pending recheck for mod.ts."""
+    files = {
+        'mod.ts': 'export function calc() { return 1; }\n',
+        'use.ts': 'import { calc } from "./mod";\nexport function run() { return calc(); }\n',
+    }
+    repo = _repo(tmp_path / 'repo', files)
+    with GraphStore(tmp_path / 'graph.db') as store:
+        assert not full_build(repo, store)['errors']
+        pending = incremental_module._NESTED_SCOPE_PENDING_KEY
+        store.set_metadata(pending, '["mod.ts"]')
+        _rename(repo, ['mod.ts'], 'return 1', 'return 2')
+
+        result = incremental_update(repo, store, changed_files=['mod.ts', './mod.ts'])
+
+        assert not result['errors']
+        assert result['dependent_files'] == ['use.ts']
+        assert store.get_metadata(pending) == '[]'
+        assert incremental_update(repo, store, changed_files=[])['files_updated'] == 0
 
 
 def _interface(source: str, name: str = 'mod.py') -> str | None:

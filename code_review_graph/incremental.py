@@ -4144,6 +4144,9 @@ def incremental_update(
     # importers of an edited Python file are always parsed again.
     jedi_on = _enrichment_skip_reason(enrich) is None
     parsed_early: dict[str, tuple[list, list, str, float, int]] = {}
+    # Git does not report deleted untracked files. Their importers need a
+    # recheck before removal drops the incoming edges, even with an empty diff.
+    same_interface_by_path = dict.fromkeys(stale_files, False)
     for rel_path in changed_files:
         full_path = normalize_file_path(repo_root / rel_path)
         # Duplicate watch notifications do not invalidate dependents. A real
@@ -4175,6 +4178,11 @@ def incremental_update(
                     parser, repo_root / rel_path, rel_path, existing, parsed_early,
                 )
             )
+        same_interface_by_path[full_path] = (
+            same_interface_by_path.get(full_path, True) and same_interface
+        )
+
+    for full_path, same_interface in same_interface_by_path.items():
         deps = find_dependents(store, full_path)
         # An edit inside a function changes nothing its importers read, so the
         # edges they have stay right. Not a call Jedi resolved, though: Jedi
