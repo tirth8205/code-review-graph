@@ -217,6 +217,14 @@ class Plan:
         """Return every file the plan writes, also one whose bytes stay the same."""
         return [entry.path for entry in self._files.values() if entry.after is not None]
 
+    def created(self) -> list[Path]:
+        """Return every file the plan writes that was not there before."""
+        return [
+            entry.path
+            for entry in self._files.values()
+            if entry.after is not None and entry.before is None and entry.link is None
+        ]
+
     def checkpoint(self) -> dict[Path, tuple[bytes | None, int | None]]:
         """Return the plan as it stands, for :meth:`changes_since` and :meth:`rollback`."""
         return {key: (entry.after, entry.mode) for key, entry in self._files.items()}

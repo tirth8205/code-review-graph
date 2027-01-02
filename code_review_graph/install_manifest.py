@@ -2,17 +2,26 @@
 
 ``install`` writes ``.code-review-graph/install-manifest.json``::
 
-    {"version": 1, "files": ["<repo-relative POSIX path>", ...]}
+    {"version": 1, "files": ["<repo-relative POSIX path>", ...],
+     "created": ["<repo-relative POSIX path>", ...],
+     "created_outside": ["<absolute path>", ...]}
 
 Each install merges the files it writes into the record and never drops one,
 so a reinstall that finds a file already up to date keeps it listed.
+
+``created`` names the listed files that were not there before install wrote
+them. ``created_outside`` names the files install made outside the
+repository, such as ``~/.qwen/settings.json``. ``uninstall`` removes a file
+that holds nothing once its entries are gone only when one of these two lists
+names it: a file the user made, even an empty one, is never on them. A record
+from a release that did not write these lists names no file as created.
 ``uninstall`` drops each path it removes or cleans, and deletes the record
 when it is empty. Build and change discovery leave out a listed path that git
 does not track, so ``.mcp.json``, ``.claude/settings.json`` and the other
 files ``install`` just wrote are not reviewed as the user's own changes.
 
 Paths outside the repository, inside ``.git`` or inside ``.code-review-graph``
-are never listed.
+are never in ``files`` or ``created``.
 """
 
 from __future__ import annotations
@@ -103,8 +112,59 @@ def read(repo_root: Path) -> list[str]:
     return files
 
 
-def _render(files: Iterable[str]) -> str:
-    return json.dumps({"version": VERSION, "files": sorted(set(files))}, indent=2) + "\n"
+def _strings(data: dict, key: str) -> list[str]:
+    value = data.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _read_created(repo_root: Path) -> tuple[list[str], list[str]]:
+    """Return the ``created`` and ``created_outside`` lists, or two empty ones."""
+    try:
+        text = install_plan.read_text(manifest_path(repo_root), encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+        return [], []
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        return [], []
+    return _strings(data, "created"), _strings(data, "created_outside")
+
+
+def created_paths(repo_root: Path) -> frozenset[str]:
+    """Return the absolute paths of the files the record says install created."""
+    inside, outside = _read_created(repo_root)
+    found = {os.path.abspath(repo_root / relative) for relative in inside}
+    found.update(os.path.abspath(path) for path in outside if os.path.isabs(path))
+    return frozenset(found)
+
+
+def _render(
+    files: Iterable[str], created: Iterable[str] = (), outside: Iterable[str] = (),
+) -> str:
+    record: dict[str, object] = {"version": VERSION, "files": sorted(set(files))}
+    # Left out when empty, so a record with nothing created reads as before.
+    if created := sorted(set(created)):
+        record["created"] = created
+    if outside := sorted(set(outside)):
+        record["created_outside"] = outside
+    return json.dumps(record, indent=2) + "\n"
+
+
+def _outside(repo_root: Path, paths: Iterable[Path]) -> list[str]:
+    """Return the absolute paths of those ``paths`` that are not in the repository."""
+    bases = {os.path.abspath(repo_root), os.path.realpath(repo_root)}
+    found = set()
+    for path in paths:
+        absolute = os.path.abspath(path)
+        candidates = (absolute, os.path.realpath(path))
+        if not any(
+            candidate == base or candidate.startswith(base + os.sep)
+            for candidate in candidates
+            for base in bases
+        ):
+            found.add(absolute)
+    return sorted(found)
 
 
 def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
@@ -117,7 +177,17 @@ def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
     existing = read(repo_root)
     merged = sorted(set(existing) | set(written))
     path = manifest_path(repo_root)
-    if not merged or (merged == sorted(set(existing)) and install_plan.exists(path)):
+    # A file in .git or the data folder is on neither list.
+    new = plan.created()
+    old_created, old_outside = _read_created(repo_root)
+    created = sorted(set(old_created) | set(relative_paths(repo_root, new)))
+    outside = sorted(set(old_outside) | set(_outside(repo_root, new)))
+    unchanged = (
+        merged == sorted(set(existing))
+        and created == sorted(set(old_created))
+        and outside == sorted(set(old_outside))
+    )
+    if not (merged or created or outside) or (unchanged and install_plan.exists(path)):
         return
     data_dir = path.parent
     for candidate in (data_dir, path):
@@ -128,7 +198,7 @@ def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
     if not install_plan.lexists(data_dir):
         # A new data folder gets the same inner .gitignore a build would give it.
         install_plan.write_text(data_dir / ".gitignore", _DATA_DIR_GITIGNORE)
-    install_plan.write_text(path, _render(merged))
+    install_plan.write_text(path, _render(merged, created, outside))
 
 
 def forget(repo_root: Path, paths: Iterable[Path]) -> None:
@@ -140,16 +210,21 @@ def forget(repo_root: Path, paths: Iterable[Path]) -> None:
     path = manifest_path(repo_root)
     if not path.is_file() or path.is_symlink():
         return
+    paths = list(paths)
     existing = read(repo_root)
+    created, outside = _read_created(repo_root)
     gone = set(relative_paths(repo_root, paths))
+    gone_outside = {os.path.abspath(item) for item in paths}
     kept = [item for item in existing if item not in gone]
-    if kept == existing:
+    kept_created = [item for item in created if item not in gone]
+    kept_outside = [item for item in outside if os.path.abspath(item) not in gone_outside]
+    if (kept, kept_created, kept_outside) == (existing, created, outside):
         return
     try:
-        if not kept:
+        if not (kept or kept_created or kept_outside):
             path.unlink()
             return
-        _replace(path, _render(kept))
+        _replace(path, _render(kept, kept_created, kept_outside))
     except OSError as exc:
         logger.warning("Could not update %s: %s", path, exc)
 
