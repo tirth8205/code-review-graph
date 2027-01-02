@@ -238,7 +238,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
     "@types/d3": "^7.4.3",
-    "@types/node": "^20.11.0",
+    "@types/node": "^26.6.12",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^4.1.0",
     "esbuild": "^0.28.2",
