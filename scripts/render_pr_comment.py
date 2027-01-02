@@ -12,7 +12,8 @@ can find and update its own comment instead of posting a new one each run.
 Exit codes:
     0  rendered successfully (gate passed or disabled)
     2  the input file could not be read
-    3  risk gate breached (``--fail-on-risk high|critical``)
+    3  risk gate failed (``--fail-on-risk high|critical``): the overall risk
+       reached the level, or is not a number from 0 to 1
     4  detect-changes did not produce an analysis at all
 
 Exit 4 exists because "no changes" and "could not determine the changes"
@@ -28,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -82,6 +84,68 @@ _DETAIL_CALLERS = 3
 #: given more room than the body budget has left, so the report it follows
 #: is never cut to make space for it.
 _MAX_DETAILS_BYTES = 12_000
+
+
+def _score(value: Any) -> float | None:
+    """Return *value* as a score from 0 to 1, or None when it is not one.
+
+    A score is a JSON number. Text, true, false, null, lists, objects,
+    Infinity, NaN and numbers outside 0 to 1 are not scores. NaN matters
+    most: it is not above any level, so it used to pass the risk gate.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large for a float
+        return None
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        return None
+    return number + 0.0  # -0.0 becomes 0.0, so it is never shown as "-0.00"
+
+
+def _row_score(entry: dict[str, Any]) -> float | None:
+    """The score of one table row. A row with no score counts as 0."""
+    value = entry.get("risk_score")
+    return 0.0 if value is None else _score(value)
+
+
+def _score_cells(score: float | None) -> str:
+    """The Risk and Level cells of a table row; ``?`` for a bad score."""
+    if score is None:
+        return "? | ?"
+    return f"{score:.2f} | {risk_level(score)}"
+
+
+def _whole(value: Any) -> int | None:
+    """Return a finite number as a whole number, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return int(value)
+    except (OverflowError, ValueError):  # Infinity or NaN
+        return None
+
+
+def _count(value: Any) -> str:
+    """A count for the comment: a whole number, text escaped, or ``?``."""
+    if isinstance(value, str):
+        return md_escape(value)
+    whole = _whole(value)
+    return "?" if whole is None else str(whole)
+
+
+def _shown(value: Any) -> str:
+    """A report value as short, one-line text for a log message."""
+    if isinstance(value, float) and not math.isfinite(value):
+        text = "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    else:
+        try:
+            text = json.dumps(value)
+        except (TypeError, ValueError):
+            text = repr(value)
+    text = _CONTROL_CHARS.sub("", text).replace("\r", " ").replace("\n", " ")
+    return text if len(text) <= 60 else text[:57] + "..."
 
 
 def risk_level(score: float) -> str:
@@ -173,7 +237,7 @@ def _location(entry: dict[str, Any]) -> str:
     file_path = relativize_path(entry.get("file_path") or entry.get("file") or "?")
     line_start = entry.get("line_start")
     if line_start:
-        return f"{md_escape(file_path)}:{line_start}"
+        return f"{md_escape(file_path)}:{md_escape(line_start)}"
     return md_escape(file_path)
 
 
@@ -192,7 +256,7 @@ def _functions_table(
         "| ---: | :--- | :--- | :--- | :---: |",
     ]
     for entry in priorities[:max_functions]:
-        score = float(entry.get("risk_score") or 0.0)
+        score = _row_score(entry)
         name = entry.get("qualified_name") or entry.get("name") or "?"
         if entry.get("is_test"):
             tested = "(test)"
@@ -210,7 +274,7 @@ def _functions_table(
         else:
             tested = "yes"
         lines.append(
-            f"| {score:.2f} | {risk_level(score)} | {md_escape(relativize_path(name))} "
+            f"| {_score_cells(score)} | {md_escape(relativize_path(name))} "
             f"| {_location(entry)} | {tested} |"
         )
     if len(priorities) > max_functions:
@@ -223,14 +287,14 @@ def _flows_section(flows: list[dict[str, Any]], max_flows: int) -> list[str]:
     lines = ["### Affected execution flows", ""]
     for flow in flows[:max_flows]:
         name = md_escape(flow.get("name") or "?")
-        criticality = flow.get("criticality")
+        criticality = _score(flow.get("criticality"))
         crit_txt = (
-            f"criticality {float(criticality):.2f}"
+            f"criticality {criticality:.2f}"
             if criticality is not None
             else "criticality n/a"
         )
-        node_count = flow.get("node_count", "?")
-        file_count = flow.get("file_count", "?")
+        node_count = _count(flow.get("node_count"))
+        file_count = _count(flow.get("file_count"))
         lines.append(
             f"- **{name}** — {crit_txt}, {node_count} node(s) across {file_count} file(s)"
         )
@@ -253,7 +317,7 @@ def _removed_section(
         name = entry.get("qualified_name") or entry.get("name") or "?"
         location = md_escape(relativize_path(entry.get("file") or "?"))
         if entry.get("old_line_start"):
-            location += f":{entry['old_line_start']}"
+            location += f":{md_escape(entry['old_line_start'])}"
         users = [
             md_escape(relativize_path(u.get("qualified_name") or u.get("name") or "?"), 80)
             for u in entry.get("used_by") or []
@@ -267,9 +331,8 @@ def _removed_section(
                 cell += f" +{users_total - len(users)} more"
         else:
             cell = "nothing found"
-        score = float(entry.get("risk_score") or 0.0)
         lines.append(
-            f"| {score:.2f} | {risk_level(score)} | {md_escape(relativize_path(name))} "
+            f"| {_score_cells(_row_score(entry))} | {md_escape(relativize_path(name))} "
             f"| {location} | {cell} |"
         )
     if total > min(len(removed), max_rows):
@@ -385,11 +448,12 @@ def render_markdown(
     comment this function rendered before the option existed, whatever the
     report carries.
     """
-    score = float(report.get("risk_score") or 0.0)
-    changed = report.get("changed_functions") or []
-    flows = report.get("affected_flows") or []
-    gaps = report.get("test_gaps") or []
-    priorities = report.get("review_priorities") or changed
+    score = _score(report.get("risk_score"))
+    # A row that is not an object is left out, so it cannot stop the comment.
+    changed = _rows(report.get("changed_functions"))
+    flows = _rows(report.get("affected_flows"))
+    gaps = _rows(report.get("test_gaps"))
+    priorities = _rows(report.get("review_priorities")) or changed
     gap_names = {
         str(g.get("qualified_name") or g.get("name") or "") for g in gaps
     }
@@ -428,13 +492,21 @@ def render_markdown(
             f" ({uncovered_total} with no tested caller found, "
             f"{indirect_total} reached only through a caller)"
         )
+    overall = "unknown" if score is None else f"{score:.2f} ({risk_level(score).upper()})"
     lines.append(
-        f"**Overall risk: {score:.2f} ({risk_level(score).upper()})** — "
+        f"**Overall risk: {overall}** — "
         f"{len(changed)} changed function(s)/class(es), "
         # The score can come from a removal alone, so say there was one.
         + (f"{removed_total} removed, " if removed_total else "")
         + f"{len(flows)} affected flow(s), {gap_text}"
     )
+    if score is None:
+        # Never a level made from a value that is not a score.
+        lines.extend([
+            "",
+            "> The report's overall risk score is not a number from 0 to 1, so the "
+            "risk level is not known. This is not an all-clear.",
+        ])
 
     if priorities:
         lines.append("")
@@ -468,14 +540,14 @@ def render_markdown(
 
     savings = report.get("context_savings") or {}
     extra = savings.get("extra_tokens")
-    tokens = extra or savings.get("saved_tokens")
-    percent = savings.get("extra_percent" if extra else "saved_percent")
+    tokens = _whole(extra or savings.get("saved_tokens"))
+    percent = _whole(savings.get("extra_percent" if extra else "saved_percent"))
     if tokens and percent is not None:
         label, direction = ("Token overhead", "more") if extra else ("Token savings", "fewer")
         lines.append("")
         lines.append(
-            f"**{label}:** this graph-backed report used ~{int(tokens):,} "
-            f"{direction} tokens (~{int(percent)}%) than reading every changed file in "
+            f"**{label}:** this graph-backed report used ~{tokens:,} "
+            f"{direction} tokens (~{percent}%) than reading every changed file in "
             "full (estimated, chars/4 approximation)."
         )
 
@@ -600,26 +672,23 @@ def _section_risk(data: Any) -> list[str]:
         for key, value in signals.items():
             if not isinstance(value, dict):
                 continue
-            try:
-                score = float(value.get("score") or 0.0)
-                count = int(value.get("count") or 0)
-            except (TypeError, ValueError):
+            score = _score(value.get("score") or 0.0)
+            count = _whole(value.get("count") or 0)
+            if score is None or count is None:
                 continue
             total += score
             if score > 0:
                 order = _SIGNAL_ORDER.index(key) if key in _SIGNAL_ORDER else len(_SIGNAL_ORDER)
                 parts.append((-score, order, f"{_signal_label(str(key), count)} +{score:.2f}"))
         parts.sort()
-        try:
-            risk = float(entry.get("risk_score") or 0.0)
-        except (TypeError, ValueError):
-            risk = 0.0
+        risk = _row_score(entry)
+        shown = "?" if risk is None else f"{risk:.2f}"
         reasons = ", ".join(text for _, _, text in parts) or "no signal"
         capped = (
             f" (the signals add up to {total:.2f}, capped at 1.00)"
             if total > 1.0 + 1e-9 else ""
         )
-        lines.append(f"- **{_name(entry.get('qualified_name'))}** ({risk:.2f}): {reasons}{capped}")
+        lines.append(f"- **{_name(entry.get('qualified_name'))}** ({shown}): {reasons}{capped}")
     return lines
 
 
@@ -981,10 +1050,12 @@ def load_report(text: str) -> dict[str, Any] | None:
 
     ``detect-changes`` prints the plain string ``No changes detected.``
     instead of JSON when the diff is empty, so non-JSON input is expected.
+    A number of more digits than Python reads, or nesting too deep to read,
+    is not a report either.
     """
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # a JSON error is a ValueError
         return None
     if not isinstance(data, dict):
         return None
@@ -1096,8 +1167,18 @@ def main(argv: list[str] | None = None) -> int:
         return 4
 
     if args.fail_on_risk != "none" and report is not None:
-        score = float(report.get("risk_score") or 0.0)
+        score = _score(report.get("risk_score"))
         threshold = RISK_THRESHOLDS[args.fail_on_risk]
+        if score is None:
+            # The gate cannot say such a value is under the level, so it fails.
+            logger.error(
+                "Risk gate failed: the overall risk score is not a number from 0 to 1 "
+                "(got %s), so it cannot be checked against the %s level %.2f",
+                _shown(report.get("risk_score")),
+                args.fail_on_risk,
+                threshold,
+            )
+            return 3
         if score >= threshold:
             logger.error(
                 "Risk gate breached: overall risk %.2f >= %s threshold %.2f",

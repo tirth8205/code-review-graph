@@ -27,8 +27,9 @@ with:
     uv run --python 3.13 --with xmlschema --with matplotlib \
         python -m pytest tests/test_export_formats.py -m exports -q
 
-Tests marked ``xfail(strict=True)`` record a live bug in the exporter. When
-one starts passing, the bug is fixed and the marker should be removed.
+A test marked ``xfail(strict=True)`` records a live bug in the exporter. When
+it starts passing, the bug is fixed and the marker should be removed. There
+is none at present.
 """
 
 from __future__ import annotations
@@ -1046,36 +1047,35 @@ def test_cypher_boolean_branch_is_reachable_and_wins_over_int():
     _record("cypher", "boolean_branch_pinned", 3)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: exports._cypher_escape escapes only backslash and quote, so "
-           "a newline or tab in a name is written raw into the literal and "
-           "one statement spills across lines",
-)
 def test_cypher_escapes_control_whitespace_in_literals():
     from code_review_graph.exports import _cypher_escape
 
     assert _cypher_escape("a\nb") == "a\\nb"
     assert _cypher_escape("a\tb") == "a\\tb"
+    assert _cypher_escape("a\rb") == "a\\rb"
+    _record("cypher", "control_whitespace_escaped", 3)
 
 
-def test_cypher_newline_in_a_name_spills_a_statement_across_lines(
+def test_cypher_newline_in_a_name_stays_on_its_statement_line(
     corpus: Corpus,
 ):
-    """Teeth for the xfail above: show the raw newline really spills.
+    """The file is one statement per line, whatever a name holds.
 
-    The generated file is laid out one statement per line and the header
-    tells the reader to paste it into Neo4j Browser. A name carrying a
-    newline breaks that layout even though the literal still round-trips.
+    The header tells the reader to paste the file into Neo4j Browser. A name
+    carrying a raw newline used to spill its statement over two lines; it is
+    now written as ``\\n`` inside the literal.
     """
     lines = _cypher_text(corpus).splitlines()
     spilled = [
         ln for ln in lines
         if ln and not ln.startswith(("//", "CREATE", "MATCH"))
     ]
-    assert spilled, "expected at least one statement to spill across lines"
-    assert any("and a newline" in ln for ln in spilled), spilled[:3]
-    _record("cypher", "spilled_lines_found", len(spilled))
+    assert spilled == []
+    statements = [ln for ln in lines if ln.startswith(("CREATE", "MATCH"))]
+    assert statements and all(ln.endswith(";") for ln in statements)
+    escaped = [ln for ln in statements if "backslash\\nand a newline" in ln]
+    assert escaped, "the name with a newline never reached the file"
+    _record("cypher", "statements_on_one_line", len(statements))
 
 
 # ---------------------------------------------------------------------------
@@ -1346,41 +1346,31 @@ def test_svg_draws_a_mathtext_shaped_name_literally(
     _record("svg", "mathtext_label_drawn", 1)
 
 
-def _normalise_svg(text: str, *, clip_ids: bool) -> str:
-    """Strip the parts of a matplotlib SVG that are not graph content."""
-    # Named exception 1: the render timestamp matplotlib stamps into metadata.
-    out = re.sub(r"<dc:date>[^<]*</dc:date>", "<dc:date>X</dc:date>", text)
-    if clip_ids:
-        # Named exception 2: matplotlib's per-process random id salt, which
-        # ends every generated clip-path and glyph id with 10 hex digits.
-        out = re.sub(r"\bp[0-9a-f]{10}\b", "pCLIP", out)
-        out = re.sub(r"_[0-9a-f]{10}\b", "_SALT", out)
-    return out
+def test_svg_is_the_same_file_each_time(svg_pair):
+    """Two exports of one graph are the same bytes.
 
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: export_svg sets neither matplotlib's svg.hashsalt nor a "
-           "fixed SOURCE_DATE_EPOCH, so every run emits fresh random "
-           "clip-path ids and two exports of one graph differ",
-)
-def test_svg_is_deterministic_apart_from_its_timestamp(svg_pair):
+    matplotlib stamps the date into an SVG and ends every clip-path and glyph
+    id with a random salt. The export sets a fixed salt and leaves the date
+    out.
+    """
     first, second = svg_pair
-    a = _normalise_svg(first.read_text(encoding="utf-8"), clip_ids=False)
-    b = _normalise_svg(second.read_text(encoding="utf-8"), clip_ids=False)
+    a, b = first.read_bytes(), second.read_bytes()
     assert a == b
+    _record("svg", "bytes_compared", len(a))
 
 
-def test_svg_content_is_stable_once_timestamp_and_clip_salt_are_removed(
-    svg_pair,
-):
-    """Teeth for the xfail above: the geometry itself is reproducible."""
+def test_svg_holds_no_date_and_the_same_ids(svg_pair):
+    """Teeth for the check above: name the two parts that used to differ."""
     first, second = svg_pair
-    a = _normalise_svg(first.read_text(encoding="utf-8"), clip_ids=True)
-    b = _normalise_svg(second.read_text(encoding="utf-8"), clip_ids=True)
-    assert a == b, "SVG differs by more than its timestamp and clip salt"
-    assert a != first.read_text(encoding="utf-8"), "normalisation did nothing"
-    _record("svg", "normalised_bytes_compared", len(a))
+    a = first.read_text(encoding="utf-8")
+    b = second.read_text(encoding="utf-8")
+    assert "<dc:date>" not in a
+    ids = re.findall(r'id="([^"]+)"', a)
+    assert ids, "the picture has no ids to compare"
+    assert ids == re.findall(r'id="([^"]+)"', b)
+    salted = [i for i in ids if re.search(r"[0-9a-f]{10}\b", i)]
+    assert salted, "no salted id found: the salt is what this test is about"
+    _record("svg", "ids_compared", len(ids))
 
 
 # ---------------------------------------------------------------------------

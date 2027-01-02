@@ -434,9 +434,14 @@ query ran, as before.
   Git does not track them, so your first review shows your change, not
   `.mcp.json` and hook scripts. Once you commit one, it counts like any other
   file. `uninstall` takes each file it removes or edits off the record, and
-  deletes the record when it is empty. A listed file Git does not track that
-  holds nothing once our entries are gone, such as `{"mcpServers": {}}`, is
-  removed with the empty folders `install` made, not left behind.
+  deletes the record when it is empty. The record also names the files
+  `install` created, in the repository and in the home folder. Such a file
+  that holds no setting and no comment once our entries are gone, such as
+  `{"mcpServers": {}}`, is removed with the empty folders `install` made,
+  not left behind (in the repository, only while Git does not track it). A
+  config file you made yourself is never removed, even an empty one. A later
+  `install` that finds a file there and has to change it no longer counts it
+  as created, as it may be one you put in its place.
 - `doctor` changes nothing. It checks every `code-review-graph` on PATH and its
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the

@@ -39,10 +39,14 @@ class UninstallReport:
     errors: list[str] = field(default_factory=list)
     # Every file removed or edited, so the install record can drop it.
     touched: list[Path] = field(default_factory=list, repr=False, compare=False)
-    # For the repository being processed: the files install wrote, by
-    # absolute path, that Git does not track. One that holds nothing once
-    # its entries are gone is removed, not left behind as an empty shell.
+    # The files the install record says install created, by absolute path:
+    # for the repository being processed, those Git does not track; for the
+    # home folder, those made outside any repository. One that holds nothing
+    # once its entries are gone is removed, not left behind as an empty
+    # shell. A file the user made is never on this list.
     install_only: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+    # Files install created outside the repositories being processed.
+    created_outside: set[str] = field(default_factory=set, repr=False, compare=False)
 
     @property
     def total_actions(self) -> int:
@@ -319,9 +323,10 @@ def _remove_toml_entry(
     except tomllib.TOMLDecodeError as exc:  # pragma: no cover - defensive validation
         report.skipped_paths.append(f"{path} (safe TOML edit failed; left unchanged: {exc})")
         return
-    _write_text(
+    _write_or_drop(
         path,
         rewritten,
+        boundary,
         report,
         detail=f"remove [{key}.{_ENTRY_NAME}]",
         dry_run=dry_run,
@@ -363,9 +368,10 @@ def _remove_dsh_patch_entry(
     except dsh.PatchError as exc:
         report.skipped_paths.append(f"{path} ({exc}; left unchanged)")
         return
-    _write_text(
+    _write_or_drop(
         path,
         rewritten,
+        boundary,
         report,
         detail=f"remove the {dsh.ENTRY_ID} insert",
         dry_run=dry_run,
@@ -463,9 +469,10 @@ def _remove_yaml_entry(
             f"{path} (safe YAML edit changed unrelated settings; left unchanged)"
         )
         return
-    _write_text(
+    _write_or_drop(
         path,
         rewritten,
+        boundary,
         report,
         detail=f"remove {key}.{_ENTRY_NAME}",
         dry_run=dry_run,
@@ -746,11 +753,13 @@ def _remove_hooks(
     owns: Callable[[str], bool] | None = None,
     scoped_owns: tuple[Callable[[str], bool], tuple[str, Any]] | None = None,
     backup: bool = True,
+    ours: dict[str, Any] | None = None,
 ) -> None:
     """Take our hooks out of ``path``, and drop its backup if only ours is in it.
 
     ``backup=False`` leaves the backup alone, for a change smaller than an
-    uninstall.
+    uninstall. ``ours`` names top-level settings install itself writes
+    beside the hooks, which do not count as the user's.
     """
     if backup:
         _remove_backup_of_ours(
@@ -786,16 +795,53 @@ def _remove_hooks(
         report,
         detail="remove code-review-graph hook entries",
         dry_run=dry_run,
+        ours=ours,
     )
 
 
-def _holds_nothing(value: Any) -> bool:
-    """True for ``{}``, ``[]``, or objects and lists made only of those."""
+def _holds_nothing(value: Any, *, none_too: bool = False) -> bool:
+    """True for ``{}``, ``[]``, or objects and lists made only of those.
+
+    ``none_too`` also counts an empty value, which is how YAML reads a key
+    with nothing under it (``mcp_servers:``).
+    """
     if isinstance(value, dict):
-        return all(_holds_nothing(item) for item in value.values())
+        return all(_holds_nothing(item, none_too=none_too) for item in value.values())
     if isinstance(value, list):
-        return all(_holds_nothing(item) for item in value)
-    return False
+        return all(_holds_nothing(item, none_too=none_too) for item in value)
+    return none_too and value is None
+
+
+def _nothing_left(path: Path, text: str, ours: dict[str, Any] | None = None) -> bool:
+    """True when ``text`` holds no setting and no comment.
+
+    A comment is the user's, so a file with one is never empty: JSON with a
+    comment does not parse here, and a ``#`` anywhere in TOML or YAML counts
+    as one. Text that does not parse is not empty either.
+    """
+    if not text.strip():
+        return True
+    suffix = path.suffix.lower()
+    if suffix in (".yaml", ".yml"):
+        import yaml  # type: ignore[import-untyped]
+
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError:
+            return False
+        return "#" not in text and _holds_nothing(parsed, none_too=True)
+    try:
+        if suffix == ".toml":
+            return "#" not in text and _holds_nothing(tomllib.loads(text))
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # JSON and TOML errors are ValueErrors
+        return False
+    if ours and isinstance(data, dict):
+        data = {
+            key: value for key, value in data.items()
+            if not (key in ours and ours[key] == value)
+        }
+    return _holds_nothing(data)
 
 
 def _write_or_drop(
@@ -806,24 +852,21 @@ def _write_or_drop(
     *,
     detail: str,
     dry_run: bool,
+    ours: dict[str, Any] | None = None,
 ) -> None:
     """Write ``text`` back, or remove the file when install made it and nothing is left.
 
-    Removed only when the install record lists the file, Git does not track
-    it, and ``text`` is plain JSON (no comments) that holds nothing, such as
-    ``{"mcpServers": {}}``. Anything else is written back as before.
+    Removed only when the install record says install created the file, Git
+    does not track it, and ``text`` holds no setting and no comment, such as
+    ``{"mcpServers": {}}``. Anything else is written back as before, so a
+    file the user made is never removed, even an empty one.
     """
-    if os.path.abspath(path) in report.install_only:
-        try:
-            empty = _holds_nothing(json.loads(text))
-        except (ValueError, RecursionError):
-            empty = False
-        if empty:
-            _remove_file(
-                path, boundary, report, dry_run=dry_run,
-                detail="remove file install wrote, as nothing else was in it",
-            )
-            return
+    if os.path.abspath(path) in report.install_only and _nothing_left(path, text, ours):
+        _remove_file(
+            path, boundary, report, dry_run=dry_run,
+            detail="remove file install wrote, as nothing else was in it",
+        )
+        return
     _write_text(path, text, report, detail=detail, dry_run=dry_run)
 
 
@@ -1420,9 +1463,12 @@ def _process_repo(
 ) -> None:
     # Read before anything is removed: the record lives in the data folder.
     install_only = _install_only_files(repo_root)
-    report.install_only = frozenset(
-        os.path.abspath(repo_root / relative) for relative in install_only
-    )
+    created = install_manifest.created_paths(repo_root)
+    untracked = {os.path.abspath(repo_root / relative) for relative in install_only}
+    report.install_only = frozenset(untracked & created)
+    # What install made outside the repository is dealt with in _process_user.
+    prefix = os.path.abspath(repo_root) + os.sep
+    report.created_outside.update(path for path in created if not path.startswith(prefix))
     try:
         _process_repo_files(
             repo_root, home, report, keep_data=keep_data, dry_run=dry_run, platforms=platforms
@@ -1574,6 +1620,26 @@ def _process_user(
     dry_run: bool,
     platforms: frozenset[str] | None = None,
 ) -> None:
+    # A home config install created goes when nothing else is left in it.
+    report.install_only = frozenset(report.created_outside)
+    try:
+        _process_user_files(
+            reference_repo, home, report,
+            keep_data=keep_data, dry_run=dry_run, platforms=platforms,
+        )
+    finally:
+        report.install_only = frozenset()
+
+
+def _process_user_files(
+    reference_repo: Path,
+    home: Path,
+    report: UninstallReport,
+    *,
+    keep_data: bool,
+    dry_run: bool,
+    platforms: frozenset[str] | None = None,
+) -> None:
     _process_platform_configs(
         reference_repo, home, report, scope="user", dry_run=dry_run, platforms=platforms
     )
@@ -1624,12 +1690,15 @@ def _process_user(
             skill_dir.parent.rmdir()
         except OSError:
             pass
+    cursor_hooks = skills.generate_cursor_hooks_config()
     _remove_hooks(
         home / ".cursor" / "hooks.json",
-        _commands(skills.generate_cursor_hooks_config()),
+        _commands(cursor_hooks),
         home,
         report,
         dry_run=dry_run,
+        # install writes the version beside the hooks; it is not the user's.
+        ours={"version": cursor_hooks["version"]},
     )
     for filename in skills._cursor_hook_scripts():
         _remove_file(
@@ -1786,4 +1855,8 @@ def run(
             dry_run=dry_run,
             platforms=platform_filter,
         )
+        if not dry_run:
+            # A home file uninstall removed or cleaned is no longer install's.
+            for root in roots:
+                install_manifest.forget(root, report.touched)
     return report

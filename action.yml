@@ -25,6 +25,8 @@ inputs:
     description: >-
       Fail the job when the overall risk score reaches this level:
       none (never fail), high (risk >= 0.70), or critical (risk >= 0.85).
+      With high or critical, a score that is not a number from 0 to 1
+      fails the job too.
     required: false
     default: "none"
   python-version:
@@ -51,8 +53,10 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Both actions are pinned to a full commit, so a moved tag cannot change
+    # what runs. The comment names the release the commit belongs to.
     - name: Set up Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -66,7 +70,7 @@ runs:
     # tracks LATEST_VERSION in code_review_graph/migrations.py — bump it when
     # the database schema changes so stale caches are not restored.
     - name: Cache knowledge graph
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .code-review-graph
         key: code-review-graph-schema15-${{ runner.os }}-${{ hashFiles('**/uv.lock', '**/poetry.lock', '**/requirements*.txt', '**/Pipfile.lock', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/go.sum', '**/Cargo.lock', '**/Gemfile.lock', '**/composer.lock') }}

@@ -237,9 +237,28 @@ def export_neo4j_cypher(store: GraphStore, output_path: Path) -> Path:
     return output_path
 
 
+# The backslash, the quote, the tab, and every character a reader may take
+# for the end of a line.
+_CYPHER_ESCAPES = str.maketrans({
+    "\\": "\\\\",
+    "'": "\\'",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\f": "\\f",
+    **{char: f"\\u{ord(char):04X}" for char in "\x0b\x1c\x1d\x1e\x85\u2028\u2029"},
+})
+
+
 def _cypher_escape(s: str) -> str:
-    """Escape a string for Cypher single-quoted literals."""
-    return s.replace("\\", "\\\\").replace("'", "\\'")
+    """Escape a string for Cypher single-quoted literals.
+
+    A newline, a carriage return and a tab are written as ``\\n``, ``\\r``
+    and ``\\t``, a form feed as ``\\f``, and the other line-break characters
+    (such as U+2028) as ``\\uXXXX``. So a name that holds one cannot spill its
+    statement over two lines: the file is one statement per line.
+    """
+    return s.translate(_CYPHER_ESCAPES)
 
 
 def _cypher_props(d: dict) -> str:
@@ -458,6 +477,10 @@ def _obsidian_slugs(nodes: list[dict]) -> dict[str, str]:
 # SVG export (matplotlib-based)
 # -------------------------------------------------------------------
 
+# The salt matplotlib mixes into the ids it makes up in an SVG.
+_SVG_HASH_SALT = "code-review-graph"
+
+
 def export_svg(store: GraphStore, output_path: Path) -> Path:
     """Export a static SVG graph visualization.
 
@@ -520,7 +543,14 @@ def export_svg(store: GraphStore, output_path: Path) -> Path:
     # symbol aborts the whole export, so every label is drawn literally.
     # ``parse_math`` is read when a Text artist is built *and* when it is
     # rendered, so the context has to cover savefig too.
-    with matplotlib.rc_context({"text.parse_math": False}):
+    #
+    # matplotlib ends the id of every clip path and glyph with a salt, random
+    # unless ``svg.hashsalt`` is set, and stamps the date into the file. A
+    # fixed salt here and no date below make two exports of one graph the
+    # same file.
+    with matplotlib.rc_context(
+        {"text.parse_math": False, "svg.hashsalt": _SVG_HASH_SALT}
+    ):
         fig, ax = plt.subplots(1, 1, figsize=(16, 12))
         pos = nx.spring_layout(
             nxg, k=2 / (nxg.number_of_nodes() ** 0.5),
@@ -554,7 +584,10 @@ def export_svg(store: GraphStore, output_path: Path) -> Path:
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
         with os.fdopen(open_no_follow(output_path, flags), "wb") as handle:
-            fig.savefig(handle, format="svg", bbox_inches="tight", dpi=150)
+            fig.savefig(
+                handle, format="svg", bbox_inches="tight", dpi=150,
+                metadata={"Date": None},
+            )
         plt.close(fig)
 
     logger.info("SVG exported to %s (%d nodes)",

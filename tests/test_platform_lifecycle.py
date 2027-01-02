@@ -885,13 +885,6 @@ def test_step3_preexisting_user_config_survives(sandbox: Sandbox, key: str) -> N
 # (crg-n8n).
 CONTENT_LEFTOVER_XFAIL: dict[str, str] = {}
 
-HUSK_XFAIL = (
-    "uninstall strips the entry but leaves behind the config file the "
-    "installer itself created, as an empty stub (for example "
-    "'{\"mcpServers\": {}}'), so a repo that never had one before uninstall "
-    "is left with committed litter"
-)
-
 GIT_HOOK_PLATFORMS = ("claude", "codex", "qoder")
 
 
@@ -1010,22 +1003,11 @@ def test_step4b_qoder_uninstall_removes_every_skill_file_install_wrote(
     assert not report.errors, f"qoder: uninstall reported errors {report.errors}"
 
 
-# Platforms whose config file lives in the repository. install records it,
-# so uninstall removes it when nothing else is left in it and Git does not
-# track it. A config in the home folder is not on that record and stays.
-HUSK_FIXED = frozenset(
-    {"claude", "codebuddy", "copilot", "gemini-cli", "kiro", "mimo", "opencode", "qoder"}
-)
-
-
-@pytest.mark.parametrize(
-    "key",
-    [
-        k if k in HUSK_FIXED
-        else pytest.param(k, marks=[pytest.mark.xfail(strict=True, reason=HUSK_XFAIL)])
-        for k in PLATFORM_KEYS
-    ],
-)
+# install records each file it creates, in the repository or the home folder.
+# uninstall removes such a file when nothing else is left in it (and, in the
+# repository, Git does not track it). A file the user made is never removed:
+# tests/test_uninstall_leaves_no_empty_config.py holds that for every platform.
+@pytest.mark.parametrize("key", PLATFORM_KEYS)
 def test_step4c_uninstall_leaves_no_empty_config_husk(sandbox: Sandbox, key: str) -> None:
     """A config file the installer created should not outlive the uninstall."""
     before = snapshot(sandbox)

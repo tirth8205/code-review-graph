@@ -1478,9 +1478,10 @@ def _git_repo(path: Path) -> Path:
 
 
 def _record(repo: Path, *files: str) -> None:
+    """Write the install record, naming every file as one install created."""
     _write_json(
         repo / ".code-review-graph" / "install-manifest.json",
-        {"version": 1, "files": sorted(files)},
+        {"version": 1, "files": sorted(files), "created": sorted(files)},
     )
 
 

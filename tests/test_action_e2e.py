@@ -1612,7 +1612,7 @@ def test_missing_report_file_exits_two_without_a_traceback():
 
 
 # ---------------------------------------------------------------------------
-# Known-bad failure paths (xfail: the expectation below is the correct one)
+# Failure paths that were once known bugs
 # ---------------------------------------------------------------------------
 
 
@@ -1691,45 +1691,46 @@ def test_cached_graph_with_foreign_tables_falls_back_to_a_full_build(
     assert report.get("changed_functions") is not None, report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: render_pr_comment.py raises an uncaught ValueError/TypeError on a "
-        "non-numeric risk_score or criticality, so a malformed report turns the "
-        "render step red with a traceback instead of degrading."
-    ),
-)
 @pytest.mark.parametrize("bad", ["not-a-number", {"a": 1}])
 def test_malformed_risk_score_degrades_instead_of_crashing(tmp_path: Path, bad: Any):
+    """A score or criticality that is not a number gives a report, not a traceback."""
     report = {
         "risk_score": bad,
         "changed_functions": [],
         "review_priorities": [],
         "test_gaps": [],
-        "affected_flows": [],
+        "affected_flows": [{"name": "flow", "criticality": bad}],
     }
     result = render_report(tmp_path, report)
     assert "Traceback" not in result.stderr, result.stderr
-    assert result.returncode in (0, 2), result.stderr
+    assert result.returncode == 0, result.stderr
+    body = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "**Overall risk: unknown**" in body
+    assert "- **flow** — criticality n/a, " in body
+    gate = render_report(tmp_path, report, "--fail-on-risk", "high", "--quiet")
+    assert gate.returncode == 3, gate.stderr
+    assert "Traceback" not in gate.stderr, gate.stderr
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: JSON Infinity/NaN reach the risk gate unchecked. The comment "
-        "renders 'Overall risk: inf (CRITICAL)' and --fail-on-risk fails the "
-        "job on a value that is not a score."
-    ),
-)
-@pytest.mark.parametrize("literal", ["Infinity", "NaN"])
+@pytest.mark.parametrize("literal", ["Infinity", "-Infinity", "NaN"])
 def test_non_finite_risk_score_is_rejected(tmp_path: Path, literal: str):
+    """Infinity and NaN are not scores: no level in the comment, and the gate fails.
+
+    NaN is the one that mattered: it is not above any level, so a report
+    carrying it used to pass ``fail-on-risk``.
+    """
     raw = (
         '{"risk_score": %s, "changed_functions": [], "review_priorities": [], '
         '"test_gaps": [], "affected_flows": []}' % literal
     )
     result = render_report(tmp_path, raw)
-    body = (tmp_path / "out.md").read_text(encoding="utf-8") if result.returncode == 0 else ""
+    assert result.returncode == 0, result.stderr
+    body = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "**Overall risk: unknown**" in body
     assert "inf" not in body.lower() and "nan" not in body.lower(), body
+    for level in ("high", "critical"):
+        gate = render_report(tmp_path, raw, "--fail-on-risk", level, "--quiet")
+        assert gate.returncode == 3, (level, gate.stderr)
 
 
 def test_truncated_report_is_accepted_by_the_trusted_workflow(tmp_path: Path):
@@ -1784,15 +1785,8 @@ def test_report_at_the_byte_cap_is_accepted_by_the_trusted_workflow(
     assert HEADING in wrapped
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: _location() interpolates line_start into a table cell without "
-        "md_escape, so a non-integer line number adds columns and breaks the "
-        "row. It is the only table field that skips escaping."
-    ),
-)
 def test_line_start_is_escaped_like_every_other_cell(tmp_path: Path):
+    """A line number that is text must not add columns to its table row."""
     entry = {
         "name": "f",
         "qualified_name": "src/a.py::f",
@@ -1961,11 +1955,33 @@ def test_interpolation_canary_would_catch_a_regression(path: Path):
         assert "${{" not in poisoned, "canary"
 
 
-def test_action_steps_pin_third_party_actions_to_a_major_version():
-    for step in action_doc()["runs"]["steps"]:
-        uses = step.get("uses")
-        if uses:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@v\d+", uses), uses
+# The ``uses:`` lines of action.yml, exactly. Each names a full commit SHA and
+# the release it belongs to, so a moved tag cannot change what runs.
+_ACTION_USES = [
+    "      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
+    "      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+]
+
+
+def test_action_steps_pin_third_party_actions_to_a_full_commit():
+    used = [
+        step["uses"] for step in action_doc()["runs"]["steps"] if step.get("uses")
+    ]
+    assert len(used) == len(_ACTION_USES)
+    for uses in used:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", uses), uses
+    lines = [
+        line.rstrip()
+        for line in ACTION_YML.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("uses:")
+    ]
+    assert lines == _ACTION_USES
+
+
+@pytest.mark.parametrize("ref", ["v7", "v7.1.0", "main", "6d4fd22", "6D4FD22B" + "0" * 32])
+def test_the_pin_check_refuses_a_tag_a_branch_and_a_short_sha(ref: str):
+    """Teeth: what the check above accepts is 40 lower-case hex digits only."""
+    assert not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", f"actions/setup-python@{ref}")
 
 
 def test_docs_security_claims_match_the_workflows():
