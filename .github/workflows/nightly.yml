@@ -1,0 +1,302 @@
+# Watches `staging` each night, with the checks that are too slow or too much
+# at the mercy of the outside world to hold a pull request:
+#   - the suite on the newest release of every package, before a contributor
+#     meets a break a new release brings;
+#   - the suite three times in random order, to find tests whose answer
+#     depends on what ran before them;
+#   - the whole suite on macOS and Windows;
+#   - the pinned outside repositories;
+#   - known security holes in the Python and npm packages;
+#   - a build of the Dockerfile.
+#
+# Nothing here blocks a merge. The last job keeps one issue up to date and
+# adds a comment to it only when the result changes.
+#
+# A schedule runs on the default branch, which is `staging`. A fork gets the
+# schedule too, so every job runs in the main repository only.
+# tests/test_workflow_rules.py keeps these rules.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"  # 02:17 UTC, away from the top of the hour
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time. A run started by hand waits for the night's run.
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # Pull requests install from uv.lock, so a new release of a package reaches
+  # them only with the weekly dependency pull requests. This job meets it first.
+  newest-versions:
+    name: Newest versions of every package (${{ matrix.python-version }})
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    steps:
+      # Full history with tags, as the `test` job in ci.yml has.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      # No lock and no constraints file: pip takes the newest release that
+      # pyproject.toml allows, of every package and of what each one needs.
+      - name: Install the newest versions
+        run: >-
+          python -I -m pip install --upgrade --upgrade-strategy eager
+          -e ".[dev,enrichment,communities]"
+      - name: Print the versions that were installed
+        run: python -I -m pip freeze --exclude-editable
+      - name: Run the suite
+        env:
+          CRG_REQUIRE_EXTRAS: "1"
+        run: pytest -n auto --dist loadfile --tb=short -q -m "not browser and not upgrade"
+
+  random-order:
+    name: The suite three times in random order
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # pytest-randomly shuffles every run where it is installed, so it is
+      # installed here and in the `test-proof` job of ci.yml only.
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
+        with:
+          python-version: "3.13"
+          packages: "-e .[dev,enrichment,communities] pytest-randomly"
+      # Each run has its own seed, printed so that a person can run that order
+      # again. A run that fails must not stop the next one: the report below
+      # needs all three.
+      - name: Run the suite three times, each in another order
+        env:
+          CRG_REQUIRE_EXTRAS: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/random-order"
+          for run in 1 2 3; do
+            seed=$((GITHUB_RUN_ID % 1000000 + run))
+            echo "::group::Run $run with --randomly-seed=$seed"
+            pytest -n auto --dist loadfile --tb=short -q -m "not browser and not upgrade" \
+              -p randomly --randomly-seed="$seed" \
+              --junitxml="$RUNNER_TEMP/random-order/run-$run.xml" -o junit_family=xunit1 \
+              || echo "::warning::run $run with --randomly-seed=$seed did not pass"
+            echo "::endgroup::"
+          done
+      # Fails when a test changed its answer, failed, or a run wrote no report.
+      - name: List the tests whose answer changed
+        run: >-
+          python scripts/flaky_report.py
+          "$RUNNER_TEMP/random-order/run-1.xml"
+          "$RUNNER_TEMP/random-order/run-2.xml"
+          "$RUNNER_TEMP/random-order/run-3.xml"
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Keep the three reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: random-order-reports
+          path: ${{ runner.temp }}/random-order/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Pull requests run the whole suite on Linux, and a list of files on Windows.
+  other-systems:
+    name: The whole suite (${{ matrix.os }})
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
+        with:
+          python-version: "3.13"
+          packages: "-e .[dev,enrichment,communities]"
+      - name: Run the whole suite
+        env:
+          CRG_REQUIRE_EXTRAS: "1"
+        run: python -m pytest -n auto --dist loadfile --tb=short -q -m "not browser and not upgrade"
+
+  # The promotion gate runs this too, but only when code lands on `testing`.
+  outside-repositories:
+    name: Pinned outside repositories
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
+        with:
+          python-version: "3.12"
+          packages: "-e .[dev]"
+      # The same key as the promotion gate, so both use one set of clones.
+      - name: Cache the pinned clones
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/corpus-cache
+          key: corpus-clones-${{ hashFiles('tests/corpus_baselines.json') }}
+      # The wrapper fails the step if the tests were skipped and not run.
+      - name: Build each repository and compare with the recorded numbers
+        env:
+          CRG_CORPUS_CACHE: ${{ runner.temp }}/corpus-cache
+        run: >-
+          python scripts/promotion_gate.py run
+          --check corpus
+          --out "$RUNNER_TEMP/gate/corpus.json"
+          -- -m corpus -q --tb=short
+
+  pip-audit:
+    name: Known holes in the Python packages
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The action's output is the list of every version in uv.lock.
+      - name: Set up Python and read the locked versions
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          python-version: "3.13"
+          packages: "pip-audit"
+      - name: Look up every locked version
+        env:
+          LOCKED: ${{ steps.setup.outputs.constraints }}
+        run: pip-audit --requirement "$LOCKED" --no-deps --disable-pip --progress-spinner off
+
+  npm-audit:
+    name: Known holes in the extension's packages
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: code-review-graph-vscode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      # Reads package-lock.json; nothing is installed.
+      - name: Look up every locked version
+        run: npm audit
+
+  docker-image:
+    name: Build the Docker image
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image
+        run: docker build --tag code-review-graph:nightly .
+      - name: Run the program in it
+        run: docker run --rm code-review-graph:nightly --version
+
+  # The only job that can write, and only to issues. It checks nothing out and
+  # runs none of this repository's code.
+  report:
+    name: Nightly result
+    needs:
+      - newest-versions
+      - random-order
+      - other-systems
+      - outside-repositories
+      - pip-audit
+      - npm-audit
+      - docker-image
+    if: always() && github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # The last line holds each job's result. The next step reads it back
+      # from the issue to see whether tonight's result is a new one.
+      - name: Write the report
+        id: report
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          state=$(jq -r 'to_entries | sort_by(.key) | map("\(.key)=\(.value.result)") | join(" ")' <<< "$NEEDS")
+          {
+            echo "## Nightly run on staging"
+            echo
+            echo "Commit \`${GITHUB_SHA}\`, [run ${GITHUB_RUN_ID}](${RUN_URL}), started by \`${GITHUB_EVENT_NAME}\`."
+            echo
+            echo "| Job | Result |"
+            echo "| --- | ------ |"
+            jq -r 'to_entries | sort_by(.key)[] | "| \(.key) | \(.value.result) |"' <<< "$NEEDS"
+            echo
+            echo "Open the run for each job's log. The random-order job lists the tests whose answer changed."
+            echo
+            echo "<!-- nightly-state: ${state} -->"
+          } > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "state=${state}" >> "$GITHUB_OUTPUT"
+      # One issue, found by its exact title. Its text is always the last run.
+      # A comment, which sends a notification, is added only when a job's
+      # result is not what the last run had.
+      - name: Update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "Nightly run on staging"
+          STATE: ${{ steps.report.outputs.state }}
+        run: |
+          set -euo pipefail
+          found=$(gh issue list --state open --search "in:title \"${TITLE}\"" --limit 50 \
+            --json number,title,body \
+            | jq -c --arg title "$TITLE" '[.[] | select(.title == $title)] | sort_by(.number) | .[0] // empty')
+          if [ -z "$found" ]; then
+            url=$(gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/report.md")
+            echo "::notice::opened the tracking issue at $url"
+            exit 0
+          fi
+          number=$(jq -r '.number' <<< "$found")
+          before=$(jq -r '.body' <<< "$found" | tr -d '\r' \
+            | sed -n 's/^<!-- nightly-state: \(.*\) -->$/\1/p' | tail -n 1)
+          gh issue edit "$number" --body-file "$RUNNER_TEMP/report.md" >/dev/null
+          if [ "$before" != "$STATE" ]; then
+            gh issue comment "$number" --body-file "$RUNNER_TEMP/report.md" >/dev/null
+            echo "::notice::the result changed; added a comment to tracking issue #$number"
+          else
+            echo "::notice::the same result as the last run; updated tracking issue #$number"
+          fi
+      - name: Fail if a job above did not pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"; then
+            echo "::error::a nightly job did not pass; see the table in the summary"
+            exit 1
+          fi
