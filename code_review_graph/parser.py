@@ -3465,6 +3465,46 @@ def _csharp_name(node) -> str:
     return "".join(parts)
 
 
+def _csharp_method_name(node) -> str:
+    """Read the method a C# callee names: ``Get`` for both ``Get`` and ``Get<int>``.
+
+    The type arguments belong to the call. A declaration has type parameters
+    in their place, so no method is stored under ``Get<int>``.
+    """
+    if node is not None and node.type == "generic_name":
+        node = next((c for c in node.children if c.type == "identifier"), None)
+    return _csharp_name(node)
+
+
+def _csharp_type_argument_count(callee) -> int:
+    """Count the type arguments a C# call writes, as in ``x?.Get<int>()``."""
+    while callee is not None and callee.type != "generic_name":
+        if callee.type == "conditional_access_expression":
+            callee = next(
+                (c for c in reversed(callee.children) if c.type == "member_binding_expression"),
+                None,
+            )
+        else:
+            callee = callee.child_by_field_name("name")
+    if callee is None:
+        return 0
+    return sum(
+        1
+        for arguments in callee.children if arguments.type == "type_argument_list"
+        for c in arguments.named_children if c.type != "comment"
+    )
+
+
+def _csharp_arity(declaration) -> int:
+    """Count the type parameters a C# type or method declares."""
+    parameters = next(
+        (c for c in declaration.children if c.type == "type_parameter_list"), None,
+    )
+    if parameters is None:
+        return 0
+    return sum(1 for c in parameters.named_children if c.type == "type_parameter")
+
+
 def _csharp_namespace_context(node) -> list[tuple[str, int]]:
     """Innermost namespace body first; byte offsets distinguish reopened bodies.
 
@@ -9893,8 +9933,8 @@ class CodeParser:
             if node.type in call_types:
                 if language == "csharp":
                     callee = node.child_by_field_name("function")
-                    if callee is not None and callee.type == "identifier":
-                        name = _csharp_name(callee)
+                    if callee is not None and callee.type in ("identifier", "generic_name"):
+                        name = _csharp_method_name(callee)
                         if name in bindings:
                             # A callable local/member hides containing-type methods.
                             targets[(node.start_byte, "", name)] = ("", "", "shadowed_callable")
@@ -18357,15 +18397,10 @@ class CodeParser:
         extra: dict = {}
         if language == "csharp":
             extra["csharp_namespace"] = csharp_namespace
-            parameters = next(
-                (c for c in child.children if c.type == "type_parameter_list"), None,
-            )
-            if parameters is not None:
-                # Arity, not a flag: it is what separates the declarations of
-                # ``I``, ``I<T>`` and ``I<T, U>`` from one another.
-                extra["csharp_arity"] = sum(
-                    1 for c in parameters.named_children if c.type == "type_parameter"
-                )
+            # Arity, not a flag: it is what separates the declarations of
+            # ``I``, ``I<T>`` and ``I<T, U>`` from one another.
+            if arity := _csharp_arity(child):
+                extra["csharp_arity"] = arity
             if any(c.type == "modifier" and c.text == b"partial" for c in child.children):
                 extra["csharp_partial"] = True
         # TypeScript interfaces and type aliases share kind Class but have no
@@ -18742,6 +18777,8 @@ class CodeParser:
             method_extra["csharp_static"] = any(
                 c.type == "modifier" and c.text == b"static" for c in child.children
             )
+            if arity := _csharp_arity(child):
+                method_extra["csharp_arity"] = arity
         go_receiver_bindings = None
         if language == "go" and child.type == "method_declaration":
             receiver_name = self._get_go_receiver_name(child)
@@ -19308,9 +19345,14 @@ class CodeParser:
             receiver_name = call_extra.get("receiver")
             if language == "csharp":
                 callee = child.child_by_field_name("function")
-                if callee is not None and callee.type == "identifier":
+                unqualified = callee is not None and callee.type in (
+                    "identifier", "generic_name",
+                )
+                if unqualified:
                     # ``@Run()`` names ``Run``; declarations drop the ``@`` too.
-                    call_name = _csharp_name(callee) or call_name
+                    call_name = _csharp_method_name(callee) or call_name
+                if type_arguments := _csharp_type_argument_count(callee):
+                    call_extra["csharp_type_arguments"] = type_arguments
                 target = call_name
                 call_extra.update({
                     "source_offset": child.start_byte,
@@ -19319,7 +19361,7 @@ class CodeParser:
                     "csharp_containing_type": enclosing_class,
                     "csharp_call_kind": (
                         "constructor" if child.type == "object_creation_expression"
-                        else "unqualified" if callee is not None and callee.type == "identifier"
+                        else "unqualified" if unqualified
                         else "member"
                     ),
                     "unresolved_targets": [],
@@ -19698,7 +19740,7 @@ class CodeParser:
             name_node = callee.child_by_field_name("name")
             if name_node is None:
                 return None, None
-            method = _csharp_name(name_node)
+            method = _csharp_method_name(name_node)
             receiver_node = callee.child_by_field_name("expression")
             if receiver_node is None:
                 return None, method
@@ -19761,7 +19803,7 @@ class CodeParser:
             name_node = binding.child_by_field_name("name")
             if name_node is None:
                 return None, None
-            method = _csharp_name(name_node)
+            method = _csharp_method_name(name_node)
             if access is None:
                 return None, method
             receiver_node = access.child_by_field_name("condition")
@@ -28169,6 +28211,10 @@ class CodeParser:
         # generic callee reading below finds nothing. The type is the callee.
         if language == "csharp" and node.type == "object_creation_expression":
             return _csharp_name(node.child_by_field_name("type")) or None
+
+        # C# ``Get<int>(...)``: a bare callee that writes its type arguments.
+        if language == "csharp" and first.type == "generic_name":
+            return _csharp_method_name(first) or None
 
         # Julia macrocall: ``@test expr`` — name is inside
         # ``macro_identifier > identifier``. Prefix with ``@`` to distinguish

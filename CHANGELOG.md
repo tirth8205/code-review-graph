@@ -207,6 +207,11 @@
   install, which brings tree-sitter-c-sharp 0.25. It reads both in another
   shape, so they were left out. The next `update` reads every C# file again to
   pick this up in a graph you already have.
+- C# calls that write their type arguments, such as `store.Get<int>(1)`, now
+  link to the method, as `store.Get(1)` does. They link only to a method with
+  that number of type parameters. A call with no receiver, such as
+  `Get<int>(1)`, was missing from the graph. The next `update` reads every C#
+  file again to add these links (#1431).
 - Change reviews no longer list every function in an edited file when your git
   config sets `diff.noprefix`, `diff.mnemonicPrefix`, `color.ui=always`,
   `color.diff=always` or `diff.interHunkContext`.
