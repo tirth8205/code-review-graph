@@ -7,7 +7,6 @@ A hand-written page mixes prose with a small script. Both were invisible: a
 from __future__ import annotations
 
 import subprocess
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -434,25 +433,74 @@ def test_deeply_nested_html_does_not_overflow_the_stack():
     assert "#deep" in _sections(_parse(source)[0])
 
 
-def test_twice_the_nesting_takes_about_twice_as_long_to_read():
-    def seconds(depth):
-        """The least time to read a parsed page: the grammar's time is not ours."""
+class _CountedNode:
+    """A parsed node that counts the steps its reader takes on the tree.
+
+    A count is the same on a slow machine and on a fast one; a time is not.
+    Reading a field is one step. Listing the children is one more for each
+    child, and copying the text one more for each byte. The parent or a sibling
+    is one more for each level above the node: the grammar finds them by
+    walking down from the root.
+    """
+
+    _FIELDS = frozenset({"type", "start_point", "end_point", "start_byte", "end_byte"})
+    _FOUND_FROM_THE_ROOT = frozenset({
+        "parent", "next_sibling", "prev_sibling", "next_named_sibling", "prev_named_sibling",
+    })
+
+    def __init__(self, node, depth, steps):
+        self._node = node
+        self._depth = depth
+        self._steps = steps
+
+    def __getattr__(self, name):
+        value = getattr(self._node, name)
+        self._steps[0] += 1
+        if name in self._FIELDS:
+            return value
+        if name == "text":
+            self._steps[0] += len(value or b"")
+            return value
+        if name in ("children", "named_children"):
+            self._steps[0] += len(value)
+            return [_CountedNode(child, self._depth + 1, self._steps) for child in value]
+        if name in self._FOUND_FROM_THE_ROOT:
+            self._steps[0] += self._depth
+            depth = self._depth - 1 if name == "parent" else self._depth
+            return None if value is None else _CountedNode(value, depth, self._steps)
+        raise AssertionError(f"say what Node.{name} costs here before the page reader uses it")
+
+
+def test_steps_to_read_a_nested_page_grow_in_line_with_its_depth():
+    """Eight times the nesting takes about eight times the steps: counted, not timed.
+
+    A count is the same on a busy machine, so only slow code can fail this.
+    Asking each tag for its parent, as the reader once did, takes 55 times the
+    steps on the deeper page. The limit of 16 times sits between the two: the
+    grammar does not shape every level of a deep page alike, so the steps are
+    not exactly 8 times as many.
+    """
+    def steps(depth):
         source = b"<div>" * depth + b'<div id="deep"></div>' + b"</div>" * depth
         parser = CodeParser()
         tree = parser._get_parser("html").parse(source)
-        parser._parsers["html"] = SimpleNamespace(parse=lambda source: tree)
-        times = []
-        for _ in range(5):
-            started = time.perf_counter()
-            nodes, edges = parser.parse_bytes(Path("/repo/page.html"), source)
-            times.append(time.perf_counter() - started)
-            assert [node.name for node in nodes] == ["/repo/page.html", "#deep"]
-            assert [(edge.kind, edge.target) for edge in edges] == [
-                ("CONTAINS", "/repo/page.html::#deep"),
-            ]
-        return min(times)
+        count = [0]
+        counted = SimpleNamespace(root_node=_CountedNode(tree.root_node, 0, count))
+        parser._parsers["html"] = SimpleNamespace(parse=lambda source: counted)
+        nodes, edges = parser.parse_bytes(Path("/repo/page.html"), source)
+        assert [node.name for node in nodes] == ["/repo/page.html", "#deep"]
+        assert [(edge.kind, edge.target) for edge in edges] == [
+            ("CONTAINS", "/repo/page.html::#deep"),
+        ]
+        return count[0]
 
-    assert seconds(10_000) < 3 * seconds(5_000)
+    small, large = steps(500), steps(4_000)
+
+    assert small > 500, "the reader did not walk the counted tree"
+    assert large <= 16 * small, (
+        f"8 times the nesting took {large} steps after {small}, {large / small:.1f} times "
+        "as many: more than 16 times means the steps do not grow in line with the depth"
+    )
 
 
 def test_style_blocks_add_nothing():
