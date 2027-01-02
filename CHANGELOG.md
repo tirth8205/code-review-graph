@@ -392,6 +392,14 @@
   path, so a repo whose folder is gone no longer stays in the file. If the
   file can't be edited line by line, it is written out again and a warning
   says its comments are gone.
+- Rust: calls in the arguments of a standard macro that takes plain
+  expressions, such as `println!`, `assert_eq!`, `format!`, `vec!` or
+  `matches!`, are now in the graph. Before, only the macro itself was recorded,
+  so a function used only in assertions or printing looked untested and unused
+  (#1432). Other macros, such as `quote!`, `select!` or your own, may take
+  other text, so calls inside them are still left out. The parser epoch goes
+  from 2 to 3, so the next `update` parses every file again once (on a large
+  graph, `status` asks for one `build`).
 
 ### Security
 

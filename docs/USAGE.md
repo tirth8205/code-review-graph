@@ -457,6 +457,11 @@ advice-to-target edges, and Temporal workflow and activity edges. Each resolver 
 the parse and needs the injected field, published event or workflow stub to be visible in the
 repository.
 
+In Rust, a call in the arguments of a standard macro that takes plain expressions
+(`println!`, `assert_eq!`, `format!`, `vec!`, `matches!` and the like) is linked like one
+outside it. Any other macro, such as `quote!`, `select!` or one of your own, may take text
+that is not plain Rust, so only the call to the macro itself is recorded.
+
 YAML templates under a Helm chart's `templates/` directory that access
 `.Values` or `$.Values` gain a file-level dependency on their chart's
 `values.yaml`. Use `importers_of` or impact analysis to find the templates
