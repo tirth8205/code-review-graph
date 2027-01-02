@@ -4,7 +4,7 @@ Agents: fetch one section at a time with get_docs_section_tool(section_name="...
 
 <section name="usage">
 Install: pip install code-review-graph, then code-review-graph install && code-review-graph build.
-install --platform <name> sets up one client: codex, claude, cursor, windsurf, zed, continue, opencode, mimo (MiMo Code), antigravity, gemini-cli, qwen, kiro, qoder, copilot, copilot-cli, codebuddy, hermes or dsh (DeepSeek Harness). The default, all, sets up every client it finds.
+install --platform <name> sets up one client: codex, claude, cursor, windsurf, zed, continue, opencode, mimo (MiMo Code), antigravity, gemini-cli, qwen, kiro, qoder, copilot, copilot-cli, codebuddy, hermes, dsh (DeepSeek Harness) or atomcode. The default, all, sets up every client it finds.
 First call in any task: get_minimal_context_tool(task="<task>"). About 100 tokens: summary, risk, communities, flows_affected, next_tool_suggestions. status: not_ready means call build_or_update_graph_tool first; its reason is missing_graph, empty_graph or stale_graph (built at another commit). A commit the pre-commit hook updated still counts as current.
 next_tool_suggestions give the registered tool names, which end in _tool; call them as given.
 Names may hold \u{...} escapes for characters that draw nothing or reorder text; pass such a name back as given, it still finds its node.

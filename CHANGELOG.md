@@ -94,6 +94,13 @@
   `list_graph_stats_tool` ask for one `build`. `update` never warns about any
   of this, so hooks stay quiet. `status --json`, `doctor --json` and
   `list_graph_stats_tool` have a new `parser` object.
+- AtomCode is a supported platform (#1352). `install --platform atomcode` adds
+  the server to `~/.atomcode/mcp.json` (or `$ATOMCODE_HOME/mcp.json`), which
+  AtomCode reads for every project, and the graph block to `AGENTS.md`. AtomCode
+  rejects a file with both `mcpServers` and its older name `servers`, so install
+  adds the entry under the name the file already uses, and leaves a file that has
+  both as it is. `uninstall` takes the entry out again. Plain `install` picks
+  AtomCode up when `atomcode` is on PATH or its home folder exists.
 
 ### Changed
 

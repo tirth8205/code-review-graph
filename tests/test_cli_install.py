@@ -82,6 +82,60 @@ def test_dsh_install_reinstall_uninstall_lifecycle(monkeypatch, tmp_path):
     assert config.read_text(encoding="utf-8") == user_layer
 
 
+@pytest.mark.parametrize("servers_key", ["mcpServers", "servers"])
+def test_atomcode_install_reinstall_uninstall_lifecycle(monkeypatch, tmp_path, servers_key):
+    """AtomCode rejects a file with both names, so install keeps the one in use."""
+    repo = tmp_path / "repo"
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    atomcode_home = tmp_path / "elsewhere" / "atomcode"
+    atomcode_home.mkdir(parents=True)
+    monkeypatch.setenv("ATOMCODE_HOME", str(atomcode_home))
+    config = atomcode_home / "mcp.json"
+    user_config = {
+        servers_key: {"other": {"command": "keep", "disabled": True}},
+        "unrelated": {"kept": [1, 2]},
+    }
+    config.write_text(json.dumps(user_config), encoding="utf-8")
+    args = _args(repo, "atomcode")
+    args.no_instructions = False
+
+    _handle_init(args)
+    first_config = config.read_bytes()
+    first_instructions = (repo / "AGENTS.md").read_bytes()
+    _handle_init(args)
+
+    assert config.read_bytes() == first_config
+    assert (repo / "AGENTS.md").read_bytes() == first_instructions
+    installed = json.loads(first_config)
+    # AtomCode ignores ``cwd`` and this file covers every project: no folder is pinned.
+    assert set(installed[servers_key].pop("code-review-graph")) == {"command", "args"}
+    assert installed == user_config
+
+    report = uninstall.run(repo=repo, platforms=["atomcode"])
+
+    assert not report.errors
+    assert json.loads(config.read_text(encoding="utf-8")) == user_config
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"mcpServers": {}, "servers": {"other": {"command": "keep"}}}',
+        '{"servers": {"other": ',
+        '{"servers": []}',
+    ],
+)
+def test_atomcode_config_it_cannot_extend_is_left_alone(tmp_path, capsys, content):
+    config = Path.home() / ".atomcode" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text(content, encoding="utf-8")
+
+    assert skills.install_platform_configs(tmp_path, target="atomcode") == []
+
+    assert config.read_text(encoding="utf-8") == content
+    assert str(config) in capsys.readouterr().out
+
+
 def test_copilot_cli_install_reinstall_uninstall_lifecycle(
     monkeypatch, tmp_path
 ):

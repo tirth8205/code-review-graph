@@ -270,6 +270,15 @@ EXPECTATIONS: dict[str, PlatformExpectation] = {
         entry_type=None,
         expects_cwd=False,
     ),
+    "atomcode": PlatformExpectation(
+        key="atomcode",
+        scope="home",
+        relative_config=".atomcode/mcp.json",
+        server_key="mcpServers",
+        fmt="object",
+        entry_type=None,
+        expects_cwd=False,
+    ),
 }
 
 PLATFORM_KEYS = sorted(EXPECTATIONS)
@@ -295,6 +304,7 @@ EXPECTED_INSTRUCTION_FILES: dict[str, tuple[str, ...]] = {
     "hermes": ("AGENTS.md",),
     "codebuddy": ("CODEBUDDY.md",),
     "dsh": ("AGENTS.md",),
+    "atomcode": ("AGENTS.md",),
 }
 
 # Files a single-platform install is expected to create for hooks and skills,
@@ -339,6 +349,7 @@ EXPECTED_EXTRA_ARTIFACTS: dict[str, tuple[str, ...]] = {
         "repo:.codebuddy/skills/explore-codebase/SKILL.md",
     ),
     "dsh": (),
+    "atomcode": (),
 }
 
 
@@ -360,6 +371,7 @@ HOME_SUBDIRS = (
     ".config/opencode",
     ".config/mimocode",
     ".dsh",
+    ".atomcode",
     str(Path(_zed_relative()).parent),
 )
 
@@ -1289,8 +1301,8 @@ def test_platform_list_does_not_drift() -> None:
     cli_surface = _cli_platform_keys()
     expected = set(EXPECTATIONS)
 
-    assert len(installer) == 18, (
-        f"the installer now supports {len(installer)} platforms, not 18: "
+    assert len(installer) == 19, (
+        f"the installer now supports {len(installer)} platforms, not 19: "
         f"{sorted(installer)}"
     )
 
