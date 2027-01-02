@@ -253,6 +253,11 @@ holds any node for. A commit where no changed file has a node gets `status=no_se
 stays in the CSV, is counted in `no_seed_rows` and adds to no mean. Tests:
 `tests/test_impact_accuracy_seed.py`.
 
+Both tables also leave out the files of affected flows. The benchmark looked for them under
+a key that flows do not have, so a file reached only through a flow was never in
+`predicted_files`. They count now, so recall can go up and precision down when the benchmark
+is run again.
+
 ### Multi-hop retrieval (`code_review_graph/eval/benchmarks/multi_hop_retrieval.py`)
 
 11 hand-written tasks across the 6 repos, in

@@ -78,9 +78,9 @@ def _files_from_analysis(analysis: dict) -> set[str]:
             predicted.add(f["file"])
     for flow in analysis.get("affected_flows", []):
         if isinstance(flow, dict):
-            for node in flow.get("nodes", []):
-                if isinstance(node, dict) and "file_path" in node:
-                    predicted.add(node["file_path"])
+            for step in flow.get("steps", []):
+                if isinstance(step, dict) and "file" in step:
+                    predicted.add(step["file"])
     return predicted
 
 
