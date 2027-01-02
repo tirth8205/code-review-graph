@@ -1,5 +1,7 @@
 """Tests for MCP prompt templates."""
 
+import re
+
 from fastmcp.prompts import Message
 
 from code_review_graph.prompts import (
@@ -16,11 +18,19 @@ def _text(msg: Message) -> str:
     return msg.content.text
 
 
+def _workflow(messages: list[Message]) -> tuple[str, list[str]]:
+    """The title of a prompt's one message, and the tools its steps name."""
+    [message] = messages
+    title, _, steps = _text(message).partition(" Workflow\n")
+    return title.rpartition("## ")[2], re.findall(r"\w+_tool\b", steps)
+
+
 class TestReviewChangesPrompt:
-    def test_returns_list_with_messages(self):
-        result = review_changes_prompt()
-        assert isinstance(result, list)
-        assert len(result) >= 1
+    def test_steps_name_these_tools_in_order(self):
+        assert _workflow(review_changes_prompt()) == ("Review", [
+            "get_minimal_context_tool", "detect_changes_tool", "detect_changes_tool",
+            "query_graph_tool", "get_affected_flows_tool", "get_review_context_tool",
+        ])
 
     def test_message_has_role_and_content(self):
         result = review_changes_prompt()
@@ -58,10 +68,11 @@ class TestReviewChangesPrompt:
 
 
 class TestArchitectureMapPrompt:
-    def test_returns_list_with_messages(self):
-        result = architecture_map_prompt()
-        assert isinstance(result, list)
-        assert len(result) >= 1
+    def test_steps_name_these_tools_in_order(self):
+        assert _workflow(architecture_map_prompt()) == ("Architecture Mapping", [
+            "get_minimal_context_tool", "get_architecture_overview_tool", "list_flows_tool",
+            "get_community_tool",
+        ])
 
     def test_message_has_role_and_content(self):
         result = architecture_map_prompt()
@@ -80,10 +91,11 @@ class TestArchitectureMapPrompt:
 
 
 class TestDebugIssuePrompt:
-    def test_returns_list_with_messages(self):
-        result = debug_issue_prompt()
-        assert isinstance(result, list)
-        assert len(result) >= 1
+    def test_steps_name_these_tools_in_order(self):
+        assert _workflow(debug_issue_prompt()) == ("Debug", [
+            "get_minimal_context_tool", "semantic_search_nodes_tool", "query_graph_tool",
+            "get_flow_tool", "get_review_context_tool", "get_impact_radius_tool",
+        ])
 
     def test_message_has_role_and_content(self):
         result = debug_issue_prompt()
@@ -111,10 +123,11 @@ class TestDebugIssuePrompt:
 
 
 class TestOnboardDeveloperPrompt:
-    def test_returns_list_with_messages(self):
-        result = onboard_developer_prompt()
-        assert isinstance(result, list)
-        assert len(result) >= 1
+    def test_steps_name_these_tools_in_order(self):
+        assert _workflow(onboard_developer_prompt()) == ("Onboarding", [
+            "get_minimal_context_tool", "list_graph_stats_tool", "get_architecture_overview_tool",
+            "list_communities_tool", "list_flows_tool",
+        ])
 
     def test_message_has_role_and_content(self):
         result = onboard_developer_prompt()
@@ -137,10 +150,12 @@ class TestOnboardDeveloperPrompt:
 
 
 class TestPreMergeCheckPrompt:
-    def test_returns_list_with_messages(self):
-        result = pre_merge_check_prompt()
-        assert isinstance(result, list)
-        assert len(result) >= 1
+    def test_steps_name_these_tools_in_order(self):
+        assert _workflow(pre_merge_check_prompt()) == ("Pre-Merge Check", [
+            "get_minimal_context_tool", "detect_changes_tool", "get_affected_flows_tool",
+            "query_graph_tool", "refactor_tool", "find_large_functions_tool",
+            "get_impact_radius_tool",
+        ])
 
     def test_message_has_role_and_content(self):
         result = pre_merge_check_prompt()

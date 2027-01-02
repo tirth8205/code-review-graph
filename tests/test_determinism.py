@@ -346,6 +346,19 @@ def test_canary_dump_covers_every_table(baseline: BuiltGraph) -> None:
     )
 
 
+def test_canary_a_dump_is_smaller_than_its_database(
+    farm: BuildFarm, baseline: BuiltGraph,
+) -> None:
+    """The farm keeps every dump, so a dump that repeats itself uses up the memory.
+
+    One once took 2 GB for a 60 MB database, as each flow membership held the
+    whole path of its flow. Nine of those stopped a CI machine with 16 GB.
+    """
+    dump = farm.dump(baseline)
+    size = sum(len(row) for rows in dump.values() for row in rows)
+    assert size < baseline.db.stat().st_size
+
+
 def test_canary_comparator_detects_an_injected_difference(
     farm: BuildFarm,
     baseline: BuiltGraph,

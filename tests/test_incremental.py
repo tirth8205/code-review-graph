@@ -1604,7 +1604,8 @@ class TestIncrementalUpdate:
             count = incremental_trace_flows(
                 store, ["routes.py"], repo_root=tmp_path,
             )
-            assert count >= 0
+            assert count == 1
+            assert [flow["name"] for flow in get_flows(store)] == ["handler"]
         finally:
             store.close()
 

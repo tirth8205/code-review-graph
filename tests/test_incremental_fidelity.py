@@ -281,7 +281,7 @@ def test_every_edit_kind_gets_exactly_one_row(_mock_run):
 def test_each_row_reports_wall_time_and_per_table_counts(_mock_run):
     for row in _mock_run:
         assert isinstance(row["seconds"], float)
-        assert row["seconds"] >= 0.0
+        assert row["seconds"] > 0.0
         assert isinstance(row["total_differing_rows"], int)
         for table in fidelity.COMPARED_TABLES:
             assert f"{table}_diff" in row

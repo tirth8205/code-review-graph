@@ -20,7 +20,7 @@ import pytest
 
 CONFTEST = Path(__file__).with_name("conftest.py")
 
-HOOK = "pytest_collection_modifyitems"
+HOOKS = ("pytest_collection_modifyitems", "pytest_configure")
 
 
 def _conftest_tree() -> ast.Module:
@@ -53,12 +53,13 @@ def _opt_in_markers() -> set[str]:
     raise AssertionError(f"_OPT_IN_MARKERS not found in {CONFTEST}")
 
 
-def test_the_collection_hook_is_defined_exactly_once():
-    lines = _top_level_defs(HOOK)
+@pytest.mark.parametrize("hook", HOOKS)
+def test_the_hook_is_defined_exactly_once(hook):
+    lines = _top_level_defs(hook)
     assert len(lines) == 1, (
-        f"{HOOK} is defined {len(lines)} times in {CONFTEST} (lines {lines}); "
-        "only the last definition runs, so every gate above it is dead. Add "
-        "the marker to _OPT_IN_MARKERS instead of defining a second hook."
+        f"{hook} is defined {len(lines)} times in {CONFTEST} (lines {lines}); "
+        "only the last definition runs, so all the work of the ones above it "
+        "is lost. Add to the hook that is there instead of defining a second one."
     )
 
 
@@ -85,3 +86,41 @@ def test_each_gated_marker_is_used_by_a_suite(marker):
         for path in CONFTEST.parent.glob("test_*.py")
     )
     assert used, f"no test module uses the gated marker {marker!r}"
+
+
+@pytest.mark.parametrize(
+    ("marker", "limit"),
+    [
+        ("corpus", 1000),
+        ("determinism", 1000),
+        ("e2e", 1000),
+        ("packaging", 1000),
+        ("upgrade", 1000),
+        ("surface", None),
+    ],
+)
+def test_only_whole_repository_suites_get_the_longer_limit(request, marker, limit):
+    """One build of this repository outlasted five minutes on a Windows machine."""
+    hook = request.config.pluginmanager.get_plugin(str(CONFTEST))
+    item = pytest.Function.from_parent(
+        request.node.parent, name="sample", callobj=lambda: None,
+    )
+    item.add_marker(marker)
+
+    hook.pytest_collection_modifyitems(request.config, [item])
+
+    found = item.get_closest_marker("timeout")
+    assert (found.args[0] if found else None) == limit
+
+
+def test_a_limit_set_on_the_test_itself_wins(request):
+    hook = request.config.pluginmanager.get_plugin(str(CONFTEST))
+    item = pytest.Function.from_parent(
+        request.node.parent, name="sample", callobj=lambda: None,
+    )
+    item.add_marker("e2e")
+    item.add_marker(pytest.mark.timeout(5))
+
+    hook.pytest_collection_modifyitems(request.config, [item])
+
+    assert [mark.args for mark in item.iter_markers("timeout")] == [(5,)]

@@ -13,7 +13,6 @@ import asyncio
 import inspect
 import textwrap
 import threading
-import time
 
 import pytest
 
@@ -402,8 +401,7 @@ class TestLongRunningToolsAreAsync:
 
         def blocking_impl(*args, **kwargs):
             started.set()
-            release.wait(30)
-            return {"status": "ok"}
+            return {"status": "ok", "released": release.wait(30)}
 
         monkeypatch.delenv("CRG_TOOL_TIMEOUT", raising=False)
         monkeypatch.setattr(crg_main, "get_impact_radius", blocking_impl)
@@ -416,19 +414,14 @@ class TestLongRunningToolsAreAsync:
         slow = asyncio.create_task(underlying())
         try:
             assert await asyncio.to_thread(started.wait, 10)
-            # The loop is free: this sleep resolves on schedule while the
-            # tool is still outstanding.
-            began = time.monotonic()
-            await asyncio.sleep(0.05)
-            elapsed = time.monotonic() - began
-            assert elapsed < 2.0, (
-                f"the event loop was blocked for {elapsed:.2f}s while a tool "
-                "body ran; it must be offloaded via _offload"
-            )
-            assert not slow.done()
         finally:
             release.set()
-        assert (await slow)["status"] == "ok"
+        # Only this test, on the loop, lets the tool go. Had the tool blocked
+        # the loop, it would have waited its 30 s out and got False.
+        assert await slow == {"status": "ok", "released": True}, (
+            "the event loop was blocked while a tool body ran; "
+            "it must be offloaded via _offload"
+        )
 
     @pytest.mark.parametrize("tool_name", [
         "get_impact_radius_tool",

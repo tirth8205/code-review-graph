@@ -18,6 +18,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Locate one bounded report artifact
         id: artifact
@@ -53,7 +54,7 @@ jobs:
           printf 'artifact-id=%s\n' "${artifact_id}" >> "${GITHUB_OUTPUT}"
 
       - name: Download report artifact into runner temp
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ steps.artifact.outputs.artifact-id }}
           path: ${{ runner.temp }}/crg-report-download

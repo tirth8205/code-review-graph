@@ -7,5 +7,6 @@ node_modules/**
 .gitignore
 tsconfig.json
 esbuild.mjs
+esbuild.test.mjs
 **/*.map
 out/**
