@@ -123,6 +123,412 @@ def test_a_settled_target_is_not_bound_to_a_same_named_method_instead(tmp_path):
     assert not any(target.endswith("One.hashCode") for target in targets)
 
 
+def test_ruby_receiver_selects_the_module_or_stays_unresolved(tmp_path):
+    """A constant, self and an unknown value must not all call Alpha.load (#1377)."""
+    with _build(tmp_path, {"main.rb": """\
+require "json"
+module Alpha
+  def self.load(text); "Alpha"; end
+end
+module Beta
+  def self.load(text); "Beta"; end
+  def self.again; self.load("[]"); JSON.load("[]"); end
+  def self.mixed; Beta.load("[]"); JSON.load("[]"); end
+end
+def beta; Beta.load("[1]"); end
+def via_self; self.beta; end
+def after_import; load "setup.rb"; Beta.load("[]"); end
+def json; JSON.load("[1]").inspect; end
+def read(input); input.load; end
+"""}) as store:
+        calls = {
+            (row["source"].split("::")[-1], row["target"].split("::")[-1]): row["tier"]
+            for row in _edges(store)
+            if row["target"].endswith("load")
+        }
+
+    assert calls == {
+        ("beta", "Beta.load"): "EXTRACTED",
+        ("after_import", "Beta.load"): "EXTRACTED",
+        ("Beta.again", "Beta.load"): "EXTRACTED",
+        ("Beta.again", "load"): "UNRESOLVED",
+        ("Beta.mixed", "Beta.load"): "INFERRED",
+        ("Beta.mixed", "load"): "UNRESOLVED",
+        ("json", "load"): "UNRESOLVED",
+        ("read", "load"): "UNRESOLVED",
+    }
+    assert query_graph("callers_of", "Alpha.load", str(tmp_path))["results"] == []
+    callers = query_graph("callers_of", "Beta.load", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {
+        "beta", "again", "mixed", "after_import",
+    }
+    top_level = query_graph("callers_of", "beta", str(tmp_path))
+    assert [row["name"] for row in top_level["results"]] == ["via_self"]
+
+
+def test_ruby_self_finds_inherited_and_included_methods_in_the_same_file(tmp_path):
+    with _build(tmp_path, {"lib/one.rb": """\
+module Helpers; def helper; end; end
+class Base
+  def base_m; end
+  def own; end
+end
+class A < Base
+  include Helpers
+  def m
+    self.helper
+    self.base_m
+    self.own
+  end
+  def own; end
+end
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["source"].endswith("::A.m")
+        ]
+
+    assert targets == ["Helpers.helper", "Base.base_m", "A.own"]
+
+
+def test_ruby_self_finds_a_parent_mixin_and_host_across_files(tmp_path):
+    with _build(tmp_path, {
+        "lib/base.rb": "class Base; def base_m; end; end\n",
+        "lib/helpers.rb": "module Helpers; def helper; end; end\n",
+        "lib/mixin.rb": "module Mixin; def mix; self.host_m; end; end\n",
+        "lib/app.rb": """\
+require_relative "base"
+require_relative "helpers"
+require_relative "mixin"
+class A < Base
+  include Helpers
+  def m
+    self.base_m
+    self.helper
+  end
+end
+class Host
+  include Mixin
+  def host_m; end
+end
+""",
+    }):
+        for target, caller in (
+            ("Base.base_m", "m"), ("Helpers.helper", "m"), ("Host.host_m", "mix"),
+        ):
+            result = query_graph("callers_of", target, str(tmp_path))
+            assert [row["name"] for row in result["results"]] == [caller], target
+
+
+def test_ruby_self_class_and_bare_new_name_the_current_class(tmp_path):
+    """``self.class.load`` and ``new.total`` call the class they are written in (#1381)."""
+    with _build(tmp_path, {"cfg.rb": """\
+class Other
+  def self.load; end
+  def total; end
+end
+class Cfg
+  def self.load; end
+  def total; end
+  def read
+    self.class.load
+    [1].each { self.class.load }
+  end
+  def self.build
+    new.total
+    self.class.load
+  end
+  class << self
+    def again; self.class.load; end
+  end
+end
+module Mixin
+  def read_mixin; self.class.load; end
+end
+"""}) as store:
+        calls = {
+            (row["source"].split("::")[-1], row["target"].split("::")[-1], row["line"])
+            for row in _edges(store)
+            if row["target"].endswith(("load", "total"))
+        }
+
+    assert calls == {
+        ("Cfg.read", "Cfg.load", 9),
+        ("Cfg.read", "Cfg.load", 10),
+        ("Cfg.build", "Cfg.total", 13),
+        ("Cfg.build", "load", 14),
+        ("Cfg.again", "load", 17),
+        ("Mixin.read_mixin", "load", 21),
+    }
+
+
+def test_ruby_new_uses_a_local_binding_before_the_constructor(tmp_path):
+    """A bare new can be a parameter or local, even on the right of an assignment."""
+    with _build(tmp_path, {"widget.rb": """\
+class Other
+  def save; end
+end
+class Widget
+  def save; end
+  def self.build; item = new; item.save; end
+  def self.local; new = Other.new; item = new; item.save; end
+  def self.argument(new); item = new; item.save; end
+  def self.keyword(new:); new.save; end
+  def self.explicit(new); new().save; end
+end
+"""}) as store:
+        calls = {
+            row["source"].split("::")[-1]: row["target"].split("::")[-1]
+            for row in _edges(store) if row["target"].endswith("save")
+        }
+
+    assert calls == {
+        "Widget.build": "Widget.save",
+        "Widget.local": "Other.save",
+        "Widget.argument": "save",
+        "Widget.keyword": "save",
+        "Widget.explicit": "Widget.save",
+    }
+    callers = query_graph("callers_of", "Widget.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {"build", "explicit"}
+
+
+def test_ruby_class_body_does_not_capture_a_local_named_new(tmp_path):
+    """Class bodies start a local scope, but ordinary blocks close over the outer one."""
+    with _build(tmp_path, {"widget.rb": """\
+class Other
+  def save; end
+end
+new = Other.new
+class Widget
+  def save; end
+  item = new
+  item.save
+  new.save
+end
+[1].each { item = new; item.save }
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["target"].endswith("save")
+        ]
+
+    assert targets == ["Widget.save", "Widget.save", "Other.save"]
+
+
+def test_ruby_a_class_named_classmethods_keeps_its_instance_methods(tmp_path):
+    with _build(tmp_path, {"outer.rb": """\
+module Outer
+  class ClassMethods
+    def save; end
+    def self.run; self.new.save; end
+    def self.build; item = new; item.save; end
+  end
+  def save; end
+end
+"""}) as store:
+        targets = [
+            row["target"].split("::")[-1] for row in _edges(store)
+            if row["target"].endswith("save")
+        ]
+
+    assert targets == ["Outer.ClassMethods.save", "Outer.ClassMethods.save"]
+    assert query_graph("callers_of", "Outer.save", str(tmp_path))["results"] == []
+
+
+def test_swift_self_finds_parent_and_extension_methods_in_another_file(tmp_path):
+    with _build(tmp_path, {
+        "Sources/App/Base.swift": """\
+class Base { func baseM() {} }
+protocol Greeter {}
+extension Greeter { func greet() {} }
+""",
+        "Sources/App/Sub.swift": """\
+class Sub: Base, Greeter {
+    func f() { self.baseM(); self.greet() }
+}
+""",
+    }):
+        for target in ("Base.baseM", "Greeter.greet"):
+            result = query_graph("callers_of", target, str(tmp_path))
+            assert [row["name"] for row in result["results"]] == ["f"], target
+
+
+@pytest.mark.parametrize("peer_file", ["Base.swift", "Sub.swift"])
+def test_swift_self_does_not_call_a_peer_instead_of_the_parent(tmp_path, peer_file):
+    files = {
+        "Base.swift": "class Base { func save() {} }\n",
+        "Sub.swift": "class Sub: Base { func f() { self.save() } }\n",
+    }
+    files[peer_file] += "class Other { func save() {} }\n"
+    with _build(tmp_path, files):
+        result = query_graph("callers_of", "Base.save", str(tmp_path))
+        assert [row["name"] for row in result["results"]] == ["f"]
+        assert query_graph("callers_of", "Other.save", str(tmp_path))["results"] == []
+
+
+def test_swift_receiver_selects_the_type_or_stays_unresolved(tmp_path):
+    """The parameter is an Img. An array cannot call the only local append (#1377)."""
+    with _build(tmp_path, {"main.swift": """\
+import Foundation
+class Queue {
+    func append(_ x: Int) {}
+    func save() {}
+    func resume() {}
+}
+class Img {
+    func save() {}
+    func again() { self.save() }
+}
+func typed(_ i: Img) { i.save() }; func other(_ i: Queue) { i.save() }
+func optional(with i: Img?) { i?.save() }
+func foreign(_ i: Other.Img) { i.save() }
+func local() { let i = Img(); i.save() }
+func direct() { Img().save() }
+func array(_ xs: Queue) {
+    var xs = [1]
+    xs.append(2)
+}
+func external(_ task: URLSessionTask) { task.resume() }
+struct Job { let task: URLSessionTask }
+func chained(_ job: Job) { job.task.resume() }
+"""}) as store:
+        calls = {
+            row["source"].split("::")[-1]: row for row in _edges(store)
+            if row["target"].endswith(("save", "append", "resume"))
+        }
+
+    for caller in ("typed", "optional", "Img.again", "local", "direct"):
+        assert calls[caller]["target"].endswith("main.swift::Img.save")
+    assert calls["other"]["target"].endswith("main.swift::Queue.save")
+    for caller, method in (
+        ("array", "append"), ("external", "resume"), ("chained", "resume"), ("foreign", "save"),
+    ):
+        assert calls[caller]["target"] == method
+        assert calls[caller]["tier"] == "UNRESOLVED"
+    assert query_graph("callers_of", "Queue.append", str(tmp_path))["results"] == []
+    assert query_graph("callers_of", "Queue.resume", str(tmp_path))["results"] == []
+    callers = query_graph("callers_of", "Img.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {
+        "typed", "optional", "again", "local", "direct",
+    }
+
+
+def test_swift_inner_bindings_hide_the_outer_receiver_only_in_their_scope(tmp_path):
+    with _build(tmp_path, {"main.swift": """\
+class Img { func save() {} }
+class Queue { func save() {} }
+func render(_ image: Queue, _ images: [Img]) {
+    images.forEach { (image: Img) in image.save() }
+    let action = { [image = Img()] in image.save() }
+    image.save()
+}
+func loop(_ image: Queue, _ images: [Img]) {
+    for image in images { image.save() }
+    for (_, image) in images.enumerated() { image.save() }
+    image.save()
+}
+func choose(_ image: Queue, _ alt: Img?) {
+    if let image = alt { image.save() } else { image.save() }
+    guard let image = alt else { image.save(); return }
+    image.save()
+}
+func unknown(_ image: Queue) {
+    load { image in image.save() }
+    if let image = lookup() { image.save() }
+    for image in fetch() { image.save() }
+}
+"""}) as store:
+        calls = [
+            (row["source"].split("::")[-1], row["target"].split("::")[-1])
+            for row in _edges(store) if row["target"].endswith("save")
+        ]
+
+    assert calls == [
+        ("render", "Img.save"), ("render", "Img.save"), ("render", "Queue.save"),
+        ("loop", "Img.save"), ("loop", "save"), ("loop", "Queue.save"),
+        ("choose", "Img.save"), ("choose", "Queue.save"),
+        ("choose", "Queue.save"), ("choose", "Img.save"),
+        ("unknown", "save"), ("unknown", "save"), ("unknown", "save"),
+    ]
+    callers = query_graph("callers_of", "Queue.save", str(tmp_path))
+    assert {row["name"] for row in callers["results"]} == {"render", "loop", "choose"}
+
+
+def test_swift_each_property_uses_its_own_type_and_initializer(tmp_path):
+    with _build(tmp_path, {"main.swift": """\
+class Img { func save() {} }
+class Queue { func save() {} }
+func mixed(_ x: Queue) {
+    let x = Img(), y: Queue = Queue(), z: Img? = nil, result = x.save()
+    x.save(); y.save(); z?.save()
+}
+class Job {
+    let first = Queue(), second: Img = Img()
+    func run() { first.save(); second.save() }
+}
+"""}) as store:
+        calls = [
+            (row["extra"]["receiver"], row["target"].split("::")[-1])
+            for row in _edges(store) if row["target"].endswith("save")
+        ]
+
+    assert calls == [
+        ("x", "Img.save"), ("x", "Img.save"), ("y", "Queue.save"), ("z", "Img.save"),
+        ("first", "Queue.save"), ("second", "Img.save"),
+    ]
+
+
+def test_swift_type_from_another_file_of_the_module_keeps_its_callers(tmp_path):
+    """``Img.make()`` and ``Img().save()`` need no import for an Img in another file (#1381)."""
+    with _build(tmp_path, {
+        "Sources/App/Img.swift": """\
+public class Img {
+    public static func make() -> Img { return Img() }
+    public static func again() -> Img { return Self.make() }
+    public func save() {}
+}
+""",
+        "Sources/App/Queue.swift": """\
+public class Queue {
+    public static func make() -> Queue { return Queue() }
+    public func save() {}
+}
+""",
+        "Sources/App/Main.swift": """\
+func boot() {
+    let a = Img.make()
+    Img().save()
+}
+func local() { let i = Img(); i.save() }
+func typed(_ i: Img) { i.save() }
+""",
+        "Tests/AppTests/ImgTests.swift": """\
+import XCTest
+@testable import App
+final class ImgTests: XCTestCase {
+    func testMake() { XCTAssertNotNil(Img.make()) }
+    func testSave() { Img().save() }
+}
+""",
+    }) as store:
+        calls = [
+            row for row in _edges(store)
+            if row["extra"].get("receiver") == "Img"
+        ]
+
+    assert len(calls) == 4
+    for row in calls:
+        assert row["extra"]["receiver_type"] == "Img"
+        assert "receiver_binding" not in row["extra"]
+    make = query_graph("callers_of", "Img.make", str(tmp_path))
+    assert {row["name"] for row in make["results"]} == {"boot", "testMake", "again"}
+    save = query_graph("callers_of", "Img.save", str(tmp_path))
+    assert {row["name"] for row in save["results"]} == {"boot", "testSave", "local", "typed"}
+    assert query_graph("callers_of", "Queue.make", str(tmp_path))["results"] == []
+    assert query_graph("callers_of", "Queue.save", str(tmp_path))["results"] == []
+
+
 CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
 
 

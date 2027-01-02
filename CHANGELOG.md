@@ -242,6 +242,17 @@
 - If an importer could not be read after an export was renamed, the next
   update retries it even with an empty diff. Callers can now reappear in
   the graph without another edit or a full rebuild.
+- Ruby and Swift calls such as `Beta.load` and `i.save()` on an `Img` now
+  point to the matching method, and Ruby's `self.class.load` to the class it
+  is written in. A Swift call on a type name or a new value, such as
+  `Img.make()` or `Img().save()`, still finds an `Img` in another file of
+  the module. Swift variables declared together keep their own types, and
+  names in closures, loops and optional bindings hide outer names. Ruby
+  recognizes a local named `new` and a class named `ClassMethods`. Calls
+  through `self` still find inherited methods, Ruby mixins and Swift
+  protocol extensions. Calls on unknown receivers stay unresolved.
+  The parser epoch is now 3, so the next `update` parses every file again
+  once, or `status` asks for `build` on a large graph (#1377).
 - `update` now runs the call and reference resolvers for a changed file whose
   extension has capital letters, such as `Item.CS`, `Item.PHP` or `vars.TF`, as
   `build` does. Before, code that was already in the graph stayed unlinked from

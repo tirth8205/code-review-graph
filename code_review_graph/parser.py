@@ -2104,6 +2104,8 @@ _RUBY_TEST_BLOCK_NAMES = frozenset({
 })
 _RUBY_MEMO_BLOCK_NAMES = frozenset({"let", "let!", "subject", "subject!"})
 _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
+#: Ruby nodes that give ``self`` a new value. A block keeps the one around it.
+_RUBY_SELF_SCOPES = frozenset({"method", "singleton_method", "class", "module", "singleton_class"})
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
@@ -5025,9 +5027,9 @@ class CodeParser:
                 node.line_end = min(node.line_end, nodes[0].line_end)
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
-        if language == "ruby" and test_file:
-            edges = self._apply_ruby_test_receivers(
-                edges, self._collect_ruby_test_receivers(tree.root_node),
+        if language == "ruby":
+            edges = self._apply_ruby_receivers(
+                edges, self._collect_ruby_receivers(tree.root_node, test_file=test_file),
             )
 
         if language == "php":
@@ -9103,7 +9105,9 @@ class CodeParser:
         qualifies any bare target that matches a local definition, so that
         ``callers_of`` / ``callees_of`` queries produce correct results.
 
-        External calls (names not defined in this file) remain bare.
+        External calls (names not defined in this file) remain bare. For
+        Ruby and Swift, keep a qualified ``self`` call only when the enclosing
+        type declares the method in this file.
         ``java_static_imports`` is what ``_java_static_imports`` read from a
         Java file.
         """
@@ -9119,6 +9123,13 @@ class CodeParser:
 
         is_cpp = any(node.language == "cpp" for node in nodes)
         is_go = any(node.language == "go" for node in nodes)
+        file_language = nodes[0].language if nodes else None
+        swift_bases: dict[str, list[str]] = {}
+        if file_language == "swift":
+            for edge in edges:
+                if edge.kind == "INHERITS":
+                    swift_bases.setdefault(edge.source, []).append(edge.target)
+
         is_python = any(node.language == "python" for node in nodes)
         # A plain name inside a Python function never finds a name in a class
         # body: a method is reached through ``self.`` or ``cls.``. A function
@@ -9309,8 +9320,15 @@ class CodeParser:
                 resolved.append(edge)
                 continue
             if edge.extra.get("receiver_constant"):
-                # The file says which class this is, so a same-named definition
-                # here is not it. The graph-wide resolver finds the real one.
+                # A Ruby constant with no enclosing lookup scopes can name a
+                # method here directly. Leave relative constants and the
+                # new -> initialize mapping to the graph-wide resolver.
+                if not edge.extra.get("receiver_scopes") and edge.target != "new":
+                    owner = edge.extra["receiver_class"]
+                    for qualified, parent in callable_symbols.get(edge.target, ()):
+                        if parent == owner:
+                            edge.target = qualified
+                            break
                 resolved.append(edge)
                 continue
             if edge.extra.get("shadowed_bare_call"):
@@ -9320,6 +9338,24 @@ class CodeParser:
                 resolved.append(edge)
                 continue
             receiver = edge.extra.get("receiver")
+            if (
+                receiver == "self" and file_language in ("ruby", "swift")
+                and edge.kind == "CALLS"
+                and edge.target.startswith(f"{file_path}::")
+            ):
+                # Only claim a method defined on this class. An inherited or
+                # mixed-in method needs a bare target for graph-wide lookup.
+                owner, _, name = edge.target.rpartition(".")
+                scope = owner.rsplit("::", 1)[-1]
+                if (edge.target, scope) not in callable_symbols.get(name, ()):
+                    edge.target = name
+                    if file_language == "swift":
+                        # A parent or extension can live in another file. A
+                        # same-named method on an unrelated type cannot apply.
+                        edge.extra["receiver_binding"] = "swift_self"
+                        edge.extra["receiver_classes"] = [scope, *swift_bases.get(owner, ())]
+                resolved.append(edge)
+                continue
             # A Python member call whose receiver is an expression rather than
             # a name (``os.environ.get(...)``) still has a receiver; the
             # method belongs to it, never to a same-named definition in this
@@ -9740,13 +9776,13 @@ class CodeParser:
 
     _TYPED_CALL_LANGUAGES = frozenset({
         "python", "kotlin", "java", "javascript", "typescript", "tsx", "php",
-        "csharp",
+        "csharp", "swift",
     })
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
     # package needs no import. The graph-wide resolver finds the class.
     _UNRESOLVED_TYPE_LANGUAGES = frozenset({
-        "java", "kotlin", "javascript", "typescript", "tsx",
+        "java", "kotlin", "javascript", "typescript", "tsx", "swift",
     })
     _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type", "type"})
     _NON_RECEIVER_TYPE_NAMES = frozenset({
@@ -9767,8 +9803,8 @@ class CodeParser:
         """Collect evidence-backed targets for calls on typed receivers.
 
         The result is keyed by source position, receiver, and method so the normal
-        call extractor remains the single producer of CALLS edges. C# uses byte
-        offsets to distinguish lexical bindings on the same line. Statically
+        call extractor remains the single producer of CALLS edges. C# and Swift
+        use byte offsets to distinguish bindings on the same line. Statically
         typed receivers resolve directly when their class is repository-local.
         PHP variables assigned from ``new Type`` retain a bare parse-time target
         plus the constructed class scope for conservative graph-wide resolution.
@@ -9787,6 +9823,7 @@ class CodeParser:
         block_types = {
             "java": {"block"},
             "kotlin": {"statements"},
+            "swift": {"statements", "lambda_literal"},
             "javascript": {"statement_block"},
             "typescript": {"statement_block"},
             "tsx": {"statement_block"},
@@ -9874,6 +9911,47 @@ class CodeParser:
                 for name in self._php_foreach_variables(node):
                     bindings.pop(name, None)
 
+            if language == "swift" and node.type in (
+                "property_declaration", "capture_list_item", "if_statement",
+                "while_statement", "guard_statement",
+            ):
+                # Each initializer sees earlier declarations, but not its own
+                # binding. Only the success path can see a conditional binding.
+                conditional = node.type in ("if_statement", "while_statement", "guard_statement")
+                scoped = dict(bindings) if conditional else bindings
+                for children, pattern, annotation, value in self._swift_binding_groups(node):
+                    branch = bindings if children[0].type == "else" else scoped
+                    for child in children:
+                        walk(child, branch, class_fields, depth + 1)
+                    # A shorthand "if let x" or "[weak x]" keeps x's type.
+                    if pattern is not None and (
+                        node.type == "property_declaration" or annotation or value
+                    ):
+                        bound = self._swift_binding_type(annotation, value, scoped)
+                        self._swift_bind_pattern(scoped, pattern, bound)
+                if node.type == "guard_statement":
+                    bindings.update(scoped)
+                return
+
+            if language == "swift" and node.type == "for_statement":
+                item = node.child_by_field_name("item")
+                collection = node.child_by_field_name("collection")
+                scoped = dict(bindings)
+                for child in node.named_children:
+                    walk(child, scoped, class_fields, depth + 1)
+                    if child == collection and item is not None:
+                        annotation = next((
+                            c for c in node.named_children if c.type == "type_annotation"
+                        ), None)
+                        bound = self._swift_binding_type(annotation, None, bindings)
+                        if annotation is None and child.type == "simple_identifier":
+                            source = child.text.decode("utf-8", errors="replace")
+                            array = bindings.get(source, "")
+                            if array.startswith("Array<"):
+                                bound = array.removeprefix("Array<").removesuffix(">")
+                        self._swift_bind_pattern(scoped, item, bound)
+                return
+
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
                 self._php_assigned_variables(node)
@@ -9935,6 +10013,14 @@ class CodeParser:
                                 language == "java"
                                 and self._java_same_package_file(receiver, file_path)
                             )
+                            # Swift files in one module need no import, so
+                            # ``Img.make()`` and ``Img().save()`` may name a
+                            # type declared in another file.
+                            or (
+                                language == "swift"
+                                and receiver != "Self"
+                                and receiver not in type_parameters()
+                            )
                         ):
                             type_name = receiver
                             evidence = "class_receiver"
@@ -9948,20 +10034,21 @@ class CodeParser:
                             defined_names,
                         )
                         position = (
-                            node.start_byte if language == "csharp"
+                            node.start_byte if language in ("csharp", "swift")
                             else node.start_point[0] + 1
                         )
                         key = (position, receiver, method)
                         if target:
                             targets[key] = (target, type_name, evidence)
                         elif (
-                            evidence == "typed_receiver"
+                            (evidence == "typed_receiver" or language == "swift")
                             and language in self._UNRESOLVED_TYPE_LANGUAGES
                         ):
                             # The declared type is known though its file is
                             # not. Keep it, so the resolver can tell ``pet``'s
                             # ``getName`` from any other ``getName``. A type
                             # parameter (``T``) or Java's ``var`` names no class.
+                            # A Swift type name or constructor counts too.
                             base_type = (
                                 type_name if language in ("typescript", "tsx")
                                 else self._base_type_name(type_name)
@@ -10029,6 +10116,12 @@ class CodeParser:
                     if name is not None and name.text == b"constructor":
                         fields.update(self._collect_ts_parameter_properties(node))
                 return
+            if language == "swift" and node.type == "property_declaration":
+                for _, pattern, annotation, value in self._swift_binding_groups(node):
+                    if pattern is not None:
+                        bound = self._swift_binding_type(annotation, value, fields)
+                        self._swift_bind_pattern(fields, pattern, bound)
+                return
             fields.update(self._typed_bindings_from_node(node, language))
             for child in node.children:
                 visit(child, depth + 1)
@@ -10046,6 +10139,7 @@ class CodeParser:
         parameter_types = {
             "python": {"typed_parameter", "typed_default_parameter"},
             "kotlin": {"parameter"},
+            "swift": {"parameter"},
             "java": {"formal_parameter", "spread_parameter"},
             "javascript": {"required_parameter", "optional_parameter"},
             "typescript": {"required_parameter", "optional_parameter"},
@@ -10101,6 +10195,78 @@ class CodeParser:
         visit(constructor_node)
         return bindings
 
+    @staticmethod
+    def _swift_binding_groups(node) -> Iterator[tuple[list, Any, Any, Any]]:
+        """Split declarations and conditions at their own commas, before the body.
+
+        Swift gives a single property_declaration a sequence of patterns,
+        annotations and values. Looking up the first field of each kind can
+        pair one variable with the next variable's annotation.
+        """
+        children = node.children
+        start = 0
+        name = annotation = value = None
+        for index, child in enumerate(children):
+            if child.type in (",", "{", "else") and index > start:
+                yield children[start:index], name, annotation, value
+                if child.type == "else":
+                    yield children[index:], None, None, None
+                    return
+                start = index
+                name = annotation = value = None
+            field_name = node.field_name_for_child(index)
+            if field_name in ("name", "bound_identifier"):
+                name = child
+            elif child.type == "type_annotation":
+                annotation = child
+            elif field_name == "value" or (field_name == "condition" and name is not None):
+                value = child
+        if start < len(children):
+            yield children[start:], name, annotation, value
+
+    @staticmethod
+    def _swift_bind_pattern(bindings: dict[str, str], pattern, type_name: str) -> None:
+        """A tuple hides each of its names without giving them the whole value's type."""
+        pending = [pattern]
+        while pending:
+            part = pending.pop()
+            nested = [child for child in part.named_children if child.type == "pattern"]
+            if nested:
+                pending.extend(nested)
+                type_name = ""
+            elif part.type == "simple_identifier" or (
+                part.named_child_count == 1 and part.named_child(0).type == "simple_identifier"
+            ):
+                bindings[part.text.decode("utf-8", errors="replace")] = type_name
+
+    @classmethod
+    def _swift_binding_type(cls, annotation, value, bindings: dict[str, str]) -> str:
+        """Keep unknown bindings too, so they hide an outer name."""
+        if annotation is None:
+            if value is not None and value.type == "simple_identifier":
+                return bindings.get(value.text.decode("utf-8", errors="replace"), "")
+            return cls._swift_constructor_name(value) or ""
+        if annotation.type == "type_annotation":
+            annotation = annotation.child_by_field_name("name")
+        if annotation is not None and annotation.type == "optional_type":
+            annotation = annotation.child_by_field_name("wrapped")
+        if annotation is None:
+            return ""
+        # Keep the element for a for-in loop. Array itself is excluded from
+        # receiver lookup, so a call on [Img] can never become one on Img.
+        if annotation.type == "array_type":
+            element = annotation.child_by_field_name("name")
+            if element is not None and element.type == "user_type":
+                item = cls._swift_binding_type(element, None, bindings)
+                return f"Array<{item}>" if item else ""
+            return ""
+        if annotation.type != "user_type" or any(c.type == "." for c in annotation.children):
+            return ""
+        text = annotation.text.decode("utf-8", errors="replace")
+        if re.fullmatch(r"Array<\w+>", text):
+            return text
+        return cls._base_type_name(text) or ""
+
     def _typed_bindings_from_node(
         self,
         node,
@@ -10141,6 +10307,19 @@ class CodeParser:
                 None,
             )
             self._store_typed_binding(result, name_node, type_node)
+
+        elif language == "swift" and node.type in ("parameter", "lambda_parameter"):
+            # In ``_ i: Img`` the grammar calls both i and Img "name". The
+            # external argument label is a different field. Keep the local
+            # name even for an unknown type so it hides any outer binding.
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                name = name_node.text.decode("utf-8", errors="replace")
+                type_node = next((
+                    child for child in node.named_children
+                    if child.type in ("user_type", "optional_type", "array_type")
+                ), None)
+                result[name] = self._swift_binding_type(type_node, None, {})
 
         elif language == "java" and node.type in (
             "formal_parameter", "spread_parameter",
@@ -10458,13 +10637,16 @@ class CodeParser:
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]],
         language: str,
     ) -> list[EdgeInfo]:
-        if not targets:
+        if not targets and language != "swift":
             return edges
         resolved: list[EdgeInfo] = []
         for edge in edges:
             receiver = edge.extra.get("receiver")
             method = edge.target.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-            position = edge.extra.get("source_offset", -1) if language == "csharp" else edge.line
+            position = (
+                edge.extra.get("source_offset", -1)
+                if language in ("csharp", "swift") else edge.line
+            )
             evidence = (
                 targets.get((position, receiver or "", method))
                 if (
@@ -10511,6 +10693,16 @@ class CodeParser:
                     line=edge.line,
                     extra=extra,
                 )
+            elif (
+                language == "swift" and edge.kind == "CALLS"
+                and (receiver or edge.extra.get("receiver_form") == "expression")
+                and receiver not in ("self", "Self")
+            ):
+                # The graph also tries bare names against local and imported
+                # methods. A receiver with no known type admits none of them.
+                # ``Self`` is the type the call is written in, so it is not
+                # unknown.
+                edge.extra["receiver_binding"] = "unknown"
             resolved.append(edge)
         return resolved
 
@@ -12394,22 +12586,49 @@ class CodeParser:
             path = f"{nesting[0]}.{path}"
         return (path, *nesting)
 
-    def _collect_ruby_test_receivers(
-        self, root,
-    ) -> dict[tuple[int, str], list[tuple[bool, Optional[_RubyClassRef]]]]:
-        """Say which class each call in a Ruby test file is made on.
+    @staticmethod
+    def _ruby_self_class(node, nesting: tuple[str, ...]) -> Optional[_RubyClassRef]:
+        """Return the class ``self.class`` names, where the file says.
 
-        Ruby calls carry no receiver, so ``client.push`` matches every ``push``
-        in the repository. Only what the file itself states counts: a constant
+        Only in an instance method written straight in a ``class`` body. In a
+        class method it is ``Class``, and in a module it is whatever class
+        includes the module.
+        """
+        if not nesting or node.type != "call" or node.child_by_field_name("arguments"):
+            return None
+        inner = node.child_by_field_name("receiver")
+        method = node.child_by_field_name("method")
+        if inner is None or inner.type != "self" or method is None or method.text != b"class":
+            return None
+        scope = node.parent
+        while scope is not None and scope.type not in _RUBY_SELF_SCOPES:
+            scope = scope.parent
+        if scope is None or scope.type != "method":
+            return None
+        owner = scope.parent
+        # A method defined in a block belongs to whatever runs the block.
+        while owner is not None and owner.type not in (
+            *_RUBY_SELF_SCOPES, "block", "do_block",
+        ):
+            owner = owner.parent
+        return (nesting[0], ()) if owner is not None and owner.type == "class" else None
+
+    def _collect_ruby_receivers(
+        self, root, *, test_file: bool,
+    ) -> dict[int, Optional[_RubyClassRef]]:
+        """Say which class each Ruby call is made on.
+
+        Only what the file itself states counts: a constant
         (``Shop::Cart.build``), a constructor (``Shop::Cart.new.tax``), a name
-        last assigned from a constructor, and ``described_class``. ``@ivars`` and
+        last assigned from a constructor, ``self.class`` in an instance method,
+        and in tests, ``described_class``.
+        Only test files share bindings across examples: ``@ivars`` and
         ``let`` names are read file-wide, since ``before`` sets them for the
         tests beside it, unless the file gives one name two meanings.
 
-        Returns, for each ``(line, method)``, one entry per call in source
-        order: whether it has a receiver, and the class the file says that
-        receiver is, or ``None`` where it does not say. A receiverless call on
-        the same line as one with a receiver keeps its own entry.
+        Key by the method token, since nested calls can start at the same
+        byte and a ``load`` import on the same line emits no CALLS edge. Keep
+        that offset so distinct calls survive storage until constants resolve.
         """
         shared: dict[str, Optional[_RubyClassRef]] = {}
 
@@ -12421,12 +12640,33 @@ class CodeParser:
 
         def constructed(
             node, described: Optional[_RubyClassRef], nesting: tuple[str, ...],
+            local: Optional[dict[str, Optional[_RubyClassRef]]] = None,
         ) -> Optional[_RubyClassRef]:
-            if node is None or node.type != "call":
+            if node is None:
                 return None
-            if text_of(node.child_by_field_name("method")) != "new":
+            if node.type == "identifier" and node.text == b"new":
+                # In "item = new", a local or parameter wins just as in
+                # "new.save". An explicit new() is always a method call.
+                if local is not None and "new" in local:
+                    return local["new"]
+                if "new" in shared:
+                    return shared["new"]
+                receiver = None
+            elif node.type == "call" and text_of(node.child_by_field_name("method")) == "new":
+                receiver = node.child_by_field_name("receiver")
+            else:
                 return None
-            receiver = node.child_by_field_name("receiver")
+            if nesting and (receiver is None or receiver.type == "self"):
+                # Only a ClassMethods mixin puts the instance methods on
+                # the enclosing module. A class of that name owns its own.
+                owner = nesting[0]
+                if owner.endswith(".ClassMethods"):
+                    scope = node.parent
+                    while scope is not None and scope.type not in ("class", "module"):
+                        scope = scope.parent
+                    if scope is not None and scope.type == "module":
+                        owner = owner.removesuffix(".ClassMethods")
+                return owner, ()
             if receiver is not None and text_of(receiver) == "described_class":
                 return described
             return self._ruby_class_ref(receiver, nesting)
@@ -12489,9 +12729,10 @@ class CodeParser:
             for child in node.children:
                 gather(child, described, nesting, depth + 1)
 
-        gather(root, None, ())
+        if test_file:
+            gather(root, None, ())
 
-        found: dict[tuple[int, str], list[tuple[bool, Optional[_RubyClassRef]]]] = {}
+        found: dict[int, Optional[_RubyClassRef]] = {}
 
         def class_of(
             receiver,
@@ -12505,10 +12746,16 @@ class CodeParser:
                 name = text_of(receiver)
                 if name == "described_class":
                     return described
-                return local[name] if name in local else shared.get(name)
+                if name in local:
+                    return local[name]
+                if name == "new":
+                    # ``new.total`` in a class method builds the current class.
+                    return constructed(receiver, described, nesting)
+                return shared.get(name)
             return (
                 self._ruby_class_ref(receiver, nesting)
                 or constructed(receiver, described, nesting)
+                or self._ruby_self_class(receiver, nesting)
             )
 
         def walk(
@@ -12526,60 +12773,54 @@ class CodeParser:
                 if parameters is not None:
                     # A parameter hides any ``let`` or outer local of that name.
                     for parameter in parameters.named_children:
-                        if parameter.type == "identifier":
-                            local[text_of(parameter)] = None
+                        name = (
+                            parameter if parameter.type == "identifier"
+                            else parameter.child_by_field_name("name")
+                        )
+                        if name is not None:
+                            local[text_of(name)] = None
             if node.type == "call":
                 receiver = node.child_by_field_name("receiver")
                 method = node.child_by_field_name("method")
-                if method is not None:
-                    # Calls are listed in the order the extractor emits their
-                    # edges, so ``Cart.new.total, total(1)`` on one line keeps
-                    # the class with the first ``total`` and off the second.
-                    has_receiver = receiver is not None and receiver.type != "self"
-                    found.setdefault((node.start_point[0] + 1, text_of(method)), []).append(
-                        (
-                            has_receiver,
-                            class_of(receiver, local, described, nesting)
-                            if has_receiver
-                            else None,
-                        ),
-                    )
-            described = narrowed(node, described, nesting)
+                if method is not None and receiver is not None and receiver.type != "self":
+                    found[method.start_byte] = class_of(receiver, local, described, nesting)
+            if test_file:
+                described = narrowed(node, described, nesting)
             nesting = self._ruby_nesting(node, nesting)
+            # A class or module starts a local scope only at its body. The
+            # superclass or the expression in "class << obj" still sees locals.
+            body = (
+                node.child_by_field_name("body")
+                if node.type in ("class", "module", "singleton_class") else None
+            )
             for child in node.children:
-                walk(child, local, described, nesting, depth + 1)
+                walk(child, {} if child == body else local, described, nesting, depth + 1)
             if node.type == "assignment":
                 left = node.child_by_field_name("left")
                 if left is not None and left.type == "identifier":
                     local[text_of(left)] = constructed(
-                        node.child_by_field_name("right"), described, nesting,
+                        node.child_by_field_name("right"), described, nesting, local,
                     )
 
         walk(root, {}, None, ())
         return found
 
     @staticmethod
-    def _apply_ruby_test_receivers(
+    def _apply_ruby_receivers(
         edges: list[EdgeInfo],
-        receivers: dict[tuple[int, str], list[tuple[bool, Optional[_RubyClassRef]]]],
+        receivers: dict[int, Optional[_RubyClassRef]],
     ) -> list[EdgeInfo]:
-        """Stamp each Ruby test call with the class the file says it is made on.
+        """Stamp each Ruby call with the class the file says it is made on.
 
-        A receiver the file says nothing about is stamped too. A test is the one
-        place a wrong call costs a false claim of coverage, and a method that
-        merely shares a name with something the test requires is not evidence.
-        A call with no receiver is left as it is.
+        Mark unknown receivers too, so neither the same-file nor the graph-wide
+        resolver can bind them by method name alone. Leave bare calls alone.
         """
-        pending = {key: iter(calls) for key, calls in receivers.items()}
         for edge in edges:
-            if edge.kind != "CALLS":
+            offset = edge.extra.get("source_offset")
+            if edge.kind != "CALLS" or offset is None:
                 continue
-            method = edge.target.rsplit("::", 1)[-1]
-            calls = pending.get((edge.line, method))
-            has_receiver, class_ref = next(calls, (False, None)) if calls else (False, None)
-            if not has_receiver:
-                continue
-            edge.target = method
+            edge.target = edge.target.rsplit("::", 1)[-1]
+            class_ref = receivers.get(offset)
             if class_ref is None:
                 edge.extra = {
                     **edge.extra,
@@ -19219,6 +19460,17 @@ class CodeParser:
                 member_call = self._get_js_member_call_name(child)
                 if member_call:
                     call_extra["member_call"] = member_call
+            elif language == "ruby":
+                ruby_receiver = child.child_by_field_name("receiver")
+                if ruby_receiver is not None:
+                    ruby_method = child.child_by_field_name("method")
+                    if ruby_receiver.type == "self" and enclosing_class:
+                        call_extra["receiver"] = "self"
+                    # At top level, self can call a function defined in this file.
+                    elif ruby_method is not None and not (
+                        ruby_receiver.type == "self" and call_name in (defined_names or ())
+                    ):
+                        call_extra["source_offset"] = ruby_method.start_byte
             if (
                 language in self._TYPED_CALL_LANGUAGES
                 or language in ("cpp", "go", "rust")
@@ -19230,6 +19482,8 @@ class CodeParser:
                     call_name = method_name
                 if receiver:
                     call_extra["receiver"] = receiver
+                    if language == "swift":
+                        call_extra["source_offset"] = child.start_byte
                     if (
                         language == "go"
                         and _go_receiver_bindings is not None
@@ -19239,7 +19493,7 @@ class CodeParser:
                         )
                     ):
                         call_extra["go_method_receiver"] = True
-                elif method_name and language in ("python", "php"):
+                elif method_name and language in ("python", "php", "swift"):
                     # ``os.environ.get(...)``: a member call whose receiver is
                     # an expression, not a name. Without this marker the edge
                     # is indistinguishable from a plain ``get(...)`` and the
@@ -19328,7 +19582,10 @@ class CodeParser:
                     call_extra["receiver_scope"] = _csharp_name(
                         child.child_by_field_name("type"),
                     )
-            elif receiver_name in ("self", "cls", "this") and enclosing_class:
+            elif enclosing_class and (
+                receiver_name == "self"
+                or (language != "swift" and receiver_name in ("cls", "this"))
+            ):
                 target = (
                     call_name
                     if language == "cpp"
@@ -19515,6 +19772,17 @@ class CodeParser:
             return None
         return CodeParser._get_js_static_member_path(callee)
 
+    @staticmethod
+    def _swift_constructor_name(node) -> Optional[str]:
+        """Return the simple type name in ``Img(...)``, subject to normal type lookup."""
+        if node is None or node.type != "call_expression" or node.child_count < 2:
+            return None
+        callee, suffix = node.child(0), node.child(1)
+        if callee.type != "simple_identifier" or not suffix.text.startswith(b"("):
+            return None
+        name = callee.text.decode("utf-8", errors="replace")
+        return name if name[:1].isupper() else None
+
     def _get_member_call_receiver_method(
         self,
         node,
@@ -19620,15 +19888,17 @@ class CodeParser:
         if callee is None:
             return None, None
 
-        if language == "kotlin" and callee.type == "navigation_expression":
+        if language in ("kotlin", "swift") and callee.type == "navigation_expression":
             receiver = next(
                 (
                     child.text.decode("utf-8", errors="replace")
                     for child in callee.children
-                    if child.type == "simple_identifier"
+                    if child.type in ("simple_identifier", "self_expression")
                 ),
                 None,
             )
+            if language == "swift" and receiver is None:
+                receiver = self._swift_constructor_name(callee.child_by_field_name("target"))
             method = None
             for child in callee.children:
                 if child.type != "navigation_suffix":
