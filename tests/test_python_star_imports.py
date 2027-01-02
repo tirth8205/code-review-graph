@@ -302,3 +302,161 @@ def test_notebook_star_import_resolves_repository_module(tmp_path: Path) -> None
     targets = _call_targets(tmp_path, notebook)
 
     assert f"{helper.as_posix()}::notebook_helper" in targets
+
+
+# ---------------------------------------------------------------------------
+# ``__all__`` limits ``from pkg import *``, not explicit imports (#1398)
+# ---------------------------------------------------------------------------
+
+
+def _reexport_package(root: Path) -> tuple[Path, Path]:
+    """``billing/__init__.py`` re-exports ``estimate`` but leaves it out of ``__all__``."""
+    package = root / "billing"
+    package.mkdir()
+    core = package / "core.py"
+    core.write_text(
+        "def invoice(order):\n"
+        "    return order\n\n"
+        "def estimate(order):\n"
+        "    return order * 2\n",
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text(
+        "from .core import invoice, estimate\n\n"
+        "__all__ = ['invoice']\n",
+        encoding="utf-8",
+    )
+    return core, package / "__init__.py"
+
+
+def _resolved_call_targets(repo_root: Path) -> set[str]:
+    """Call targets of a full parse after the bare-call resolver has run."""
+    from code_review_graph.graph import GraphStore
+
+    store = GraphStore(repo_root / ".code-review-graph" / "graph.db")
+    try:
+        parser = CodeParser(repo_root=repo_root)
+        for path in sorted(repo_root.rglob("*.py")):
+            nodes, edges = parser.parse_file(path)
+            for node in nodes:
+                store.upsert_node(node)
+            for edge in edges:
+                store.upsert_edge(edge)
+        store.commit()
+        store.resolve_bare_call_targets()
+        return {
+            edge.target_qualified
+            for edge in store.get_all_edges()
+            if edge.kind == "CALLS"
+        }
+    finally:
+        store.close()
+
+
+def test_explicit_import_resolves_a_reexport_omitted_from_dunder_all(tmp_path: Path) -> None:
+    """``from billing import estimate`` works in Python though ``__all__`` omits it."""
+    core, _ = _reexport_package(tmp_path)
+    caller = tmp_path / "cart.py"
+    caller.write_text(
+        "from billing import estimate\n\n"
+        "def quote(order):\n"
+        "    return estimate(order)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".code-review-graph").mkdir()
+
+    assert _call_targets(tmp_path, caller) == {f"{core.as_posix()}::estimate"}
+    assert _resolved_call_targets(tmp_path) == {f"{core.as_posix()}::estimate"}
+
+
+def test_module_attribute_call_resolves_a_reexport_omitted_from_dunder_all(
+    tmp_path: Path,
+) -> None:
+    """``import billing; billing.estimate()`` reaches ``billing.core.estimate``."""
+    core, _ = _reexport_package(tmp_path)
+    caller = tmp_path / "order.py"
+    caller.write_text(
+        "import billing\n\n"
+        "def total(order):\n"
+        "    return billing.estimate(order)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".code-review-graph").mkdir()
+
+    assert _resolved_call_targets(tmp_path) == {f"{core.as_posix()}::estimate"}
+
+
+def test_dunder_all_still_restricts_star_imports_only(tmp_path: Path) -> None:
+    """The names ``__all__`` omits are not copied by ``from billing import *``."""
+    core, package_init = _reexport_package(tmp_path)
+    star_caller = tmp_path / "star.py"
+    star_caller.write_text(
+        "from billing import *\n\n"
+        "def run(order):\n"
+        "    return invoice(order) + estimate(order)\n",
+        encoding="utf-8",
+    )
+    explicit_caller = tmp_path / "cart.py"
+    explicit_caller.write_text(
+        "from billing import estimate\n\n"
+        "def quote(order):\n"
+        "    return estimate(order)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".code-review-graph").mkdir()
+
+    targets = _resolved_call_targets(tmp_path)
+
+    assert targets == {
+        f"{core.as_posix()}::invoice",
+        f"{core.as_posix()}::estimate",
+        "estimate",
+    }
+    assert f"{package_init.as_posix()}::estimate" not in targets
+    # Only the explicit import links to ``estimate``; the star import does not.
+    star_edges = _call_targets(tmp_path, star_caller)
+    assert f"{core.as_posix()}::estimate" not in star_edges
+    assert "estimate" in star_edges
+
+
+@pytest.mark.parametrize("star_first", [True, False], ids=["star-first", "explicit-first"])
+def test_reexport_omitted_from_dunder_all_resolves_in_both_parse_orders(
+    tmp_path: Path,
+    star_first: bool,
+) -> None:
+    """The answer does not depend on which caller is parsed first.
+
+    The export map is cached process-wide; a module read for a star import
+    must not hide its other bindings from the next caller, or the reverse.
+    """
+    core, _ = _reexport_package(tmp_path)
+    (tmp_path / ".code-review-graph").mkdir()
+    star_caller = tmp_path / "star.py"
+    star_caller.write_text(
+        "from billing import *\n\n"
+        "def run(order):\n"
+        "    return estimate(order)\n",
+        encoding="utf-8",
+    )
+    explicit_caller = tmp_path / "cart.py"
+    explicit_caller.write_text(
+        "from billing import estimate\n\n"
+        "def quote(order):\n"
+        "    return estimate(order)\n",
+        encoding="utf-8",
+    )
+    parser = CodeParser(repo_root=tmp_path)
+    first, second = (
+        (star_caller, explicit_caller) if star_first else (explicit_caller, star_caller)
+    )
+    parser.parse_file(first)
+
+    _, edges = parser.parse_file(second)
+    if second is star_caller:
+        assert "estimate" in {
+            edge.target for edge in edges if edge.kind == "CALLS"
+        }
+    else:
+        assert f"{core.as_posix()}::estimate" in {
+            edge.target for edge in edges if edge.kind == "CALLS"
+        }

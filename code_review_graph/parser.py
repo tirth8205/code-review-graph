@@ -150,7 +150,21 @@ def _function_body_query(language: str) -> Optional[Any]:
         return None
 
 
-_PYTHON_STAR_EXPORT_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+class _PythonModuleExports(NamedTuple):
+    """What one Python module gives its importers.
+
+    ``bindings`` maps every name the module defines or imports to the
+    repository file that defines it. An explicit ``from pkg import name`` or
+    ``pkg.name`` reads any of them, whether or not ``__all__`` lists the name.
+    ``star_exports`` is the subset ``from pkg import *`` copies: the names in
+    ``__all__`` when the module sets it, else the ones not starting with ``_``.
+    """
+
+    bindings: dict[str, str]
+    star_exports: dict[str, str]
+
+
+_PYTHON_STAR_EXPORT_CACHE: dict[tuple[str, int, int], _PythonModuleExports] = {}
 _PYTHON_STAR_EXPORT_CACHE_LOCK = threading.RLock()
 
 # ``{(module file, mtime, size): dotted module it installs as
@@ -22338,25 +22352,26 @@ class CodeParser:
             resolved = self._python_import_origin(module, file_path)
             if resolved is None or resolved in resolving:
                 continue
-            for name, origin in self._get_python_star_exports(
+            for name, origin in self._get_python_module_exports(
                 resolved, resolving,
-            ).items():
+            ).star_exports.items():
                 import_map.setdefault(name, origin)
 
-    def _get_python_star_exports(
+    def _get_python_module_exports(
         self,
         module_file: str,
         resolving: frozenset[str] = frozenset(),
-    ) -> dict[str, str]:
-        """Return exported names mapped to their repository-local origin files."""
+    ) -> _PythonModuleExports:
+        """Return a module's bindings and its star-import exports."""
+        empty = _PythonModuleExports({}, {})
         try:
             module_path = Path(module_file).resolve()
             file_stat = module_path.stat()
         except (OSError, ValueError):
-            return {}
+            return empty
         resolved_module = normalize_file_path(module_path)
         if resolved_module in resolving:
-            return {}
+            return empty
         if self._excluded_files:
             # Origins are resolved with the exclusions in force, so a cache
             # shared process-wide (and keyed only by the module's own mtime
@@ -22369,7 +22384,9 @@ class CodeParser:
         with _PYTHON_STAR_EXPORT_CACHE_LOCK:
             cached = _PYTHON_STAR_EXPORT_CACHE.get(cache_key)
             if cached is not None:
-                return dict(cached)
+                return _PythonModuleExports(
+                    dict(cached.bindings), dict(cached.star_exports),
+                )
 
             exports = self._read_python_star_exports(
                 module_path, resolving,
@@ -22384,24 +22401,27 @@ class CodeParser:
                 oldest_keys = list(_PYTHON_STAR_EXPORT_CACHE)[: _PYTHON_STAR_CACHE_MAX // 2]
                 for oldest_key in oldest_keys:
                     _PYTHON_STAR_EXPORT_CACHE.pop(oldest_key, None)
-            _PYTHON_STAR_EXPORT_CACHE[cache_key] = dict(exports)
+            _PYTHON_STAR_EXPORT_CACHE[cache_key] = _PythonModuleExports(
+                dict(exports.bindings), dict(exports.star_exports),
+            )
             return exports
 
     def _read_python_star_exports(
         self,
         module_path: Path,
         resolving: frozenset[str],
-    ) -> dict[str, str]:
+    ) -> _PythonModuleExports:
         """Read and parse one Python module for star-export discovery."""
+        empty = _PythonModuleExports({}, {})
         resolved_module = normalize_file_path(module_path)
         try:
             source = module_path.read_bytes()
         except (OSError, PermissionError):
-            return {}
+            return empty
         try:
             parser = self._get_parser("python", needed=False)
             if not parser:
-                return {}
+                return empty
             tree = parser.parse(source)  # type: ignore[union-attr]
             import_map, defined_names = self._collect_file_scope(
                 tree.root_node, "python", source, resolved_module,
@@ -22413,6 +22433,10 @@ class CodeParser:
                 tree.root_node, resolved_module, origins, next_resolving,
             )
             for name, module in import_map.items():
+                if name.startswith("__crg_"):
+                    # Internal marker keys (e.g. `_PY_MODULE_BINDING_KEY`),
+                    # not names the module binds.
+                    continue
                 if f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{name}" in import_map:
                     # `from .impl import charge as pay` exports `pay`, but the
                     # origin file defines `charge`; an origin keyed by file
@@ -22430,22 +22454,24 @@ class CodeParser:
 
             explicit_exports = self._extract_python_dunder_all(tree.root_node)
             if explicit_exports is not None:
-                return {
+                star_exports = {
                     name: origins.get(name, resolved_module)
                     for name in explicit_exports
                 }
-            return {
-                name: origin
-                for name, origin in origins.items()
-                if not name.startswith("_")
-            }
+            else:
+                star_exports = {
+                    name: origin
+                    for name, origin in origins.items()
+                    if not name.startswith("_")
+                }
+            return _PythonModuleExports(origins, star_exports)
         except Exception as exc:
             logger.debug(
                 "Skipping Python star exports for %s: %s",
                 module_path,
                 exc,
             )
-            return {}
+            return empty
 
     @staticmethod
     def _extract_python_dunder_all(root) -> Optional[set[str]]:
@@ -25462,15 +25488,18 @@ class CodeParser:
         but the function lives in ``tools/query.py``, so qualifying the symbol
         against the package file produced ``tools/__init__.py::query_graph`` —
         a confident-looking target that matches no node. The package's own
-        export map already knows where each name came from; reuse it. Returns
-        *module_file* unchanged when the name is defined there, when the
-        origin is outside the repository, or when the module cannot be read.
+        bindings already know where each name came from; reuse them. A name
+        the package sets but leaves out of ``__all__`` is still reachable by
+        an explicit ``from pkg import name`` or ``pkg.name``; ``__all__``
+        limits ``from pkg import *`` only. Returns *module_file* unchanged
+        when the name is defined there, when the origin is outside the
+        repository, or when the module cannot be read.
         """
         if not module_file.endswith(".py"):
             return module_file
         # The same (module, symbol) pair is asked for once per call site, and
         # the answer costs a resolve + stat + lock even on a cache hit inside
-        # `_get_python_star_exports`. Remember it here instead.
+        # `_get_python_module_exports`. Remember it here instead.
         cache_key = f"{module_file}::{symbol_name}"
         cached = self._python_reexport_cache.get(cache_key)
         if cached is not None:
@@ -25482,7 +25511,7 @@ class CodeParser:
         except (OSError, ValueError):
             real_path = None
         origin = (
-            self._get_python_star_exports(module_file).get(symbol_name)
+            self._get_python_module_exports(module_file).bindings.get(symbol_name)
             if real_path is not None
             and self._path_is_within(real_path, self._import_repo_boundary(module_file))
             else None

@@ -141,6 +141,12 @@
 
 ### Fixed
 
+- A Python name a package re-exports but leaves out of `__all__` is reachable
+  by `from billing import estimate` and `billing.estimate()`, as Python
+  allows; the graph used to attach such calls to `billing/__init__.py::estimate`,
+  a target that matches no node, or leave them unresolved. `__all__` now
+  limits only `from billing import *`. The parser epoch is now 3, so the next
+  `update` parses every file again once.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
