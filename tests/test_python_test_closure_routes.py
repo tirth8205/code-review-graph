@@ -1,4 +1,4 @@
-"""Real Python parser witnesses for test -> called closure -> production routes.
+"""Real Python parser witnesses for test -> called closure -> production routes (PR #1450).
 
 Cases parse synthetic Python files or build a repository through ``full_build``
 and the bare-call resolution the CLI runs, then check identities, stored edges,
