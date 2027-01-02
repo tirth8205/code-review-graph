@@ -131,19 +131,33 @@ Make a GitHub release from tag `vX.Y.Z`, targeting `main`, with the
 `CHANGELOG.md` notes for this version. Publishing it starts `publish.yml`.
 Before it uploads anything, it checks that:
 
-- the tag is on `main`;
+- the tag is on a commit `main` itself pointed at. A commit that only came in
+  with a merge, such as the tip of `testing`, does not count;
+- the tagged commit is the promotion's merge commit, what it merged (its
+  second parent) is a commit `testing` pointed at, and the two hold the same
+  files. If `main` had a commit `testing` lacked, the files differ and the
+  gate tested something else;
 - the tag is the version in `pyproject.toml`: `vX.Y.Z` for `X.Y.Z`;
-- the promotion gate passed for this code. The tagged commit must be the
-  promotion's merge commit, and `Gate result` from GitHub Actions must have
-  succeeded on the commit it brought in from `testing` (its second parent);
+- the promotion gate passed for that `testing` commit. Only a run of
+  `promotion-gate.yml` in this repository, on `testing`, for that commit
+  counts, and when there are several, the newest. The whole run must have
+  ended as a success;
 - `twine check --strict` accepts the wheel and the sdist.
 
-Then it uploads them to PyPI. If a check fails, nothing has been uploaded, and
-the failed step says which check it was:
+Then it uploads them to PyPI. The job installs its tools from
+`.github/requirements-publish.txt`, which holds one exact version and the file
+hashes of `build`, `twine`, `hatchling` and all they need. The top of that
+file says how to write it again when a version moves.
+
+If a check fails, nothing has been uploaded, and the failed step says which
+check it was:
 
 - **The tag is on the wrong commit, or is not the version.** Delete the release
   and the tag, then tag the merge commit on `main` and publish again.
-- **No `Gate result`, or a failed one.** Leave the tag. Open the promotion
+- **The merge commit does not hold the files the gate tested.** Delete the
+  release and the tag. Bring the commit `main` has into `testing` through
+  `staging`, let the gate run, promote again and tag the new merge commit.
+- **No run of the gate, or a failed one.** Leave the tag. Open the promotion
   gate's run for that `testing` commit and re-run it. When it passes, re-run
   the failed `publish.yml` job. If the gate fails for a real reason, the fix
   goes through `staging` as a new version.

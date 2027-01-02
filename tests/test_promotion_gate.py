@@ -561,46 +561,105 @@ def test_the_report_job_posts_to_the_job_summary_and_one_issue(workflow: dict):
 # ---------------------------------------------------------------------------
 
 
+REPOSITORY = "tirth8205/code-review-graph"
+# The commit promoted from `testing` for v2.4.0.1, and the gate's run for it.
+PROMOTED = "1e082d82a15dee07d9800ca75b49327fbeea468f"
+
+
 def gate_run(
     conclusion: str | None = "success",
     status: str = "completed",
     started: str = "2026-12-15T20:54:23Z",
-    app: str | None = "github-actions",
-    name: str = "Gate result",
-    run_id: int = 1,
+    run_id: int = 49645032964,
+    **changed: object,
 ) -> dict:
+    """One run of promotion-gate.yml as GitHub lists it; ``changed`` replaces fields."""
     return {
-        "id": run_id, "name": name, "status": status, "conclusion": conclusion,
-        "started_at": started, "app": {"slug": app} if app else None,
+        "id": run_id, "name": "Promotion gate", "path": ".github/workflows/promotion-gate.yml",
+        "head_branch": "testing", "head_sha": PROMOTED, "event": "push",
+        "status": status, "conclusion": conclusion,
+        "run_started_at": started, "created_at": started,
+        "repository": {"full_name": REPOSITORY},
+        "head_repository": {"full_name": REPOSITORY},
+        **changed,
     }
 
 
+def problems(runs: object, tag: str = "v2.4.0.1") -> list[str]:
+    payload = {"workflow_runs": runs} if isinstance(runs, list) else runs
+    return gate.release_problems(tag, "2.4.0.1", payload, REPOSITORY, PROMOTED)
+
+
 def test_a_release_with_the_right_tag_and_a_passed_gate_goes_ahead():
-    assert gate.release_problems("v2.4.0.1", "2.4.0.1", {"check_runs": [gate_run()]}) == []
+    assert problems([gate_run()]) == []
+
+
+def test_a_gate_run_started_by_hand_on_testing_counts():
+    assert problems([gate_run(event="workflow_dispatch")]) == []
 
 
 @pytest.mark.parametrize("tag", ["v2.4.0", "2.4.0.1", "v2.4.0.1rc1", "V2.4.0.1", "v2.4.0.1 ", ""])
 def test_a_tag_that_is_not_the_version_is_refused(tag: str):
-    (problem,) = gate.release_problems(tag, "2.4.0.1", {"check_runs": [gate_run()]})
+    (problem,) = problems([gate_run()], tag=tag)
     assert "is not v2.4.0.1, the version in pyproject.toml" in problem
+
+
+SOMEONE = {"full_name": "someone/code-review-graph"}
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        {"check_runs": []},
-        {"check_runs": [gate_run(name="ci-result")]},
-        # Anyone can make an app that posts a check with this name.
-        {"check_runs": [gate_run(app="some-other-app")]},
-        {"check_runs": [gate_run(app=None)]},
-        {"message": "Not Found"},
         [],
+        # Another workflow, whatever its jobs are called.
+        [gate_run(path=".github/workflows/ci.yml")],
+        [gate_run(path=".github/workflows/promotion-gate.yml@refs/heads/testing")],
+        # Started by hand on another branch, it runs that branch's copy of the file.
+        [gate_run(head_branch="staging", event="workflow_dispatch")],
+        [gate_run(head_branch="main")],
+        [gate_run(head_branch=None)],
+        [gate_run(event="pull_request")],
+        [gate_run(event="pull_request_target")],
+        [gate_run(event="workflow_run")],
+        [gate_run(event="schedule")],
+        # A fork: its own branch called `testing`, or its copy of the workflow.
+        [gate_run(head_repository=SOMEONE)],
+        [gate_run(repository=SOMEONE)],
+        [gate_run(repository=SOMEONE, head_repository=SOMEONE)],
+        [gate_run(head_repository=None)],
+        # A run for another commit.
+        [gate_run(head_sha="0" * 40)],
+        [gate_run(head_sha=PROMOTED[:12])],
+        ["not a run", None, 7],
+        # What GitHub lists for a commit's checks: a name is not enough.
+        {"check_runs": [{"name": "Gate result", "status": "completed", "conclusion": "success",
+                         "app": {"slug": "github-actions"}}]},
+        {"message": "Not Found"},
+        {"workflow_runs": None},
+        "text",
         None,
     ],
+    ids=[
+        "no run", "another path", "a path with a ref", "another branch by hand", "main",
+        "no branch", "pull request", "pull request target", "workflow run", "schedule",
+        "fork head", "fork repository", "fork both", "no head repository", "another commit",
+        "short commit", "not runs", "check runs", "not found", "no list", "text", "nothing",
+    ],
 )
-def test_a_missing_gate_result_is_refused(payload: object):
-    (problem,) = gate.release_problems("v2.4.0.1", "2.4.0.1", payload)
-    assert problem.startswith("no `Gate result` from GitHub Actions")
+def test_a_missing_gate_run_is_refused(payload: object):
+    (problem,) = problems(payload)
+    assert problem.startswith("no run of .github/workflows/promotion-gate.yml on `testing`")
+
+
+def test_the_repository_must_be_named():
+    """A run that names no repository must not match a repository with no name."""
+    nameless = {"full_name": ""}
+    (problem,) = gate.release_problems(
+        "v2.4.0.1", "2.4.0.1",
+        {"workflow_runs": [gate_run(repository=nameless, head_repository=nameless)]},
+        "", PROMOTED,
+    )
+    assert problem.startswith("no run of")
 
 
 @pytest.mark.parametrize(
@@ -609,30 +668,41 @@ def test_a_missing_gate_result_is_refused(payload: object):
         (gate_run(conclusion="failure"), "ended as failure"),
         (gate_run(conclusion="cancelled"), "ended as cancelled"),
         (gate_run(conclusion="skipped"), "ended as skipped"),
+        (gate_run(conclusion="timed_out"), "ended as timed_out"),
         (gate_run(conclusion=None, status="in_progress"), "has not finished"),
+        (gate_run(conclusion=None, status="queued"), "has not finished"),
     ],
 )
-def test_a_failed_gate_result_is_refused(run: dict, said: str):
-    (problem,) = gate.release_problems("v2.4.0.1", "2.4.0.1", {"check_runs": [run]})
-    assert said in problem
+def test_a_gate_run_that_failed_or_has_not_finished_is_refused(run: dict, said: str):
+    (problem,) = problems([run])
+    assert problem == f"the newest run of the promotion gate {said}"
 
 
-def test_the_newest_gate_result_is_the_one_that_counts():
+def test_the_newest_gate_run_is_the_one_that_counts():
     """To retry a bad run, the maintainer runs the gate on `testing` again."""
     early, late = "2026-12-15T20:00:00Z", "2026-12-15T22:00:00Z"
     fixed = [gate_run(conclusion="failure", started=early, run_id=1),
              gate_run(started=late, run_id=2)]
     broken = [gate_run(started=early, run_id=1),
               gate_run(conclusion="failure", started=late, run_id=2)]
-    assert gate.release_problems("v1.0.0", "1.0.0", {"check_runs": fixed}) == []
-    assert gate.release_problems("v1.0.0", "1.0.0", {"check_runs": fixed[::-1]}) == []
-    (problem,) = gate.release_problems("v1.0.0", "1.0.0", {"check_runs": broken})
-    assert "ended as failure" in problem
+    running = [gate_run(started=early, run_id=1),
+               gate_run(conclusion=None, status="in_progress", started=late, run_id=2)]
+    assert problems(fixed) == []
+    assert problems(fixed[::-1]) == []
+    assert problems(broken) == ["the newest run of the promotion gate ended as failure"]
+    assert problems(running) == ["the newest run of the promotion gate has not finished"]
+
+
+def test_a_newer_run_that_does_not_count_changes_nothing():
+    """A later passing run on another branch cannot hide the gate's own failure."""
+    early, late = "2026-12-15T20:00:00Z", "2026-12-15T22:00:00Z"
+    runs = [gate_run(conclusion="failure", started=early, run_id=1),
+            gate_run(started=late, run_id=2, head_branch="staging", event="workflow_dispatch")]
+    assert problems(runs) == ["the newest run of the promotion gate ended as failure"]
 
 
 def test_every_problem_is_reported_at_once():
-    problems = gate.release_problems("v9.9.9", "1.0.0", {"check_runs": []})
-    assert len(problems) == 2
+    assert len(problems([], tag="v9.9.9")) == 2
 
 
 def test_the_version_is_read_from_pyproject():
@@ -641,41 +711,51 @@ def test_the_version_is_read_from_pyproject():
     assert gate.version_in(REPO_ROOT / "pyproject.toml") == __version__
 
 
-def run_release(tmp_path: Path, tag: str, payload: object) -> subprocess.CompletedProcess[str]:
+def run_release(
+    tmp_path: Path, tag: str, payload: object, repository: str = REPOSITORY
+) -> subprocess.CompletedProcess[str]:
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text('[project]\nname = "x"\nversion = "2.4.0.1"\n', encoding="utf-8")
-    checks = tmp_path / "check-runs.json"
+    runs = tmp_path / "gate-runs.json"
     if payload is not None:
-        checks.write_text(
+        runs.write_text(
             payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8"
         )
     return subprocess.run(
         [sys.executable, str(SCRIPT), "release", "--tag", tag, "--pyproject", str(pyproject),
-         "--check-runs", str(checks), "--commit", "1e082d82a15d"],
+         "--gate-runs", str(runs), "--commit", PROMOTED, "--repository", repository],
         capture_output=True, text=True, check=False,
     )
 
 
 def test_the_release_command_passes_a_good_release(tmp_path: Path):
-    done = run_release(tmp_path, "v2.4.0.1", {"check_runs": [gate_run()]})
+    done = run_release(tmp_path, "v2.4.0.1", {"workflow_runs": [gate_run()]})
     assert done.returncode == 0, done.stdout + done.stderr
     assert "::error" not in done.stdout
-    assert "v2.4.0.1" in done.stdout and "1e082d82a15d" in done.stdout
+    assert "v2.4.0.1" in done.stdout and PROMOTED in done.stdout
 
 
 @pytest.mark.parametrize(
     ("tag", "payload", "said"),
     [
-        ("v2.4.0", {"check_runs": [gate_run()]}, "is not v2.4.0.1"),
-        ("v2.4.0.1", {"check_runs": []}, "no `Gate result`"),
-        ("v2.4.0.1", {"check_runs": [gate_run(conclusion="failure")]}, "ended as failure"),
-        ("v2.4.0.1", "not json", "no `Gate result`"),
-        ("v2.4.0.1", None, "no `Gate result`"),
+        ("v2.4.0", {"workflow_runs": [gate_run()]}, "is not v2.4.0.1"),
+        ("v2.4.0.1", {"workflow_runs": []}, "no run of"),
+        ("v2.4.0.1", {"workflow_runs": [gate_run(conclusion="failure")]}, "ended as failure"),
+        ("v2.4.0.1", "not json", "no run of"),
+        ("v2.4.0.1", None, "no run of"),
     ],
-    ids=["wrong tag", "no gate result", "failed gate result", "unreadable answer", "no answer"],
+    ids=["wrong tag", "no gate run", "failed gate run", "unreadable answer", "no answer"],
 )
 def test_the_release_command_refuses(tmp_path: Path, tag: str, payload: object, said: str):
     done = run_release(tmp_path, tag, payload)
     assert done.returncode == 1
     assert "::error title=Release refused::" in done.stdout
     assert said in done.stdout
+
+
+def test_the_release_command_refuses_a_run_in_another_repository(tmp_path: Path):
+    done = run_release(
+        tmp_path, "v2.4.0.1", {"workflow_runs": [gate_run()]}, repository="someone/fork"
+    )
+    assert done.returncode == 1
+    assert "no run of" in done.stdout

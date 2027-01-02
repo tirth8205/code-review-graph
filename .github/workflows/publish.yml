@@ -4,16 +4,21 @@ on:
   release:
     types: [published]
 
-# `checks: read` lets the job ask whether the promotion gate passed.
+# `actions: read` lets the job ask whether the promotion gate passed.
 permissions:
   contents: read
-  checks: read
+  actions: read
 
 # Nothing is uploaded unless every check below passes:
-#   - the tag is on main;
+#   - the tag is a commit that `main` itself was moved to, not one that only
+#     came in with a merge;
+#   - that commit is a promotion from `testing` and holds the same files as the
+#     commit that was promoted;
 #   - the tag is the version in pyproject.toml;
-#   - the promotion gate passed for the code that was promoted;
+#   - the promotion gate passed for the commit that was promoted;
 #   - twine accepts the built files.
+# No step and no job here may have `if` or `continue-on-error`: a check that is
+# skipped or forgiven lets the upload go ahead.
 # tests/test_publish_only_from_main.py runs these steps' own scripts.
 jobs:
   publish:
@@ -23,11 +28,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The whole history, so the check below can see main.
+          # The whole history, so the checks below can see main and testing.
           fetch-depth: 0
 
       # A release can name a tag on any branch. Only code that reached main
-      # through the reviewed promotions may go to PyPI.
+      # through the reviewed promotions may go to PyPI. `--first-parent` lists
+      # the commits main pointed at, one after another. A commit that came in
+      # through a merge, such as the tip of `testing`, is not one of them.
       - name: Refuse a tag that is not on main
         env:
           TAG: ${{ github.event.release.tag_name }}
@@ -35,7 +42,9 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
           commit=$(git rev-parse HEAD)
-          if ! git merge-base --is-ancestor "${commit}" origin/main; then
+          line=$(mktemp)
+          git rev-list --first-parent origin/main > "${line}"
+          if ! grep -qxF "${commit}" "${line}"; then
             echo "::error title=Tag not on main::Release tag ${TAG} points at ${commit}, which is not on main. Tag the merge commit on main and publish the release again."
             exit 1
           fi
@@ -47,8 +56,10 @@ jobs:
           python-version: "3.12"
 
       # A promotion into main is a merge commit. Its second parent is the
-      # commit that came from `testing`, and the gate left its `Gate result`
-      # check there. The script also compares the tag with pyproject.toml.
+      # commit that came from `testing`, and the gate ran for that commit. The
+      # gate's answer is about the tagged files only if the merge changed
+      # nothing, so the two commits must hold the same files. The script also
+      # compares the tag with pyproject.toml.
       - name: Refuse a release the promotion gate did not pass
         env:
           TAG: ${{ github.event.release.tag_name }}
@@ -59,16 +70,32 @@ jobs:
             echo "::error title=Release refused::Release tag ${TAG} is not a merge commit, so no promotion made it. Tag the merge commit the promotion made on main."
             exit 1
           fi
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${promoted}/check-runs?check_name=Gate%20result&per_page=100" \
-            > "${RUNNER_TEMP}/gate-check-runs.json"
+          git fetch --no-tags origin "+refs/heads/testing:refs/remotes/origin/testing"
+          line=$(mktemp)
+          git rev-list --first-parent origin/testing > "${line}"
+          if ! grep -qxF "${promoted}" "${line}"; then
+            echo "::error title=Release refused::Release tag ${TAG} merges ${promoted}, which testing never pointed at. Only a promotion from testing may be released."
+            exit 1
+          fi
+          if ! git diff --quiet HEAD "${promoted}"; then
+            echo "::error title=Release refused::Release tag ${TAG} does not hold the same files as ${promoted}, the commit the gate tested. Bring main's changes into testing, let the gate run, and promote again."
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/promotion-gate.yml/runs?head_sha=${promoted}&per_page=100" \
+            > "${RUNNER_TEMP}/gate-runs.json"
           python scripts/promotion_gate.py release --tag "${TAG}" --commit "${promoted}" \
-            --check-runs "${RUNNER_TEMP}/gate-check-runs.json"
+            --repository "${GITHUB_REPOSITORY}" --gate-runs "${RUNNER_TEMP}/gate-runs.json"
 
+      # This job holds the PyPI token, so it installs only the exact files
+      # listed in requirements-publish.txt: pip refuses a file whose hash is
+      # not there. The list holds what builds the package too.
       - name: Install build tools
-        run: pip install build twine
+        run: python -I -m pip install --require-hashes -r .github/requirements-publish.txt
 
+      # `--no-isolation` builds with the tools installed above. Without it,
+      # the newest release of the build tool would be fetched for the build.
       - name: Build package
-        run: python -m build
+        run: python -m build --no-isolation
 
       # The description PyPI shows must render, and the file names and
       # metadata must be ones PyPI takes.
