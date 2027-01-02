@@ -308,6 +308,25 @@ def test_file_git_leaves_out_is_not_kept_on_the_list(repo, store):
     assert _files(repo, store) == {"main.py", "util.py"}
 
 
+def test_file_returns_when_untracking_it_is_undone(repo, store):
+    """Git lists no change for a file it tracks again just as its last commit has it."""
+    calls = _calls(store)
+    ignore = (repo / ".gitignore").read_text()
+    (repo / ".gitignore").write_text(ignore + "util.py\n")
+    _git(repo, "rm", "-q", "--cached", "util.py")
+    _update(repo, store)
+    assert "util.py" not in _files(repo, store)
+    assert _recorded(store) == ["util.py"]
+
+    (repo / ".gitignore").write_text(ignore)
+    _git(repo, "reset", "-q")
+    _update(repo, store)
+
+    assert "util.py" in _files(repo, store)
+    assert _calls(store) == calls
+    assert _recorded(store) == []
+
+
 def test_file_returns_when_its_language_does(repo, store):
     """languages.toml decides what is parsed too, so a change to it is a rule change."""
     config = repo / ".code-review-graph" / "languages.toml"

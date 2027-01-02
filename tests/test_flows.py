@@ -822,8 +822,9 @@ class TestFlows:
         # "cannot start a transaction within a transaction" and that the
         # DB ends in a consistent state.
         count = incremental_trace_flows(self.store, ["routes.py"])
-        # The re-trace should find the same entry points.
-        assert count >= 0
+        # The re-trace finds the same entry point, and stores its flow once.
+        assert count == 1
+        assert [flow["name"] for flow in get_flows(self.store)] == ["handler"]
         # No orphaned memberships: every membership references a valid flow.
         conn = self.store._conn
         orphans = conn.execute(

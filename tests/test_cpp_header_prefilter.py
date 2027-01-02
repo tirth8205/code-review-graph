@@ -1,11 +1,11 @@
 """C/C++ parse-throughput prefilters (issue #802, PR #876)."""
 
-import time
 from pathlib import Path
 
 import pytest
 
 from code_review_graph.parser import _CPP_QT_STRUCTURAL_MACRO_REPLACEMENTS, CodeParser
+from tests.growth import assert_time_grows_with_size
 
 
 def _guard_cpp_parser(monkeypatch):
@@ -103,16 +103,18 @@ def test_base_class_header_keeps_its_structure():
 
 
 @pytest.mark.parametrize(
-    "source",
-    [b"struct " * 50_000, b"enum " * 50_000, b"/* " * 100_000, b"] " * 100_000, b'" ' * 100_001],
+    ("text", "count"),
+    [(b"struct ", 50_000), (b"enum ", 50_000), (b"/* ", 100_000), (b"] ", 100_000),
+     (b'" ', 100_009)],
     ids=["struct", "enum", "open-comments", "brackets", "quotes"],
 )
-def test_text_check_stays_fast_on_hostile_input(source):
-    started = time.monotonic()
+def test_text_check_takes_time_in_line_with_hostile_input(text, count):
+    answers = assert_time_grows_with_size(
+        CodeParser._has_cpp_header_text_evidence,
+        text * (count // 8), text * count, times=8,
+    )
 
-    CodeParser._has_cpp_header_text_evidence(source)
-
-    assert time.monotonic() - started < 2.0
+    assert answers == (False, False)
 
 
 def test_qt_mask_skips_sources_without_structural_macros():

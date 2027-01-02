@@ -1,6 +1,7 @@
 """Static security regressions for the split fork-PR review workflows."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,9 +26,34 @@ def test_analysis_workflow_is_unprivileged_and_exports_temp_artifact():
     assert "id: review" in workflow
     assert "steps.review.outputs.comment-file" in workflow
     assert "${{ runner.temp }}/crg-report" in workflow
-    assert "actions/upload-artifact@v7" in workflow
+    assert re.search(r"actions/upload-artifact@[0-9a-f]{40} # v7\b", workflow)
     assert "if-no-files-found: error" in workflow
     assert "retention-days: 1" in workflow
+
+
+def test_the_review_runs_the_pull_requests_own_code():
+    """The action installs the last release unless a copy is there already.
+
+    So the pull request's code goes in first, into the Python the action uses.
+    In any other Python it would not be found, and the release would run.
+    """
+    steps = yaml.safe_load(ANALYSIS_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["review"][
+        "steps"
+    ]
+    uses = [str(step.get("uses", "")) for step in steps]
+    install = steps[uses.index("./.github/actions/setup")]
+    review = steps[uses.index("./")]
+    assert uses[0].startswith("actions/checkout@")
+    assert steps.index(install) < steps.index(review)
+    assert install["with"]["packages"] == "."
+
+    action = yaml.safe_load(ACTION.read_text(encoding="utf-8"))
+    python = review["with"].get("python-version", action["inputs"]["python-version"]["default"])
+    assert install["with"]["python-version"] == python
+    (install_step,) = (
+        step for step in action["runs"]["steps"] if "pip install" in step.get("run", "")
+    )
+    assert "--upgrade" not in install_step["run"], "the action would replace the copy"
 
 
 def test_action_exposes_the_rendered_comment_file():
@@ -58,7 +84,7 @@ def test_privileged_workflow_confines_and_validates_untrusted_artifact():
     assert "size_in_bytes" in workflow
     assert "artifact-ids: ${{ steps.artifact.outputs.artifact-id }}" in workflow
     assert "path: ${{ runner.temp }}/crg-report-download" in workflow
-    assert "actions/download-artifact@v8" in workflow
+    assert re.search(r"actions/download-artifact@[0-9a-f]{40} # v8\b", workflow)
     assert "MAX_REPORT_BYTES" in workflow
     assert "MAX_PR_NUMBER_BYTES" in workflow
     assert 'decode("utf-8")' in workflow

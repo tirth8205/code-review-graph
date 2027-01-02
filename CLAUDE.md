@@ -45,7 +45,7 @@ Database: `.code-review-graph/graph.db` (SQLite, WAL mode).
 ```bash
 # Development
 uv run pytest tests/ --tb=short -q
-uv run ruff check code_review_graph/
+uv run ruff check code_review_graph/ tests/ scripts/
 uv run mypy code_review_graph/ --ignore-missing-imports --no-strict-optional
 
 # Graph
@@ -95,23 +95,29 @@ uv run code-review-graph --help             # full command list
 - Install and platforms: `test_skills.py`, `test_cli_install.py`, `test_uninstall.py`, `test_git_hook_worktree.py`, `test_hermes_install.py`, `test_qoder_bundled_skills.py`, `test_installer_ownership.py` (what install may rewrite and what belongs to the user), `test_install_gitignore_block.py` (the opt-in `--gitignore` block), `test_install_manifest.py` (the record of the files install wrote), `test_install_files_stay_out_of_graph.py` (build and review leave those files out until Git tracks them), `test_install_outputs_are_ignored.py` (what install writes in this checkout is tracked or in the root `.gitignore`), `test_sync_hooks_update_in_background.py` (the git hooks update in the background, one at a time, and pre-commit waits a few seconds at most), `test_released_shapes.py` (reads the hooks and MCP entries every released tag wrote and requires them to still be recognised; needs tags, skips without them), `test_platform_lifecycle.py` (opt-in marker `platform_lifecycle`).
 - Windows: `test_windows_compat.py`, `test_windows_path_identity.py`, `test_windows_watch_handles_close_once.py`.
 - Docs and GitHub Action: `test_documentation.py`, `test_readme_parity.py` (README.md and its four translations must keep the same heading levels, code blocks, links, table rows and language switcher), `test_action_render.py`.
-- Distribution gate: `test_packaging.py`, marked `packaging` and **skipped by default**. Builds a wheel and an sdist with `python -m build`, installs each into its own virtual environment, and drives the installed program with the checkout out of reach. Needs network and takes a couple of minutes. Run it before a release with `uv run --python 3.13 python -m pytest tests/test_packaging.py -m packaging`.
+- Distribution gate: `test_packaging.py`, marked `packaging` and **skipped by default**. Builds a wheel and an sdist with `python -m build`, installs each into its own virtual environment, and drives the installed program with the checkout out of reach. Needs network and takes a couple of minutes. The `release-checks` job runs it on every pull request; by hand, `uv run --python 3.13 python -m pytest tests/test_packaging.py -m packaging`.
+- The checks themselves: `test_every_opt_in_suite_runs_in_ci.py`, `test_ci_result_covers_every_job.py`, `test_dependency_floors.py` (floors, locked installs), `test_environment_does_not_reach_tests.py` (the caller's settings and API keys are cleared before any test or shared fixture), `test_changed_lines.py` and `test_test_proof.py` (the two scripts behind the jobs of those names).
 - `tests/fixtures/`: sample files per supported language.
 
 ## CI Pipeline
 
-`.github/workflows/ci.yml`:
+`.github/workflows/ci.yml`. Every job installs the versions in `uv.lock` through `.github/actions/setup`, except `minimum-dependencies`. Actions are pinned to a commit.
 
-- lint: ruff on Python 3.11.
+- ci-result: waits for every job below that must pass, and is red if one failed or was cancelled. `tests/test_ci_result_covers_every_job.py` fails if a job is missing from it or has no time limit.
+- lint: `uv lock --check`, then ruff on the package, `tests/` and `scripts/`, on Python 3.11.
 - type-check: mypy.
 - security: bandit with the exemptions in `pyproject.toml`.
 - schema-sync: `LATEST_VERSION` in `migrations.py` must equal `SUPPORTED_SCHEMA_VERSION` in the VS Code extension.
-- test: pytest on Python 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite and must be at least 65%.
-- viz-browser: the browser tests (`-m browser`, needs the `browser-test` extra).
-- e2e: the real MCP client tests (`-m e2e`) on Linux, macOS and Windows. Not a required check.
-- upgrade-path: manual run only. Upgrades graphs built by released versions with this code (`-m upgrade`).
-- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt` on the same three Pythons. Raise a floor in `pyproject.toml` and that file together; `tests/test_dependency_floors.py` checks they match.
-- google-embeddings: constructs the Google provider with the `google-embeddings` and `all` extras.
+- test: pytest on Python 3.11, 3.12 and 3.13, in parallel on every CPU with pytest-xdist (in the `dev` extra); coverage is measured over the whole suite, child processes included, and must be at least 89%. The 3.13 leg adds the `enrichment` and `communities` extras and the longer fuzz and property runs.
+- opt-in-suites: `-m "cli_surface or platform_lifecycle or exports or surface or action_e2e"`, then `-m concurrency`. `tests/test_every_opt_in_suite_runs_in_ci.py` fails if a marker has no job that runs on every pull request; only `corpus` is left to the promotion gate.
+- release-checks: the upgrade, packaging and determinism suites through `scripts/promotion_gate.py`.
+- changed-lines (PRs into `staging`): `scripts/changed_lines.py` fails when under 85% of the changed package lines ran and more than ten did not, or when the coverage report leaves a changed file out.
+- test-proof (PRs into `staging`): `scripts/test_proof.py` runs the changed test files in random order, which blocks, and says how many skipped, then on the old code, which only reports.
+- vscode: lint, test and compile of the extension on Node 22.
+- viz-browser: the browser tests (`-m browser`, needs the `browser-test` extra). Only reports.
+- e2e: the real MCP client tests (`-m e2e`) on Linux, macOS and Windows. The Windows leg only reports.
+- minimum-dependencies: pytest at the exact floors in `.github/requirements-minimum.txt`, with everything else held by `.github/constraints-minimum.txt`, on the same three Pythons. Raise a floor in `pyproject.toml` and those files together; `tests/test_dependency_floors.py` checks they match.
+- google-embeddings: with the `all` extra, constructs the Google provider and runs the local-model tests that need sentence-transformers.
 - windows-native: a subset of the suite on windows-latest.
 
 ## Branching Model

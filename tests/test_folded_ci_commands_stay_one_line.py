@@ -13,6 +13,7 @@ from pathlib import Path
 import yaml
 
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
+ACTIONS = Path(__file__).parents[1] / ".github" / "actions"
 
 
 def _folded_runs(node: yaml.Node, found: list[tuple[int, str]]) -> None:
@@ -34,7 +35,7 @@ def _folded_runs(node: yaml.Node, found: list[tuple[int, str]]) -> None:
 
 def test_every_folded_run_command_is_one_line():
     broken = []
-    for workflow in sorted(WORKFLOWS.glob("*.yml")):
+    for workflow in sorted([*WORKFLOWS.glob("*.yml"), *ACTIONS.glob("*/action.yml")]):
         found: list[tuple[int, str]] = []
         _folded_runs(yaml.compose(workflow.read_text(encoding="utf-8")), found)
         for line, command in found:

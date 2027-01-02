@@ -41,12 +41,12 @@ def test_broken_igraph_import_still_yields_file_communities(tmp_path, monkeypatc
     ``find_spec`` only proves the directory exists, so the availability flag is
     optimistic; the import is where a broken install actually fails.
     """
-    store = _seed(tmp_path)
     monkeypatch.setattr(communities, "ig", None)
     monkeypatch.setattr(communities, "IGRAPH_AVAILABLE", True)
     monkeypatch.setitem(sys.modules, "igraph", None)
 
-    result = communities.detect_communities(store)
+    with _seed(tmp_path) as store:
+        result = communities.detect_communities(store)
 
     assert result
     assert result[0]["description"].startswith("Directory-based community")
@@ -69,30 +69,30 @@ def test_any_import_failure_disables_the_engine(monkeypatch, failure):
 
 def test_edge_upsert_drops_the_bare_endpoint_context(tmp_path):
     """Resolution evidence is invalidated by the write that changes it."""
-    store = _seed(tmp_path)
-    store._bare_endpoint_context_cache = ({}, {}, {}, {})
+    with _seed(tmp_path) as store:
+        store._bare_endpoint_context_cache = ({}, {}, {}, {})
 
-    store.upsert_edge(
-        EdgeInfo(
-            kind="IMPORTS_FROM",
-            source=str(tmp_path / "pkg" / "b.py"),
-            target=str(tmp_path / "pkg" / "c.py"),
-            file_path=str(tmp_path / "pkg" / "b.py"),
-            line=1,
+        store.upsert_edge(
+            EdgeInfo(
+                kind="IMPORTS_FROM",
+                source=str(tmp_path / "pkg" / "b.py"),
+                target=str(tmp_path / "pkg" / "c.py"),
+                file_path=str(tmp_path / "pkg" / "b.py"),
+                line=1,
+            )
         )
-    )
 
-    assert store._bare_endpoint_context_cache is None
+        assert store._bare_endpoint_context_cache is None
 
 
 def test_rollback_drops_the_bare_endpoint_context(tmp_path):
     """A rolled-back write must not leave its context behind."""
-    store = _seed(tmp_path)
-    store._bare_endpoint_context_cache = ({}, {}, {}, {})
+    with _seed(tmp_path) as store:
+        store._bare_endpoint_context_cache = ({}, {}, {}, {})
 
-    store.rollback()
+        store.rollback()
 
-    assert store._bare_endpoint_context_cache is None
+        assert store._bare_endpoint_context_cache is None
 
 
 def test_prewarm_skips_languages_without_a_bundled_grammar(monkeypatch):

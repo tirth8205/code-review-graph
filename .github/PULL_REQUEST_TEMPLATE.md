@@ -15,6 +15,11 @@ Closes #
 
 <!-- What does this PR change, and why is the change needed? -->
 
+- Rule this protects: <!-- in one line, e.g. "`update` gives the same graph as `build`" -->
+- Test that failed before the fix: <!-- its name, or "not a bug fix" -->
+- Generated files edited by hand: none <!-- change the source and run its script -->
+- AI help: <!-- which tool and for what, or "none" -->
+
 ## How it was tested
 
 <!-- Paste the exact commands you ran and summarise their results. Typical commands
@@ -22,7 +27,7 @@ Closes #
 
 ```bash
 uv run pytest tests/ --tb=short -q
-uv run ruff check code_review_graph/
+uv run ruff check code_review_graph/ tests/ scripts/
 uv run mypy code_review_graph/ --ignore-missing-imports --no-strict-optional
 ```
 
@@ -32,7 +37,7 @@ uv run mypy code_review_graph/ --ignore-missing-imports --no-strict-optional
 
 - [ ] Tests added for new functionality
 - [ ] All tests pass: `uv run pytest tests/ --tb=short -q`
-- [ ] Linting passes: `uv run ruff check code_review_graph/`
+- [ ] Linting passes: `uv run ruff check code_review_graph/ tests/ scripts/`
 - [ ] Type checking passes: `uv run mypy code_review_graph/ --ignore-missing-imports --no-strict-optional`
 - [ ] Lines are at most 100 characters
 - [ ] Docs updated where behaviour changed (README, `docs/`, docstrings)

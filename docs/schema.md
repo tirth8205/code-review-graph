@@ -403,7 +403,7 @@ CREATE TABLE embeddings (
 | `verified_file_count` | Builds; how many files a complete graph holds (`0` until checked) |
 | `intentionally_incomplete` | `forget` sets `1`; a full build sets `0` |
 | `symlink_followed_files`, `symlink_followed_dirs` | Builds that follow symlinked folders (`--follow-symlinks` or `CRG_FOLLOW_SYMLINKS`): files and outside folders reached through a link |
-| `dependents_reparse_pending` | Incremental updates; importers whose re-parse failed, to retry. A full build clears it |
+| `dependents_reparse_pending` | Incremental updates; files for the next update to read again: importers whose re-parse failed, and every file an update that stopped half way had to read. A full build clears it |
 | `removed_files` | Incremental updates; files they dropped, added again if they come back unchanged. A file leaves once a diff would show its return or, without Git, if it is still gone at the next update. A full build clears it |
 | `removed_files_kept_out`, `removed_files_rules` | Incremental updates; the dropped files that an ignore rule or a missing parser keeps out, and a hash of those rules. The files are checked again only when the hash changes. A full build clears the files |
 | `js_import_settings` | Builds and updates; the parts of each `tsconfig.json`, `jsconfig.json`, `package.json` and `pnpm-workspace.yaml` that steer imports, and of each file a `tsconfig.json` extends, as last seen. An update re-parses importers only when these change. A full build starts it again |

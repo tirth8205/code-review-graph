@@ -68,6 +68,7 @@ CODEBUDDY.md
 htmlcov/
 .coverage
 .coverage.*
+coverage.xml
 
 # pytest
 .pytest_cache/

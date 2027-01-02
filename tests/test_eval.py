@@ -411,8 +411,9 @@ def test_benchmark_review_workflow():
         assert len(result["calls"]) == 2
         assert result["calls"][0]["tool"] == "get_minimal_context"
         assert result["calls"][1]["tool"] == "detect_changes_minimal"
-        for call in result["calls"]:
-            assert call["tokens"] >= 0
+        tokens = [call["tokens"] for call in result["calls"]]
+        assert min(tokens) > 0
+        assert result["total_tokens"] == sum(tokens)
 
 
 def test_run_all_benchmarks():
@@ -478,11 +479,11 @@ def test_run_all_benchmarks():
             "review", "architecture", "debug", "onboard", "pre_merge",
         }
 
-        # Each successful result should have total_tokens
         for r in results:
-            if "error" not in r:
-                assert r["total_tokens"] >= 0
-                assert "calls" in r
+            assert "error" not in r, r
+            tokens = [call["tokens"] for call in r["calls"]]
+            assert min(tokens) > 0
+            assert r["total_tokens"] == sum(tokens)
 
 
 # --- Failure-inflation regression tests + agent_baseline + co-change mode ---

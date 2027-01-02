@@ -1,5 +1,6 @@
 """Tests for community/cluster detection."""
 
+import importlib
 import tempfile
 from pathlib import Path
 
@@ -159,11 +160,17 @@ class TestCommunities:
         ))
         self.store.commit()
 
-    def test_detect_communities_returns_list(self):
-        """detect_communities returns a list."""
+    def test_detect_communities_without_igraph_groups_by_file(self, monkeypatch):
+        """Without igraph, each file's functions are one community."""
+        monkeypatch.setattr(communities_module, "IGRAPH_AVAILABLE", False)
         self._seed_two_clusters()
+
         result = detect_communities(self.store, min_size=2)
-        assert isinstance(result, list)
+
+        assert {comm["name"]: set(comm["members"]) for comm in result} == {
+            "auth-login": {"auth.py::login", "auth.py::logout", "auth.py::check_token"},
+            "db-connect": {"db.py::connect", "db.py::query", "db.py::close"},
+        }
 
     @pytest.mark.skipif(not IGRAPH_AVAILABLE, reason="igraph not installed")
     def test_detect_finds_clusters(self):
@@ -570,9 +577,14 @@ class TestCommunities:
         result = detect_communities(self.store, min_size=2)
         assert result == []
 
-    def test_igraph_available_is_bool(self):
-        """IGRAPH_AVAILABLE is a boolean."""
-        assert isinstance(IGRAPH_AVAILABLE, bool)
+    def test_igraph_flag_says_whether_igraph_imports(self):
+        """IGRAPH_AVAILABLE is read without the import, and must agree with it."""
+        try:
+            importlib.import_module("igraph")
+        except ImportError:
+            assert IGRAPH_AVAILABLE is False
+        else:
+            assert IGRAPH_AVAILABLE is True
 
     def _seed_sparse_graph_for_fallback(self):
         """Prepare a sparse graph containing only CONTAINS edges."""
@@ -707,7 +719,9 @@ class TestCommunities:
         count = incremental_detect_communities(
             self.store, ["auth.py"], repo_root=tmp_path, force=True,
         )
-        assert count >= 0
+        assert count == 1
+        [community] = get_communities(self.store)
+        assert set(community["members"]) == {f"{abs_auth}::login", f"{abs_auth}::logout"}
 
     def test_incremental_detect_redetects_reparsed_file_with_unassigned_nodes(self):
         """Reparsed nodes need community assignment after file replacement."""
