@@ -17,11 +17,12 @@ an expected failure for ten platforms. These run in the default suite.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from code_review_graph import install_manifest, install_plan
+from code_review_graph import install_manifest, install_plan, uninstall
 from tests.test_platform_lifecycle import (
     ENTRY_NAME,
     EXPECTATIONS,
@@ -55,7 +56,7 @@ def _empty_text(expect: PlatformExpectation, index: int) -> str:
 
 
 def test_every_platform_and_format_is_covered():
-    assert len(PLATFORM_KEYS) == len(EXPECTATIONS) >= 18
+    assert len(PLATFORM_KEYS) == len(EXPECTATIONS) == 18
     assert {expect.fmt for expect in EXPECTATIONS.values()} == set(EMPTY_BY_FORMAT)
     assert len(EMPTY_CASES) == sum(
         len(EMPTY_BY_FORMAT[expect.fmt]) for expect in EXPECTATIONS.values()
@@ -172,13 +173,76 @@ def test_the_record_names_what_install_created_and_not_what_it_changed(
     assert str(mine) not in created
 
 
-def test_a_second_install_keeps_the_file_on_the_created_list(sandbox: Sandbox):  # noqa: F811
-    run_install(sandbox, "qwen")
+@pytest.mark.parametrize("key", PLATFORM_KEYS)
+def test_a_second_install_keeps_the_file_on_the_created_list(
+    sandbox: Sandbox, key: str  # noqa: F811
+):
+    """A second install changes nothing, so the file is still install's."""
+    before = snapshot(sandbox)
+    config = sandbox.config_path(key)
+    run_install(sandbox, key)
     first = install_manifest.created_paths(sandbox.repo)
-    run_install(sandbox, "qwen")
+    assert str(config) in first
+
+    run_install(sandbox, key)
+
     assert install_manifest.created_paths(sandbox.repo) == first
     run_uninstall(sandbox)
-    assert not (sandbox.home / ".qwen" / "settings.json").exists()
+    assert not config.exists()
+    assert set(snapshot(sandbox)) - set(before) == set()
+
+
+def _put_users_file_in_place(config: Path, key: str, how: str) -> str:
+    """Put the user's own empty config where install's was; return its text."""
+    mine = _empty_text(EXPECTATIONS[key], -1)
+    if how == "deleted first":
+        config.unlink()
+    config.write_text(mine, encoding="utf-8")
+    return mine
+
+
+@pytest.mark.parametrize("how", ["deleted first", "written over"])
+@pytest.mark.parametrize("key", PLATFORM_KEYS)
+def test_uninstall_keeps_the_users_file_put_where_install_made_one(
+    sandbox: Sandbox, key: str, how: str  # noqa: F811
+):
+    """The record named the path as created, but the file there is the user's now.
+
+    The second install finds a file it did not leave and has to change it, so
+    it takes the path off the record's created lists.
+    """
+    config = sandbox.config_path(key)
+    run_install(sandbox, key)
+    assert str(config) in install_manifest.created_paths(sandbox.repo)
+    _put_users_file_in_place(config, key, how)
+
+    run_install(sandbox, key)
+
+    assert ENTRY_NAME in config.read_text(encoding="utf-8")
+    assert str(config) not in install_manifest.created_paths(sandbox.repo)
+    report = run_uninstall(sandbox)
+    assert config.is_file(), f"{key}: uninstall deleted a config file the user made"
+    assert ENTRY_NAME not in config.read_text(encoding="utf-8")
+    assert report.errors == []
+    assert not any(line.startswith(f"{config} (remove file") for line in report.removed_paths)
+
+
+@pytest.mark.parametrize("key", PLATFORM_KEYS)
+def test_uninstall_keeps_the_users_file_made_after_a_kept_record(
+    sandbox: Sandbox, key: str  # noqa: F811
+):
+    """``--keep-user-configs --keep-data`` keeps the record, which names the home file."""
+    config = sandbox.config_path(key)
+    run_install(sandbox, key)
+    run_uninstall(sandbox, keep_user_configs=True, keep_data=True)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(_empty_text(EXPECTATIONS[key], -1), encoding="utf-8")
+
+    run_install(sandbox, key)
+    run_uninstall(sandbox)
+
+    assert config.is_file(), f"{key}: uninstall deleted a config file the user made"
+    assert ENTRY_NAME not in config.read_text(encoding="utf-8")
 
 
 def test_keep_data_drops_the_removed_home_file_from_the_record(sandbox: Sandbox):  # noqa: F811
@@ -195,8 +259,46 @@ def test_keep_data_drops_the_removed_home_file_from_the_record(sandbox: Sandbox)
 def test_plan_created_lists_new_files_only(tmp_path: Path):
     old = tmp_path / "old.json"
     old.write_text("{}", encoding="utf-8")
+    same = tmp_path / "same.json"
+    same.write_text("{}", encoding="utf-8")
+    gone = tmp_path / "gone.json"
+    gone.write_text("{}", encoding="utf-8")
     with install_plan.planning() as plan:
         install_plan.write_text(old, '{"a": 1}')
+        install_plan.write_text(same, "{}")
+        install_plan.unlink(gone)
         install_plan.write_text(tmp_path / "new.json", "{}")
         assert plan.created() == [tmp_path / "new.json"]
-        assert sorted(plan.written()) == [tmp_path / "new.json", old]
+        assert sorted(plan.written()) == [tmp_path / "new.json", old, same]
+        assert sorted(plan.changed_existing()) == [gone, old]
+
+
+def test_a_record_this_version_does_not_read_names_nothing_as_created(tmp_path: Path):
+    record = install_manifest.manifest_path(tmp_path)
+    record.parent.mkdir()
+    lists = {"files": ["a.json"], "created": ["a.json"], "created_outside": ["/x/b.json"]}
+    record.write_text(json.dumps({"version": 1, **lists}), encoding="utf-8")
+    assert install_manifest.created_paths(tmp_path) == {
+        str(tmp_path / "a.json"), os.path.abspath("/x/b.json"),
+    }
+
+    for text in (json.dumps({"version": 99, **lists}), json.dumps([lists]), "{"):
+        record.write_text(text, encoding="utf-8")
+        assert install_manifest.created_paths(tmp_path) == frozenset()
+
+
+def test_text_that_does_not_parse_is_not_empty():
+    assert uninstall._nothing_left(Path("config.yaml"), "mcp_servers:\n") is True
+    assert uninstall._nothing_left(Path("config.yaml"), "mcp_servers: [1\n") is False
+    assert uninstall._nothing_left(Path("config.toml"), "[mcp_servers]\n") is True
+    assert uninstall._nothing_left(Path("config.toml"), "[mcp_servers\n") is False
+    assert uninstall._nothing_left(Path("mcp.json"), '{"mcpServers": {}}') is True
+    assert uninstall._nothing_left(Path("mcp.json"), '{"mcpServers": {}') is False
+
+
+def test_a_setting_install_writes_is_ours_only_with_the_value_install_gives_it():
+    ours = {"version": 1}
+    path = Path("hooks.json")
+    assert uninstall._nothing_left(path, '{"version": 1, "hooks": {}}', ours) is True
+    assert uninstall._nothing_left(path, '{"version": 2, "hooks": {}}', ours) is False
+    assert uninstall._nothing_left(path, '{"version": 1, "hooks": {}}') is False

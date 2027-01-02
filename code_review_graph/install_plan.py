@@ -225,6 +225,14 @@ class Plan:
             if entry.after is not None and entry.before is None and entry.link is None
         ]
 
+    def changed_existing(self) -> list[Path]:
+        """Return every file that was there before and that the plan changes or removes."""
+        return [
+            entry.path
+            for entry in self._files.values()
+            if entry.before is not None and entry.after != entry.before
+        ]
+
     def checkpoint(self) -> dict[Path, tuple[bytes | None, int | None]]:
         """Return the plan as it stands, for :meth:`changes_since` and :meth:`rollback`."""
         return {key: (entry.after, entry.mode) for key, entry in self._files.items()}

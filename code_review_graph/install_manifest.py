@@ -6,15 +6,18 @@
      "created": ["<repo-relative POSIX path>", ...],
      "created_outside": ["<absolute path>", ...]}
 
-Each install merges the files it writes into the record and never drops one,
+Each install merges the files it writes into ``files`` and never drops one,
 so a reinstall that finds a file already up to date keeps it listed.
 
 ``created`` names the listed files that were not there before install wrote
 them. ``created_outside`` names the files install made outside the
 repository, such as ``~/.qwen/settings.json``. ``uninstall`` removes a file
 that holds nothing once its entries are gone only when one of these two lists
-names it: a file the user made, even an empty one, is never on them. A record
-from a release that did not write these lists names no file as created.
+names it: a file the user made, even an empty one, is never on them. A later
+install that finds such a file there and has to change it takes it off both
+lists, as it is no longer what install left: the user may have deleted that
+file and put their own in its place. A record from a release that did not
+write these lists names no file as created.
 ``uninstall`` drops each path it removes or cleans, and deletes the record
 when it is empty. Build and change discovery leave out a listed path that git
 does not track, so ``.mcp.json``, ``.claude/settings.json`` and the other
@@ -170,8 +173,9 @@ def _outside(repo_root: Path, paths: Iterable[Path]) -> list[str]:
 def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
     """Add the updated record to ``plan``, listing every file the plan writes.
 
-    The files already listed stay listed. Nothing is planned when the record
-    would not change, so a reinstall that writes nothing writes no record.
+    The files already listed stay listed. A file named as created stays so
+    unless this plan changes it. Nothing is planned when the record would not
+    change, so a reinstall that writes nothing writes no record.
     """
     written = relative_paths(repo_root, plan.written())
     existing = read(repo_root)
@@ -179,9 +183,20 @@ def plan_record(repo_root: Path, plan: install_plan.Plan) -> None:
     path = manifest_path(repo_root)
     # A file in .git or the data folder is on neither list.
     new = plan.created()
+    # A file that was already there and that this install has to change is
+    # not as install left it, so it may be one the user made. It comes off
+    # both lists, and uninstall then never removes it.
+    changed = plan.changed_existing()
+    changed_outside = set(_outside(repo_root, changed))
     old_created, old_outside = _read_created(repo_root)
-    created = sorted(set(old_created) | set(relative_paths(repo_root, new)))
-    outside = sorted(set(old_outside) | set(_outside(repo_root, new)))
+    created = sorted(
+        (set(old_created) - set(relative_paths(repo_root, changed)))
+        | set(relative_paths(repo_root, new))
+    )
+    outside = sorted(
+        {item for item in old_outside if os.path.abspath(item) not in changed_outside}
+        | set(_outside(repo_root, new))
+    )
     unchanged = (
         merged == sorted(set(existing))
         and created == sorted(set(old_created))

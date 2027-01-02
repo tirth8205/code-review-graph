@@ -439,7 +439,9 @@ query ran, as before.
   that holds no setting and no comment once our entries are gone, such as
   `{"mcpServers": {}}`, is removed with the empty folders `install` made,
   not left behind (in the repository, only while Git does not track it). A
-  config file you made yourself is never removed, even an empty one.
+  config file you made yourself is never removed, even an empty one. A later
+  `install` that finds a file there and has to change it no longer counts it
+  as created, as it may be one you put in its place.
 - `doctor` changes nothing. It checks every `code-review-graph` on PATH and its
   version, the version each MCP entry in this repository's config files runs
   (read from a `uvx` pin or `uv tool list`, never by starting `uvx`), the
