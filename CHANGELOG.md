@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- In C#, TypeScript and JavaScript, `this.output.Write()` now goes by the
+  type of the field `output`, even where a parameter or a local of the same
+  name hides it. It was linked to the parameter's or local's class. The next
+  `update` reads every file again to fix links in a graph you already have.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`

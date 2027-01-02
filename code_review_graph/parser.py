@@ -9904,7 +9904,7 @@ class CodeParser:
                 if receiver and method:
                     # ``this.field`` is the field even where a parameter or a
                     # local of that name hides it.
-                    this_field = language == "java" and self._java_this_field_call(node)
+                    this_field = self._this_field_call(node, language)
                     type_name = (
                         class_fields.get(receiver) if this_field else bindings.get(receiver)
                     )
@@ -20896,6 +20896,26 @@ class CodeParser:
             return False
         owner = receiver.child_by_field_name("object")
         return owner is not None and owner.type == "this"
+
+    @classmethod
+    def _this_field_call(cls, node, language: str) -> bool:
+        """Whether a Java, C#, JavaScript or TypeScript call is on ``this.field``."""
+        if language == "java":
+            return cls._java_this_field_call(node)
+        if language == "csharp":
+            member_type, object_field = "member_access_expression", "expression"
+        elif language in ("javascript", "typescript", "tsx"):
+            member_type, object_field = "member_expression", "object"
+        else:
+            return False
+        callee = node.child_by_field_name("function")
+        if callee is None or callee.type != member_type:
+            return False
+        receiver = callee.child_by_field_name(object_field)
+        if receiver is None or receiver.type != member_type:
+            return False
+        owner = receiver.child_by_field_name(object_field)
+        return owner is not None and owner.type in ("this", "this_expression")
 
     @classmethod
     def _java_expression_receiver(cls, node) -> bool:
