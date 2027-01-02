@@ -31,6 +31,7 @@ from .constants import (
     CALLER_TEST_ROUTE_DEPTH,
     CALLER_TEST_ROUTE_MAX_CALLERS,
     CLAIMED_ENDPOINT_KEY,
+    CPP_RECEIVER_TARGET_KEY,
     IMPACT_DEFAULT_EDGE_DIRECTION,
     IMPACT_DEFAULT_EDGE_WEIGHT,
     IMPACT_DEPTH_DECAY,
@@ -4175,12 +4176,91 @@ class GraphStore:
                     split[resolution] += count
         return split
 
+    def _cpp_bases_by_class(self) -> dict[str, set[str]]:
+        """The bases each C++ class lists, by class name.
+
+        A class node carries the classes around it but not its namespace, so
+        two classes can share a name. They count only when they agree.
+        """
+        by_class: dict[str, dict[str, set[str]]] = {}
+        for row in self._conn.execute(
+            "SELECT n.qualified_name, n.file_path, e.target_qualified "
+            "FROM nodes n LEFT JOIN edges e "
+            "ON e.source_qualified = n.qualified_name AND e.kind = 'INHERITS' "
+            "WHERE n.kind = 'Class' AND n.language = 'cpp'",
+        ):
+            qualified = row["qualified_name"]
+            name = qualified.removeprefix(f"{row['file_path']}::")
+            bases = by_class.setdefault(name, {}).setdefault(qualified, set())
+            if row["target_qualified"]:
+                bases.add(row["target_qualified"].split("<", 1)[0].replace("::", "."))
+        agreed: dict[str, set[str]] = {}
+        for name, classes in by_class.items():
+            first, *others = classes.values()
+            if first and all(other == first for other in others):
+                agreed[name] = first
+        return agreed
+
+    @staticmethod
+    def _cpp_inherited_methods(
+        scopes: list[str],
+        bases_by_class: dict[str, set[str]],
+        methods: list[sqlite3.Row],
+    ) -> list[str]:
+        """The *methods* declared nearest above the first known class of *scopes*.
+
+        A base is looked up from the class's own scope outwards, as C++ does.
+        """
+        declared: dict[str, list[str]] = {}
+        for method in methods:
+            if method["parent_name"]:
+                declared.setdefault(method["parent_name"], []).append(
+                    method["qualified_name"],
+                )
+        if not declared:
+            return []
+
+        def bases_of(scope: str) -> set[str]:
+            """``app.Job`` is the class ``Job`` in the namespace ``app``."""
+            while scope not in bases_by_class:
+                _, dot, scope = scope.partition(".")
+                if not dot:
+                    return set()
+            return bases_by_class[scope]
+
+        level = [scope for scope in scopes if bases_of(scope)][:1]
+        seen = set(level)
+        while level:
+            above: list[str] = []
+            for scope in level:
+                for base in sorted(bases_of(scope)):
+                    outer = scope
+                    while True:
+                        outer = outer.rpartition(".")[0]
+                        path = f"{outer}.{base}" if outer else base
+                        if not outer or path in declared:
+                            break
+                    if path not in declared:
+                        # Declares no such method; its own bases may.
+                        outer = scope.rpartition(".")[0]
+                        path = f"{outer}.{base}" if outer else base
+                    if path not in seen:
+                        seen.add(path)
+                        above.append(path)
+            found = [name for path in above for name in declared.get(path, ())]
+            if found:
+                return found
+            level = above
+        return []
+
     def resolve_cpp_scoped_call_targets(self) -> int:
         """Resolve cross-file C++ ``Scope::call`` targets by stable scope identity.
 
         An explicit C++ scope is stronger evidence than a globally unique bare
         name. Resolve it when exactly one signature-bearing node matches; keep
         overload sets explicit and bounded when more than one node matches.
+        A call on a variable whose class the parser read (``job.run()`` on a
+        ``Job&``) is looked up the same way, then in the class's bases.
         """
         rows = self._conn.execute(
             "SELECT e.id, e.source_qualified, e.target_qualified, e.file_path, "
@@ -4190,7 +4270,8 @@ class GraphStore:
             "LEFT JOIN nodes t ON t.qualified_name = e.target_qualified "
             "WHERE e.kind = 'CALLS' AND s.language = 'cpp' "
             "AND ((t.id IS NULL AND e.target_qualified LIKE '%::%') "
-            "OR e.extra LIKE '%\"cpp_scoped_target\"%')",
+            "OR e.extra LIKE '%\"cpp_scoped_target\"%' "
+            f"OR e.extra LIKE '%\"{CPP_RECEIVER_TARGET_KEY}\"%')",
         ).fetchall()
         if not rows:
             return 0
@@ -4202,6 +4283,7 @@ class GraphStore:
             "ORDER BY qualified_name",
         ).fetchall():
             candidates_by_name.setdefault(candidate["name"], []).append(candidate)
+        bases_by_class = self._cpp_bases_by_class()
 
         resolved = 0
         # Collect every mutation and apply them in one transaction at the end
@@ -4262,7 +4344,13 @@ class GraphStore:
             previous_extra = dict(extra)
 
             original_target = extra.get("cpp_scoped_target")
-            target = (
+            receiver_target = extra.get(CPP_RECEIVER_TARGET_KEY)
+            if not isinstance(receiver_target, str):
+                receiver_target = None
+            elif original_target is None and edge["target_id"] is not None:
+                # The class is in the caller's own file: the parser bound it.
+                continue
+            target = receiver_target or (
                 original_target
                 if isinstance(original_target, str)
                 else edge["target_qualified"]
@@ -4295,6 +4383,20 @@ class GraphStore:
                 ]
                 if candidates:
                     break
+
+            # What an edge with no single definition names: the scope the
+            # source wrote, or the plain method name when it wrote a variable.
+            unbound = target
+            if receiver_target is not None:
+                unbound = bare_name
+                if not candidates:
+                    candidates = self._cpp_inherited_methods(
+                        preferred_scopes, bases_by_class,
+                        candidates_by_name.get(bare_name, []),
+                    )
+                if not candidates and original_target is None:
+                    # Never bound: what the parser wrote still stands.
+                    continue
 
             if len(candidates) == 1:
                 extra["cpp_scoped_target"] = target
@@ -4334,10 +4436,10 @@ class GraphStore:
                     "ambiguous_targets_truncated": len(candidates) > 20,
                 })
                 serialized_extra = json.dumps(extra, sort_keys=True)
-                if edge["target_qualified"] != target or previous_extra != extra:
-                    call_updates.append((target, serialized_extra, edge["id"]))
+                if edge["target_qualified"] != unbound or previous_extra != extra:
+                    call_updates.append((unbound, serialized_extra, edge["id"]))
                 sync_tested_by(
-                    edge, target, target, extra, serialized_extra,
+                    edge, target, unbound, extra, serialized_extra,
                 )
             else:
                 extra["cpp_scoped_target"] = target
@@ -4353,10 +4455,10 @@ class GraphStore:
                     "unresolved_targets_truncated": False,
                 })
                 serialized_extra = json.dumps(extra, sort_keys=True)
-                if edge["target_qualified"] != target or previous_extra != extra:
-                    call_updates.append((target, serialized_extra, edge["id"]))
+                if edge["target_qualified"] != unbound or previous_extra != extra:
+                    call_updates.append((unbound, serialized_extra, edge["id"]))
                 sync_tested_by(
-                    edge, target, target, extra, serialized_extra,
+                    edge, target, unbound, extra, serialized_extra,
                 )
 
         if call_updates or mirror_updates:
