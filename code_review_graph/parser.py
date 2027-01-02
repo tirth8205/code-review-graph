@@ -15830,6 +15830,7 @@ class CodeParser:
         Handles:
         - variable_declaration with require() -> IMPORTS_FROM edge
         - variable_declaration with function_definition -> named Function node
+        - assignment_statement with function_definition -> named Function node
         - function_declaration with dot/method name -> Function with table parent
         - top-level require() call -> IMPORTS_FROM edge
         """
@@ -15839,6 +15840,13 @@ class CodeParser:
                 child, source, language, file_path, nodes, edges,
                 enclosing_class, enclosing_func,
                 import_map, defined_names, _depth,
+            )
+
+        # --- assignment of a function to a field or an existing name ---
+        if node_type == "assignment_statement":
+            return self._handle_lua_assigned_function(
+                child, source, language, file_path, nodes, edges,
+                enclosing_class, import_map, defined_names, _depth,
             )
 
         # --- function_declaration with dot/method table name ---
@@ -15975,6 +15983,89 @@ class CodeParser:
                 return True
 
         return False
+
+    def _handle_lua_assigned_function(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """Handle a function assigned to a table field or an existing name.
+
+        ``M.setup = function(opts) ... end``  -> Function "setup", parent "M"
+        ``on_exit = function() ... end``      -> Function "on_exit"
+
+        These give the same node as ``function M.setup(opts)`` and
+        ``function on_exit()``. ``self.field`` belongs to the table whose
+        method is being read. A computed key (``M[key]``) has no name to
+        store, and an assignment to several targets is left alone: both
+        return False.
+        """
+        targets: list = []
+        values: list = []
+        for sub in child.children:
+            if sub.type == "variable_list":
+                targets = sub.named_children
+            elif sub.type == "expression_list":
+                values = sub.named_children
+        if len(targets) != 1 or len(values) != 1:
+            return False
+        target, func = targets[0], values[0]
+        if func.type != "function_definition":
+            return False
+
+        parent = enclosing_class
+        if target.type == "identifier":
+            name_node = target
+        elif target.type == "dot_index_expression":
+            name_node = target.child_by_field_name("field")
+            table = target.child_by_field_name("table")
+            if table is not None and table.type == "identifier":
+                table_name = table.text.decode("utf-8", errors="replace")
+                if table_name != "self" or not enclosing_class:
+                    parent = table_name
+        else:
+            return False
+        if name_node is None:
+            return False
+
+        name = name_node.text.decode("utf-8", errors="replace")
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=parent,
+            params=self._get_params(func, language, source),
+            is_test=is_test,
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=self._qualify(parent, file_path, None) if parent else file_path,
+            target=self._qualify(name, file_path, parent),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        # Recurse into the function body for calls
+        self._extract_from_tree(
+            func, source, language, file_path, nodes, edges,
+            enclosing_class=parent,
+            enclosing_func=name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
 
     def _handle_lua_table_function(
         self,

@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- A Lua or Luau function assigned to a field or a name, such as
+  `M.setup = function(opts) ... end`, is now in the graph, like
+  `function M.setup(opts)`. Calls in its body come from it, not from the file,
+  and calls to it link to it.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
