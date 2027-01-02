@@ -72,9 +72,11 @@ CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py
 
 Never edit a recorded file by hand. The same command records a new fixture; a folder
 under `tests/fixtures/golden/` is one small project and gets a recorded file of its own.
-The test also compares with the newest release tag: when a language's fixtures are the
-same as in that release but its rows are not, `PARSER_EPOCH` must be higher than it was
-there.
+The test also compares with the newest release tag, fixture by fixture: when a fixture
+is the same as in that release but its rows are not, `PARSER_EPOCH` must be higher than
+it was there. A fixture you add, change or remove in the same pull request does not
+excuse the others. One limit: a new file that an old fixture imports gives the old
+fixture other rows too, so give a new fixture a name that no old one imports.
 
 ## Linting and Type Checking
 

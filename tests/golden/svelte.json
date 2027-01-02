@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/svelte/Counter.svelte": {
    "sha256": "47782134d433d8792db2704f4e84f72a04aa5e9563ca4cc4e4a67f05f87b9ea8",

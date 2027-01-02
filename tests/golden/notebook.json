@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "sample_databricks_notebook.ipynb": {
    "sha256": "8accd0b88cc4762200b014bfeef5bf6e67b47b074fe0d5dba1a36e6f3d7949a2",

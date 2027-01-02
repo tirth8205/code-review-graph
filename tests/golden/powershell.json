@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/powershell/Disks.ps1": {
    "sha256": "78705d96a73bf901a6f523b0f0feedaf898d5a4db75b11023c206b60b93310f1",

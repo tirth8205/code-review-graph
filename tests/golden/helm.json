@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/helm/Chart.yaml": {
    "sha256": "f959f4ea285bde56f60c9b94aa371d97644f9042c93d70834263784dbacdd919",

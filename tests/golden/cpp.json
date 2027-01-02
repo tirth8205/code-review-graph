@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "cpp_qt_headers/MyWidget.cpp": {
    "sha256": "c70e3e9fa25c5dd2f7db34d37784e6f3640e8b07414ff831ac8748745b0b008e",

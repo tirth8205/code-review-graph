@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "sample.php": {
    "sha256": "44d755db240fa157398c8f98cec417b3b957c29aebb0f08070e009f06250f4b3",

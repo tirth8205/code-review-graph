@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/vbnet/Orders.vb": {
    "sha256": "b55985711758b1645781f105d75cef52aa3ccc7fbe0391b4cb8170d5942f5dc8",

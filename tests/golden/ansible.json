@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "playbooks/sample_ansible_playbook.yml": {
    "sha256": "42c764caa7c39d97b5630722eed39a96b946d6d3b14e4c2e54325ba4caeee5a7",

@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/dbt/dbt_project.yml": {
    "sha256": "f20bdeaf0d86b6b31d88dc41e396af60949f2bc130f322eee60d7e832f0240d6",

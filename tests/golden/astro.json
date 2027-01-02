@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/astro/Layout.astro": {
    "sha256": "539ec3930883b8f5a5b06caf2078ba9b08fd95e295cc93d2ba438f1344f35edc",

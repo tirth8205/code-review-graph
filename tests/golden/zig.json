@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "sample_zig.zig": {
    "sha256": "ef3914b426daeb1657cc1deba6d118894fa9bbc107986cb45a4acd67b6f177fa",

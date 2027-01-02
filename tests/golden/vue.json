@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "sample_vue.vue": {
    "sha256": "3d6c1286a3b85996c9d5ba08cdcc8095c87b04c4eca60df6e6af91e2965cdd1c",

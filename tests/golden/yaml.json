@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/yaml/compose.yaml": {
    "sha256": "2b47737d4a6eb23f43b7b0334abebfb4a0a3b8f607514e67a9786318826ba7dd",

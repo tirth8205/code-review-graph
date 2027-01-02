@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "KafkaPatterns.java": {
    "sha256": "99c7843757528cad5162c060c66e06b798e535379f704bb450081f9488601c84",

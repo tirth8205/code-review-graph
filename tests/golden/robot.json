@@ -1,5 +1,6 @@
 {
  "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "format": 1,
  "fixtures": {
   "golden/robot/login.robot": {
    "sha256": "b41c64bdd471a69c9dab02dd38c7b65fb6ea03ae02e5b9cb1e78426dbedf75dc",
