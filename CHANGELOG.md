@@ -392,6 +392,43 @@
   path, so a repo whose folder is gone no longer stays in the file. If the
   file can't be edited line by line, it is written out again and a warning
   says its comments are gone.
+- The GitHub Action's risk gate no longer lets through a report whose overall
+  risk score is not a number from 0 to 1. With `fail-on-risk: high` or
+  `critical`, a score of `NaN`, below 0 or missing used to pass, because it
+  is not above any level; the job now fails and the log says why. The
+  comment reads `Overall risk: unknown` and says this is not an all-clear,
+  where it could read `inf (CRITICAL)`. Without `fail-on-risk` the job still
+  passes.
+- `scripts/render_pr_comment.py` no longer stops with a traceback when a
+  score or a flow's criticality in the report is text or an object. That row
+  shows `?` (or `criticality n/a`) and the rest of the comment is written.
+  Token counts that are not numbers are left out.
+- A line number in the report that is text, such as `1 | x | 9`, can no
+  longer add columns to a table in the PR comment. Line numbers and flow
+  counts are escaped like every other cell.
+- `export --format neo4j` keeps one statement per line. A name or path
+  holding a newline, a carriage return or a tab was written as it was, so
+  its statement spilled over two lines; these are now written as `\n`, `\r`
+  and `\t`.
+- `export --format svg` gives the same file each time for the same graph. It
+  used to hold the date and ids that changed on every run.
+- `install` then `uninstall` no longer leaves an empty config file in the
+  home folder, such as `{"mcpServers": {}}` in `~/.qwen/settings.json`
+  (Codex, Cursor, Windsurf, Zed, Continue, Antigravity, Qwen Code, GitHub
+  Copilot CLI, Hermes Agent and DeepSeek Harness). `install` now records
+  each file it creates, and `uninstall` removes one only when that record
+  names it and no setting and no comment is left in it. A config file you
+  made yourself is never removed, even an empty one: an empty, untracked
+  `.mcp.json` of yours in the repository used to be deleted. An install made
+  by 2.4.0.1 or earlier has no such record, so its emptied files stay.
+- `build`, `update` and the rename preview now finish on a Perl file that
+  ends in a comment with no final line break. It used to run for ever. A C++
+  parameter with many `*` and a long row of `*` in a Robot Framework file no
+  longer take minutes, and a deeply nested HTML page is read in time in line
+  with its depth.
+- `update` now drops a file Git no longer tracks, as `build` does. After
+  `git rm --cached lib.py` and an ignore rule, `update` used to keep the
+  file in the graph.
 
 ### Security
 
@@ -416,6 +453,10 @@
   by a localhost one got through. A port written with digits that are not
   ASCII, such as `²`, is now refused, where it used to crash the check in
   `serve --http` and `visualize --serve`.
+- `serve --http` and `visualize --serve` refuse a `Host` or `Origin` whose
+  port is longer than five digits. A port of several thousand digits used to
+  crash the check: `serve --http` answered 500 and `visualize --serve`
+  dropped the connection.
 
 ### Internal
 
@@ -423,6 +464,9 @@
   no longer declared inside a namespace, which `global::` does not look in.
 - Windows CI now runs the C# namespace, dbt, multi-language and import tests.
   Their assertions use the graph's forward-slash paths on every platform.
+- Six bugs that were recorded only as expected failures in opt-in test
+  suites are fixed, and each now has a test in the default suite. The two
+  actions in `action.yml` are pinned to a full commit SHA.
 
 ## [2.4.0.1] - 2026-12-15
 
