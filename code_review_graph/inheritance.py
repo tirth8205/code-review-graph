@@ -12,7 +12,8 @@ This index answers both questions from the stored graph:
   files may each declare a ``Widget``.
 * A name in an ``extends`` clause, or a declared receiver type, means a class
   only when the file says which one: the same file, a file it imports, a Java
-  ``java_type`` or same-package class, or a PHP class in the same namespace.
+  ``java_type`` or same-package class, a PHP class in the same namespace, or a
+  Swift type in another file of the same target.
 * An inherited method is the nearest one up the superclass chain. Where a class
   has more than one parent that could hold code (Python), it must be the only
   declaration among all ancestors, so no lookup order can pick another. A
@@ -29,10 +30,10 @@ import sqlite3
 from typing import Optional
 
 #: Languages where a class has one superclass and its other parents are
-#: interfaces. A parent the graph cannot name is then taken to be an interface
-#: when another parent is a known class.
+#: interfaces (Swift: protocols). A parent the graph cannot name is then taken
+#: to be an interface when another parent is a known class.
 _SINGLE_SUPERCLASS = frozenset({
-    "java", "csharp", "typescript", "tsx", "javascript", "php",
+    "java", "csharp", "typescript", "tsx", "javascript", "php", "swift",
 })
 
 #: How far up a chain to walk before giving up.
@@ -51,6 +52,8 @@ def _is_interface(language: str, extra: dict) -> bool:
     """Does this Class node hold no code a subclass inherits through extends?"""
     if language == "java":
         return extra.get("java_kind") == "interface"
+    if language == "swift":
+        return extra.get("swift_kind") == "protocol"
     if language in ("typescript", "tsx"):
         return extra.get("typescript_kind") in (
             "interface_declaration", "type_alias_declaration",
@@ -66,6 +69,31 @@ def _strip_type(raw: str) -> str:
     for stop in ("<", "(", "["):
         text = text.split(stop, 1)[0]
     return text.strip()
+
+
+def _swift_module(file_path: str) -> str:
+    """The Swift target a file's path places it in, or ``""`` when unknown.
+
+    Swift needs no import for a type declared in another file of the same
+    target. SwiftPM keeps each target's sources in ``Sources/<Target>`` and
+    each test target's in ``Tests/<Target>``. Two different target
+    directories are two modules. Files outside that layout (a graph built on
+    a single target directory, or an Xcode project with its own groups) share
+    the empty module, so the graph built over them is treated as one module.
+    A file placed directly in ``Sources`` or ``Tests`` without a target
+    directory has no inferred target and also belongs to the empty module.
+    A test target stays a separate module from the source target it
+    exercises: this index does not map Swift ``import`` module names to a
+    target directory, so a type under ``Sources/<T>`` is not attributed to a
+    caller under ``Tests/<Other>`` by name alone.
+    The outermost ``Sources``/``Tests`` directory names the target; a
+    directory called ``Tests`` inside a target does not start another module.
+    """
+    parts = file_path.replace("\\", "/").split("/")
+    for index, part in enumerate(parts[:-2]):
+        if part in ("Sources", "Tests"):
+            return "/".join(parts[:index + 2])
+    return ""
 
 
 class InheritanceIndex:
@@ -92,6 +120,7 @@ class InheritanceIndex:
         self._by_name: dict[str, list[str]] = {}
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
+        self._swift_extensions: set[str] = set()
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,6 +133,8 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            if language == "swift" and extra.get("swift_kind") == "extension":
+                self._swift_extensions.add(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
@@ -188,13 +219,29 @@ class InheritanceIndex:
         name comes from outside the graph.
         """
         text = _strip_type(raw)
-        if language == "php":
+        if language == "swift":
+            # Swift names no namespace here: a module- or type-qualified name
+            # says nothing this index can check, and a bare same-named type is
+            # not evidence for it.
+            text = text.rstrip("?!")
+            if "." in text:
+                return None
+            absolute, namespace, name = False, "", text
+        elif language == "php":
             absolute = text.startswith("\\")
             namespace, _, name = text.strip("\\").rpartition("\\")
         else:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
         candidates = self._by_name.get(name, [])
+        if language == "swift":
+            # An extension is the same type as its declaration, not another
+            # declaration of it. A name seen only in extensions is declared
+            # outside the graph.
+            candidates = [
+                candidate for candidate in candidates
+                if candidate not in self._swift_extensions
+            ]
         if not candidates:
             return None
         if namespace:
@@ -243,6 +290,21 @@ class InheritanceIndex:
                     if self._php_namespaces.get(self._classes[c][1], set())
                     & namespaces
                 ])
+        if language == "swift":
+            # A type in another file of the same target needs no import.
+            module = _swift_module(context_file)
+            if not module and any(
+                _swift_module(self._classes[c][1]) for c in candidates
+            ):
+                # Mixed layout: some same-named types sit in known SwiftPM
+                # targets while this caller's target is unknown. An empty
+                # module is not evidence that one of them is this caller's:
+                # the call stays unresolved rather than guessed.
+                return None
+            return self._only([
+                c for c in candidates
+                if _swift_module(self._classes[c][1]) == module
+            ])
         return None
 
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:

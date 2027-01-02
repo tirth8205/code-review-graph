@@ -9740,13 +9740,14 @@ class CodeParser:
 
     _TYPED_CALL_LANGUAGES = frozenset({
         "python", "kotlin", "java", "javascript", "typescript", "tsx", "php",
-        "csharp",
+        "csharp", "swift",
     })
     # Languages whose declared receiver type is kept on the edge even when this
     # file cannot say where the type is declared: a Java class in the same
-    # package needs no import. The graph-wide resolver finds the class.
+    # package and a Swift type in the same target need no import. The
+    # graph-wide resolver finds the class.
     _UNRESOLVED_TYPE_LANGUAGES = frozenset({
-        "java", "kotlin", "javascript", "typescript", "tsx",
+        "java", "kotlin", "javascript", "typescript", "tsx", "swift",
     })
     _TRANSPARENT_TYPE_WRAPPERS = frozenset({"Annotated", "Optional", "Type", "type"})
     _NON_RECEIVER_TYPE_NAMES = frozenset({
@@ -9792,6 +9793,7 @@ class CodeParser:
             "tsx": {"statement_block"},
             "php": {"compound_statement"},
             "csharp": {"block"},
+            "swift": {"statements"},
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
@@ -10051,6 +10053,7 @@ class CodeParser:
             "typescript": {"required_parameter", "optional_parameter"},
             "tsx": {"required_parameter", "optional_parameter"},
             "csharp": {"parameter"},
+            "swift": {"parameter"},
         }.get(language, set())
 
         stop_types = set(self._function_types.get(language, []))
@@ -10066,7 +10069,9 @@ class CodeParser:
                 bindings.update(self._typed_bindings_from_node(node, language))
                 return
             # Function bodies cannot contain parameters of this function.
-            if node.type in ("block", "statement_block", "function_body"):
+            if node.type in ("block", "statement_block", "function_body") or (
+                language == "swift" and node.type == "statements"
+            ):
                 return
             for child in node.children:
                 visit(child, depth + 1)
@@ -10141,6 +10146,43 @@ class CodeParser:
                 None,
             )
             self._store_typed_binding(result, name_node, type_node)
+
+        elif language == "swift" and node.type == "parameter":
+            name_node = node.child_by_field_name("name")
+            type_node = next(
+                (
+                    child for child in node.named_children
+                    if child.type in ("user_type", "optional_type")
+                ),
+                None,
+            )
+            type_name = self._swift_type_name(type_node)
+            if name_node is not None and name_node.type == "simple_identifier" and type_name:
+                result[name_node.text.decode("utf-8", errors="replace")] = type_name
+
+        elif language == "swift" and node.type == "property_declaration":
+            pattern = node.child_by_field_name("name")
+            annotation = next(
+                (
+                    child for child in node.named_children
+                    if child.type == "type_annotation"
+                ),
+                None,
+            )
+            identifier = (
+                next(
+                    (
+                        child for child in pattern.named_children
+                        if child.type == "simple_identifier"
+                    ),
+                    None,
+                )
+                if pattern is not None and len(pattern.named_children) == 1
+                else None
+            )
+            type_name = self._swift_type_name(annotation)
+            if identifier is not None and type_name:
+                result[identifier.text.decode("utf-8", errors="replace")] = type_name
 
         elif language == "java" and node.type in (
             "formal_parameter", "spread_parameter",
@@ -10284,6 +10326,31 @@ class CodeParser:
                     result[name] = _PhpContainerBinding(looked_up)
 
         return result
+
+    @classmethod
+    def _swift_type_name(cls, type_node) -> str:
+        """The type a Swift parameter or property annotation names, if simple.
+
+        Accepts a ``user_type``, an ``optional_type`` or a ``type_annotation``
+        wrapper around either; wrappers are unwrapped here so callers can pass
+        the node the grammar gives them.
+
+        ``Img`` and ``Img?`` name ``Img``. A qualified name such as
+        ``Other.Img``, a collection such as ``[Img]``, or an inferred type
+        names no receiver class this file can attribute: the call stays bare.
+        """
+        if type_node is None:
+            return ""
+        if type_node.type == "type_annotation":
+            type_node = type_node.child_by_field_name("name")
+        while type_node is not None and type_node.type == "optional_type":
+            type_node = type_node.child_by_field_name("wrapped")
+        if type_node is None or type_node.type != "user_type":
+            return ""
+        annotation = type_node.text.decode("utf-8", errors="replace")
+        if "." in annotation:
+            return ""
+        return cls._base_type_name(annotation) or ""
 
     @staticmethod
     def _php_assigned_variables(node) -> set[str]:
@@ -19199,6 +19266,24 @@ class CodeParser:
                 and child.children
                 else None
             )
+            swift_self_call = False
+            if (
+                swift_callee is not None
+                and swift_callee.type == "navigation_expression"
+            ):
+                swift_target = swift_callee.child_by_field_name("target")
+                swift_suffixes = [
+                    part for part in swift_callee.children
+                    if part.type == "navigation_suffix"
+                ]
+                swift_self_call = (
+                    len(swift_suffixes) == 1
+                    and swift_target is not None
+                    and (
+                        swift_target.type == "self_expression"
+                        or swift_target.text in (b"self", b"Self")
+                    )
+                )
             if enclosing_class and (
                 (language == "java" and child.type == "method_invocation"
                  and child.child_by_field_name("object") is None)
@@ -19256,6 +19341,18 @@ class CodeParser:
                     # The same, for a Java test, where a wrong match is a false
                     # claim of coverage. Production calls keep their old path.
                     call_extra["receiver_form"] = "expression"
+                elif (
+                    method_name
+                    and language == "swift"
+                    and not swift_self_call
+                ):
+                    # A receiver that is not a plain name (``factory().save()``
+                    # or ``image.wrapper.save()``) is still a member call. Mark
+                    # it so the bare-call resolvers do not bind it to a
+                    # same-named method; ``self.flush()`` keeps the unqualified
+                    # path.
+                    call_extra["receiver_form"] = "expression"
+                    call_extra["receiver_binding"] = "unknown"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
 
@@ -19619,6 +19716,44 @@ class CodeParser:
             callee = node.children[0]
         if callee is None:
             return None, None
+
+        if language == "swift" and callee.type == "navigation_expression":
+            # ``image.save()`` names its receiver; ``self.flush()`` keeps the
+            # unqualified-method path, and a chained or constructed receiver
+            # keeps only the method name.
+            target = callee.child_by_field_name("target")
+            suffixed = [
+                child for child in callee.children
+                if child.type == "navigation_suffix"
+                and any(part.type == "simple_identifier" for part in child.children)
+            ]
+            if not suffixed:
+                return None, None
+            method = next(
+                (
+                    part.text.decode("utf-8", errors="replace")
+                    for part in suffixed[-1].children
+                    if part.type == "simple_identifier"
+                ),
+                None,
+            )
+            if method is None:
+                return None, None
+            if len(suffixed) != 1:
+                # A chain with more than one named member (``a.b.c()``) does
+                # not name one simple receiver here; keep its method name for
+                # the ordinary call path but attach no typed receiver.
+                return None, method
+            receiver = (
+                target.text.decode("utf-8", errors="replace")
+                if (
+                    target is not None
+                    and target.type == "simple_identifier"
+                    and target.text not in (b"self", b"Self")
+                )
+                else None
+            )
+            return receiver, method
 
         if language == "kotlin" and callee.type == "navigation_expression":
             receiver = next(
