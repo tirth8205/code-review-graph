@@ -8698,7 +8698,7 @@ class CodeParser:
                 config = _yaml.safe_load(project_file.read_text(encoding="utf-8"))
                 if isinstance(config, dict):
                     configured_paths = config.get("model-paths", ["models"])
-            except (OSError, _yaml.YAMLError):
+            except (OSError, UnicodeDecodeError, _yaml.YAMLError):
                 configured_paths = ["models"]
 
         if isinstance(configured_paths, str):
@@ -8706,11 +8706,16 @@ class CodeParser:
         if not isinstance(configured_paths, list):
             configured_paths = ["models"]
 
-        model_paths = tuple(
-            (project_file.parent / configured_path).resolve()
-            for configured_path in configured_paths
-            if isinstance(configured_path, str) and configured_path
-        )
+        # An invalid path must not prevent indexing the other model roots.
+        roots = []
+        for entry in configured_paths:
+            if not isinstance(entry, str) or not entry or "\0" in entry:
+                continue
+            try:
+                roots.append((project_file.parent / entry).resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+        model_paths = tuple(roots)
         self._dbt_model_paths_cache[project_file] = model_paths
         return model_paths
 
