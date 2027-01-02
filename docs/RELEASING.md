@@ -9,7 +9,9 @@ release/vX.Y.Z --PR--> staging --PR--> testing --PR--> main --tag vX.Y.Z--> GitH
 ```
 
 Nothing is ever released from `staging` or `testing`. `publish.yml` stops
-before it builds anything if the tagged commit is not on `main`.
+before it builds anything if the tagged commit is not on `main`, if the tag is
+not the version in `pyproject.toml`, or if the promotion gate did not pass for
+that code (step 5).
 
 ## Release rhythm
 
@@ -101,7 +103,13 @@ uv run --python 3.13 python -m pytest tests/test_packaging.py -m packaging
    the promotion gate.
 3. Read the promotion gate's verdict. Then open the promotion PR into `main`
    (`gh pr create --base main --head testing`) and merge it yourself with a merge
-   commit.
+   commit. Wait for the gate to pass first: `publish.yml` refuses a release
+   whose code it did not pass.
+
+The `Promote` workflow (Actions tab, "Run workflow") opens either promotion PR
+for you. Its text ends with a QA note: write who tried the release, what they
+tried, on which system, and what they found, before you merge. Running the
+workflow again keeps what you wrote.
 
 No workflow merges any of these. A person reviews and merges each one.
 
@@ -120,10 +128,45 @@ git push origin vX.Y.Z
 ## 5. Publish the GitHub release
 
 Make a GitHub release from tag `vX.Y.Z`, targeting `main`, with the
-`CHANGELOG.md` notes for this version. Publishing it starts `publish.yml`, which
-checks the tag is on `main`, builds the wheel and sdist, and uploads them to
-PyPI. If the check fails, the tag is on the wrong commit: delete the tag and the
-release, then tag the merge commit on `main` and publish again.
+`CHANGELOG.md` notes for this version. Publishing it starts `publish.yml`.
+Before it uploads anything, it checks that:
+
+- the tag is on a commit `main` itself pointed at. A commit that only came in
+  with a merge, such as the tip of `testing`, does not count;
+- the tagged commit is the promotion's merge commit, what it merged (its
+  second parent) is a commit `testing` pointed at, and the two hold the same
+  files. If `main` had a commit `testing` lacked, the files differ and the
+  gate tested something else;
+- the tag is the version in `pyproject.toml`: `vX.Y.Z` for `X.Y.Z`;
+- the promotion gate passed for that `testing` commit. Only a run of
+  `promotion-gate.yml` in this repository, on `testing`, for that commit
+  counts, and when there are several, the newest. The whole run must have
+  ended as a success;
+- `twine check --strict` accepts the wheel and the sdist.
+
+Then it uploads them to PyPI. The job installs its tools from
+`.github/requirements-publish.txt`, which holds one exact version and the file
+hashes of `build`, `twine`, `hatchling` and all they need. The top of that
+file says how to write it again when a version moves.
+
+If a check fails, nothing has been uploaded, and the failed step says which
+check it was:
+
+- **The tag is on the wrong commit, or is not the version.** Delete the release
+  and the tag, then tag the merge commit on `main` and publish again.
+- **The merge commit does not hold the files the gate tested.** Delete the
+  release and the tag. Bring the commit `main` has into `testing` through
+  `staging`, let the gate run, promote again and tag the new merge commit.
+- **No run of the gate, or a failed one.** Leave the tag. Open the promotion
+  gate's run for that `testing` commit and re-run it. When it passes, re-run
+  the failed `publish.yml` job. If the gate fails for a real reason, the fix
+  goes through `staging` as a new version.
+- **`twine check` fails.** The fix is a change to the package, so it goes
+  through `staging` as a new version.
+
+Delete a tag only while nothing has reached PyPI. PyPI takes each version
+once: after an upload, leave the tag where it is and ship the fix as the next
+version.
 
 The release page shows only this version's notes, so a link to another
 version's heading, such as `#upgrade-notes-1`, leads nowhere there. In the

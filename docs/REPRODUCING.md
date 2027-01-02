@@ -616,13 +616,13 @@ currently passes starting to diverge, and pins defects 1 and 2 at the level of t
 Defect 2 has plain tests, one of them for a file that an update adds (#1122). Defect 1's test
 is still marked `xfail` but now passes.
 
-## Weekly CI run (report-only)
+## Weekly CI run
 
 `.github/workflows/eval.yml` runs every Monday at 06:23 UTC, and on `workflow_dispatch`,
 against the two smallest pinned configs (`httpx`, `flask`) with `token_efficiency`,
 `impact_accuracy` and `agent_baseline`. It uploads the CSVs as an artifact and writes a
-job-summary table. Regressions do not fail the default branch. The real-agent evaluation
-never runs there.
+job-summary table. The run goes red when the eval command fails; it never runs on a pull
+request. The real-agent evaluation never runs there.
 
 ## Which benchmark measures what
 

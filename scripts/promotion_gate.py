@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Run one promotion-gate check, then collate every check into one report.
 
+``.github/workflows/publish.yml`` calls ``release`` before it uploads anything.
+It refuses a release whose tag is not the version in ``pyproject.toml``, or
+whose code the gate did not pass.
+
 ``.github/workflows/promotion-gate.yml`` calls this twice per run:
 
 ``run``
@@ -46,6 +50,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,12 +150,13 @@ CHECKS: dict[str, Check] = {
         title="Full suite with coverage",
         blocking=True,
         policy=(
-            "Blocks. The same suite and the same 65% coverage floor the "
+            "Blocks. The same suite and the same 89% coverage floor the "
             "pull-request CI enforces, re-run across 3.11 to 3.13 against the "
             "merged state of testing, which no single pull request ever tested."
         ),
-        min_tests=2500,
-        min_passed=2500,
+        # CI passes 11,683 of these. Far fewer means part of the suite is gone.
+        min_tests=10_000,
+        min_passed=10_000,
         variants=("3.11", "3.12", "3.13"),
     ),
     "e2e": Check(
@@ -676,6 +682,104 @@ def summarize(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+# The workflow whose run is the gate's answer, the branch it must have run on
+# and the events that may have started it. A run started by hand on another
+# branch uses that branch's copy of the workflow, so it proves nothing.
+GATE_WORKFLOW = ".github/workflows/promotion-gate.yml"
+GATE_BRANCH = "testing"
+GATE_EVENTS = ("push", "workflow_dispatch")
+
+
+def version_in(pyproject: Path) -> str:
+    """The version ``pyproject.toml`` gives the package."""
+    return str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
+
+
+def _full_name(entry: dict[str, Any], key: str) -> object:
+    held = entry.get(key)
+    return held.get("full_name") if isinstance(held, dict) else None
+
+
+def _is_the_gate(entry: object, repository: str, commit: str) -> bool:
+    """Whether one workflow run is the gate, run by this repository on ``testing``."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("path") == GATE_WORKFLOW
+        and entry.get("head_branch") == GATE_BRANCH
+        and entry.get("event") in GATE_EVENTS
+        and entry.get("head_sha") == commit
+        and bool(repository)
+        and _full_name(entry, "repository") == repository
+        and _full_name(entry, "head_repository") == repository
+    )
+
+
+def release_problems(
+    tag: str, version: str, gate_runs: object, repository: str, commit: str
+) -> list[str]:
+    """Why a release may not be uploaded. Empty means it may.
+
+    ``gate_runs`` is GitHub's answer to "which runs of promotion-gate.yml were
+    for this commit", asked about the commit that was promoted from
+    ``testing``. A run counts only when it is that workflow file, run in this
+    repository, on ``testing``, for that commit, started by a push or by hand.
+    A job in another workflow that is named like the gate's does not count.
+    When the gate ran more than once, the newest run counts: running it again
+    is how a bad run is retried.
+    """
+    problems: list[str] = []
+    if tag != f"v{version}":
+        problems.append(
+            f"tag {clean(tag) or '(empty)'} is not v{version}, the version in pyproject.toml"
+        )
+    listed = gate_runs.get("workflow_runs") if isinstance(gate_runs, dict) else None
+    runs = [
+        entry
+        for entry in (listed if isinstance(listed, list) else [])
+        if _is_the_gate(entry, repository, commit)
+    ]
+    if not runs:
+        problems.append(
+            f"no run of {GATE_WORKFLOW} on `{GATE_BRANCH}` for the commit promoted from "
+            "testing: the promotion gate did not run for this code"
+        )
+        return problems
+    newest = max(
+        runs,
+        key=lambda entry: (
+            str(entry.get("run_started_at") or entry.get("created_at") or ""),
+            entry.get("id") or 0,
+        ),
+    )
+    if newest.get("status") != "completed":
+        problems.append("the newest run of the promotion gate has not finished")
+    elif newest.get("conclusion") != "success":
+        problems.append(
+            f"the newest run of the promotion gate ended as {clean(newest.get('conclusion'))}"
+        )
+    return problems
+
+
+def release(args: argparse.Namespace) -> int:
+    """Check one release. Print each problem as an error GitHub shows on the run."""
+    version = version_in(Path(args.pyproject))
+    try:
+        gate_runs = json.loads(Path(args.gate_runs).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        gate_runs = None
+    problems = release_problems(args.tag, version, gate_runs, args.repository, args.commit)
+    for problem in problems:
+        print(f"::error title=Release refused::{problem}")
+    if problems:
+        print("Nothing was uploaded. See docs/RELEASING.md, step 5, for what to do next.")
+        return 1
+    print(
+        f"Release {clean(args.tag)}: the tag is the version, and the promotion gate "
+        f"passed on {clean(args.commit)}."
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="promotion gate runner and reporter")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -701,6 +805,16 @@ def build_parser() -> argparse.ArgumentParser:
     summary.add_argument("--ref", default="")
     summary.add_argument("--run-url", default="")
     summary.add_argument("--event", default="")
+
+    checks = sub.add_parser("release", help="refuse a release the gate did not pass")
+    checks.add_argument("--tag", required=True, help="the release's tag, such as v2.4.0.1")
+    checks.add_argument("--pyproject", default="pyproject.toml")
+    checks.add_argument(
+        "--gate-runs", required=True,
+        help="file with GitHub's runs of promotion-gate.yml for the commit promoted from testing",
+    )
+    checks.add_argument("--commit", required=True, help="that commit, in full")
+    checks.add_argument("--repository", required=True, help="this repository, as owner/name")
     return parser
 
 
@@ -715,6 +829,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         args.pytest_args = pytest_args
         return run(args)
+    if args.command == "release":
+        return release(args)
     return summarize(args)
 
 

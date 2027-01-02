@@ -1,10 +1,14 @@
 # The release gate. Runs when code lands on `testing`, which is the branch a
 # release is cut from, so nothing reaches `main` unverified.
 #
-# It deliberately does NOT run on pull requests. Every job here is slow by
-# design. They install released wheels from PyPI, build distribution artefacts,
-# clone eight third-party repositories and rebuild one corpus nine times, and
-# making a contributor wait an hour for a one-line fix would buy nothing. The per-PR checks in ci.yml stay as they are.
+# It does not run on pull requests: it tests the merged state of `testing`,
+# which no pull request has. A pull request gets the upgrade, packaging and
+# determinism checks from the `release-checks` job in ci.yml, and the suite
+# from `test`. Packages come from uv.lock here too, through
+# ./.github/actions/setup, so a new release of a package cannot fail the gate.
+#
+# publish.yml reads the `Gate result` check this run leaves on the commit, and
+# uploads nothing to PyPI unless it passed.
 #
 # Two outcomes, decided per check in scripts/promotion_gate.py and explained in
 # CONTRIBUTING.md:
@@ -40,23 +44,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The corpus is this repository's own tree exported at each release
           # tag, so the tags have to be here.
           fetch-depth: 0
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+          packages: "-e .[dev]"
       - name: Run the upgrade-path check
         env:
           CRG_UPGRADE_TEST: "1"
@@ -65,7 +62,7 @@ jobs:
           --check upgrade-path
           --out "gate/upgrade-path.json"
           -- -m upgrade -q -rxX --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-upgrade-path
@@ -78,31 +75,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The floor test installs the wheel on the oldest supported interpreter.
       # Putting 3.11 on PATH first means it is there as `python3.11` while the
       # job itself runs on 3.12; without it that one test skips.
       - name: Set up the Python floor
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Python and the locked packages
+        id: setup
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+          packages: "-e .[dev]"
+      # pip reads these two, so the clean installs and the builds get locked
+      # versions too.
       - name: Run the packaging check
+        env:
+          PIP_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
+          PIP_BUILD_CONSTRAINT: ${{ steps.setup.outputs.constraints }}
         run: >-
           python scripts/promotion_gate.py run
           --check packaging
           --out "gate/packaging.json"
           -- tests/test_packaging.py -m packaging -q --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-packaging
@@ -115,22 +113,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+          packages: "-e .[dev]"
       - name: Run the determinism check
         run: >-
           python scripts/promotion_gate.py run
           --check determinism
           --out "gate/determinism.json"
           -- -m determinism -q -rxX --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-determinism
@@ -147,29 +142,32 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: ${{ matrix.python-version }}
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev]" pytest-cov
+          packages: "-e .[dev]"
       # The release checks are excluded by name rather than left to the opt-in
       # hooks in tests/conftest.py. Four branches add one of those hooks each,
       # and a merge that drops one would otherwise turn this job into an hour
       # of cloning. They run in their own jobs above.
+      # The workers, the coverage floor and the way coverage is measured are
+      # those of the `test` job in ci.yml.
       - name: Run the full suite
+        env:
+          COVERAGE_CORE: >-
+            ${{ contains(fromJSON('["3.12", "3.13"]'), matrix.python-version)
+            && 'sysmon' || '' }}
         run: >-
           python scripts/promotion_gate.py run
           --check suite
           --variant "${{ matrix.python-version }}"
           --out "gate/suite-${{ matrix.python-version }}.json"
-          -- --tb=short -q
+          -- -n auto --dist loadfile --tb=short -q
           -m "not browser and not upgrade and not packaging and not corpus and not determinism"
-          --cov=code_review_graph --cov-report=term-missing --cov-fail-under=65
-      - uses: actions/upload-artifact@v7
+          --cov=code_review_graph --cov-report=term-missing --cov-fail-under=89
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-suite-${{ matrix.python-version }}
@@ -190,15 +188,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+          packages: "-e .[dev]"
       - name: Run the end-to-end MCP client tests
         shell: bash
         run: >-
@@ -208,7 +203,7 @@ jobs:
           --out "gate/e2e-${{ matrix.os }}.json"
           ${{ matrix.os == 'windows-latest' && '--always-pass' || '' }}
           -- -m e2e -q --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-e2e-${{ matrix.os }}
@@ -222,23 +217,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
+          packages: "-e .[dev]"
       # Keeping the shallow clones between runs is the one thing that makes
       # this check less likely to fail for a reason that is not ours. The key
       # holds the pinned SHAs, so a re-pin fetches fresh.
       - name: Cache the pinned clones
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/corpus-cache
           key: corpus-clones-${{ hashFiles('tests/corpus_baselines.json') }}
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
       - name: Run the corpus check
         env:
           CRG_CORPUS_CACHE: ${{ runner.temp }}/corpus-cache
@@ -248,7 +240,7 @@ jobs:
           --always-pass
           --out "gate/corpus.json"
           -- -m corpus -q --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-corpus
@@ -261,15 +253,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python and the locked packages
+        uses: ./.github/actions/setup
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev,browser-test]"
+          packages: "-e .[dev,browser-test]"
       # The browser comes from Playwright's own download. Its extra Ubuntu
       # packages (mostly fonts) come from the runner's mirror, which sometimes
       # fails to resolve and then hangs for minutes; the hosted image already
@@ -280,7 +269,7 @@ jobs:
           timeout 180 python -m playwright install-deps chromium \
             || echo "::warning::Ubuntu packages for Chromium did not install; using the image's own"
       # No coverage flag: a handful of end-to-end page tests would fail the
-      # 65% floor on their own.
+      # coverage floor on their own.
       - name: Run the browser tests
         run: >-
           python scripts/promotion_gate.py run
@@ -288,7 +277,7 @@ jobs:
           --always-pass
           --out "gate/browser.json"
           -- -m browser -q --tb=short
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gate-result-browser
@@ -307,14 +296,13 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The script below needs Python and nothing else.
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: gate-result-*
           merge-multiple: true

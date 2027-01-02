@@ -3,6 +3,9 @@
 # clicking. Promotions are merged with a merge commit so contributor
 # authorship on every commit survives. See CONTRIBUTING.md "Branching and
 # promotion".
+#
+# The pull request ends with a QA note for a person to fill in: who tried
+# what, on which system. Running this again keeps what they wrote.
 name: Promote
 
 on:
@@ -24,8 +27,9 @@ permissions:
 jobs:
   open-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Resolve branches
@@ -56,7 +60,18 @@ jobs:
             echo "### Pull requests referenced"
             echo
             git log --format='%s' "origin/$BASE..origin/$HEAD" | grep -oE '#[0-9]+' | sort -u | sed 's/^/- /' || true
+            echo
           } > "$RUNNER_TEMP/body.md"
+          {
+            echo "### QA note"
+            echo
+            echo "Fill this in before you merge. A person merges this pull request; no workflow does."
+            echo
+            echo "- Who tried it:"
+            echo "- What they tried:"
+            echo "- On which system (OS, Python, editor or agent):"
+            echo "- What they found:"
+          } > "$RUNNER_TEMP/qa-note.md"
           echo "count=$(git rev-list --count "origin/$BASE..origin/$HEAD")" >> "$GITHUB_OUTPUT"
       - name: Open or update the promotion PR
         if: steps.body.outputs.count != '0'
@@ -65,7 +80,19 @@ jobs:
           HEAD: ${{ steps.refs.outputs.head }}
           BASE: ${{ steps.refs.outputs.base }}
         run: |
-          existing=$(gh pr list --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number')
+          # Stop at the first command that fails. If the pull request cannot be
+          # read, going on would write the empty note over the one a person wrote.
+          set -euo pipefail
+          existing=$(gh pr list --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            # Keep the QA note a person has already written in the pull request.
+            gh pr view "$existing" --json body --jq '.body' | tr -d '\r' \
+              | sed -n '/^### QA note$/,$p' > "$RUNNER_TEMP/kept-note.md"
+            if [ -s "$RUNNER_TEMP/kept-note.md" ]; then
+              cp "$RUNNER_TEMP/kept-note.md" "$RUNNER_TEMP/qa-note.md"
+            fi
+          fi
+          cat "$RUNNER_TEMP/qa-note.md" >> "$RUNNER_TEMP/body.md"
           if [ -n "$existing" ]; then
             gh pr edit "$existing" --body-file "$RUNNER_TEMP/body.md"
             echo "Updated PR #$existing"

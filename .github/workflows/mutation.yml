@@ -1,0 +1,192 @@
+# Changes the code that refuses unsafe input in many small ways, one at a
+# time, and runs that code's tests on each change. A change the tests still
+# pass with is a "survivor": it shows a line no test really checks.
+#
+# Once a week, and only for a module that changed that week, itself or its
+# tests: the five modules hold about 1,700 changes between them, which is hours
+# of work, too much to repeat on code that has not changed. A run started by
+# hand takes one module or all of them, changed or not.
+#
+# The report lists the survivors and says how many changes were not tried in
+# the time allowed. A survivor never fails the run: a person reads the list.
+# tests/test_workflow_rules.py keeps these rules.
+name: Mutation
+
+on:
+  schedule:
+    - cron: "41 3 * * 0"  # Sundays 03:41 UTC
+  workflow_dispatch:
+    inputs:
+      module:
+        description: "The module to run, whether or not it changed this week"
+        type: choice
+        default: all
+        options:
+          - all
+          - http_origin_guard.py
+          - tools/_common.py
+          - locking.py
+          - multi_worktree.py
+          - git_runner.py
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  mutate:
+    name: Mutate ${{ matrix.name }}
+    if: github.repository == 'tirth8205/code-review-graph'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: http_origin_guard.py
+            module: code_review_graph/http_origin_guard.py
+            tests: >-
+              tests/test_http_origin_guard.py
+              tests/test_root_and_host_edge_cases.py
+              tests/test_http_bind_needs_allow_remote.py
+              tests/test_input_guard_properties.py
+          - name: tools/_common.py
+            module: code_review_graph/tools/_common.py
+            tests: >-
+              tests/test_home_dir_is_not_a_repo_root.py
+              tests/test_repo_root_identity.py
+              tests/test_root_and_host_edge_cases.py
+              tests/test_input_guard_properties.py
+          - name: locking.py
+            module: code_review_graph/locking.py
+            tests: >-
+              tests/test_write_lock.py
+              tests/test_write_lock_all_writers.py
+              tests/test_write_lock_failure_modes.py
+              tests/test_write_lock_releases_its_pid.py
+          - name: multi_worktree.py
+            module: code_review_graph/multi_worktree.py
+            tests: >-
+              tests/test_multi_worktree.py
+              tests/test_multi_worktree_home_repo_refusal.py
+              tests/test_worktree_guard_refusals.py
+              tests/test_worktree_server_proxies_children.py
+          - name: git_runner.py
+            module: code_review_graph/git_runner.py
+            tests: >-
+              tests/test_git_ignores_repo_programs.py
+    env:
+      NAME: ${{ matrix.name }}
+      MODULE: ${{ matrix.module }}
+      TESTS: ${{ matrix.tests }}
+    steps:
+      # Full history: the next step asks git what changed this week.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Every later step runs only when this one says so.
+      - name: See whether the module or its tests changed this week
+        id: changed
+        env:
+          ASKED: ${{ inputs.module }}
+        run: |
+          set -euo pipefail
+          run=false
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$ASKED" = "all" ] || [ "$ASKED" = "$NAME" ]; then run=true; fi
+          elif [ -n "$(git log --since='8 days ago' --format=%h -- "$MODULE" $TESTS | head -n 1)" ]; then
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = false ]; then
+            echo "### $NAME: not run. Neither it nor its tests changed this week." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # The tool is held at one version, as the report below reads its output.
+      - name: Set up Python and the locked packages
+        if: steps.changed.outputs.run == 'true'
+        uses: ./.github/actions/setup
+        with:
+          python-version: "3.13"
+          packages: "-e .[dev] cosmic-ray==8.10.0"
+      # `int | None` in a type hint is not behaviour, and no test can tell
+      # `int + None` from it, so those changes are left out.
+      - name: List the changes to try
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/mutation"
+          mkdir -p "$WORK"
+          cat > "$WORK/config.toml" <<EOF
+          [cosmic-ray]
+          module-path = "$MODULE"
+          timeout = 120.0
+          excluded-modules = []
+          test-command = "python -m pytest -x -q -p no:cacheprovider $TESTS"
+
+          [cosmic-ray.distributor]
+          name = "local"
+
+          [cosmic-ray.filters.operators-filter]
+          exclude-operators = ["core/ReplaceBinaryOperator_BitOr_.*"]
+          EOF
+          cosmic-ray init "$WORK/config.toml" "$WORK/session.sqlite"
+          cr-filter-operators "$WORK/session.sqlite" "$WORK/config.toml"
+      # If the tests fail on the code as it is, every change would look caught.
+      - name: Check that the tests pass before any change
+        if: steps.changed.outputs.run == 'true'
+        run: cosmic-ray baseline "$RUNNER_TEMP/mutation/config.toml"
+      # Stops after 100 minutes, which leaves time to write the report before
+      # the job's own limit. What was not tried is counted below. The stop can
+      # leave the last change in the module's file; no later step reads it.
+      - name: Try each change
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          WORK="$RUNNER_TEMP/mutation"
+          code=0
+          timeout --signal=INT --kill-after=120 100m \
+            cosmic-ray exec "$WORK/config.toml" "$WORK/session.sqlite" || code=$?
+          if [ "$code" -eq 124 ] || [ "$code" -eq 130 ] || [ "$code" -eq 137 ]; then
+            echo "::warning::$NAME: stopped at the time limit; the report says how many changes were not tried"
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
+      - name: Write the report
+        if: ${{ !cancelled() && steps.changed.outputs.run == 'true' }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/mutation"
+          cosmic-ray dump "$WORK/session.sqlite" > "$WORK/results.jsonl"
+          cr-report "$WORK/session.sqlite" --surviving-only --show-diff > "$WORK/survivors.txt"
+          count() { jq -s "map(select($1)) | length" "$WORK/results.jsonl"; }
+          {
+            echo "### $NAME"
+            echo
+            echo "| Changes | Count |"
+            echo "| ------- | ----- |"
+            echo "| Listed | $(count 'true') |"
+            echo "| Left out (type hints) | $(count '.[1] != null and .[1].worker_outcome == "skipped"') |"
+            echo "| Caught by a test | $(count '.[1] != null and .[1].test_outcome == "killed"') |"
+            echo "| Survived | $(count '.[1] != null and .[1].test_outcome == "survived"') |"
+            echo "| Would not run | $(count '.[1] != null and .[1].test_outcome == "incompetent"') |"
+            echo "| Not tried in the time allowed | $(count '.[1] == null') |"
+            echo
+            echo "Survivors, by line of \`$MODULE\`:"
+            echo
+            jq -r 'select(.[1] != null and .[1].test_outcome == "survived") | .[0].mutations[0]
+              | "- line \(.start_pos[0]), in `\(.definition_name // "the module")`: \(.operator_name), occurrence \(.occurrence)"' \
+              "$WORK/results.jsonl"
+            echo
+            echo "The artifact holds each survivor as a diff."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: ${{ !cancelled() && steps.changed.outputs.run == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/mutation/survivors.txt
+            ${{ runner.temp }}/mutation/results.jsonl
+          if-no-files-found: warn
+          retention-days: 30

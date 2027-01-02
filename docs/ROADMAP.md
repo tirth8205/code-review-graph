@@ -9,7 +9,7 @@ Releases after v2.3.6 are listed in [CHANGELOG.md](../CHANGELOG.md).
 - GitHub Action for risk-scored PR review comments: graph built or restored on the CI runner, one sticky comment per PR, optional `fail-on-risk` gate; used on this repository via `.github/workflows/pr-review.yml` (`docs/GITHUB_ACTION.md`)
 - `agent_baseline` benchmark: graph queries against a grep-and-read-top-k baseline, in all six pinned eval configs
 - Co-change ground truth for `impact_accuracy`; the graph-derived metric is labelled a circular upper bound
-- Weekly eval CI: report-only cron run of the two smallest configs (`.github/workflows/eval.yml`)
+- Weekly eval CI: cron run of the two smallest configs (`.github/workflows/eval.yml`)
 - `docs/FAQ.md`: comparisons with LSP, RAG, grep and agentic search, and when not to use the tool
 - Contribution scaffolding: issue forms, PR template, dependabot config
 - Windows fixes for `daemon status` (#511) and `detect-changes` path mapping (#528)

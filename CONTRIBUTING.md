@@ -246,7 +246,37 @@ it). The report names every check, whether it passed, and for a failure the exac
 assertion that moved: for example the property, its baseline and the measured delta.
 
 The gate opens no pull request and merges nothing. Promotion to `main` stays the
-maintainer's decision.
+maintainer's decision. Its jobs install the versions in `uv.lock`, and its `suite` keeps
+the coverage floor of the pull request job. `publish.yml` asks for the gate's run for the
+commit that was promoted, and uploads nothing to PyPI unless that run passed.
+
+### The nightly and weekly runs
+
+Three workflows run on a schedule, in this repository only, never on a fork and never
+on a pull request. None of them blocks a merge.
+
+- `.github/workflows/nightly.yml`, each night on `staging`: the suite on the newest
+  release of every package (Python 3.13 and 3.14); the suite three times in random order,
+  after which `scripts/flaky_report.py` lists the tests whose answer changed; the whole
+  suite on macOS and Windows; the pinned outside repositories; `pip-audit` and
+  `npm audit`; and a build of the `Dockerfile`. Its last job keeps the issue titled
+  "Nightly run on staging" up to date and adds a comment only when the result changes.
+  It takes only the issue the workflow itself opened, and a run started by hand on
+  another branch leaves the issue alone.
+
+  `.github/pip-audit-ignore.txt` lists the known holes `pip-audit` leaves out. Each line
+  has the advisory's id, the day to look again and the reason. Add a line only after you
+  have read the advisory; from the day to look again the nightly reports the hole again.
+- `.github/workflows/mutation.yml`, each week: changes the code that refuses unsafe input
+  in small ways and lists the changes its tests did not catch. It runs only for a module
+  that changed that week, itself or its tests, and never fails for a survivor.
+- `.github/workflows/eval.yml`, each week: the two smallest benchmarks. It goes red when
+  the eval command fails.
+
+`tests/test_workflow_rules.py` holds the rules for every workflow: each action is pinned
+to a full commit SHA, each job has a time limit, no job that runs a pull request's
+code has write access or a secret, and every job of a scheduled workflow runs in this
+repository only.
 
 To run any of these by hand, see
 [Suites the ordinary run leaves out](#suites-the-ordinary-run-leaves-out).

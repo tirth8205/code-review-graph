@@ -89,7 +89,7 @@ What code-review-graph does, then the highlights of each release. Every change i
 - **GitHub Action for risk-scored PR reviews**: the composite `action.yml` builds or restores the graph from the CI cache, runs `detect-changes` against the PR base, and updates one sticky comment with a risk table, affected flows, test gaps and the Token Savings line. Optional `fail-on-risk` merge gate. This repository runs it in `.github/workflows/pr-review.yml`. See [GITHUB_ACTION.md](GITHUB_ACTION.md).
 - **`agent_baseline` eval benchmark**: compares graph queries with a grep-and-read-top-3 agent baseline instead of the whole-corpus baseline. Wired into all six pinned eval configs.
 - **Co-change ground truth for `impact_accuracy`**: predictions are also graded against the files co-changed in the same commit. The graph-derived metric is labelled "circular (upper bound)".
-- **Weekly eval CI**: `.github/workflows/eval.yml` runs a report-only cron on the two smallest pinned configs and uploads CSV artifacts with a job summary.
+- **Weekly eval CI**: `.github/workflows/eval.yml` runs a weekly cron on the two smallest pinned configs and uploads CSV artifacts with a job summary. The run goes red when the eval command fails.
 - **docs/FAQ.md**: comparison with LSP, RAG and grep; when not to use it; verification steps; monorepo, worktree and registry guidance.
 - **Contribution scaffolding**: issue forms (bug, feature, platform), a PR template mirroring the CONTRIBUTING checklist, and dependabot config for pip and GitHub Actions.
 - **Windows fixes**: `daemon status` no longer fails with WinError 87 (#511). CLI `detect-changes` maps diff paths to absolute native paths, so it no longer reports 0 functions (#528).
