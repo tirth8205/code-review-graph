@@ -90,6 +90,7 @@ class InheritanceIndex:
         # qualified name -> (short name, file, language, is_interface)
         self._classes: dict[str, tuple[str, str, str, bool]] = {}
         self._by_name: dict[str, list[str]] = {}
+        self._non_plain_base: set[str] = set()
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
         for row in conn.execute(
@@ -103,6 +104,8 @@ class InheritanceIndex:
                 row["name"], row["file_path"], language,
                 _is_interface(language, extra),
             )
+            if extra.get("non_plain_base") is True:
+                self._non_plain_base.add(qualified)
             self._by_name.setdefault(row["name"], []).append(qualified)
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
@@ -165,6 +168,51 @@ class InheritanceIndex:
 
     def has_parents(self, qualified_name: str) -> bool:
         return qualified_name in self._raw_parents
+
+    def parent_chain_ends_outside_graph(self, class_name: str) -> bool:
+        """Whether *class_name*'s parent chain is known to end outside the graph.
+
+        True when every walk upward either ends at a class with no parents
+        (implicit ``Object``) or hits only unknown plain parent names that
+        match no class in the graph (such as ``Error`` or ``Exception``).
+        False when any class in the chain declares a non-plain base (such as
+        ``extends b.Base`` or ``extends withLog(Base)``) or an unknown parent
+        whose short name (or original imported name) matches a class the graph
+        holds (such as a barrel re-export, renamed import, or Java wildcard).
+        """
+        if class_name not in self._classes:
+            return False
+        seen = {class_name}
+        frontier = [class_name]
+        for _ in range(_MAX_DEPTH):
+            if not frontier:
+                return True
+            next_frontier: list[str] = []
+            for current in frontier:
+                if current in self._non_plain_base:
+                    return False
+                current_is_interface = self._classes[current][3]
+                for raw, extra in self._raw_parents.get(current, ()):
+                    parent = self._resolve_parent(current, raw, extra)
+                    if parent is not None:
+                        if parent == current:
+                            continue
+                        if self._classes[parent][3] and not current_is_interface:
+                            continue
+                        if parent not in seen:
+                            seen.add(parent)
+                            next_frontier.append(parent)
+                        continue
+                    text = _strip_type(raw)
+                    if not text or "." in text or "\\" in text:
+                        return False
+                    if text in self._by_name:
+                        return False
+                    imported_name = extra.get("imported_name")
+                    if isinstance(imported_name, str) and imported_name in self._by_name:
+                        return False
+            frontier = next_frontier
+        return False
 
     def java_package(self, file_path: str) -> Optional[str]:
         """The package a Java file declares, as the parser recorded it."""

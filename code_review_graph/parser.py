@@ -9313,6 +9313,11 @@ class CodeParser:
                 # here is not it. The graph-wide resolver finds the real one.
                 resolved.append(edge)
                 continue
+            if "unresolved_targets" in edge.extra:
+                # Already settled: nothing here answers it, such as ``super``
+                # in an anonymous class.
+                resolved.append(edge)
+                continue
             if edge.extra.get("shadowed_bare_call"):
                 # A local binding hides the file-level name (#1355). The first
                 # same-named definition here is not it; a nested one is found
@@ -10942,9 +10947,13 @@ class CodeParser:
                         ))
             if node_type == "call":
                 receiver, method = self._get_member_call_receiver_method(
-                    node, "python",
+                    node, "python", current_class,
                 )
-                if receiver and method:
+                if receiver == "super":
+                    # ``super().load()`` names no local: the resolver starts
+                    # the lookup at the class's parent.
+                    pass
+                elif receiver and method:
                     evidence[(node.start_point[0] + 1, receiver)] = env.get(
                         receiver, ("unknown", ""),
                     )
@@ -12271,6 +12280,7 @@ class CodeParser:
             if (
                 edge.kind != "CALLS"
                 or "::" in edge.target
+                or receiver == "super"
                 or (not receiver and not edge.extra.get("receiver_form"))
             ):
                 annotated.append(edge)
@@ -18468,6 +18478,11 @@ class CodeParser:
         docstring = self._get_docstring_summary(child, language)
         if docstring:
             extra["docstring"] = docstring
+        if (
+            language in ("java", "python", "tsx", "typescript")
+            and self._has_non_plain_base(child, language)
+        ):
+            extra["non_plain_base"] = True
 
         node = NodeInfo(
             kind="Class",
@@ -18505,6 +18520,10 @@ class CodeParser:
             inheritance_extra = {}
             if language == "java" and import_map is not None:
                 inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
+            elif import_map is not None and language in ("python", "tsx", "typescript"):
+                orig_name = import_map.get(f"{_JS_IMPORT_ORIGINAL_PREFIX_KEY}{base}")
+                if orig_name:
+                    inheritance_extra["imported_name"] = orig_name
             edges.append(EdgeInfo(
                 kind="INHERITS",
                 source=self._qualify(
@@ -19224,10 +19243,19 @@ class CodeParser:
                 or language in ("cpp", "go", "rust")
             ):
                 receiver, method_name = self._get_member_call_receiver_method(
-                    child, language,
+                    child, language, enclosing_class,
                 )
                 if method_name:
                     call_name = method_name
+                if receiver == "super" and not self._super_names_parent(
+                    child, language,
+                ):
+                    # ``super`` in an anonymous class, a class expression or
+                    # an object literal. The parser files those methods under
+                    # the outer class, whose parent is the wrong answer, and
+                    # nothing here names the right one.
+                    receiver = None
+                    call_extra["unresolved_targets"] = []
                 if receiver:
                     call_extra["receiver"] = receiver
                     if (
@@ -19342,7 +19370,11 @@ class CodeParser:
                 target = self._qualify(
                     call_name.rsplit("::", 1)[-1], file_path, enclosing_class,
                 )
-            elif receiver_name or call_extra.get("receiver_form") == "expression":
+            elif (
+                receiver_name
+                or call_extra.get("receiver_form") == "expression"
+                or "unresolved_targets" in call_extra
+            ):
                 target = call_name
             elif language == "python" and enclosing_class and (
                 class_member := self._py_class_body_target(
@@ -19519,6 +19551,7 @@ class CodeParser:
         self,
         node,
         language: str,
+        enclosing_class: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[str]]:
         """Return a simple receiver name and method for a member call.
 
@@ -19659,6 +19692,35 @@ class CodeParser:
                 object_node.text.decode("utf-8", errors="replace"),
                 method,
             )
+        if object_node.type == "super" and language in ("typescript", "tsx"):
+            # ``super.open()``. Not in JavaScript: its parser writes no
+            # INHERITS edge, so the parent could not be found, and the call
+            # keeps its old same-file match.
+            return "super", method
+
+        if language == "python" and object_node.type == "call":
+            super_fn = object_node.child_by_field_name("function")
+            if (
+                super_fn is not None
+                and super_fn.type == "identifier"
+                and super_fn.text == b"super"
+            ):
+                args_node = object_node.child_by_field_name("arguments")
+                named_args = (
+                    list(args_node.named_children)
+                    if args_node is not None
+                    else []
+                )
+                if not named_args:
+                    return "super", method
+                if (
+                    len(named_args) == 2
+                    and enclosing_class
+                    and named_args[0].type == "identifier"
+                    and named_args[0].text.decode("utf-8", errors="replace")
+                    == enclosing_class.rsplit(".", 1)[-1]
+                ):
+                    return "super", method
 
         if object_node.type in ("attribute", "member_expression"):
             root = object_node.child_by_field_name("object")
@@ -20881,12 +20943,57 @@ class CodeParser:
             field = children[0].child_by_field_name("field")
             if owner is not None and owner.type == "this" and field is not None:
                 receiver_name = field.text.decode("utf-8", errors="replace")
-        elif method_name and children[0].type == "this" and children[1].type == ".":
-            # ``this.ping()``: the object's own class, or the ancestor that
-            # declares ``ping``.
-            receiver_name = "this"
+        elif (
+            method_name
+            and len(children) > 1
+            and children[0].type in ("this", "super")
+            and children[1].type == "."
+        ):
+            # ``this.ping()`` targets the object's own class or an ancestor;
+            # ``super.ping()`` starts the lookup at the parent.
+            receiver_name = children[0].type
 
         return method_name, receiver_name
+
+    # Java: the bodies ``super`` looks out from, and the declarations that
+    # give a body a name. ``new Thread() { ... }`` and an enum constant's body
+    # have none.
+    _JAVA_CLASS_BODIES = frozenset({"class_body", "enum_body", "interface_body"})
+    _JAVA_NAMED_CLASSES = frozenset({
+        "class_declaration", "enum_declaration", "interface_declaration",
+        "record_declaration",
+    })
+    # TypeScript: the members ``super`` belongs to, and the declarations that
+    # give a class body a name. A class expression has none, and a method in
+    # an object literal is in no class body at all.
+    _TS_SUPER_MEMBERS = frozenset({
+        "class_static_block", "method_definition", "public_field_definition",
+    })
+    _TS_NAMED_CLASSES = frozenset({"abstract_class_declaration", "class_declaration"})
+
+    @classmethod
+    def _super_names_parent(cls, node, language: str) -> bool:
+        """Is ``super`` in this call the parent of a class with a name?
+
+        The parser files the methods of a Java anonymous class, a TypeScript
+        class expression and an object literal under the outer class. There
+        the outer class's parent is not what ``super`` means. Python's
+        ``super()`` is checked where it is read.
+        """
+        if language == "java":
+            scope = node.parent
+            while scope is not None and scope.type not in cls._JAVA_CLASS_BODIES:
+                scope = scope.parent
+            owner = scope.parent if scope is not None else None
+            return owner is not None and owner.type in cls._JAVA_NAMED_CLASSES
+        if language in ("typescript", "tsx"):
+            scope = node.parent
+            while scope is not None and scope.type not in cls._TS_SUPER_MEMBERS:
+                scope = scope.parent
+            body = scope.parent if scope is not None else None
+            owner = body.parent if body is not None and body.type == "class_body" else None
+            return owner is not None and owner.type in cls._TS_NAMED_CLASSES
+        return True
 
     @staticmethod
     def _java_this_field_call(node) -> bool:
@@ -27358,6 +27465,60 @@ class CodeParser:
                 if child.type == "->" and i + 1 < len(node.children):
                     return node.children[i + 1].text.decode("utf-8", errors="replace")
         return None
+
+    @staticmethod
+    def _has_non_plain_base(node, language: str) -> bool:
+        """Whether a class declares a superclass expression that is not a plain name.
+
+        Examples: TypeScript ``extends b.Base`` or ``extends withLog(Base)``,
+        Java ``extends p.Base``, or Python ``class C(mod.Base):`` / ``class C(make()):``.
+        """
+        if language in ("typescript", "tsx"):
+            clauses = []
+            for child in node.children:
+                if child.type == "class_heritage":
+                    clauses.extend(child.children)
+                else:
+                    clauses.append(child)
+            for clause in clauses:
+                if clause.type != "extends_clause":
+                    continue
+                for sub in clause.children:
+                    if not sub.is_named or sub.type == "type_arguments":
+                        continue
+                    if sub.type in ("identifier", "type_identifier"):
+                        continue
+                    if sub.type == "generic_type" and any(
+                        part.type == "type_identifier" for part in sub.children
+                    ):
+                        continue
+                    return True
+            return False
+        if language == "java":
+            for child in node.children:
+                if child.type != "superclass":
+                    continue
+                for sub in child.children:
+                    if not sub.is_named:
+                        continue
+                    if sub.type == "type_identifier":
+                        continue
+                    if sub.type == "generic_type" and any(
+                        part.type == "type_identifier" for part in sub.children
+                    ):
+                        continue
+                    return True
+            return False
+        if language == "python":
+            for child in node.children:
+                if child.type != "argument_list":
+                    continue
+                for arg in child.children:
+                    if not arg.is_named or arg.type in ("identifier", "keyword_argument"):
+                        continue
+                    return True
+            return False
+        return False
 
     def _get_bases(self, node, language: str, source: bytes) -> list[str]:
         """Extract base classes / implemented interfaces."""

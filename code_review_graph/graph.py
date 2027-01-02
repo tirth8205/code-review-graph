@@ -644,6 +644,11 @@ _RESOLVER_BOUND_KEYS = (
 _SELF_RECEIVERS = frozenset({"this", "$this", "self"})
 #: Receivers that start the lookup at the caller's parent.
 _SUPER_RECEIVERS = frozenset({"super", "base"})
+#: Languages whose parser writes the receiver ``super`` only for a call on the
+#: parent: ``super.run()`` in Java and TS, ``super().run()`` in Python.
+#: Elsewhere ``super``, like ``base``, may be any variable's name. JavaScript
+#: is left out: its parser writes no INHERITS edge, so the parent is unknown.
+_SUPER_CALL_LANGUAGES = frozenset({"java", "python", "tsx", "typescript"})
 #: Languages whose parser records a receiver's declared type, so a receiver
 #: with none is truly unknown, and ``this`` is a keyword. PHP and JavaScript
 #: are left out: the parser reads no parameter types there, so ``$other`` in
@@ -853,6 +858,15 @@ def _plain_symbol_name(qualified: str) -> str:
     """The last name in a path-qualified symbol: ``a.py::Helper.ping`` -> ``ping``."""
     _, _, symbol = qualified.partition("::")
     return _SYMBOL_SEPARATOR_RE.split(symbol)[-1]
+
+
+def _is_super_call(edge_extra: dict, caller_language: str) -> bool:
+    """Is this ``super.run()``, a call that starts at the caller's parent?"""
+    return (
+        edge_extra.get("receiver") == "super"
+        and caller_language in _SUPER_CALL_LANGUAGES
+        and "receiver_binding" not in edge_extra
+    )
 
 
 def _claimed_owner(edge_extra: dict) -> Optional[str]:
@@ -3567,9 +3581,18 @@ class GraphStore:
         inherited = inheritance.inherited_method(owner, bare_name)
         if inherited is not None:
             return [inherited], owner
+        if (
+            _is_super_call(edge_extra, caller_language)
+            and inheritance.parent_chain_ends_outside_graph(owner)
+        ):
+            # The parent chain ends outside the graph (implicit ``Object`` or
+            # an unknown plain parent name matching no class in the graph). No
+            # method here answers, not even the override itself.
+            return [], None
         if receiver in _SELF_RECEIVERS or receiver in _SUPER_RECEIVERS:
             # A trait, or a parent the graph cannot name, may hold it; leave
-            # the call to the usual evidence, as before.
+            # the call to the usual evidence, as before. So too for ``base``,
+            # which outside C# is just a name.
             return None
         return [], None
 
@@ -4794,6 +4817,7 @@ class GraphStore:
                 caller_class = ""
             go_own: list[str] = []
             go_settled = False
+            super_settled = False
             go_receiver = self._go_receiver_type(edge_extra, go_result_type)
             if (
                 go_receiver is None
@@ -4826,6 +4850,12 @@ class GraphStore:
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
                 candidates = [(qualified, "") for qualified in supported]
+                # ``super.clone()`` whose parent chain ends outside the graph:
+                # record that nothing here answers it, so ``callers_of`` does
+                # not offer a same-named method in its place.
+                super_settled = not supported and _is_super_call(
+                    edge_extra, caller_language,
+                )
             else:
                 inherited_through = None
                 imported_files = import_targets.get(context_file, set())
@@ -4922,6 +4952,7 @@ class GraphStore:
                 and len(supported) < 2
                 and not ambiguity_supported
                 and not go_settled
+                and not super_settled
             ):
                 continue
             desired_extra = dict(edge_extra)

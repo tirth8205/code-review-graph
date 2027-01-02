@@ -1037,3 +1037,552 @@ def test_a_class_used_only_through_an_inherited_method_stays_alive(tmp_path):
 
     assert row["target"] == f"{root}/base.py::Base.make"
     assert "Util" not in dead
+
+
+# -- super calls (#1369) -------------------------------------------------------
+
+
+def test_java_super_call_resolves_to_parent_method_not_self(tmp_path):
+    store = _build(tmp_path, {
+        "u/Base.java": (
+            "package u;\n\n"
+            "class Base {\n"
+            "    String setup() { return \"Base\"; }\n"
+            "    <T> T identity(T value) { return value; }\n"
+            "}\n"
+        ),
+        "u/Use.java": (
+            "package u;\n\n"
+            "class Child extends Base {\n"
+            "    String setup() { return super.setup() + \"+Child\"; }\n"
+            "    <T> T identity(T value) { return super.<T>identity(value); }\n"
+            "}\n\n"
+            "public class Use {\n"
+            "    public static void main(String[] args) {\n"
+            "        System.out.println(new Child().setup());\n"
+            "    }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        setup_row = _call_from(store, "Child.setup", "setup")
+        id_row = _call_from(store, "Child.identity", "identity")
+        callers = query_graph("callers_of", f"{root}/u/Base.java::Base.setup", str(root))
+    finally:
+        store.close()
+
+    assert setup_row["target"] == f"{root}/u/Base.java::Base.setup"
+    assert setup_row["tier"] == "INFERRED"
+    assert setup_row["extra"].get("receiver") == "super"
+    assert id_row["target"] == f"{root}/u/Base.java::Base.identity"
+    assert id_row["tier"] == "INFERRED"
+    assert {r["name"] for r in callers["results"]} == {"setup"}
+
+
+def test_java_super_call_with_external_parent_stays_unresolved(tmp_path):
+    """``Excluder.clone()`` calling ``super.clone()`` (``java.lang.Object``)
+    must not self-loop or bind to an unrelated class in the same file."""
+    store = _build(tmp_path, {
+        "src/Excluder.java": (
+            "public final class Excluder implements Cloneable {\n"
+            "    @Override\n"
+            "    protected Excluder clone() {\n"
+            "        return (Excluder) super.clone();\n"
+            "    }\n"
+            "}\n"
+            "class Unrelated {\n"
+            "    protected Unrelated clone() { return this; }\n"
+            "}\n"
+        ),
+    })
+    try:
+        row = _call_from(store, "Excluder.clone", "clone")
+    finally:
+        store.close()
+
+    assert row["target"] == "clone"
+    assert row["tier"] == "UNRESOLVED"
+
+
+def test_ts_and_tsx_super_calls_resolve_to_parent_not_self(tmp_path):
+    store = _build(tmp_path, {
+        "parent.ts": (
+            "export class Parent {\n"
+            "  open() { return 'Parent'; }\n"
+            "}\n"
+        ),
+        "main.ts": (
+            "import { Parent } from './parent';\n\n"
+            "class Page extends Parent {\n"
+            "  open() { return super.open() + '+Page'; }\n"
+            "}\n"
+            "class Standalone extends Error {\n"
+            "  toString() { return super.toString(); }\n"
+            "}\n"
+            "console.log(new Page().open(), new Standalone().toString());\n"
+        ),
+        "base_view.tsx": (
+            "export class BaseView {\n"
+            "  label() { return 'BaseView'; }\n"
+            "}\n"
+        ),
+        "child_view.tsx": (
+            "import { BaseView } from './base_view';\n\n"
+            "export class ChildView extends BaseView {\n"
+            "  label() { return super.label() + '+ChildView'; }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        ts_row = _call_from(store, "Page.open", "open")
+        ext_row = _call_from(store, "Standalone.toString", "toString")
+        tsx_row = _call_from(store, "ChildView.label", "label")
+        callers = query_graph("callers_of", f"{root}/parent.ts::Parent.open", str(root))
+    finally:
+        store.close()
+
+    assert ts_row["target"] == f"{root}/parent.ts::Parent.open"
+    assert ts_row["tier"] == "INFERRED"
+    assert ext_row["target"] == "toString"
+    assert ext_row["tier"] == "UNRESOLVED"
+    assert tsx_row["target"] == f"{root}/base_view.tsx::BaseView.label"
+    assert tsx_row["tier"] == "INFERRED"
+    assert {r["name"] for r in callers["results"]} == {"open"}
+
+
+def test_python_super_calls_resolve_to_parent_and_stay_safe(tmp_path):
+    store = _build(tmp_path, {
+        "main.py": (
+            "class Root:\n"
+            "    def __init__(self):\n"
+            "        self.ready = True\n\n"
+            "    def load(self):\n"
+            "        return 'Root'\n\n\n"
+            "class Leaf(Root):\n"
+            "    def __init__(self):\n"
+            "        super().__init__()\n\n"
+            "    def load(self):\n"
+            "        return super().load() + '+Leaf'\n\n"
+            "    def explicit(self):\n"
+            "        return super(Leaf, self).load()\n\n\n"
+            "class ExternalChild(Exception):\n"
+            "    def load(self):\n"
+            "        return super().load()\n\n\n"
+            "class Twig(Root):\n"
+            "    def start(self):\n"
+            "        return self.load()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        load_row = _call_from(store, "Leaf.load", "load")
+        init_row = _call_from(store, "Leaf.__init__", "__init__")
+        explicit_row = _call_from(store, "Leaf.explicit", "load")
+        external_row = _call_from(store, "ExternalChild.load", "load")
+        twig_row = _call_from(store, "Twig.start", "load")
+        callers = query_graph("callers_of", f"{root}/main.py::Root.load", str(root))
+    finally:
+        store.close()
+
+    assert load_row["target"] == f"{root}/main.py::Root.load"
+    assert load_row["tier"] == "INFERRED"
+    assert init_row["target"] == f"{root}/main.py::Root.__init__"
+    assert init_row["tier"] == "INFERRED"
+    assert explicit_row["target"] == f"{root}/main.py::Root.load"
+    assert explicit_row["tier"] == "INFERRED"
+    assert external_row["target"] == "load"
+    assert external_row["tier"] == "UNRESOLVED"
+    assert twig_row["target"] == f"{root}/main.py::Root.load"
+    assert {"load", "explicit", "start"}.issubset({r["name"] for r in callers["results"]})
+
+
+def test_a_super_call_with_no_parent_method_is_no_call_to_a_same_named_one(tmp_path):
+    """``super.clone()`` on ``Object`` calls no method the graph holds, so
+    ``callers_of`` must not offer a same-named one in its place (#1373)."""
+    store = _build(tmp_path, {
+        "src/Excluder.java": (
+            "public final class Excluder implements Cloneable {\n"
+            "    protected Excluder clone() {\n"
+            "        return (Excluder) super.clone();\n"
+            "    }\n"
+            "}\n"
+            "class Unrelated {\n"
+            "    protected Unrelated clone() { return this; }\n"
+            "}\n"
+        ),
+        "main.ts": (
+            "class Standalone extends Error {\n"
+            "  toString() { return super.toString(); }\n"
+            "}\n"
+            "class Other {\n"
+            "  toString() { return 'other'; }\n"
+            "}\n"
+        ),
+        "main.py": (
+            "class Root:\n"
+            "    def load(self):\n"
+            "        return 'Root'\n\n\n"
+            "class ExternalChild(Exception):\n"
+            "    def load(self):\n"
+            "        return super().load()\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = [
+            _call_from(store, "Excluder.clone", "clone"),
+            _call_from(store, "Standalone.toString", "toString"),
+            _call_from(store, "ExternalChild.load", "load"),
+        ]
+        callers = {
+            target: query_graph("callers_of", f"{root}/{target}", str(root))
+            for target in (
+                "src/Excluder.java::Unrelated.clone",
+                "main.ts::Other.toString",
+                "main.py::Root.load",
+            )
+        }
+    finally:
+        store.close()
+
+    for row in rows:
+        assert row["tier"] == "UNRESOLVED"
+        assert row["extra"].get("unresolved_targets") == []
+    for target, result in callers.items():
+        assert result["results"] == [], target
+
+
+def test_a_receiver_named_base_outside_csharp_is_not_a_parent_call(tmp_path):
+    """Only C# spells the parent ``base``. In TypeScript it is a plain name,
+    here a namespace import, and its call keeps the import (#1373)."""
+    store = _build(tmp_path, {
+        "base.ts": "export function run() { return 1; }\n",
+        "app.ts": (
+            "import * as base from './base';\n\n"
+            "class Parent {\n"
+            "  other() { return 0; }\n"
+            "}\n\n"
+            "export class App extends Parent {\n"
+            "  go() { return base.run(); }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "App.go", "run")
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/base.ts::run"
+
+
+def test_a_super_call_follows_the_parent_through_an_update(tmp_path):
+    """The parent gains the method, then loses it, and only its file is
+    parsed each time. The child's ``super`` call moves with it (#1373)."""
+    root = (tmp_path / "repo").resolve()
+    files = {
+        "parent.ts": "export class Parent {\n}\n",
+        "child.ts": (
+            "import { Parent } from './parent';\n\n"
+            "export class Child extends Parent {\n"
+            "  open() { return super.open(); }\n"
+            "}\n"
+        ),
+    }
+    store = _build(root, files)
+    try:
+        before = _call_from(store, "Child.open", "open")
+
+        _write(root, {"parent.ts": "export class Parent {\n  open() { return 1; }\n}\n"})
+        _parse_into(store, root, "parent.ts")
+        run_post_processing(store)
+        gained = _call_from(store, "Child.open", "open")
+
+        _write(root, files)
+        _parse_into(store, root, "parent.ts")
+        run_post_processing(store)
+        lost = _call_from(store, "Child.open", "open")
+    finally:
+        store.close()
+
+    assert before["target"] == "open"
+    assert before["extra"].get("unresolved_targets") == []
+    assert gained["target"] == f"{root}/parent.ts::Parent.open"
+    assert "unresolved_targets" not in gained["extra"]
+    assert lost["target"] == "open"
+    assert lost["extra"].get("unresolved_targets") == []
+
+
+def _calls_to(store: GraphStore, method: str) -> list[dict]:
+    return [
+        row for row in _calls(store)
+        if row["target"].rsplit(".", 1)[-1].rsplit("::", 1)[-1] == method
+    ]
+
+
+def test_a_super_call_in_a_java_anonymous_class_is_no_call_to_the_outer_parent(tmp_path):
+    """The parser files an anonymous class's methods under the outer class, so
+    ``super.toString()`` there is not ``Root.toString`` of ``Outer extends
+    Root``. It stays unresolved, and ``Root.run`` stays dead (#1373)."""
+    store = _build(tmp_path, {
+        "u/Root.java": (
+            "package u;\n"
+            "class Root {\n"
+            "  public String toString() { return \"r\"; }\n"
+            "  public void run() {}\n"
+            "}\n"
+        ),
+        "u/Outer.java": (
+            "package u;\n"
+            "import java.util.ArrayList;\n"
+            "class Outer extends Root {\n"
+            "  Object make() {\n"
+            "    return new ArrayList<String>() {\n"
+            "      public String toString() { return super.toString(); }\n"
+            "    };\n"
+            "  }\n"
+            "  Thread start() {\n"
+            "    return new Thread() {\n"
+            "      public void run() { super.run(); }\n"
+            "    };\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = [*_calls_to(store, "toString"), *_calls_to(store, "run")]
+        callers = query_graph("callers_of", f"{root}/u/Root.java::Root.toString", str(root))
+        dead = {node["qualified_name"] for node in find_dead_code(store)}
+    finally:
+        store.close()
+
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["tier"] == "UNRESOLVED", row
+        assert row["extra"].get("unresolved_targets") == [], row
+        assert "receiver" not in row["extra"], row
+    assert callers["results"] == []
+    assert f"{root}/u/Root.java::Root.run" in dead
+
+
+def test_a_super_call_in_a_ts_class_expression_or_object_literal_stays_unresolved(tmp_path):
+    """``super`` in a class expression means its own parent, ``Base``, and in
+    an object literal the object's prototype. The parser files both methods
+    under ``Outer``, so neither is ``Root.run`` (#1373)."""
+    store = _build(tmp_path, {
+        "root.ts": "export class Root {\n  run() { return 0; }\n}\n",
+        "base.ts": "export class Base {\n  run() { return 1; }\n}\n",
+        "outer.ts": (
+            "import { Root } from './root';\n"
+            "import { Base } from './base';\n"
+            "export class Outer extends Root {\n"
+            "  make() {\n"
+            "    return class extends Base {\n"
+            "      run() { return super.run(); }\n"
+            "    };\n"
+            "  }\n"
+            "  makeObject() {\n"
+            "    return { run() { return super.run(); } };\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        rows = _calls_to(store, "run")
+        callers = query_graph("callers_of", f"{root}/root.ts::Root.run", str(root))
+    finally:
+        store.close()
+
+    assert len(rows) == 2, rows
+    for row in rows:
+        assert row["target"] == "run", row
+        assert row["tier"] == "UNRESOLVED", row
+        assert row["extra"].get("unresolved_targets") == [], row
+    assert callers["results"] == []
+
+
+def test_a_super_call_in_a_named_class_inside_a_method_still_links(tmp_path):
+    """A class declared inside a method has a name, and the parser files its
+    methods under it, so its ``super`` still names its own parent (#1373)."""
+    store = _build(tmp_path, {
+        "u/Root.java": "package u;\nclass Root {\n  void run() {}\n}\n",
+        "u/Base.java": "package u;\nclass Base {\n  void run() {}\n}\n",
+        "u/Outer.java": (
+            "package u;\n"
+            "class Outer extends Root {\n"
+            "  void make() {\n"
+            "    class Local extends Base {\n"
+            "      void run() { super.run(); }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        ),
+        "root.ts": "export class Root {\n  run() { return 0; }\n}\n",
+        "base.ts": "export class Base {\n  run() { return 1; }\n}\n",
+        "outer.ts": (
+            "import { Root } from './root';\n"
+            "import { Base } from './base';\n"
+            "export class Outer extends Root {\n"
+            "  make() {\n"
+            "    class Local extends Base {\n"
+            "      run() { return super.run(); }\n"
+            "    }\n"
+            "    return new Local();\n"
+            "  }\n"
+            "}\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        java_row = _call_from(store, "Outer.java::Outer.Local.run", "run")
+        ts_row = _call_from(store, "outer.ts::Outer.Local.run", "run")
+    finally:
+        store.close()
+
+    assert java_row["target"] == f"{root}/u/Base.java::Base.run"
+    assert ts_row["target"] == f"{root}/base.ts::Base.run"
+
+
+def test_a_javascript_super_call_keeps_its_same_file_match(tmp_path):
+    """The JavaScript parser writes no INHERITS edge, so the parent cannot be
+    found from ``super``. The call keeps its old same-file match, and the
+    parent class is not reported dead (#1373)."""
+    store = _build(tmp_path, {
+        "app.js": (
+            "class Base {\n"
+            "  render() { return 'b'; }\n"
+            "}\n"
+            "class Fancy extends Base {\n"
+            "  render() { return super.render() + '!'; }\n"
+            "}\n"
+            "module.exports = { Fancy };\n"
+        ),
+    })
+    root = tmp_path.resolve()
+    try:
+        row = _call_from(store, "app.js::Fancy.render", "render")
+        callers = query_graph("callers_of", f"{root}/app.js::Base.render", str(root))
+        dead = {node["qualified_name"] for node in find_dead_code(store)}
+    finally:
+        store.close()
+
+    assert row["target"] == f"{root}/app.js::Base.render"
+    assert "unresolved_targets" not in row["extra"]
+    assert {r["name"] for r in callers["results"]} == {"render"}
+    assert f"{root}/app.js::Base" not in dead
+
+
+def test_super_call_keeps_fallback_when_ts_extends_is_not_a_plain_name(tmp_path):
+    """``extends b.Base`` (namespace import) and ``extends withLog(Base)``
+    (mixin) are not plain parent names, so ``super.other()`` must not be
+    settled as empty: import evidence still links to ``Base.other``,
+    ``callers_of`` finds the caller, and ``Base`` is not reported dead (#1373)."""
+    for label, child_source in (
+        (
+            "namespace",
+            "import * as b from './base';\n\n"
+            "export class C extends b.Base {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+        (
+            "mixin",
+            "import { Base, withLog } from './base';\n\n"
+            "export class C extends withLog(Base) {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+        (
+            "renamed",
+            "import { Base as B } from './base';\n\n"
+            "export class C extends B {\n"
+            "  run() { return super.other(); }\n"
+            "}\n",
+        ),
+    ):
+        case_root = (tmp_path / label).resolve()
+        store = _build(case_root, {
+            "base.ts": (
+                "export class Base {\n"
+                "  other() { return 1; }\n"
+                "}\n"
+                "export function withLog<T>(cls: T): T { return cls; }\n"
+            ),
+            "c.ts": child_source,
+        })
+        try:
+            row = _call_from(store, "c.ts::C.run", "other")
+            callers = query_graph(
+                "callers_of", f"{case_root}/base.ts::Base.other", str(case_root),
+            )
+            dead = {node["qualified_name"] for node in find_dead_code(store)}
+        finally:
+            store.close()
+
+        assert row["target"] == f"{case_root}/base.ts::Base.other", (label, row)
+        assert "unresolved_targets" not in row["extra"], (label, row)
+        assert {r["name"] for r in callers["results"]} == {"run"}, (label, callers)
+        assert f"{case_root}/base.ts::Base" not in dead, (label, dead)
+
+
+def test_super_call_keeps_fallback_for_ts_barrel_and_java_wildcard_parent(tmp_path):
+    """When an unknown parent's short name matches a class in the graph — such
+    as a TypeScript barrel re-export or a Java ``import p.*;`` — ``super`` must
+    not be settled as empty: ``callers_of`` still finds the caller and the
+    parent class is not reported dead (#1373)."""
+    ts_root = (tmp_path / "ts_barrel").resolve()
+    ts_store = _build(ts_root, {
+        "models/base.ts": "export class Base {\n  other() { return 1; }\n}\n",
+        "models/index.ts": "export * from './base';\n",
+        "c.ts": (
+            "import { Base } from './models';\n\n"
+            "export class C extends Base {\n"
+            "  run() { return super.other(); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        ts_row = _call_from(ts_store, "c.ts::C.run", "other")
+        ts_callers = query_graph(
+            "callers_of", f"{ts_root}/models/base.ts::Base.other", str(ts_root),
+        )
+        ts_dead = {node["qualified_name"] for node in find_dead_code(ts_store)}
+    finally:
+        ts_store.close()
+
+    assert "unresolved_targets" not in ts_row["extra"], ts_row
+    assert {r["name"] for r in ts_callers["results"]} == {"run"}, ts_callers
+    assert f"{ts_root}/models/base.ts::Base" not in ts_dead
+
+    java_root = (tmp_path / "java_wildcard").resolve()
+    java_store = _build(java_root, {
+        "p/Base.java": (
+            "package p;\n"
+            "public class Base {\n"
+            "  public int other() { return 1; }\n"
+            "}\n"
+        ),
+        "q/C.java": (
+            "package q;\n"
+            "import p.*;\n"
+            "public class C extends Base {\n"
+            "  public int run() { return super.other(); }\n"
+            "}\n"
+        ),
+    })
+    try:
+        java_row = _call_from(java_store, "q/C.java::C.run", "other")
+        java_callers = query_graph(
+            "callers_of", f"{java_root}/p/Base.java::Base.other", str(java_root),
+        )
+        java_dead = {node["qualified_name"] for node in find_dead_code(java_store)}
+    finally:
+        java_store.close()
+
+    assert "unresolved_targets" not in java_row["extra"], java_row
+    assert {r["name"] for r in java_callers["results"]} == {"run"}, java_callers
+    assert f"{java_root}/p/Base.java::Base" not in java_dead
