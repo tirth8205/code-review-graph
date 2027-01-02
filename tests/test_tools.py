@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-import time
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -2843,7 +2843,7 @@ class TestGraphProvenance:
         assert connection_args["database"].endswith("?mode=ro")
         assert connection_args["uri"] is True
 
-    def test_exclusive_lock_fails_soft_promptly(self, tmp_path):
+    def test_exclusive_lock_fails_soft_promptly(self, tmp_path, monkeypatch):
         repo = self._make_repo(
             tmp_path, {"last_updated": "2000-01-02T03:04:05"},
         )
@@ -2859,15 +2859,28 @@ class TestGraphProvenance:
             assert journal_mode == "delete"
             locker.execute("BEGIN EXCLUSIVE")
 
-            started = time.monotonic()
+            waits_ms = []
+
+            class RecordingConnection(common_module.sqlite3.Connection):
+                """Keeps the wait as it was last set, not only as it was opened."""
+
+                def close(self):
+                    waits_ms.append(self.execute("PRAGMA busy_timeout").fetchone()[0])
+                    super().close()
+
+            monkeypatch.setattr(
+                common_module.sqlite3, "connect",
+                partial(common_module.sqlite3.connect, factory=RecordingConnection),
+            )
             provenance = common_module.graph_provenance(str(repo))
-            elapsed = time.monotonic() - started
         finally:
             locker.rollback()
             locker.close()
 
         assert provenance is None
-        assert elapsed < 1.0
+        # One connection, and it does not wait SQLite's 5 s for the lock.
+        [wait_ms] = waits_ms
+        assert wait_ms <= 1000
 
     @pytest.mark.parametrize("repo_name", [
         "repo %40 #fragment",

@@ -317,10 +317,16 @@ def dump_database(db_path: Path, repo_root: Path) -> dict[str, list[str]]:
 
         sections["flows"] = sorted(flows.values())
 
+        # A flow's key holds its whole path. Each member of the flow names it
+        # by a digest of that key, or a dump would take gigabytes.
+        flow_names = {
+            flow: f"{key[:200]} sha256={hashlib.sha256(key.encode()).hexdigest()}"
+            for flow, key in flows.items()
+        }
         sections["flow_memberships"] = sorted(
             _canon(
                 [
-                    flows.get(r["flow_id"], f"<missing-flow:{r['flow_id']}>"),
+                    flow_names.get(r["flow_id"], f"<missing-flow:{r['flow_id']}>"),
                     nodes.get(r["node_id"], f"<missing-node:{r['node_id']}>"),
                     r["position"],
                 ],

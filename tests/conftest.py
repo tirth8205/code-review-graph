@@ -9,21 +9,47 @@ directory: each test runs with a temporary home.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import pkgutil
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 
-import code_review_graph.tools
+# Settings that switch a test suite on or size it. They start with ``CRG_`` as
+# every product setting does, but the product reads none of them.
+_TEST_SWITCHES = frozenset({
+    "CRG_CONCURRENCY_TESTS",
+    "CRG_CORPUS_CACHE",
+    "CRG_REQUIRE_EXTRAS",
+    "CRG_RUN_PACKAGING_TESTS",
+    "CRG_SURFACE_TESTS",
+    "CRG_UPDATE_GOLDEN",
+    "CRG_UPGRADE_TEST",
+})
+_TEST_SWITCH_PREFIXES = ("CRG_FUZZ_", "CRG_PROPERTY_")
 
-# The tool modules load on first use (#1139). A test that patches a name such
-# as ``code_review_graph.graph.GraphStore`` while one of them loads for the
-# first time leaves its mock bound there for every later test. Load them before
-# any test runs, as importing the package used to.
-for _module in ("incremental", "postprocessing"):
-    importlib.import_module(f"code_review_graph.{_module}")
-for _info in pkgutil.iter_modules(code_review_graph.tools.__path__):
-    importlib.import_module(f"code_review_graph.tools.{_info.name}")
+# Config folders of other tools. Each wins over the home folder when set.
+_CONFIG_DIRS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "MIMOCODE_HOME", "XDG_CONFIG_HOME")
+
+
+def _reaches_the_tests(name: str) -> bool:
+    """Whether variable *name* of the caller's shell would change what a test sees."""
+    if name.startswith("CRG_"):
+        return name not in _TEST_SWITCHES and not name.startswith(_TEST_SWITCH_PREFIXES)
+    # GIT_CONFIG_*: a wrapper around the test run may inject settings such as
+    # an empty core.hooksPath, which break the Git calls in test fixtures.
+    return name.endswith("_API_KEY") or name.startswith("GIT_CONFIG_") or name in _CONFIG_DIRS
+
+
+_GIT_IDENTITY = "[user]\n\tname = CRG Test\n\temail = crg-test@example.com\n"
+
+
+def _clear_the_callers_settings() -> None:
+    for name in [name for name in os.environ if _reaches_the_tests(name)]:
+        del os.environ[name]
 
 
 @pytest.fixture(autouse=True)
@@ -82,10 +108,8 @@ def isolated_crg_home(tmp_path_factory, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     # Git reads its global config from the home as well. Give the temp one
     # an identity, so a test commit works the same on every machine.
-    (user_home / ".gitconfig").write_text(
-        "[user]\n\tname = CRG Test\n\temail = crg-test@example.com\n",
-        encoding="utf-8",
-    )
+    (user_home / ".gitconfig").write_text(_GIT_IDENTITY, encoding="utf-8")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
     return home
 
 
@@ -107,17 +131,67 @@ _OPT_IN_MARKERS = frozenset({
 _OPT_IN_ENV_OVERRIDES = {"packaging": "CRG_RUN_PACKAGING_TESTS"}
 
 
+def _require_extras() -> None:
+    """Stop the run if CI asked for the optional extras and one is missing.
+
+    Without this, a broken install turns the tests that need an extra into
+    skips and the run stays green.
+    """
+    if os.environ.get("CRG_REQUIRE_EXTRAS") != "1":
+        return
+    missing = [name for name in ("igraph", "jedi") if importlib.util.find_spec(name) is None]
+    if missing:
+        raise pytest.UsageError(
+            f"CRG_REQUIRE_EXTRAS=1, but these are not installed: {', '.join(missing)}; "
+            'install ".[enrichment,communities]"'
+        )
+
+
 def pytest_configure(config):
-    # Parent runners (e.g. CLI wrappers) may inject GIT_CONFIG_* variables
-    # (such as diff.external="" or empty core.hooksPath) that break subprocess
-    # Git invocations in test fixtures.
-    for key in list(os.environ):
-        if key.startswith("GIT_CONFIG_"):
-            del os.environ[key]
+    """Give the whole run a clean start, before any fixture or product import.
+
+    ``isolated_crg_home`` does this for one test at a time, which is too late
+    for a module-wide fixture (it runs first) and for a setting the product
+    reads while it is imported. So the product is imported here and not at the
+    top of this file.
+    """
+    _clear_the_callers_settings()
+    _require_extras()
+
+    # Where a module-wide fixture finds per-user state and Git's own config.
+    state = Path(tempfile.mkdtemp(prefix="crg-test-run-"))
+    config.add_cleanup(lambda: shutil.rmtree(state, ignore_errors=True))
+    for name in ("CRG_HOME", "HERMES_HOME", "DSH_HOME"):
+        os.environ[name] = str(state / name.lower())
+    git_config = state / "gitconfig"
+    git_config.write_text(_GIT_IDENTITY, encoding="utf-8")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(git_config)
+
+    # The tool modules load on first use (#1139). A test that patches a name
+    # such as ``code_review_graph.graph.GraphStore`` while one of them loads
+    # for the first time leaves its mock bound there for every later test. Load
+    # them before any test runs, as importing the package used to.
+    tools = importlib.import_module("code_review_graph.tools")
+    for module in ("incremental", "postprocessing"):
+        importlib.import_module(f"code_review_graph.{module}")
+    for info in pkgutil.iter_modules(tools.__path__):
+        importlib.import_module(f"code_review_graph.tools.{info.name}")
+
+
+# Suites that build a whole repository or install packages inside one test. A
+# slow Windows machine needs over five minutes for one such build, and two of
+# them give a child process 900 seconds, so their limit has to be above that.
+_WHOLE_REPOSITORY_SUITES = ("corpus", "determinism", "e2e", "packaging", "upgrade")
+_WHOLE_REPOSITORY_TIMEOUT = 1000
 
 
 def pytest_collection_modifyitems(config, items):
     """Skip opt-in suites unless the run explicitly selects their marker."""
+    for item in items:
+        if item.get_closest_marker("timeout") is None and any(
+            item.get_closest_marker(name) for name in _WHOLE_REPOSITORY_SUITES
+        ):
+            item.add_marker(pytest.mark.timeout(_WHOLE_REPOSITORY_TIMEOUT))
     expression = config.getoption("-m", default="") or ""
     gated = set()
     for name in _OPT_IN_MARKERS:

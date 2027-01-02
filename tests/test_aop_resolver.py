@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from code_review_graph.aop_resolver import (
     _DottedPattern,
     _parse_execution_expression,
@@ -10,6 +12,7 @@ from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser, EdgeInfo
 from code_review_graph.tools.query import query_graph
+from tests.growth import assert_time_grows_with_size
 
 ANNOTATION_SOURCE = """
 import org.aspectj.lang.annotation.Aspect;
@@ -1058,11 +1061,13 @@ class TestDottedPatternEdges:
         assert pattern.match("com.acme.Service.run")
         assert not pattern.match("org.com.acme.Service.run")
 
-    def test_deep_gaps_finish_quickly(self) -> None:
-        import time
+    @pytest.mark.parametrize("gaps", [3, 40])
+    def test_deep_gaps_take_time_in_line_with_the_subject(self, gaps: int) -> None:
+        pattern = _DottedPattern("com" + "..*" * gaps + ".zz")
 
-        pattern = _DottedPattern("com" + "..*" * 40 + ".zz")
-        subject = "com." + ".".join(f"s{i}" for i in range(200))
-        started = time.perf_counter()
-        assert not pattern.match(subject)
-        assert time.perf_counter() - started < 1.0
+        def match(subject: str) -> tuple[bool, bool]:
+            return pattern.match(subject), pattern.match(f"{subject}.zz")
+
+        short, long = ("com." + ".".join(f"s{i}" for i in range(n)) for n in (200, 1_600))
+        answers = assert_time_grows_with_size(match, short, long, times=8)
+        assert answers == ((False, True), (False, True))

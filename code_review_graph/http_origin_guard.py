@@ -123,10 +123,11 @@ def _normalize_port(value: str) -> str | None:
     """Return a canonical valid TCP port, or ``None`` when invalid."""
     if not (value.isascii() and value.isdigit()):
         return None
-    port = int(value)
-    if not 0 <= port <= 65535:
+    # Look at the length first: ``int`` raises on a number thousands of digits long.
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 5 or int(digits) > 65535:
         return None
-    return str(port)
+    return digits
 
 
 def split_host_port(value: str) -> tuple[str, str | None]:

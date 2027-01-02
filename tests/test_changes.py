@@ -531,7 +531,7 @@ class TestChanges:
             changed_files=["services.py"],
             changed_ranges={"services.py": [(1, 10)]},
         )
-        assert len(result["affected_flows"]) >= 1
+        assert [flow["name"] for flow in result["affected_flows"]] == ["handler"]
 
     def test_analyze_changes_lifecycle_methods_not_test_gaps(self):
         """Lifecycle and construction methods are exempt from gaps (#850)."""
@@ -585,7 +585,7 @@ class TestChanges:
             changed_ranges={services_abs: [(1, 10)]},
             repo_root=repo_root,
         )
-        assert len(result["affected_flows"]) >= 1
+        assert [flow["name"] for flow in result["affected_flows"]] == ["handler"]
 
     def test_analyze_changes_review_priorities_ordered(self):
         """Review priorities are ordered by descending risk score."""
@@ -609,14 +609,14 @@ class TestChanges:
         """Falls back to all nodes in files when no ranges provided."""
         self._add_func("func_a", path="app.py", line_start=1, line_end=10)
         self._add_func("func_b", path="app.py", line_start=15, line_end=25)
+        self._add_func("elsewhere", path="other.py", line_start=1, line_end=10)
 
         result = analyze_changes(
             self.store,
             changed_files=["app.py"],
             changed_ranges=None,
         )
-        # Should still find functions even without ranges.
-        assert len(result["changed_functions"]) >= 1
+        assert {func["name"] for func in result["changed_functions"]} == {"func_a", "func_b"}
 
     # ---------------------------------------------------------------
     # detect_changes_func (integration)

@@ -535,6 +535,10 @@ INVOCATIONS: dict[str, list[str]] = {
     "daemon logs": ["daemon", "logs"],
 }
 
+#: Commands that undo another one. Each runs that one first, in a state folder
+#: of its own, so no case needs another test to have run before it.
+UNDOES: dict[str, str] = {"unregister": "register", "daemon remove": "daemon add"}
+
 #: Blocking commands: started, given a moment, then killed. Success is
 #: "reached a steady state without tracebacking", not an exit code.
 LONG_RUNNING: dict[str, list[str]] = {
@@ -582,9 +586,14 @@ def test_every_command_has_working_help(command, built_repo, cli_env):
 
 
 @pytest.mark.parametrize("command", sorted(INVOCATIONS))
-def test_every_command_runs_and_prints_something(command, built_repo, cli_env):
+def test_every_command_runs_and_prints_something(command, built_repo, cli_env, tmp_path):
     """Exit 0, no traceback, and output a user can read."""
-    result = run_cli(*INVOCATIONS[command], cwd=built_repo, env=cli_env)
+    env = cli_env
+    if command in UNDOES:
+        env = {**cli_env, "CRG_HOME": str(tmp_path / "state")}
+        first = run_cli(*INVOCATIONS[UNDOES[command]], cwd=built_repo, env=env)
+        assert first.returncode == 0, first.describe()
+    result = run_cli(*INVOCATIONS[command], cwd=built_repo, env=env)
     assert not result.traceback, result.describe()
     expected = EXPECTED_NONZERO.get(command, 0)
     assert result.returncode == expected, result.describe()
@@ -965,15 +974,6 @@ def test_repository_with_no_commits(tmp_path, cli_env):
 @pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="root can traverse a 0o000 directory",
-)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: a tracked file the OS cannot stat (parent directory without +x) "
-        "raises PermissionError out of collect_all_files (incremental.py:1226, "
-        "`full_path.is_file()`) as a traceback; the file should be skipped with "
-        "a warning"
-    ),
 )
 def test_unstatable_file_does_not_crash_build(tmp_path, cli_env):
     repo = init_repo(tmp_path / "repo")

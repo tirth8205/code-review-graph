@@ -6,8 +6,17 @@ import pytest
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import CodeParser
+from tests.growth import assert_time_grows_with_size
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _named_edges(edges, kind: str) -> set[tuple[str, str]]:
+    """Each edge of one kind as (source, target), without the file in front of a symbol."""
+    return {
+        (e.source.removeprefix(f"{e.file_path}::"), e.target.removeprefix(f"{e.file_path}::"))
+        for e in edges if e.kind == kind
+    }
 
 
 class TestGoParsing:
@@ -38,8 +47,17 @@ class TestGoParsing:
         assert "fmt" in targets
 
     def test_finds_calls(self):
-        calls = [e for e in self.edges if e.kind == "CALLS"]
-        assert len(calls) >= 1
+        # The ShadowA methods have their own test below.
+        assert {
+            (source, target) for source, target in _named_edges(self.edges, "CALLS")
+            if not source.startswith("ShadowA.")
+        } == {
+            ("NewInMemoryRepo", "make"),
+            ("InMemoryRepo.FindByID", "New"),
+            ("InMemoryRepo.Save", "Printf"),
+            ("InMemoryRepo.SaveAndReturn", "InMemoryRepo.Save"),
+            ("CreateUser", "Save"),
+        }
 
     def test_finds_contains(self):
         contains = [e for e in self.edges if e.kind == "CONTAINS"]
@@ -300,8 +318,8 @@ class TestRustParsing:
         assert "save" in names
 
     def test_finds_imports(self):
-        imports = [e for e in self.edges if e.kind == "IMPORTS_FROM"]
-        assert len(imports) >= 1
+        targets = [e.target for e in self.edges if e.kind == "IMPORTS_FROM"]
+        assert targets == ["std::collections::HashMap"]
 
     def test_finds_calls(self):
         calls = [e for e in self.edges if e.kind == "CALLS"]
@@ -608,8 +626,7 @@ class TestCppParsing:
         assert "greet" in names or "main" in names
 
     def test_finds_inheritance(self):
-        inherits = [e for e in self.edges if e.kind == "INHERITS"]
-        assert len(inherits) >= 1
+        assert _named_edges(self.edges, "INHERITS") == {("Dog", "Animal")}
 
 
 class TestHhParsing:
@@ -632,8 +649,7 @@ class TestHhParsing:
         assert "perimeter" in names
 
     def test_finds_inheritance(self):
-        inherits = [e for e in self.edges if e.kind == "INHERITS"]
-        assert len(inherits) >= 1
+        assert _named_edges(self.edges, "INHERITS") == {("Circle", "Shape")}
 
 
 def _has_csharp_parser():
@@ -1829,9 +1845,18 @@ class TestPHPParsing:
         assert "User" in names or "InMemoryRepo" in names
 
     def test_finds_functions(self):
-        funcs = [n for n in self.nodes if n.kind == "Function"]
-        names = {f.name for f in funcs}
-        assert len(names) > 0
+        funcs = {(n.parent_name, n.name) for n in self.nodes if n.kind == "Function"}
+        assert funcs == {
+            (None, "createUser"), (None, "sqlQuery"), (None, "xl"), (None, "text"),
+            ("Repository", "findById"), ("Repository", "save"),
+            ("User", "__construct"), ("User", "toString"),
+            ("InMemoryRepo", "findById"), ("InMemoryRepo", "save"),
+            ("SearchService", "search"),
+            ("QueryUtils", "fetchRecords"),
+            ("EncounterService", "create"),
+            ("ExtendedRepo", "__construct"), ("ExtendedRepo", "factory"),
+            ("ExtendedRepo", "execute"), ("ExtendedRepo", "runQueries"),
+        }
 
     def test_finds_calls(self):
         calls = [e for e in self.edges if e.kind == "CALLS"]
@@ -2598,8 +2623,10 @@ class TestVueParsing:
             assert node.language == "vue"
 
     def test_finds_calls(self):
-        calls = [e for e in self.edges if e.kind == "CALLS"]
-        assert len(calls) >= 1
+        page = (FIXTURES / "sample_vue.vue").as_posix()
+        assert _named_edges(self.edges, "CALLS") == {
+            (page, "ref"), (page, "computed"), ("onSelectUser", "log"), ("fetchUsers", "fetch"),
+        }
 
 
 class TestRParsing:
@@ -2695,7 +2722,15 @@ class TestPerlParsing:
 
     def test_finds_imports(self):
         imports = [e for e in self.edges if e.kind == "IMPORTS_FROM"]
-        assert len(imports) >= 1
+        assert [e.line for e in imports] == [1, 2, 3]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="a Perl import's target is the whole statement, so it never matches a module",
+    )
+    def test_import_targets_are_module_names(self):
+        targets = [e.target for e in self.edges if e.kind == "IMPORTS_FROM"]
+        assert targets == ["strict", "warnings", "File::Basename"]
 
     def test_finds_calls(self):
         calls = [e for e in self.edges if e.kind == "CALLS"]
@@ -3475,8 +3510,21 @@ class TestJuliaParsing:
         assert any("utils.jl" in t for t in targets)
 
     def test_finds_calls(self):
-        calls = [e for e in self.edges if e.kind == "CALLS"]
-        assert len(calls) >= 1
+        assert _named_edges(self.edges, "CALLS") == {
+            ("SampleModule", "include"),
+            ("SampleModule.greet", "println"),
+            ("SampleModule.Base.show", "print"),
+            ("SampleModule.sayhello", "println"),
+            ("SampleModule.outer", "SampleModule.outer.inner"),
+            ("SampleModule.outer", "map"),
+            ("SampleModule.process", "println"),
+            ("SampleModule.process", "maximum"),
+            ("SampleModule.process", "sum"),
+            ("SampleModule.process", "length"),
+            ("SampleModule.testset:Arithmetic@L62", "@test"),
+            ("SampleModule.testset:Arithmetic@L62", "SampleModule.add"),
+            ("SampleModule.testset:Arithmetic@L62", "SampleModule.square"),
+        }
 
     def test_finds_contains(self):
         contains = [e for e in self.edges if e.kind == "CONTAINS"]
@@ -5103,28 +5151,19 @@ class TestPLSQLHelpers:
         # re-scanning the whole preceding text) for the INSERT INTO check
         # on every match, making this O(n^2) — ~25s on large real files per
         # review. A bounded lookback window keeps it roughly linear.
-        import time
+        def source(count):
+            calls = "".join(f"    call_target_{i}(v_x, v_y);\n" for i in range(count))
+            return f"CREATE OR REPLACE PROCEDURE big_proc IS\nBEGIN\n{calls}END big_proc;\n/"
 
-        parser = CodeParser()
-        lines = ["CREATE OR REPLACE PROCEDURE big_proc IS", "BEGIN"]
-        n = 4000
-        for i in range(n):
-            lines.append(f"    call_target_{i}(v_x, v_y);")
-        lines.append("END big_proc;")
-        lines.append("/")
-        fixture = FIXTURES / "sample_plsql_many_calls.prc"
-        fixture.write_text("\n".join(lines))
-        try:
-            start = time.perf_counter()
-            nodes, edges = parser.parse_file(fixture)
-            elapsed = time.perf_counter() - start
-        finally:
-            fixture.unlink()
-        calls = [e for e in edges if e.kind == "CALLS"]
-        assert len(calls) == n
-        # Generous ceiling: linear behavior finishes in well under a second
-        # for this size; quadratic behavior would take many seconds.
-        assert elapsed < 5, f"call extraction took {elapsed:.2f}s for {n} calls — looks quadratic"
+        def calls_in(text):
+            _, edges = self._parse_plsql(text, "big_proc.prc")
+            return [e.target for e in edges if e.kind == "CALLS"]
+
+        answers = assert_time_grows_with_size(calls_in, source(500), source(4000), times=8)
+
+        assert answers == tuple(
+            [f"call_target_{i}" for i in range(count)] for count in (500, 4000)
+        )
 
     def test_into_lookback_still_filters_insert_into_target(self):
         # The bounded lookback must still catch INSERT INTO immediately
@@ -5368,29 +5407,19 @@ class TestPLSQLHelpers:
         # Each member's unbounded search used to cost O(remaining file
         # size); bounding it to the enclosing package body's own end keeps
         # per-member cost proportional to that body instead of the file.
-        import time
+        def source(count):
+            members = "".join(
+                f"  PROCEDURE member_{i} IS\n  BEGIN\n    NULL;\n  END;\n" for i in range(count)
+            )
+            return f"CREATE OR REPLACE PACKAGE BODY big_pkg IS\n{members}END big_pkg;\n/"
 
-        parser = CodeParser()
-        lines = ["CREATE OR REPLACE PACKAGE BODY big_pkg IS"]
-        n = 2000
-        for i in range(n):
-            lines.append(f"  PROCEDURE member_{i} IS")
-            lines.append("  BEGIN")
-            lines.append("    NULL;")
-            lines.append("  END;")
-        lines.append("END big_pkg;")
-        lines.append("/")
-        fixture = FIXTURES / "sample_plsql_many_members.pkb"
-        fixture.write_text("\n".join(lines))
-        try:
-            start = time.perf_counter()
-            nodes, _ = parser.parse_file(fixture)
-            elapsed = time.perf_counter() - start
-        finally:
-            fixture.unlink()
-        members = [n for n in nodes if n.name.startswith("member_")]
-        assert len(members) == n
-        assert elapsed < 5, f"block-end search took {elapsed:.2f}s for {n} members — looks quadratic"
+        def members_in(text):
+            nodes, _ = self._parse_plsql(text, "big_pkg.pkb")
+            return [n.name for n in nodes if n.name.startswith("member_")]
+
+        answers = assert_time_grows_with_size(members_in, source(250), source(2000), times=8)
+
+        assert answers == tuple([f"member_{i}" for i in range(count)] for count in (250, 2000))
 
     @staticmethod
     def _parse_plsql(source: str, name: str = "x.sql"):
@@ -5587,18 +5616,20 @@ class TestPLSQLHelpers:
     def test_many_distinct_calls_do_not_recount_the_file(self):
         # Timed on the call pass alone: tree-sitter's error recovery on PL/SQL is
         # slower still at this size, on any branch.
-        import time
+        def source(count):
+            calls = "".join(f"  call_{i}(1);\n" for i in range(count))
+            return f"CREATE PROCEDURE big IS v VARCHAR2(1);\nBEGIN\n{calls}END big;\n"
 
-        calls = "".join(f"  call_{i}(1);\n" for i in range(64000))
-        source = f"CREATE PROCEDURE big IS v VARCHAR2(1);\nBEGIN\n{calls}END big;\n"
-        edges = []
+        def calls_in(text):
+            edges = []
+            CodeParser()._extract_plsql_calls(text, 0, len(text), "x::big", "x", edges)
+            return [(e.target, e.line) for e in edges]
 
-        started = time.perf_counter()
-        CodeParser()._extract_plsql_calls(source, 0, len(source), "x::big", "x", edges)
+        answers = assert_time_grows_with_size(calls_in, source(8000), source(64000), times=8)
 
-        assert time.perf_counter() - started < 5
-        assert len(edges) == 64000
-        assert edges[-1].line == 64002
+        assert answers == tuple(
+            [(f"call_{i}", i + 3) for i in range(count)] for count in (8000, 64000)
+        )
 
 
 class TestZigParsing:
@@ -6253,9 +6284,8 @@ class TestAnsibleTasksParsing:
         assert "Install requirements" in func_names
 
     def test_nameless_task_fallback_name(self):
-        func_names = {n.name for n in self.nodes if n.kind == "Function"}
-        fallbacks = [n for n in func_names if "@line" in n and "package" in n.lower()]
-        assert fallbacks, "expected a fallback-named task for the nameless package task"
+        names = [n.name for n in self.nodes if n.kind == "Function"]
+        assert [name for name in names if "@line" in name] == ["package@line15"]
 
     def test_loop_key_not_misidentified_as_module(self):
         func_names = {n.name for n in self.nodes if n.kind == "Function"}
