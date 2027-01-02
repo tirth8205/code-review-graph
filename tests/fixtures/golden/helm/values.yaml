@@ -1,0 +1,4 @@
+replicaCount: 2
+image:
+  repository: shop/web
+  tag: "1.4"

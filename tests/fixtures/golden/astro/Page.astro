@@ -1,0 +1,20 @@
+---
+import Layout from './Layout.astro';
+import { formatDate } from './dates';
+
+interface Props {
+  title: string;
+}
+
+const { title } = Astro.props;
+
+function heading(text: string): string {
+  return text.toUpperCase();
+}
+
+const today = formatDate(new Date());
+---
+<Layout>
+  <h1>{heading(title)}</h1>
+  <p>{today}</p>
+</Layout>

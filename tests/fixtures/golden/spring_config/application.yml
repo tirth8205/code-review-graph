@@ -1,0 +1,13 @@
+server:
+  port: 8080
+spring:
+  application:
+    name: shop
+  datasource:
+    url: jdbc:postgresql://localhost/shop
+shop:
+  cart:
+    max-items: 20
+    currencies:
+      - EUR
+      - GBP
