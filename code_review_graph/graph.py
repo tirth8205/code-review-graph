@@ -3574,6 +3574,55 @@ class GraphStore:
         return [], None
 
     @staticmethod
+    def _kotlin_extension_candidates(
+        edge_extra: dict,
+        bare_name: str,
+        context_file: str,
+        candidates: list[tuple[str, str]],
+        imported_files: set[str],
+        inheritance: InheritanceIndex,
+        kotlin_ext_receivers: dict[str, str],
+        kotlin_packages: dict[str, str],
+    ) -> list[str]:
+        """Kotlin extension functions matching a typed receiver with no member hit. See: #1434"""
+        receiver_type = edge_extra.get("receiver_type")
+        if not isinstance(receiver_type, str) or not receiver_type:
+            return []
+        short_receiver = receiver_type.rpartition(".")[2]
+        acceptable_types = {receiver_type, short_receiver}
+        owner = inheritance.resolve_type(receiver_type, context_file, "kotlin")
+        if owner is not None:
+            acceptable_types |= inheritance.ancestor_names(owner)
+        caller_pkg = kotlin_packages.get(context_file)
+        caller_dir = _directory_of(context_file)
+        matches: list[str] = []
+        for qualified, candidate_file in candidates:
+            ext_type = kotlin_ext_receivers.get(qualified)
+            if ext_type not in acceptable_types:
+                continue
+            cand_pkg = kotlin_packages.get(candidate_file)
+            visible = (
+                candidate_file == context_file
+                or candidate_file in imported_files
+                or (caller_pkg is not None and cand_pkg == caller_pkg)
+                or (
+                    caller_pkg is None
+                    and cand_pkg is None
+                    and _directory_of(candidate_file) == caller_dir
+                )
+                or (
+                    cand_pkg is not None
+                    and (
+                        f"{cand_pkg}.{bare_name}" in imported_files
+                        or f"{cand_pkg}.*" in imported_files
+                    )
+                )
+            )
+            if visible:
+                matches.append(qualified)
+        return matches
+
+    @staticmethod
     def _class_binding_owner(
         edge_extra: dict,
         context_file: str,
@@ -4673,6 +4722,41 @@ class GraphStore:
 
         go_results: dict[tuple[str, str], Optional[str]] = {}
         go_type_index: list[_GoTypes] = []
+        kotlin_ext_cache: list[tuple[dict[str, str], dict[str, str]]] = []
+
+        def kotlin_ext_index() -> tuple[dict[str, str], dict[str, str]]:
+            """Kotlin extension receivers and file packages, read lazily."""
+            if not kotlin_ext_cache:
+                ext_receivers: dict[str, str] = {}
+                for row in conn.execute(
+                    "SELECT qualified_name, extra FROM nodes "
+                    "WHERE kind IN ('Function', 'Test') "
+                    "AND extra LIKE '%\"kotlin_receiver_type\"%'"
+                ).fetchall():
+                    try:
+                        extra = json.loads(row["extra"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(extra, dict):
+                        rt = extra.get("kotlin_receiver_type")
+                        if isinstance(rt, str) and rt:
+                            ext_receivers[row["qualified_name"]] = rt
+                kt_packages: dict[str, str] = {}
+                for row in conn.execute(
+                    "SELECT file_path, extra FROM nodes "
+                    "WHERE kind = 'File' "
+                    "AND extra LIKE '%\"kotlin_package\"%'"
+                ).fetchall():
+                    try:
+                        extra = json.loads(row["extra"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(extra, dict):
+                        pkg = extra.get("kotlin_package")
+                        if isinstance(pkg, str) and pkg:
+                            kt_packages[row["file_path"]] = pkg
+                kotlin_ext_cache.append((ext_receivers, kt_packages))
+            return kotlin_ext_cache[0]
 
         def go_types() -> _GoTypes:
             """The Go type index, read once and only when a Go call needs it."""
@@ -4825,6 +4909,22 @@ class GraphStore:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
+                if (
+                    not supported
+                    and caller_language == "kotlin"
+                    and edge_extra.get("receiver_resolution") == "typed_receiver_unresolved"
+                ):
+                    ext_receivers, kt_packages = kotlin_ext_index()
+                    supported = self._kotlin_extension_candidates(
+                        edge_extra,
+                        bare_name,
+                        context_file,
+                        candidates,
+                        import_targets.get(context_file, set()),
+                        inheritance,
+                        ext_receivers,
+                        kt_packages,
+                    )
                 candidates = [(qualified, "") for qualified in supported]
             else:
                 inherited_through = None
