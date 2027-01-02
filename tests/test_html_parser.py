@@ -439,8 +439,11 @@ def _nested_page(depth):
     return b"<div>" * depth + b'<div id="deep"></div>' + b"</div>" * depth
 
 
-# The two depths both tests below read: the second is 8 times the first.
+# The two depths the count below reads: the second is 8 times the first.
 _SHALLOW, _DEEP = 500, 4_000
+
+# The two depths the timed test reads: the second is 16 times the first.
+_TIMED_SHALLOW, _TIMED_DEEP = 1_000, 16_000
 
 
 class _CountedNode:
@@ -552,24 +555,35 @@ def test_steps_to_read_a_nested_page_grow_in_line_with_its_depth():
 
 
 def test_time_to_read_a_nested_page_grows_in_line_with_its_depth():
-    """Eight times the nesting takes about eight times as long, off the tree too.
+    """Sixteen times the nesting takes about sixteen times as long, off the tree too.
 
     The count above cannot see work the reader does away from the tree. Here
-    the same two pages are read against the clock, by the check the other
-    growth tests use: the CPU time of this thread, so waiting on a busy machine
-    does not count, and a limit of 22.6 times over a usual 7.7. The grammar's
-    own time is left out, as the tree is parsed first.
+    two deeper pages, 1,000 and 16,000 levels, are read against the clock, by
+    the check the other growth tests use: the CPU time of this thread, so
+    waiting on a busy machine does not count, and a limit of 64 times over a
+    usual 16. The grammar's own time is left out, as the tree is parsed first.
+
+    Caught: extra work for each node that grows with the depth, down to a copy
+    of the levels above the node, which gives about 127 here.
+
+    Not caught: a cheaper copy than that, one that only moves memory. Taking
+    the next node from the front of the list, ``stack.pop(0)``, moves the whole
+    list each time and still gives only about 51 here, under the limit. That is
+    accepted: it adds about a tenth of a second at 16,000 levels, and a limit
+    low enough to catch it would leave little room above 16 on a busy runner.
     """
     parser = CodeParser()
     grammar = parser._get_parser("html")
-    shallow, deep = _nested_page(_SHALLOW), _nested_page(_DEEP)
+    shallow, deep = _nested_page(_TIMED_SHALLOW), _nested_page(_TIMED_DEEP)
     trees = {source: grammar.parse(source) for source in (shallow, deep)}
     parser._parsers["html"] = SimpleNamespace(parse=trees.__getitem__)
 
     def read(source):
         return _names_and_links(*parser.parse_bytes(Path("/repo/page.html"), source))
 
-    answers = assert_time_grows_with_size(read, shallow, deep, times=_DEEP // _SHALLOW)
+    answers = assert_time_grows_with_size(
+        read, shallow, deep, times=_TIMED_DEEP // _TIMED_SHALLOW,
+    )
 
     assert answers == (_DEEP_SECTION_ONLY, _DEEP_SECTION_ONLY)
 
