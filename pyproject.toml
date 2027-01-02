@@ -42,7 +42,7 @@ dependencies = [
     # dependency rather than relying on fastmcp to keep pulling it in.
     "anyio>=4.14.2,<5",
     "tree-sitter>=0.26.0,<1",
-    "tree-sitter-language-pack>=0.13.0,<1",
+    "tree-sitter-language-pack>=0.13.0,<3",
     # 6.0.2 is the first release with wheels for every supported Python; 6.0
     # fails to build from source on Python 3.12 and newer.
     "pyyaml>=6.0.2,<7",
