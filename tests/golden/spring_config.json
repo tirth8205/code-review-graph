@@ -1,0 +1,18 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/spring_config/application.yml": {
+   "sha256": "d9ebabe00a9266b462d12bd68131af53af10517a78d93bf55bb5bf7818529095",
+   "nodes": [
+    {"kind": "File", "name": "golden/spring_config/application.yml", "lines": [1, 14], "language": "yaml", "extra": {"config_format": "yml"}},
+    {"kind": "ConfigProperty", "name": "server.port", "lines": [2, 2], "language": "yaml", "extra": {"document_index": 0, "raw_key": "server.port", "source_file": "application.yml", "value_type": "int"}},
+    {"kind": "ConfigProperty", "name": "spring.application.name", "lines": [5, 5], "language": "yaml", "extra": {"document_index": 0, "raw_key": "spring.application.name", "source_file": "application.yml", "value_type": "str"}},
+    {"kind": "ConfigProperty", "name": "spring.datasource.url", "lines": [7, 7], "language": "yaml", "extra": {"document_index": 0, "raw_key": "spring.datasource.url", "source_file": "application.yml", "value_type": "str"}},
+    {"kind": "ConfigProperty", "name": "shop.cart.maxItems", "lines": [10, 10], "language": "yaml", "extra": {"document_index": 0, "raw_key": "shop.cart.max-items", "source_file": "application.yml", "value_type": "int"}},
+    {"kind": "ConfigProperty", "name": "shop.cart.currencies[0]", "lines": [12, 12], "language": "yaml", "extra": {"document_index": 0, "raw_key": "shop.cart.currencies[0]", "source_file": "application.yml", "value_type": "str"}},
+    {"kind": "ConfigProperty", "name": "shop.cart.currencies[1]", "lines": [13, 13], "language": "yaml", "extra": {"document_index": 0, "raw_key": "shop.cart.currencies[1]", "source_file": "application.yml", "value_type": "str"}}
+   ],
+   "edges": []
+  }
+ }
+}

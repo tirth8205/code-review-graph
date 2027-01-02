@@ -1,0 +1,52 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample_databricks_notebook.ipynb": {
+   "sha256": "8accd0b88cc4762200b014bfeef5bf6e67b47b074fe0d5dba1a36e6f3d7949a2",
+   "nodes": [
+    {"kind": "Function", "name": "transform_data", "lines": [1, 2], "language": "python", "params": "(df)", "extra": {"cell_index": 1}},
+    {"kind": "Function", "name": "clean_data", "lines": [1, 3], "language": "r", "params": "(x)", "extra": {"cell_index": 1}},
+    {"kind": "File", "name": "sample_databricks_notebook.ipynb", "lines": [1, 8], "language": "python"},
+    {"kind": "Function", "name": "process_results", "lines": [4, 6], "language": "python", "params": "(data)", "extra": {"cell_index": 6}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_databricks_notebook.ipynb", "target": "sample_databricks_notebook.ipynb::clean_data", "line": 1},
+    {"kind": "CONTAINS", "source": "sample_databricks_notebook.ipynb", "target": "sample_databricks_notebook.ipynb::transform_data", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_notebook.ipynb", "target": "catalog.schema.lookup", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_notebook.ipynb", "target": "catalog.schema.output", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_notebook.ipynb", "target": "catalog.schema.raw_data", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_notebook.ipynb", "target": "catalog.schema.raw_data", "line": 1},
+    {"kind": "CALLS", "source": "sample_databricks_notebook.ipynb::clean_data", "target": "na.omit", "line": 2},
+    {"kind": "CALLS", "source": "sample_databricks_notebook.ipynb::transform_data", "target": "dropna", "line": 2, "extra": {"receiver": "df"}},
+    {"kind": "CONTAINS", "source": "sample_databricks_notebook.ipynb", "target": "sample_databricks_notebook.ipynb::process_results", "line": 4},
+    {"kind": "CALLS", "source": "sample_databricks_notebook.ipynb::process_results", "target": "sample_databricks_notebook.ipynb::transform_data", "line": 5}
+   ]
+  },
+  "sample_notebook.ipynb": {
+   "sha256": "2553dd09104a9637c34540ec9ea9a94bd0f482ce5f22ab686015ff8193e27f9f",
+   "nodes": [
+    {"kind": "File", "name": "sample_notebook.ipynb", "lines": [1, 24], "language": "python"},
+    {"kind": "Function", "name": "add", "lines": [6, 7], "language": "python", "params": "(x, y)", "extra": {"cell_index": 2}},
+    {"kind": "Function", "name": "multiply", "lines": [9, 10], "language": "python", "params": "(a, b)", "extra": {"cell_index": 2}},
+    {"kind": "Class", "name": "DataProcessor", "lines": [12, 18], "language": "python", "extra": {"cell_index": 3}},
+    {"kind": "Function", "name": "__init__", "lines": [13, 14], "language": "python", "parent_name": "DataProcessor", "params": "(self, name)", "extra": {"cell_index": 3}},
+    {"kind": "Function", "name": "process", "lines": [16, 18], "language": "python", "parent_name": "DataProcessor", "params": "(self, data)", "extra": {"cell_index": 3}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_notebook.ipynb", "target": "os", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_notebook.ipynb", "target": "pathlib", "line": 2},
+    {"kind": "IMPORTS_FROM", "source": "sample_notebook.ipynb", "target": "math", "line": 4},
+    {"kind": "CONTAINS", "source": "sample_notebook.ipynb", "target": "sample_notebook.ipynb::add", "line": 6},
+    {"kind": "CONTAINS", "source": "sample_notebook.ipynb", "target": "sample_notebook.ipynb::multiply", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_notebook.ipynb", "target": "sample_notebook.ipynb::DataProcessor", "line": 12},
+    {"kind": "CONTAINS", "source": "sample_notebook.ipynb::DataProcessor", "target": "sample_notebook.ipynb::DataProcessor.__init__", "line": 13},
+    {"kind": "CONTAINS", "source": "sample_notebook.ipynb::DataProcessor", "target": "sample_notebook.ipynb::DataProcessor.process", "line": 16},
+    {"kind": "CALLS", "source": "sample_notebook.ipynb::DataProcessor.process", "target": "sample_notebook.ipynb::add", "line": 17},
+    {"kind": "CALLS", "source": "sample_notebook.ipynb::DataProcessor.process", "target": "sample_notebook.ipynb::multiply", "line": 18},
+    {"kind": "CALLS", "source": "sample_notebook.ipynb", "target": "sample_notebook.ipynb::DataProcessor", "line": 20},
+    {"kind": "CALLS", "source": "sample_notebook.ipynb", "target": "process", "line": 21, "extra": {"receiver": "processor"}},
+    {"kind": "CALLS", "source": "sample_notebook.ipynb", "target": "print", "line": 22}
+   ]
+  }
+ }
+}

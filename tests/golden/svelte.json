@@ -1,0 +1,32 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/svelte/Counter.svelte": {
+   "sha256": "47782134d433d8792db2704f4e84f72a04aa5e9563ca4cc4e4a67f05f87b9ea8",
+   "nodes": [
+    {"kind": "File", "name": "golden/svelte/Counter.svelte", "lines": [1, 18], "language": "svelte"},
+    {"kind": "Function", "name": "add", "lines": [7, 9], "language": "svelte", "params": "(step: number)", "return_type": ": void"},
+    {"kind": "Function", "name": "reset", "lines": [11, 13], "language": "svelte", "params": "()", "return_type": ": void"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/svelte/Counter.svelte", "target": "golden/svelte/limits.ts", "line": 2},
+    {"kind": "CONTAINS", "source": "golden/svelte/Counter.svelte", "target": "golden/svelte/Counter.svelte::add", "line": 7},
+    {"kind": "CALLS", "source": "golden/svelte/Counter.svelte::add", "target": "golden/svelte/limits.ts::clamp", "line": 8},
+    {"kind": "CONTAINS", "source": "golden/svelte/Counter.svelte", "target": "golden/svelte/Counter.svelte::reset", "line": 11}
+   ]
+  },
+  "golden/svelte/limits.ts": {
+   "sha256": "440399fd889e1e652fddd67747c6c652c75c3512afde44bbc27fe5200885c9ce",
+   "nodes": [
+    {"kind": "File", "name": "golden/svelte/limits.ts", "lines": [1, 10], "language": "typescript", "extra": {"interface": "44107daff8cf99ed4a8e9480c504d511"}},
+    {"kind": "Function", "name": "clamp", "lines": [3, 5], "language": "typescript", "params": "(count: number)", "return_type": ": number"},
+    {"kind": "Function", "name": "label", "lines": [7, 9], "language": "typescript", "params": "(count: number)", "return_type": ": string"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/svelte/limits.ts", "target": "golden/svelte/limits.ts::clamp", "line": 3},
+    {"kind": "CALLS", "source": "golden/svelte/limits.ts::clamp", "target": "min", "line": 4, "extra": {"member_call": "Math.min", "receiver": "Math"}},
+    {"kind": "CONTAINS", "source": "golden/svelte/limits.ts", "target": "golden/svelte/limits.ts::label", "line": 7}
+   ]
+  }
+ }
+}

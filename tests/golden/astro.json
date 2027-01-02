@@ -1,0 +1,41 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/astro/Layout.astro": {
+   "sha256": "539ec3930883b8f5a5b06caf2078ba9b08fd95e295cc93d2ba438f1344f35edc",
+   "nodes": [
+    {"kind": "File", "name": "golden/astro/Layout.astro", "lines": [1, 8], "language": "typescript"}
+   ],
+   "edges": [
+    {"kind": "CALLS", "source": "golden/astro/Layout.astro", "target": "getFullYear", "line": 2}
+   ]
+  },
+  "golden/astro/Page.astro": {
+   "sha256": "56087c6b07f172f1fefb12176652495202f7abb2af2bb46146841b2254b75c88",
+   "nodes": [
+    {"kind": "File", "name": "golden/astro/Page.astro", "lines": [1, 21], "language": "typescript"},
+    {"kind": "Class", "name": "Props", "lines": [5, 7], "language": "typescript", "extra": {"typescript_kind": "interface_declaration"}},
+    {"kind": "Function", "name": "heading", "lines": [11, 13], "language": "typescript", "params": "(text: string)", "return_type": ": string"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/astro/Page.astro", "target": "golden/astro/dates.ts", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/astro/Page.astro", "target": "golden/astro/Page.astro::Props", "line": 5},
+    {"kind": "CONTAINS", "source": "golden/astro/Page.astro", "target": "golden/astro/Page.astro::heading", "line": 11},
+    {"kind": "CALLS", "source": "golden/astro/Page.astro::heading", "target": "toUpperCase", "line": 12, "extra": {"member_call": "text.toUpperCase", "receiver": "text"}},
+    {"kind": "CALLS", "source": "golden/astro/Page.astro", "target": "golden/astro/dates.ts::formatDate", "line": 15}
+   ]
+  },
+  "golden/astro/dates.ts": {
+   "sha256": "af6a2247c377930e814f057d9f42041edd41b0102099c62df93c2553e4b5a992",
+   "nodes": [
+    {"kind": "Function", "name": "formatDate", "lines": [1, 3], "language": "typescript", "params": "(date: Date)", "return_type": ": string"},
+    {"kind": "File", "name": "golden/astro/dates.ts", "lines": [1, 4], "language": "typescript", "extra": {"interface": "d0d0a7f69330fbd75b2561613d7fa540"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/astro/dates.ts", "target": "golden/astro/dates.ts::formatDate", "line": 1},
+    {"kind": "CALLS", "source": "golden/astro/dates.ts::formatDate", "target": "toISOString", "line": 2, "extra": {"member_call": "date.toISOString", "receiver": "date", "receiver_type": "Date", "receiver_resolution": "typed_receiver_unresolved"}},
+    {"kind": "CALLS", "source": "golden/astro/dates.ts::formatDate", "target": "slice", "line": 2}
+   ]
+  }
+ }
+}

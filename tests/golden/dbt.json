@@ -1,0 +1,45 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/dbt/dbt_project.yml": {
+   "sha256": "f20bdeaf0d86b6b31d88dc41e396af60949f2bc130f322eee60d7e832f0240d6",
+   "nodes": [
+    {"kind": "YamlPath", "name": "$.name", "lines": [1, 1], "language": "yaml", "identity_name": "yaml:0:$.name", "extra": {"document_index": 0, "path": "$.name", "schema_path": "$.name", "example_path": "$.name", "source_file": "dbt_project.yml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 1]], "lines_truncated": false, "is_alias": false, "raw_key": "name", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$", "lines": [1, 3], "language": "yaml", "identity_name": "yaml:0:$", "extra": {"document_index": 0, "path": "$", "schema_path": "$", "example_path": "$", "source_file": "dbt_project.yml", "value_type": "mapping", "value_types": ["mapping"], "occurrence_count": 1, "line_samples": [1], "range_samples": [[1, 3]], "lines_truncated": false, "is_alias": false, "document_root": true}},
+    {"kind": "File", "name": "golden/dbt/dbt_project.yml", "lines": [1, 4], "language": "yaml", "extra": {"config_format": "yml", "yaml_document_count": 1, "yaml_duplicate_key_count": 0, "yaml_duplicate_keys": [], "yaml_unsupported_key_count": 0, "yaml_truncated": false, "values_indexed": false}},
+    {"kind": "YamlPath", "name": "$.version", "lines": [2, 2], "language": "yaml", "identity_name": "yaml:0:$.version", "extra": {"document_index": 0, "path": "$.version", "schema_path": "$.version", "example_path": "$.version", "source_file": "dbt_project.yml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [2], "range_samples": [[2, 2]], "lines_truncated": false, "is_alias": false, "raw_key": "version", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$.model-paths", "lines": [3, 3], "language": "yaml", "identity_name": "yaml:0:$.model-paths", "extra": {"document_index": 0, "path": "$.model-paths", "schema_path": "$.model-paths", "example_path": "$.model-paths", "source_file": "dbt_project.yml", "value_type": "sequence", "value_types": ["sequence"], "occurrence_count": 1, "line_samples": [3], "range_samples": [[3, 3]], "lines_truncated": false, "is_alias": false, "raw_key": "model-paths", "key_tag": "tag:yaml.org,2002:str", "duplicate_key": false, "key_occurrence": 1}},
+    {"kind": "YamlPath", "name": "$.model-paths[*]", "lines": [3, 3], "language": "yaml", "identity_name": "yaml:0:$.model-paths[*]", "extra": {"document_index": 0, "path": "$.model-paths[*]", "schema_path": "$.model-paths[*]", "example_path": "$.model-paths[0]", "source_file": "dbt_project.yml", "value_type": "str", "value_types": ["str"], "occurrence_count": 1, "line_samples": [3], "range_samples": [[3, 3]], "lines_truncated": false, "is_alias": false, "sequence_index_sample": 0}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/dbt/dbt_project.yml", "target": "golden/dbt/dbt_project.yml::yaml:0:$", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/dbt/dbt_project.yml::yaml:0:$", "target": "golden/dbt/dbt_project.yml::yaml:0:$.name", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/dbt/dbt_project.yml::yaml:0:$", "target": "golden/dbt/dbt_project.yml::yaml:0:$.version", "line": 2},
+    {"kind": "CONTAINS", "source": "golden/dbt/dbt_project.yml::yaml:0:$", "target": "golden/dbt/dbt_project.yml::yaml:0:$.model-paths", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/dbt/dbt_project.yml::yaml:0:$.model-paths", "target": "golden/dbt/dbt_project.yml::yaml:0:$.model-paths[*]", "line": 3}
+   ]
+  },
+  "golden/dbt/models/daily_sales.sql": {
+   "sha256": "32e910b5a18906278dfc3f953a9c6f7569a8414ae1154c0da554818a1451a324",
+   "nodes": [
+    {"kind": "Class", "name": "daily_sales", "lines": [1, 6], "language": "sql", "extra": {"sql_kind": "dbt_model"}},
+    {"kind": "File", "name": "golden/dbt/models/daily_sales.sql", "lines": [1, 6], "language": "sql"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/dbt/models/daily_sales.sql", "target": "golden/dbt/models/daily_sales.sql::daily_sales", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "golden/dbt/models/daily_sales.sql", "target": "stg_orders", "line": 4}
+   ]
+  },
+  "golden/dbt/models/stg_orders.sql": {
+   "sha256": "6cd689560980888e9149995f48df5a926a86a0687d85424260146504c629dcb3",
+   "nodes": [
+    {"kind": "Class", "name": "stg_orders", "lines": [1, 3], "language": "sql", "extra": {"sql_kind": "dbt_model"}},
+    {"kind": "File", "name": "golden/dbt/models/stg_orders.sql", "lines": [1, 3], "language": "sql"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "golden/dbt/models/stg_orders.sql", "target": "golden/dbt/models/stg_orders.sql::stg_orders", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "golden/dbt/models/stg_orders.sql", "target": "shop.orders", "line": 2}
+   ]
+  }
+ }
+}

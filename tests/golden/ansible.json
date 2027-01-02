@@ -1,0 +1,95 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "playbooks/sample_ansible_playbook.yml": {
+   "sha256": "42c764caa7c39d97b5630722eed39a96b946d6d3b14e4c2e54325ba4caeee5a7",
+   "nodes": [
+    {"kind": "File", "name": "playbooks/sample_ansible_playbook.yml", "lines": [1, 93], "language": "ansible"},
+    {"kind": "Class", "name": "Configure web servers", "lines": [6, 71], "language": "ansible", "extra": {"ansible_kind": "play"}},
+    {"kind": "Function", "name": "Verify connectivity", "lines": [14, 16], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.wait_for_connection", "ansible_name": "Verify connectivity"}},
+    {"kind": "Function", "name": "Install packages", "lines": [22, 26], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.package", "ansible_name": "Install packages"}},
+    {"kind": "Function", "name": "Deploy config", "lines": [28, 32], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "template", "ansible_name": "Deploy config"}},
+    {"kind": "Function", "name": "Run deploy tasks", "lines": [34, 35], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.include_tasks", "ansible_name": "Run deploy tasks"}},
+    {"kind": "Function", "name": "Apply hardening role", "lines": [37, 39], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.import_role", "ansible_name": "Apply hardening role"}},
+    {"kind": "Function", "name": "Handle migration", "lines": [41, 52], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "", "ansible_name": "Handle migration"}},
+    {"kind": "Function", "name": "Run migration script", "lines": [43, 44], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "command", "ansible_name": "Run migration script"}},
+    {"kind": "Function", "name": "Verify migration", "lines": [45, 48], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.stat", "ansible_name": "Verify migration"}},
+    {"kind": "Function", "name": "Log migration failure", "lines": [50, 52], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "debug", "ansible_name": "Log migration failure"}},
+    {"kind": "Function", "name": "Restart service if needed", "lines": [54, 58], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "service", "ansible_name": "Restart service if needed"}},
+    {"kind": "Function", "name": "Smoke test", "lines": [61, 64], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "task", "ansible_module": "uri", "ansible_name": "Smoke test"}},
+    {"kind": "Function", "name": "restart app", "lines": [67, 71], "language": "ansible", "parent_name": "Configure web servers", "extra": {"ansible_kind": "handler", "ansible_module": "service", "ansible_name": "restart app", "ansible_listen": "app restarted"}},
+    {"kind": "Class", "name": "Configure database servers", "lines": [73, 92], "language": "ansible", "extra": {"ansible_kind": "play"}},
+    {"kind": "Function", "name": "Install database", "lines": [77, 83], "language": "ansible", "parent_name": "Configure database servers", "extra": {"ansible_kind": "task", "ansible_module": "package", "ansible_name": "Install database"}},
+    {"kind": "Function", "name": "restart db", "lines": [86, 89], "language": "ansible", "parent_name": "Configure database servers", "extra": {"ansible_kind": "handler", "ansible_module": "service", "ansible_name": "restart db"}},
+    {"kind": "Function", "name": "run migrations", "lines": [91, 92], "language": "ansible", "parent_name": "Configure database servers", "extra": {"ansible_kind": "handler", "ansible_module": "command", "ansible_name": "run migrations"}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml", "target": "base-setup.yml", "line": 4, "extra": {"ansible_kind": "import_playbook"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers", "line": 6},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "vars/common.yml", "line": 11, "extra": {"ansible_kind": "vars_files"}},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "vars/web.yml", "line": 12, "extra": {"ansible_kind": "vars_files"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Verify connectivity", "line": 14},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "common", "line": 18, "extra": {"ansible_kind": "role_reference"}},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "nginx", "line": 19, "extra": {"ansible_kind": "role_reference"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Install packages", "line": 22},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Deploy config", "line": 28},
+    {"kind": "CALLS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers.Deploy config", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.restart app", "line": 32, "extra": {"ansible_kind": "notify"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Run deploy tasks", "line": 34},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers.Run deploy tasks", "target": "deploy.yml", "line": 34, "extra": {"ansible_kind": "include_tasks"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Apply hardening role", "line": 37},
+    {"kind": "IMPORTS_FROM", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers.Apply hardening role", "target": "security", "line": 37, "extra": {"ansible_kind": "import_role"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Handle migration", "line": 41},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Run migration script", "line": 43},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Verify migration", "line": 45},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Log migration failure", "line": 50},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Restart service if needed", "line": 54},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.Smoke test", "line": 61},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure web servers", "target": "playbooks/sample_ansible_playbook.yml::Configure web servers.restart app", "line": 67},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers", "line": 73},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure database servers", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers.Install database", "line": 77},
+    {"kind": "CALLS", "source": "playbooks/sample_ansible_playbook.yml::Configure database servers.Install database", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers.restart db", "line": 82, "extra": {"ansible_kind": "notify"}},
+    {"kind": "CALLS", "source": "playbooks/sample_ansible_playbook.yml::Configure database servers.Install database", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers.run migrations", "line": 82, "extra": {"ansible_kind": "notify"}},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure database servers", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers.restart db", "line": 86},
+    {"kind": "CONTAINS", "source": "playbooks/sample_ansible_playbook.yml::Configure database servers", "target": "playbooks/sample_ansible_playbook.yml::Configure database servers.run migrations", "line": 91}
+   ]
+  },
+  "roles/myrole/meta/main.yml": {
+   "sha256": "10a587729fc0f0c4e074e41405c3d54296913dd8e3ad029c5b72ce511c874fee",
+   "nodes": [
+    {"kind": "File", "name": "roles/myrole/meta/main.yml", "lines": [1, 6], "language": "ansible"}
+   ],
+   "edges": [
+    {"kind": "DEPENDS_ON", "source": "roles/myrole/meta/main.yml", "target": "common", "line": 3, "extra": {"ansible_kind": "role_dependency"}},
+    {"kind": "DEPENDS_ON", "source": "roles/myrole/meta/main.yml", "target": "nginx", "line": 4, "extra": {"ansible_kind": "role_dependency"}},
+    {"kind": "DEPENDS_ON", "source": "roles/myrole/meta/main.yml", "target": "security.hardening", "line": 5, "extra": {"ansible_kind": "role_dependency"}}
+   ]
+  },
+  "tasks/sample_ansible_tasks.yml": {
+   "sha256": "f1196e6b58cbda416cc8e28a86b8060c93a31c3669f347cb5e8ca8f2ff539004",
+   "nodes": [
+    {"kind": "File", "name": "tasks/sample_ansible_tasks.yml", "lines": [1, 45], "language": "ansible"},
+    {"kind": "Function", "name": "Create app user", "lines": [4, 7], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "user", "ansible_name": "Create app user"}},
+    {"kind": "Function", "name": "Clone repository", "lines": [9, 13], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "git", "ansible_name": "Clone repository"}},
+    {"kind": "Function", "name": "package@line15", "lines": [15, 17], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.package", "ansible_name": "package@line15"}},
+    {"kind": "Function", "name": "Install requirements", "lines": [19, 22], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "pip", "ansible_name": "Install requirements"}},
+    {"kind": "Function", "name": "Apply role configuration", "lines": [24, 26], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.include_role", "ansible_name": "Apply role configuration"}},
+    {"kind": "Function", "name": "Run deployment steps", "lines": [28, 29], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "ansible.builtin.import_tasks", "ansible_name": "Run deployment steps"}},
+    {"kind": "Function", "name": "Load environment vars", "lines": [31, 33], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "include_vars", "ansible_name": "Load environment vars"}},
+    {"kind": "Function", "name": "Create directories", "lines": [35, 44], "language": "ansible", "extra": {"ansible_kind": "task", "ansible_module": "file", "ansible_name": "Create directories"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Create app user", "line": 4},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Clone repository", "line": 9},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::package@line15", "line": 15},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Install requirements", "line": 19},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Apply role configuration", "line": 24},
+    {"kind": "IMPORTS_FROM", "source": "tasks/sample_ansible_tasks.yml::Apply role configuration", "target": "shared_config", "line": 24, "extra": {"ansible_kind": "include_role"}},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Run deployment steps", "line": 28},
+    {"kind": "IMPORTS_FROM", "source": "tasks/sample_ansible_tasks.yml::Run deployment steps", "target": "deploy_steps.yml", "line": 28, "extra": {"ansible_kind": "import_tasks"}},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Load environment vars", "line": 31},
+    {"kind": "IMPORTS_FROM", "source": "tasks/sample_ansible_tasks.yml::Load environment vars", "target": "env_vars.yml", "line": 31, "extra": {"ansible_kind": "include_vars"}},
+    {"kind": "CONTAINS", "source": "tasks/sample_ansible_tasks.yml", "target": "tasks/sample_ansible_tasks.yml::Create directories", "line": 35}
+   ]
+  }
+ }
+}

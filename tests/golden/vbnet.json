@@ -1,0 +1,34 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/vbnet/Orders.vb": {
+   "sha256": "b55985711758b1645781f105d75cef52aa3ccc7fbe0391b4cb8170d5942f5dc8",
+   "nodes": [
+    {"kind": "File", "name": "golden/vbnet/Orders.vb", "lines": [1, 31], "language": "vbnet"},
+    {"kind": "Class", "name": "Shop", "lines": [3, 30], "language": "vbnet", "extra": {"vbnet_kind": "namespace"}},
+    {"kind": "Class", "name": "Order", "lines": [4, 7], "language": "vbnet", "parent_name": "Shop", "extra": {"vbnet_kind": "class"}},
+    {"kind": "Function", "name": "Id", "lines": [5, 6], "language": "vbnet", "parent_name": "Shop.Order", "return_type": "Integer", "modifiers": "Public", "extra": {"vbnet_kind": "property"}},
+    {"kind": "Function", "name": "Amount", "lines": [6, 7], "language": "vbnet", "parent_name": "Shop.Order", "return_type": "Decimal", "modifiers": "Public", "extra": {"vbnet_kind": "property"}},
+    {"kind": "Class", "name": "OrderBook", "lines": [9, 29], "language": "vbnet", "parent_name": "Shop", "extra": {"vbnet_kind": "class"}},
+    {"kind": "Function", "name": "Add", "lines": [14, 16], "language": "vbnet", "parent_name": "Shop.OrderBook", "params": "ByVal order As Order", "modifiers": "Public", "extra": {"vbnet_kind": "sub"}},
+    {"kind": "Function", "name": "Total", "lines": [18, 24], "language": "vbnet", "parent_name": "Shop.OrderBook", "params": "", "return_type": "Decimal", "modifiers": "Public", "extra": {"vbnet_kind": "function"}},
+    {"kind": "Function", "name": "Trim", "lines": [26, 28], "language": "vbnet", "parent_name": "Shop.OrderBook", "params": "ByVal value As Decimal", "return_type": "Decimal", "modifiers": "Private", "extra": {"vbnet_kind": "function"}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/vbnet/Orders.vb", "target": "System.Collections.Generic", "line": 1},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb", "target": "golden/vbnet/Orders.vb::Shop", "line": 3},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop", "target": "golden/vbnet/Orders.vb::Shop.Order", "line": 4},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop.Order", "target": "golden/vbnet/Orders.vb::Shop.Order.Id", "line": 5},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop.Order", "target": "golden/vbnet/Orders.vb::Shop.Order.Amount", "line": 6},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop", "target": "golden/vbnet/Orders.vb::Shop.OrderBook", "line": 9},
+    {"kind": "INHERITS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook", "target": "Ledger", "line": 10, "extra": {"vbnet_unresolved": true}},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook", "target": "golden/vbnet/Orders.vb::Shop.OrderBook.Add", "line": 14},
+    {"kind": "CALLS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook.Add", "target": "_orders.Add", "line": 15, "extra": {"vbnet_unresolved": true}},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook", "target": "golden/vbnet/Orders.vb::Shop.OrderBook.Total", "line": 18},
+    {"kind": "CALLS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook.Total", "target": "golden/vbnet/Orders.vb::Shop.OrderBook.Trim", "line": 23},
+    {"kind": "CONTAINS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook", "target": "golden/vbnet/Orders.vb::Shop.OrderBook.Trim", "line": 26},
+    {"kind": "CALLS", "source": "golden/vbnet/Orders.vb::Shop.OrderBook.Trim", "target": "Math.Round", "line": 27, "extra": {"vbnet_unresolved": true}}
+   ]
+  }
+ }
+}

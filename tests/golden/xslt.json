@@ -1,0 +1,57 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample_xslt.xsl": {
+   "sha256": "f9cbe41bb4cb6c2f02d968032a5d6d434d92bf889816b84d583bdd3c4ee6c2cc",
+   "nodes": [
+    {"kind": "File", "name": "sample_xslt.xsl", "lines": [1, 62], "language": "xslt"},
+    {"kind": "Function", "name": "match=/", "lines": [12, 22], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "/", "dynamic_apply_count": 1}},
+    {"kind": "Function", "name": "page.header", "lines": [24, 28], "language": "xslt", "params": "(title, level)", "extra": {"xslt_kind": "named_template"}},
+    {"kind": "Function", "name": "match=section | appendix", "lines": [30, 35], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "section | appendix"}},
+    {"kind": "Function", "name": "match=title mode=toc", "lines": [37, 39], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "title", "mode": "toc"}},
+    {"kind": "Function", "name": "match=para[@role='note'] mode=toc", "lines": [41, 43], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "para[@role='note']", "mode": "toc", "priority": "2", "dynamic_apply_count": 1}},
+    {"kind": "Function", "name": "match=para mode=toc", "lines": [45, 47], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "para", "mode": "toc"}},
+    {"kind": "Function", "name": "match=para mode=toc", "lines": [49, 51], "language": "xslt", "identity_name": "match=para mode=toc@L49", "extra": {"xslt_kind": "match_template", "match": "para", "mode": "toc", "priority": "0.5"}},
+    {"kind": "Function", "name": "match=footer mode=plain", "lines": [53, 55], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "footer", "mode": "plain"}},
+    {"kind": "Function", "name": "f:clean", "lines": [57, 60], "language": "xslt", "params": "(value)", "extra": {"xslt_kind": "function"}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_xslt.xsl", "target": "sample_xslt_common.xsl", "line": 6, "extra": {"xslt_import": "import"}},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=/", "line": 12},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=/", "target": "sample_xslt.xsl::page.header", "line": 14, "extra": {"xslt_call": "call-template"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=/", "target": "sample_xslt.xsl::match=section | appendix", "line": 17, "extra": {"xslt_call": "apply-templates", "select": "report/section"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=/", "target": "sample_xslt.xsl::match=footer mode=plain", "line": 18, "extra": {"xslt_call": "apply-templates", "select": "report/footer", "mode": "plain"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=/", "target": "shared.footer", "line": 20, "extra": {"xslt_call": "call-template"}},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::page.header", "line": 24},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=section | appendix", "line": 30},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=section | appendix", "target": "sample_xslt.xsl::match=title mode=toc", "line": 32, "extra": {"xslt_call": "apply-templates", "select": "title", "mode": "toc"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=section | appendix", "target": "sample_xslt.xsl::match=para mode=toc", "line": 33, "extra": {"xslt_call": "apply-templates", "mode": "toc"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=section | appendix", "target": "sample_xslt.xsl::match=para mode=toc@L49", "line": 33, "extra": {"xslt_call": "apply-templates", "mode": "toc"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=section | appendix", "target": "sample_xslt.xsl::match=para[@role='note'] mode=toc", "line": 33, "extra": {"xslt_call": "apply-templates", "mode": "toc"}},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=section | appendix", "target": "sample_xslt.xsl::match=title mode=toc", "line": 33, "extra": {"xslt_call": "apply-templates", "mode": "toc"}},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=title mode=toc", "line": 37},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=title mode=toc", "target": "sample_xslt.xsl::page.header", "line": 38, "extra": {"xslt_call": "call-template"}},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=para[@role='note'] mode=toc", "line": 41},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=para mode=toc", "line": 45},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=para mode=toc@L49", "line": 49},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::match=footer mode=plain", "line": 53},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::match=footer mode=plain", "target": "sample_xslt.xsl::match=footer mode=plain", "line": 54, "extra": {"xslt_call": "apply-templates", "mode": "plain"}},
+    {"kind": "CONTAINS", "source": "sample_xslt.xsl", "target": "sample_xslt.xsl::f:clean", "line": 57},
+    {"kind": "CALLS", "source": "sample_xslt.xsl::f:clean", "target": "sample_xslt.xsl::page.header", "line": 59, "extra": {"xslt_call": "call-template"}}
+   ]
+  },
+  "sample_xslt_common.xsl": {
+   "sha256": "fb775baaf6217bcdb2c01acb528e8e3e83cbf27abd7aa822c8a961f9043a6fb0",
+   "nodes": [
+    {"kind": "File", "name": "sample_xslt_common.xsl", "lines": [1, 11], "language": "xslt"},
+    {"kind": "Function", "name": "shared.footer", "lines": [3, 5], "language": "xslt", "extra": {"xslt_kind": "named_template"}},
+    {"kind": "Function", "name": "match=legacy", "lines": [7, 9], "language": "xslt", "extra": {"xslt_kind": "match_template", "match": "legacy"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_xslt_common.xsl", "target": "sample_xslt_common.xsl::shared.footer", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_xslt_common.xsl", "target": "sample_xslt_common.xsl::match=legacy", "line": 7},
+    {"kind": "CALLS", "source": "sample_xslt_common.xsl::match=legacy", "target": "match=older", "line": 8, "extra": {"xslt_call": "apply-templates", "select": "older"}}
+   ]
+  }
+ }
+}

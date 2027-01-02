@@ -1,0 +1,16 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "golden/blade/cart.blade.php": {
+   "sha256": "18c7606b28b81373b5f19a456419efa9a563422dda76dc0fd56bac1eabe40b90",
+   "nodes": [
+    {"kind": "File", "name": "golden/blade/cart.blade.php", "lines": [1, 12], "language": "blade"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "golden/blade/cart.blade.php", "target": "layouts.shop", "line": 1, "extra": {"blade_directive": "extends"}},
+    {"kind": "IMPORTS_FROM", "source": "golden/blade/cart.blade.php", "target": "cart.total", "line": 8, "extra": {"blade_directive": "include"}},
+    {"kind": "REFERENCES", "source": "golden/blade/cart.blade.php", "target": "cart-counter", "line": 9, "extra": {"blade_directive": "livewire"}}
+   ]
+  }
+ }
+}

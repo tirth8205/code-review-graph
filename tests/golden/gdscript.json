@@ -1,0 +1,36 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.gd": {
+   "sha256": "3939ac957edfb3aa1c690d6a4b14a94666586894161a8a92a6283e5dc9363257",
+   "nodes": [
+    {"kind": "File", "name": "sample.gd", "lines": [1, 42], "language": "gdscript"},
+    {"kind": "Class", "name": "SampleManager", "lines": [2, 2], "language": "gdscript"},
+    {"kind": "Class", "name": "Item", "lines": [15, 20], "language": "gdscript"},
+    {"kind": "Function", "name": "promote", "lines": [19, 20], "language": "gdscript", "parent_name": "Item", "params": "()", "return_type": "void"},
+    {"kind": "Function", "name": "_ready", "lines": [23, 26], "language": "gdscript", "params": "()", "return_type": "void"},
+    {"kind": "Function", "name": "_load_items", "lines": [29, 33], "language": "gdscript", "params": "()", "return_type": "void"},
+    {"kind": "Function", "name": "get_item", "lines": [36, 37], "language": "gdscript", "params": "(idx: int)", "return_type": "Item"},
+    {"kind": "Function", "name": "helper", "lines": [40, 41], "language": "gdscript", "params": "()", "return_type": "int"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.gd", "target": "Node", "line": 1},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::SampleManager", "line": 2},
+    {"kind": "CALLS", "source": "sample.gd", "target": "preload", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::Item", "line": 15},
+    {"kind": "CONTAINS", "source": "sample.gd::Item", "target": "sample.gd::Item.promote", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::_ready", "line": 23},
+    {"kind": "CALLS", "source": "sample.gd::_ready", "target": "start", "line": 24},
+    {"kind": "CALLS", "source": "sample.gd::_ready", "target": "sample.gd::_load_items", "line": 25},
+    {"kind": "CALLS", "source": "sample.gd::_ready", "target": "register", "line": 26},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::_load_items", "line": 29},
+    {"kind": "CALLS", "source": "sample.gd::_load_items", "target": "range", "line": 30},
+    {"kind": "CALLS", "source": "sample.gd::_load_items", "target": "new", "line": 31},
+    {"kind": "CALLS", "source": "sample.gd::_load_items", "target": "append", "line": 32},
+    {"kind": "CALLS", "source": "sample.gd::_load_items", "target": "emit", "line": 33},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::get_item", "line": 36},
+    {"kind": "CONTAINS", "source": "sample.gd", "target": "sample.gd::helper", "line": 40}
+   ]
+  }
+ }
+}

@@ -1,0 +1,38 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.m": {
+   "sha256": "e885908a1270fd8634b16288294bdce0948ba03f0bb3498f5c6e8dbe611220a1",
+   "nodes": [
+    {"kind": "File", "name": "sample.m", "lines": [1, 48], "language": "objc"},
+    {"kind": "Class", "name": "Calculator", "lines": [4, 9], "language": "objc"},
+    {"kind": "Class", "name": "Calculator", "lines": [11, 37], "language": "objc"},
+    {"kind": "Function", "name": "add", "lines": [13, 18], "language": "objc", "parent_name": "Calculator"},
+    {"kind": "Function", "name": "reset", "lines": [20, 23], "language": "objc", "parent_name": "Calculator"},
+    {"kind": "Function", "name": "logResult", "lines": [25, 27], "language": "objc", "parent_name": "Calculator"},
+    {"kind": "Function", "name": "sharedCalculator", "lines": [29, 35], "language": "objc", "parent_name": "Calculator"},
+    {"kind": "Function", "name": "main", "lines": [39, 47], "language": "objc"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.m", "target": "#import <Foundation/Foundation.h>", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample.m", "target": "#import \"Logger.h\"", "line": 2},
+    {"kind": "CONTAINS", "source": "sample.m", "target": "sample.m::Calculator", "line": 4},
+    {"kind": "CONTAINS", "source": "sample.m", "target": "sample.m::Calculator", "line": 11},
+    {"kind": "CONTAINS", "source": "sample.m::Calculator", "target": "sample.m::Calculator.add", "line": 13},
+    {"kind": "CALLS", "source": "sample.m::Calculator.add", "target": "sample.m::Calculator.logResult", "line": 16},
+    {"kind": "CONTAINS", "source": "sample.m::Calculator", "target": "sample.m::Calculator.reset", "line": 20},
+    {"kind": "CALLS", "source": "sample.m::Calculator.reset", "target": "NSLog", "line": 22},
+    {"kind": "CONTAINS", "source": "sample.m::Calculator", "target": "sample.m::Calculator.logResult", "line": 25},
+    {"kind": "CALLS", "source": "sample.m::Calculator.logResult", "target": "NSLog", "line": 26},
+    {"kind": "CONTAINS", "source": "sample.m::Calculator", "target": "sample.m::Calculator.sharedCalculator", "line": 29},
+    {"kind": "CALLS", "source": "sample.m::Calculator.sharedCalculator", "target": "alloc", "line": 32},
+    {"kind": "CALLS", "source": "sample.m::Calculator.sharedCalculator", "target": "init", "line": 32},
+    {"kind": "CONTAINS", "source": "sample.m", "target": "sample.m::main", "line": 39},
+    {"kind": "CALLS", "source": "sample.m::main", "target": "sample.m::Calculator.sharedCalculator", "line": 41},
+    {"kind": "CALLS", "source": "sample.m::main", "target": "sample.m::Calculator.add", "line": 42},
+    {"kind": "CALLS", "source": "sample.m::main", "target": "sample.m::Calculator.reset", "line": 43},
+    {"kind": "CALLS", "source": "sample.m::main", "target": "NSLog", "line": 44}
+   ]
+  }
+ }
+}

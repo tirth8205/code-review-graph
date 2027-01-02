@@ -1,0 +1,61 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.swift": {
+   "sha256": "4278810075d69639435a9b9a4cc853b0a89c46f39ac545a4db958993837be806",
+   "nodes": [
+    {"kind": "File", "name": "sample.swift", "lines": [1, 79], "language": "swift"},
+    {"kind": "Class", "name": "UserRepository", "lines": [3, 6], "language": "swift", "extra": {"swift_kind": "protocol"}},
+    {"kind": "Class", "name": "User", "lines": [8, 12], "language": "swift", "extra": {"swift_kind": "struct"}},
+    {"kind": "Class", "name": "InMemoryRepo", "lines": [14, 43], "language": "swift", "extra": {"swift_kind": "class"}},
+    {"kind": "Function", "name": "init", "lines": [17, 21], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "init", "lines": [23, 25], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "deinit", "lines": [27, 29], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "subscript", "lines": [31, 33], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "findById", "lines": [35, 37], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "save", "lines": [39, 42], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Class", "name": "Direction", "lines": [45, 50], "language": "swift", "extra": {"swift_kind": "enum"}},
+    {"kind": "Class", "name": "DataStore", "lines": [52, 62], "language": "swift", "extra": {"swift_kind": "actor"}},
+    {"kind": "Function", "name": "get", "lines": [55, 57], "language": "swift", "parent_name": "DataStore"},
+    {"kind": "Function", "name": "set", "lines": [59, 61], "language": "swift", "parent_name": "DataStore"},
+    {"kind": "Class", "name": "InMemoryRepo", "lines": [64, 72], "language": "swift", "extra": {"swift_kind": "extension"}},
+    {"kind": "Function", "name": "clear", "lines": [69, 71], "language": "swift", "parent_name": "InMemoryRepo"},
+    {"kind": "Function", "name": "createUser", "lines": [74, 78], "language": "swift"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.swift", "target": "import Foundation", "line": 1},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::UserRepository", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::User", "line": 8},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::InMemoryRepo", "line": 14},
+    {"kind": "INHERITS", "source": "sample.swift::InMemoryRepo", "target": "UserRepository", "line": 14},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.init", "line": 17},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.init", "target": "sample.swift::InMemoryRepo.save", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.init", "line": 23},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.init", "target": "sample.swift::InMemoryRepo.init", "line": 24},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.deinit", "line": 27},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.deinit", "target": "removeAll", "line": 28},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.subscript", "line": 31},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.subscript", "target": "sample.swift::InMemoryRepo.findById", "line": 32},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.findById", "line": 35},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.findById", "target": "users", "line": 36},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.save", "line": 39},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.save", "target": "users", "line": 40},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.save", "target": "print", "line": 41},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::Direction", "line": 45},
+    {"kind": "INHERITS", "source": "sample.swift::Direction", "target": "String", "line": 45},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::DataStore", "line": 52},
+    {"kind": "CONTAINS", "source": "sample.swift::DataStore", "target": "sample.swift::DataStore.get", "line": 55},
+    {"kind": "CALLS", "source": "sample.swift::DataStore.get", "target": "cache", "line": 56},
+    {"kind": "CONTAINS", "source": "sample.swift::DataStore", "target": "sample.swift::DataStore.set", "line": 59},
+    {"kind": "CALLS", "source": "sample.swift::DataStore.set", "target": "cache", "line": 60},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::InMemoryRepo", "line": 64},
+    {"kind": "INHERITS", "source": "sample.swift::InMemoryRepo", "target": "CustomStringConvertible", "line": 64},
+    {"kind": "CONTAINS", "source": "sample.swift::InMemoryRepo", "target": "sample.swift::InMemoryRepo.clear", "line": 69},
+    {"kind": "CALLS", "source": "sample.swift::InMemoryRepo.clear", "target": "removeAll", "line": 70},
+    {"kind": "CONTAINS", "source": "sample.swift", "target": "sample.swift::createUser", "line": 74},
+    {"kind": "CALLS", "source": "sample.swift::createUser", "target": "sample.swift::User", "line": 75},
+    {"kind": "CALLS", "source": "sample.swift::createUser", "target": "sample.swift::InMemoryRepo.save", "line": 76}
+   ]
+  }
+ }
+}

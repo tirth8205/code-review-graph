@@ -1,0 +1,278 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "__tests__/UserService.ts": {
+   "sha256": "d7f374d1cf414ac39c8d5c34888e9e3e58182c3c1d5ffa8eac7ad9ef27e944e8",
+   "nodes": [
+    {"kind": "File", "name": "__tests__/UserService.ts", "lines": [1, 16], "language": "typescript", "is_test": true, "extra": {"interface": "dfdf9bc062379d4b98fd046beb6a8d16"}},
+    {"kind": "Test", "name": "describe:UserService (under __tests__/)@L4", "lines": [4, 15], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:constructs a service@L5", "lines": [5, 8], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:returns undefined for missing user@L10", "lines": [10, 14], "language": "typescript", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "__tests__/UserService.ts", "target": "vitest", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "__tests__/UserService.ts", "target": "sample_typescript.ts", "line": 2},
+    {"kind": "CONTAINS", "source": "__tests__/UserService.ts", "target": "__tests__/UserService.ts::describe:UserService (under __tests__/)@L4", "line": 4},
+    {"kind": "CONTAINS", "source": "__tests__/UserService.ts::describe:UserService (under __tests__/)@L4", "target": "__tests__/UserService.ts::it:constructs a service@L5", "line": 5},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:constructs a service@L5", "target": "sample_typescript.ts::UserService", "line": 6},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "__tests__/UserService.ts::it:constructs a service@L5", "line": 6},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:constructs a service@L5", "target": "expect", "line": 7},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:constructs a service@L5", "target": "toBeDefined", "line": 7},
+    {"kind": "TESTED_BY", "source": "expect", "target": "__tests__/UserService.ts::it:constructs a service@L5", "line": 7},
+    {"kind": "TESTED_BY", "source": "toBeDefined", "target": "__tests__/UserService.ts::it:constructs a service@L5", "line": 7},
+    {"kind": "CONTAINS", "source": "__tests__/UserService.ts::describe:UserService (under __tests__/)@L4", "target": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "line": 10},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "target": "sample_typescript.ts::UserService", "line": 11},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "line": 11},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "target": "sample_typescript.ts::UserService.getUser", "line": 12, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService.getUser", "target": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "line": 12, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "target": "expect", "line": 13},
+    {"kind": "CALLS", "source": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "target": "toBeUndefined", "line": 13},
+    {"kind": "TESTED_BY", "source": "expect", "target": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "line": 13},
+    {"kind": "TESTED_BY", "source": "toBeUndefined", "target": "__tests__/UserService.ts::it:returns undefined for missing user@L10", "line": 13}
+   ]
+  },
+  "alias_importer.ts": {
+   "sha256": "2aa32841d2dee59f69603e976a77ca815f38bf5b36dec7fc966fc52d1984b6ae",
+   "nodes": [
+    {"kind": "File", "name": "alias_importer.ts", "lines": [1, 7], "language": "typescript", "extra": {"interface": "473214232e99ed5f1e7c46065e3acfd1"}},
+    {"kind": "Function", "name": "formatUser", "lines": [4, 6], "language": "typescript", "params": "(name: string)", "return_type": ": string"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "alias_importer.ts", "target": "src/lib/utils.ts", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "alias_importer.ts", "target": "sample_typescript.ts", "line": 2},
+    {"kind": "CONTAINS", "source": "alias_importer.ts", "target": "alias_importer.ts::formatUser", "line": 4},
+    {"kind": "CALLS", "source": "alias_importer.ts::formatUser", "target": "src/lib/utils.ts::cn", "line": 5}
+   ]
+  },
+  "sample_bun.test.ts": {
+   "sha256": "ab95ddfe82fad398364d38f15a4d31cae32a83fbc3822e08ba5288edca508837",
+   "nodes": [
+    {"kind": "File", "name": "sample_bun.test.ts", "lines": [1, 28], "language": "typescript", "is_test": true, "extra": {"interface": "e2a3faf60adedc6ff5d88b2d145ebab3"}},
+    {"kind": "Test", "name": "describe:UserService (bun)@L4", "lines": [4, 27], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "beforeEach@L7", "lines": [7, 9], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:constructs a service with a repository@L11", "lines": [11, 14], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:finds a user by id@L16", "lines": [16, 20], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "test:creates a user via the service@L22", "lines": [22, 26], "language": "typescript", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_bun.test.ts", "target": "bun:test", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_bun.test.ts", "target": "sample_typescript.ts", "line": 2},
+    {"kind": "CONTAINS", "source": "sample_bun.test.ts", "target": "sample_bun.test.ts::describe:UserService (bun)@L4", "line": 4},
+    {"kind": "REFERENCES", "source": "sample_bun.test.ts::describe:UserService (bun)@L4", "target": "sample_typescript.ts::UserRepository", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_bun.test.ts::describe:UserService (bun)@L4", "target": "sample_bun.test.ts::beforeEach@L7", "line": 7},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::beforeEach@L7", "target": "sample_typescript.ts::UserRepository", "line": 8},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserRepository", "target": "sample_bun.test.ts::beforeEach@L7", "line": 8},
+    {"kind": "CONTAINS", "source": "sample_bun.test.ts::describe:UserService (bun)@L4", "target": "sample_bun.test.ts::it:constructs a service with a repository@L11", "line": 11},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:constructs a service with a repository@L11", "target": "sample_typescript.ts::UserService", "line": 12},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_bun.test.ts::it:constructs a service with a repository@L11", "line": 12},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:constructs a service with a repository@L11", "target": "expect", "line": 13},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:constructs a service with a repository@L11", "target": "toBeDefined", "line": 13},
+    {"kind": "TESTED_BY", "source": "expect", "target": "sample_bun.test.ts::it:constructs a service with a repository@L11", "line": 13},
+    {"kind": "TESTED_BY", "source": "toBeDefined", "target": "sample_bun.test.ts::it:constructs a service with a repository@L11", "line": 13},
+    {"kind": "CONTAINS", "source": "sample_bun.test.ts::describe:UserService (bun)@L4", "target": "sample_bun.test.ts::it:finds a user by id@L16", "line": 16},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:finds a user by id@L16", "target": "sample_typescript.ts::UserService", "line": 17},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_bun.test.ts::it:finds a user by id@L16", "line": 17},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:finds a user by id@L16", "target": "sample_typescript.ts::UserService.getUser", "line": 18, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService.getUser", "target": "sample_bun.test.ts::it:finds a user by id@L16", "line": 18, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:finds a user by id@L16", "target": "expect", "line": 19},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::it:finds a user by id@L16", "target": "toBeUndefined", "line": 19},
+    {"kind": "TESTED_BY", "source": "expect", "target": "sample_bun.test.ts::it:finds a user by id@L16", "line": 19},
+    {"kind": "TESTED_BY", "source": "toBeUndefined", "target": "sample_bun.test.ts::it:finds a user by id@L16", "line": 19},
+    {"kind": "CONTAINS", "source": "sample_bun.test.ts::describe:UserService (bun)@L4", "target": "sample_bun.test.ts::test:creates a user via the service@L22", "line": 22},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::test:creates a user via the service@L22", "target": "sample_typescript.ts::UserService", "line": 23},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_bun.test.ts::test:creates a user via the service@L22", "line": 23},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::test:creates a user via the service@L22", "target": "sample_typescript.ts::UserService.createUser", "line": 24, "extra": {"member_call": "service.createUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService.createUser", "target": "sample_bun.test.ts::test:creates a user via the service@L22", "line": 24, "extra": {"member_call": "service.createUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::test:creates a user via the service@L22", "target": "expect", "line": 25},
+    {"kind": "CALLS", "source": "sample_bun.test.ts::test:creates a user via the service@L22", "target": "toBe", "line": 25},
+    {"kind": "TESTED_BY", "source": "expect", "target": "sample_bun.test.ts::test:creates a user via the service@L22", "line": 25},
+    {"kind": "TESTED_BY", "source": "toBe", "target": "sample_bun.test.ts::test:creates a user via the service@L22", "line": 25}
+   ]
+  },
+  "sample_dead_guard.ts": {
+   "sha256": "6afb2103c03bf8f73754a860647fbc425ee37924336742f7b9a8c66dfa744fda",
+   "nodes": [
+    {"kind": "File", "name": "sample_dead_guard.ts", "lines": [1, 61], "language": "typescript", "extra": {"interface": "d1029be28398777c8b0154c0cf525359"}},
+    {"kind": "Function", "name": "live_helper", "lines": [7, 7], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "dead_false_call", "lines": [9, 9], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "dead_zero_call", "lines": [11, 11], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "live_in_else", "lines": [13, 13], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "dead_in_consequence", "lines": [15, 15], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "live_final_else", "lines": [17, 17], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "live_in_if_true", "lines": [19, 19], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "some_condition", "lines": [21, 23], "language": "typescript", "params": "()", "return_type": ": boolean"},
+    {"kind": "Function", "name": "caller", "lines": [25, 31], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "zero_guard", "lines": [33, 37], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "else_branch", "lines": [39, 45], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "elif_chain", "lines": [47, 53], "language": "typescript", "params": "()", "return_type": ": void"},
+    {"kind": "Function", "name": "true_guard", "lines": [55, 60], "language": "typescript", "params": "()", "return_type": ": void"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::live_helper", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::dead_false_call", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::dead_zero_call", "line": 11},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::live_in_else", "line": 13},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::dead_in_consequence", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::live_final_else", "line": 17},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::live_in_if_true", "line": 19},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::some_condition", "line": 21},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::caller", "line": 25},
+    {"kind": "CALLS", "source": "sample_dead_guard.ts::caller", "target": "sample_dead_guard.ts::live_helper", "line": 26},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::zero_guard", "line": 33},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::else_branch", "line": 39},
+    {"kind": "CALLS", "source": "sample_dead_guard.ts::else_branch", "target": "sample_dead_guard.ts::live_in_else", "line": 43},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::elif_chain", "line": 47},
+    {"kind": "CALLS", "source": "sample_dead_guard.ts::elif_chain", "target": "sample_dead_guard.ts::some_condition", "line": 50},
+    {"kind": "CALLS", "source": "sample_dead_guard.ts::elif_chain", "target": "sample_dead_guard.ts::live_final_else", "line": 51},
+    {"kind": "CONTAINS", "source": "sample_dead_guard.ts", "target": "sample_dead_guard.ts::true_guard", "line": 55},
+    {"kind": "CALLS", "source": "sample_dead_guard.ts::true_guard", "target": "sample_dead_guard.ts::live_in_if_true", "line": 58}
+   ]
+  },
+  "sample_map_dispatch.ts": {
+   "sha256": "4b7187155192dfbafd278d9c64ccd2dd4c317ef39b75da4f3a5d8d203afaf6bc",
+   "nodes": [
+    {"kind": "File", "name": "sample_map_dispatch.ts", "lines": [1, 56], "language": "typescript", "extra": {"interface": "1a6f172362be53daa9c0014105f28477"}},
+    {"kind": "Function", "name": "handleCreate", "lines": [3, 5], "language": "typescript", "params": "(data: any)", "return_type": ": void"},
+    {"kind": "Function", "name": "handleUpdate", "lines": [7, 9], "language": "typescript", "params": "(data: any)", "return_type": ": void"},
+    {"kind": "Function", "name": "handleDelete", "lines": [11, 13], "language": "typescript", "params": "(data: any)", "return_type": ": void"},
+    {"kind": "Function", "name": "validateInput", "lines": [15, 17], "language": "typescript", "params": "(data: any)", "return_type": ": boolean"},
+    {"kind": "Function", "name": "processData", "lines": [19, 21], "language": "typescript", "params": "(data: any)", "return_type": ": any"},
+    {"kind": "Function", "name": "formatOutput", "lines": [23, 25], "language": "typescript", "params": "(data: any)", "return_type": ": string"},
+    {"kind": "Function", "name": "register", "lines": [45, 47], "language": "typescript", "params": "(fn: Function)", "return_type": ": void"},
+    {"kind": "Function", "name": "dispatch", "lines": [49, 55], "language": "typescript", "params": "(action: string)", "return_type": ": void"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleCreate", "line": 3},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::handleCreate", "target": "log", "line": 4, "extra": {"member_call": "console.log", "receiver": "console"}},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleUpdate", "line": 7},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::handleUpdate", "target": "log", "line": 8, "extra": {"member_call": "console.log", "receiver": "console"}},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleDelete", "line": 11},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::handleDelete", "target": "log", "line": 12, "extra": {"member_call": "console.log", "receiver": "console"}},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::validateInput", "line": 15},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::processData", "line": 19},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::formatOutput", "line": 23},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::formatOutput", "target": "stringify", "line": 24, "extra": {"member_call": "JSON.stringify", "receiver": "JSON"}},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleCreate", "line": 29},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleUpdate", "line": 30},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::handleDelete", "line": 31},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::processData", "line": 35},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::validateInput", "line": 35},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::formatOutput", "line": 39},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::formatOutput", "line": 42},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::processData", "line": 42},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::validateInput", "line": 42},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::register", "line": 45},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.ts", "target": "sample_map_dispatch.ts::dispatch", "line": 49},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::dispatch", "target": "sample_map_dispatch.ts::register", "line": 52},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.ts::dispatch", "target": "sample_map_dispatch.ts::handleCreate", "line": 52},
+    {"kind": "CALLS", "source": "sample_map_dispatch.ts::dispatch", "target": "handler", "line": 53}
+   ]
+  },
+  "sample_mocha.test.ts": {
+   "sha256": "f7a1953bf8f3b85c3ba4983e23868c8a2f39b196203926689776b20bc5406de8",
+   "nodes": [
+    {"kind": "File", "name": "sample_mocha.test.ts", "lines": [1, 17], "language": "typescript", "is_test": true, "extra": {"interface": "d755602efeea96d6f226d4b6575b4457"}},
+    {"kind": "Test", "name": "suite:UserService (mocha TDD)@L5", "lines": [5, 16], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "test:constructs a service@L6", "lines": [6, 9], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "test:returns undefined for unknown id@L11", "lines": [11, 15], "language": "typescript", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_mocha.test.ts", "target": "sample_typescript.ts", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_mocha.test.ts", "target": "sample_mocha.test.ts::suite:UserService (mocha TDD)@L5", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_mocha.test.ts::suite:UserService (mocha TDD)@L5", "target": "sample_mocha.test.ts::test:constructs a service@L6", "line": 6},
+    {"kind": "CALLS", "source": "sample_mocha.test.ts::test:constructs a service@L6", "target": "sample_typescript.ts::UserService", "line": 7},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_mocha.test.ts::test:constructs a service@L6", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_mocha.test.ts::suite:UserService (mocha TDD)@L5", "target": "sample_mocha.test.ts::test:returns undefined for unknown id@L11", "line": 11},
+    {"kind": "CALLS", "source": "sample_mocha.test.ts::test:returns undefined for unknown id@L11", "target": "sample_typescript.ts::UserService", "line": 12},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_mocha.test.ts::test:returns undefined for unknown id@L11", "line": 12},
+    {"kind": "CALLS", "source": "sample_mocha.test.ts::test:returns undefined for unknown id@L11", "target": "sample_typescript.ts::UserService.getUser", "line": 13, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService.getUser", "target": "sample_mocha.test.ts::test:returns undefined for unknown id@L11", "line": 13, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}}
+   ]
+  },
+  "sample_typescript.ts": {
+   "sha256": "25b3d80b995bdb4b1687ea9ecf2831ed0df28a91c577a351c5c1539d6717f66f",
+   "nodes": [
+    {"kind": "File", "name": "sample_typescript.ts", "lines": [1, 42], "language": "typescript", "extra": {"interface": "39a80b66a5b443faedcb6ca790fc333f"}},
+    {"kind": "Class", "name": "UserData", "lines": [3, 7], "language": "typescript", "extra": {"typescript_kind": "interface_declaration"}},
+    {"kind": "Class", "name": "UserRepository", "lines": [9, 19], "language": "typescript"},
+    {"kind": "Function", "name": "findById", "lines": [12, 14], "language": "typescript", "parent_name": "UserRepository", "params": "(id: number)", "return_type": ": UserData | undefined"},
+    {"kind": "Function", "name": "save", "lines": [16, 18], "language": "typescript", "parent_name": "UserRepository", "params": "(user: UserData)", "return_type": ": void"},
+    {"kind": "Class", "name": "UserService", "lines": [21, 31], "language": "typescript"},
+    {"kind": "Function", "name": "getUser", "lines": [22, 24], "language": "typescript", "parent_name": "UserService", "params": "(id: number)", "return_type": ": UserData | undefined"},
+    {"kind": "Function", "name": "createUser", "lines": [26, 30], "language": "typescript", "parent_name": "UserService", "params": "(name: string, email: string)", "return_type": ": UserData"},
+    {"kind": "Function", "name": "handleGetUser", "lines": [33, 41], "language": "typescript", "params": "(req: Request, res: Response)", "return_type": ": void"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_typescript.ts", "target": "express", "line": 1},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts", "target": "sample_typescript.ts::UserData", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts", "target": "sample_typescript.ts::UserRepository", "line": 9},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserRepository", "target": "sample_typescript.ts::UserData", "line": 10},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts::UserRepository", "target": "sample_typescript.ts::UserRepository.findById", "line": 12},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserRepository.findById", "target": "sample_typescript.ts::UserData", "line": 12},
+    {"kind": "CALLS", "source": "sample_typescript.ts::UserRepository.findById", "target": "get", "line": 13, "extra": {"member_call": "this.users.get", "receiver": "users", "receiver_type": "Map", "receiver_resolution": "typed_receiver_unresolved"}},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts::UserRepository", "target": "sample_typescript.ts::UserRepository.save", "line": 16},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserRepository.save", "target": "sample_typescript.ts::UserData", "line": 16},
+    {"kind": "CALLS", "source": "sample_typescript.ts::UserRepository.save", "target": "set", "line": 17, "extra": {"member_call": "this.users.set", "receiver": "users", "receiver_type": "Map", "receiver_resolution": "typed_receiver_unresolved"}},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts", "target": "sample_typescript.ts::UserService", "line": 21},
+    {"kind": "INHERITS", "source": "sample_typescript.ts::UserService", "target": "UserRepository", "line": 21},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts::UserService", "target": "sample_typescript.ts::UserService.getUser", "line": 22},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserService.getUser", "target": "sample_typescript.ts::UserData", "line": 22},
+    {"kind": "CALLS", "source": "sample_typescript.ts::UserService.getUser", "target": "sample_typescript.ts::UserService.findById", "line": 23, "extra": {"member_call": "this.findById", "receiver": "this"}},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts::UserService", "target": "sample_typescript.ts::UserService.createUser", "line": 26},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserService.createUser", "target": "sample_typescript.ts::UserData", "line": 26},
+    {"kind": "CALLS", "source": "sample_typescript.ts::UserService.createUser", "target": "now", "line": 27, "extra": {"member_call": "Date.now", "receiver": "Date"}},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::UserService.createUser", "target": "sample_typescript.ts::UserData", "line": 27},
+    {"kind": "CALLS", "source": "sample_typescript.ts::UserService.createUser", "target": "sample_typescript.ts::UserService.save", "line": 28, "extra": {"member_call": "this.save", "receiver": "this"}},
+    {"kind": "CONTAINS", "source": "sample_typescript.ts", "target": "sample_typescript.ts::handleGetUser", "line": 33},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::handleGetUser", "target": "Request", "line": 33},
+    {"kind": "REFERENCES", "source": "sample_typescript.ts::handleGetUser", "target": "Response", "line": 33},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "sample_typescript.ts::UserService", "line": 34},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "sample_typescript.ts::UserService.getUser", "line": 35, "extra": {"member_call": "service.getUser", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "Number", "line": 35},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "json", "line": 37, "extra": {"member_call": "res.json", "receiver": "res", "receiver_type": "Response", "receiver_resolution": "typed_receiver_unresolved"}},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "status", "line": 39, "extra": {"member_call": "res.status", "receiver": "res", "receiver_type": "Response", "receiver_resolution": "typed_receiver_unresolved"}},
+    {"kind": "CALLS", "source": "sample_typescript.ts::handleGetUser", "target": "json", "line": 39}
+   ]
+  },
+  "sample_vitest.test.ts": {
+   "sha256": "f8c35c8fafd2ae28a57417d2d8f36fc1d6c6751d11a58e01a0a1fc1095814572",
+   "nodes": [
+    {"kind": "File", "name": "sample_vitest.test.ts", "lines": [1, 19], "language": "typescript", "is_test": true, "extra": {"interface": "05f89135ef69a13e007d9e3aa4877dfc"}},
+    {"kind": "Test", "name": "describe:UserService@L3", "lines": [3, 18], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:should create a user@L4", "lines": [4, 7], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "it:should find a user by id@L9", "lines": [9, 13], "language": "typescript", "is_test": true},
+    {"kind": "Test", "name": "test:alternative test syntax@L15", "lines": [15, 17], "language": "typescript", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_vitest.test.ts", "target": "sample_typescript.ts", "line": 1},
+    {"kind": "CONTAINS", "source": "sample_vitest.test.ts", "target": "sample_vitest.test.ts::describe:UserService@L3", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_vitest.test.ts::describe:UserService@L3", "target": "sample_vitest.test.ts::it:should create a user@L4", "line": 4},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::it:should create a user@L4", "target": "sample_typescript.ts::UserRepository", "line": 5},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserRepository", "target": "sample_vitest.test.ts::it:should create a user@L4", "line": 5},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::it:should create a user@L4", "target": "sample_typescript.ts::UserService", "line": 6},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_vitest.test.ts::it:should create a user@L4", "line": 6},
+    {"kind": "CONTAINS", "source": "sample_vitest.test.ts::describe:UserService@L3", "target": "sample_vitest.test.ts::it:should find a user by id@L9", "line": 9},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::it:should find a user by id@L9", "target": "sample_typescript.ts::UserRepository", "line": 10},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserRepository", "target": "sample_vitest.test.ts::it:should find a user by id@L9", "line": 10},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::it:should find a user by id@L9", "target": "sample_typescript.ts::UserService", "line": 11},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService", "target": "sample_vitest.test.ts::it:should find a user by id@L9", "line": 11},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::it:should find a user by id@L9", "target": "sample_typescript.ts::UserService.findById", "line": 12, "extra": {"member_call": "service.findById", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserService.findById", "target": "sample_vitest.test.ts::it:should find a user by id@L9", "line": 12, "extra": {"member_call": "service.findById", "receiver": "service", "receiver_type": "UserService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CONTAINS", "source": "sample_vitest.test.ts::describe:UserService@L3", "target": "sample_vitest.test.ts::test:alternative test syntax@L15", "line": 15},
+    {"kind": "CALLS", "source": "sample_vitest.test.ts::test:alternative test syntax@L15", "target": "sample_typescript.ts::UserRepository", "line": 16},
+    {"kind": "TESTED_BY", "source": "sample_typescript.ts::UserRepository", "target": "sample_vitest.test.ts::test:alternative test syntax@L15", "line": 16}
+   ]
+  },
+  "src/lib/utils.ts": {
+   "sha256": "dda21373cc851dab3a88669547993b8c2e806ffd6e8678db9e22d52a191cbb40",
+   "nodes": [
+    {"kind": "Function", "name": "cn", "lines": [1, 3], "language": "typescript", "params": "(...args: string[])", "return_type": ": string"},
+    {"kind": "File", "name": "src/lib/utils.ts", "lines": [1, 4], "language": "typescript", "extra": {"interface": "8099554db7bbbd7fa43b694dbdd0a315"}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "src/lib/utils.ts", "target": "src/lib/utils.ts::cn", "line": 1},
+    {"kind": "CALLS", "source": "src/lib/utils.ts::cn", "target": "join", "line": 2, "extra": {"member_call": "args.join", "receiver": "args"}}
+   ]
+  }
+ }
+}

@@ -1,0 +1,49 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.sh": {
+   "sha256": "93210de49b2ce0a17cca3c922794b92e195c756943ff2d4dcf369adff72a381b",
+   "nodes": [
+    {"kind": "File", "name": "sample.sh", "lines": [1, 44], "language": "bash"},
+    {"kind": "Function", "name": "log_info", "lines": [11, 14], "language": "bash"},
+    {"kind": "Function", "name": "log_error", "lines": [16, 19], "language": "bash"},
+    {"kind": "Function", "name": "ensure_dir", "lines": [21, 27], "language": "bash"},
+    {"kind": "Function", "name": "cleanup", "lines": [29, 32], "language": "bash"},
+    {"kind": "Function", "name": "main", "lines": [34, 41], "language": "bash"}
+   ],
+   "edges": [
+    {"kind": "CALLS", "source": "sample.sh", "target": "set", "line": 4},
+    {"kind": "IMPORTS_FROM", "source": "sample.sh", "target": "sample_lib.sh", "line": 6},
+    {"kind": "IMPORTS_FROM", "source": "sample.sh", "target": "./sample_config.sh", "line": 7},
+    {"kind": "CONTAINS", "source": "sample.sh", "target": "sample.sh::log_info", "line": 11},
+    {"kind": "CALLS", "source": "sample.sh::log_info", "target": "echo", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.sh", "target": "sample.sh::log_error", "line": 16},
+    {"kind": "CALLS", "source": "sample.sh::log_error", "target": "echo", "line": 18},
+    {"kind": "CONTAINS", "source": "sample.sh", "target": "sample.sh::ensure_dir", "line": 21},
+    {"kind": "CALLS", "source": "sample.sh::ensure_dir", "target": "mkdir", "line": 24},
+    {"kind": "CALLS", "source": "sample.sh::ensure_dir", "target": "sample.sh::log_info", "line": 25},
+    {"kind": "CONTAINS", "source": "sample.sh", "target": "sample.sh::cleanup", "line": 29},
+    {"kind": "CALLS", "source": "sample.sh::cleanup", "target": "rm", "line": 30},
+    {"kind": "CALLS", "source": "sample.sh::cleanup", "target": "sample.sh::log_info", "line": 31},
+    {"kind": "CONTAINS", "source": "sample.sh", "target": "sample.sh::main", "line": 34},
+    {"kind": "CALLS", "source": "sample.sh::main", "target": "sample.sh::log_info", "line": 35},
+    {"kind": "CALLS", "source": "sample.sh::main", "target": "sample.sh::ensure_dir", "line": 36},
+    {"kind": "CALLS", "source": "sample.sh::main", "target": "echo", "line": 38},
+    {"kind": "CALLS", "source": "sample.sh::main", "target": "sample.sh::cleanup", "line": 39},
+    {"kind": "CALLS", "source": "sample.sh::main", "target": "sample.sh::log_info", "line": 40},
+    {"kind": "CALLS", "source": "sample.sh", "target": "sample.sh::main", "line": 43}
+   ]
+  },
+  "sample_lib.sh": {
+   "sha256": "e66f4a1d49a180a3407f3ff88db0ff14f2456122b2d853e7847582998acb48c8",
+   "nodes": [
+    {"kind": "File", "name": "sample_lib.sh", "lines": [1, 8], "language": "bash"},
+    {"kind": "Function", "name": "lib_helper", "lines": [5, 7], "language": "bash"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_lib.sh", "target": "sample_lib.sh::lib_helper", "line": 5},
+    {"kind": "CALLS", "source": "sample_lib.sh::lib_helper", "target": "echo", "line": 6}
+   ]
+  }
+ }
+}

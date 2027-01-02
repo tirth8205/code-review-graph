@@ -1,0 +1,116 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "cpp_qt_headers/MyWidget.cpp": {
+   "sha256": "c70e3e9fa25c5dd2f7db34d37784e6f3640e8b07414ff831ac8748745b0b008e",
+   "nodes": [
+    {"kind": "File", "name": "cpp_qt_headers/MyWidget.cpp", "lines": [1, 13], "language": "cpp"},
+    {"kind": "Function", "name": "MyWidget", "lines": [3, 3], "language": "cpp", "parent_name": "MyWidget", "params": "(QWidget* parent)", "identity_name": "MyWidget(QWidget*)"},
+    {"kind": "Function", "name": "~MyWidget", "lines": [4, 4], "language": "cpp", "parent_name": "MyWidget", "params": "()", "identity_name": "~MyWidget()"},
+    {"kind": "Function", "name": "doSomething", "lines": [5, 5], "language": "cpp", "parent_name": "MyWidget", "params": "()", "identity_name": "doSomething()"},
+    {"kind": "Function", "name": "calculateValue", "lines": [6, 6], "language": "cpp", "parent_name": "MyWidget", "params": "(int a, int b)", "identity_name": "calculateValue(int,int)"},
+    {"kind": "Function", "name": "onButtonClicked", "lines": [7, 7], "language": "cpp", "parent_name": "MyWidget", "params": "()", "identity_name": "onButtonClicked()"},
+    {"kind": "Function", "name": "onDataReceived", "lines": [8, 11], "language": "cpp", "parent_name": "MyWidget", "params": "(int value)", "identity_name": "onDataReceived(int)"},
+    {"kind": "Function", "name": "onReset", "lines": [12, 12], "language": "cpp", "parent_name": "MyWidget", "params": "()", "identity_name": "onReset()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "cpp_qt_headers/MyWidget.cpp", "target": "MyWidget.h", "line": 1},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.MyWidget(QWidget*)", "line": 3},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.~MyWidget()", "line": 4},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.doSomething()", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.onReset()", "line": 5},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.doSomething()", "line": 5},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.calculateValue(int,int)", "line": 6},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.onButtonClicked()", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.calculateValue(int,int)", "line": 7},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.onButtonClicked()", "target": "dataReady", "line": 7},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.onButtonClicked()", "line": 7},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.onDataReceived(int)", "line": 8},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.onDataReceived(int)", "target": "errorOccurred", "line": 9},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.onDataReceived(int)", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.doSomething()", "line": 10},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidget.cpp::MyWidget.onReset()", "target": "dataReady", "line": 12},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidget.cpp", "target": "cpp_qt_headers/MyWidget.cpp::MyWidget.onReset()", "line": 12}
+   ]
+  },
+  "cpp_qt_headers/MyWidgetPlain.cpp": {
+   "sha256": "7c1933faaf0d7b462546bea3db38af0b77d6e1546bf6647d013c4a07a19a8daf",
+   "nodes": [
+    {"kind": "File", "name": "cpp_qt_headers/MyWidgetPlain.cpp", "lines": [1, 11], "language": "cpp"},
+    {"kind": "Function", "name": "MyWidgetPlain", "lines": [3, 3], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "()", "identity_name": "MyWidgetPlain()"},
+    {"kind": "Function", "name": "~MyWidgetPlain", "lines": [4, 4], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "()", "identity_name": "~MyWidgetPlain()"},
+    {"kind": "Function", "name": "doSomething", "lines": [6, 6], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "()", "identity_name": "doSomething()"},
+    {"kind": "Function", "name": "calculateValue", "lines": [7, 7], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "(int a, int b)", "identity_name": "calculateValue(int,int)"},
+    {"kind": "Function", "name": "onButtonClicked", "lines": [8, 8], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "()", "identity_name": "onButtonClicked()"},
+    {"kind": "Function", "name": "onDataReceived", "lines": [9, 9], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "(int value)", "identity_name": "onDataReceived(int)"},
+    {"kind": "Function", "name": "onReset", "lines": [10, 10], "language": "cpp", "parent_name": "MyWidgetPlain", "params": "()", "identity_name": "onReset()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "MyWidgetPlain.h", "line": 1},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.MyWidgetPlain()", "line": 3},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.~MyWidgetPlain()", "line": 4},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.doSomething()", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onReset()", "line": 6},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.doSomething()", "line": 6},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.calculateValue(int,int)", "line": 7},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onButtonClicked()", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.calculateValue(int,int)", "line": 8},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onButtonClicked()", "line": 8},
+    {"kind": "CALLS", "source": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onDataReceived(int)", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.doSomething()", "line": 9},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onDataReceived(int)", "line": 9},
+    {"kind": "CONTAINS", "source": "cpp_qt_headers/MyWidgetPlain.cpp", "target": "cpp_qt_headers/MyWidgetPlain.cpp::MyWidgetPlain.onReset()", "line": 10}
+   ]
+  },
+  "sample.cpp": {
+   "sha256": "dcd5dac2547b0a4e21124e0592bda031ab14af3c29715d3c0c924154e59938eb",
+   "nodes": [
+    {"kind": "File", "name": "sample.cpp", "lines": [1, 31], "language": "cpp"},
+    {"kind": "Class", "name": "Animal", "lines": [5, 12], "language": "cpp"},
+    {"kind": "Function", "name": "Animal", "lines": [10, 10], "language": "cpp", "parent_name": "Animal", "params": "(std::string n, int a)", "identity_name": "Animal(std::string,int)"},
+    {"kind": "Function", "name": "speak", "lines": [11, 11], "language": "cpp", "parent_name": "Animal", "params": "()", "identity_name": "speak()"},
+    {"kind": "Class", "name": "Dog", "lines": [14, 19], "language": "cpp"},
+    {"kind": "Function", "name": "Dog", "lines": [16, 16], "language": "cpp", "parent_name": "Dog", "params": "(std::string n, int a)", "identity_name": "Dog(std::string,int)"},
+    {"kind": "Function", "name": "speak", "lines": [17, 17], "language": "cpp", "parent_name": "Dog", "params": "()", "identity_name": "speak()"},
+    {"kind": "Function", "name": "fetch", "lines": [18, 18], "language": "cpp", "parent_name": "Dog", "params": "()", "identity_name": "fetch()"},
+    {"kind": "Function", "name": "greet", "lines": [21, 23], "language": "cpp", "params": "(const Animal& animal)", "identity_name": "greet(const Animal&)"},
+    {"kind": "Function", "name": "main", "lines": [25, 30], "language": "cpp", "params": "()", "identity_name": "main()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.cpp", "target": "iostream", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample.cpp", "target": "string", "line": 2},
+    {"kind": "IMPORTS_FROM", "source": "sample.cpp", "target": "vector", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.cpp", "target": "sample.cpp::Animal", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.cpp::Animal", "target": "sample.cpp::Animal.Animal(std::string,int)", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.cpp::Animal", "target": "sample.cpp::Animal.speak()", "line": 11},
+    {"kind": "CONTAINS", "source": "sample.cpp", "target": "sample.cpp::Dog", "line": 14},
+    {"kind": "INHERITS", "source": "sample.cpp::Dog", "target": "Animal", "line": 14},
+    {"kind": "CONTAINS", "source": "sample.cpp::Dog", "target": "sample.cpp::Dog.Dog(std::string,int)", "line": 16},
+    {"kind": "CONTAINS", "source": "sample.cpp::Dog", "target": "sample.cpp::Dog.speak()", "line": 17},
+    {"kind": "CONTAINS", "source": "sample.cpp::Dog", "target": "sample.cpp::Dog.fetch()", "line": 18},
+    {"kind": "CONTAINS", "source": "sample.cpp", "target": "sample.cpp::greet(const Animal&)", "line": 21},
+    {"kind": "CONTAINS", "source": "sample.cpp", "target": "sample.cpp::main()", "line": 25},
+    {"kind": "CALLS", "source": "sample.cpp::main()", "target": "speak", "line": 27, "extra": {"receiver": "d", "unresolved_targets": ["sample.cpp::Animal.speak()", "sample.cpp::Dog.speak()"], "unresolved_target_count": 2, "unresolved_targets_truncated": false}},
+    {"kind": "CALLS", "source": "sample.cpp::main()", "target": "sample.cpp::greet(const Animal&)", "line": 28}
+   ]
+  },
+  "sample.hh": {
+   "sha256": "fc89376f4822ade2582acaf2e074fa20b9facfec60604ff45ad941d9b418dac9",
+   "nodes": [
+    {"kind": "File", "name": "sample.hh", "lines": [1, 23], "language": "cpp"},
+    {"kind": "Class", "name": "Shape", "lines": [4, 10], "language": "cpp"},
+    {"kind": "Function", "name": "Shape", "lines": [8, 8], "language": "cpp", "parent_name": "Shape", "params": "(std::string c)", "identity_name": "Shape(std::string)"},
+    {"kind": "Function", "name": "area", "lines": [9, 9], "language": "cpp", "parent_name": "Shape", "params": "()", "identity_name": "area() const"},
+    {"kind": "Class", "name": "Circle", "lines": [12, 18], "language": "cpp"},
+    {"kind": "Function", "name": "Circle", "lines": [16, 16], "language": "cpp", "parent_name": "Circle", "params": "(std::string c, double r)", "identity_name": "Circle(std::string,double)"},
+    {"kind": "Function", "name": "area", "lines": [17, 17], "language": "cpp", "parent_name": "Circle", "params": "()", "identity_name": "area() const"},
+    {"kind": "Function", "name": "perimeter", "lines": [20, 22], "language": "cpp", "params": "(const Circle& circle)", "identity_name": "perimeter(const Circle&)"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.hh", "target": "string", "line": 2},
+    {"kind": "CONTAINS", "source": "sample.hh", "target": "sample.hh::Shape", "line": 4},
+    {"kind": "CONTAINS", "source": "sample.hh::Shape", "target": "sample.hh::Shape.Shape(std::string)", "line": 8},
+    {"kind": "CONTAINS", "source": "sample.hh::Shape", "target": "sample.hh::Shape.area() const", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.hh", "target": "sample.hh::Circle", "line": 12},
+    {"kind": "INHERITS", "source": "sample.hh::Circle", "target": "Shape", "line": 12},
+    {"kind": "CONTAINS", "source": "sample.hh::Circle", "target": "sample.hh::Circle.Circle(std::string,double)", "line": 16},
+    {"kind": "CONTAINS", "source": "sample.hh::Circle", "target": "sample.hh::Circle.area() const", "line": 17},
+    {"kind": "CONTAINS", "source": "sample.hh", "target": "sample.hh::perimeter(const Circle&)", "line": 20}
+   ]
+  }
+ }
+}

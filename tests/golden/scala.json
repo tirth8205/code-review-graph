@@ -1,0 +1,54 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.scala": {
+   "sha256": "001490f32bf16171f7700c556061e8d49cab1f679ef6ab444420633663c65765",
+   "nodes": [
+    {"kind": "File", "name": "sample.scala", "lines": [1, 38], "language": "scala"},
+    {"kind": "Class", "name": "Repository", "lines": [8, 12], "language": "scala"},
+    {"kind": "Function", "name": "findById", "lines": [9, 9], "language": "scala", "parent_name": "Repository", "params": "(id: Int)"},
+    {"kind": "Function", "name": "save", "lines": [10, 10], "language": "scala", "parent_name": "Repository", "params": "(entity: T)"},
+    {"kind": "Class", "name": "User", "lines": [12, 12], "language": "scala"},
+    {"kind": "Class", "name": "InMemoryRepo", "lines": [14, 24], "language": "scala"},
+    {"kind": "Function", "name": "findById", "lines": [17, 20], "language": "scala", "parent_name": "InMemoryRepo", "params": "(id: Int)"},
+    {"kind": "Function", "name": "save", "lines": [20, 24], "language": "scala", "parent_name": "InMemoryRepo", "params": "(user: User)"},
+    {"kind": "Class", "name": "UserService", "lines": [24, 33], "language": "scala"},
+    {"kind": "Function", "name": "createUser", "lines": [25, 30], "language": "scala", "parent_name": "UserService", "params": "(name: String, email: String)"},
+    {"kind": "Function", "name": "getUser", "lines": [30, 33], "language": "scala", "parent_name": "UserService", "params": "(id: Int)"},
+    {"kind": "Class", "name": "UserService", "lines": [33, 36], "language": "scala"},
+    {"kind": "Function", "name": "apply", "lines": [34, 34], "language": "scala", "parent_name": "UserService", "params": "(repo: Repository[User])"},
+    {"kind": "Class", "name": "Color", "lines": [36, 38], "language": "scala"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.scala", "target": "scala.collection.mutable", "line": 3},
+    {"kind": "IMPORTS_FROM", "source": "sample.scala", "target": "scala.collection.mutable.HashMap", "line": 4},
+    {"kind": "IMPORTS_FROM", "source": "sample.scala", "target": "scala.collection.mutable.ListBuffer", "line": 4},
+    {"kind": "IMPORTS_FROM", "source": "sample.scala", "target": "scala.util.Try", "line": 5},
+    {"kind": "IMPORTS_FROM", "source": "sample.scala", "target": "scala.concurrent.*", "line": 6},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::Repository", "line": 8},
+    {"kind": "CONTAINS", "source": "sample.scala::Repository", "target": "sample.scala::Repository.findById", "line": 9},
+    {"kind": "CONTAINS", "source": "sample.scala::Repository", "target": "sample.scala::Repository.save", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::User", "line": 12},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::InMemoryRepo", "line": 14},
+    {"kind": "INHERITS", "source": "sample.scala::InMemoryRepo", "target": "Repository", "line": 14},
+    {"kind": "INHERITS", "source": "sample.scala::InMemoryRepo", "target": "Serializable", "line": 14},
+    {"kind": "CALLS", "source": "sample.scala", "target": "HashMap", "line": 15},
+    {"kind": "CONTAINS", "source": "sample.scala::InMemoryRepo", "target": "sample.scala::InMemoryRepo.findById", "line": 17},
+    {"kind": "CALLS", "source": "sample.scala::InMemoryRepo.findById", "target": "get", "line": 18},
+    {"kind": "CONTAINS", "source": "sample.scala::InMemoryRepo", "target": "sample.scala::InMemoryRepo.save", "line": 20},
+    {"kind": "CALLS", "source": "sample.scala::InMemoryRepo.save", "target": "put", "line": 21},
+    {"kind": "CALLS", "source": "sample.scala::InMemoryRepo.save", "target": "println", "line": 22},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::UserService", "line": 24},
+    {"kind": "CONTAINS", "source": "sample.scala::UserService", "target": "sample.scala::UserService.createUser", "line": 25},
+    {"kind": "CALLS", "source": "sample.scala::UserService.createUser", "target": "sample.scala::User", "line": 26},
+    {"kind": "CALLS", "source": "sample.scala::UserService.createUser", "target": "sample.scala::Repository.save", "line": 27},
+    {"kind": "CONTAINS", "source": "sample.scala::UserService", "target": "sample.scala::UserService.getUser", "line": 30},
+    {"kind": "CALLS", "source": "sample.scala::UserService.getUser", "target": "sample.scala::Repository.findById", "line": 31},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::UserService", "line": 33},
+    {"kind": "CALLS", "source": "sample.scala::UserService.apply", "target": "sample.scala::UserService", "line": 34},
+    {"kind": "CONTAINS", "source": "sample.scala::UserService", "target": "sample.scala::UserService.apply", "line": 34},
+    {"kind": "CONTAINS", "source": "sample.scala", "target": "sample.scala::Color", "line": 36}
+   ]
+  }
+ }
+}

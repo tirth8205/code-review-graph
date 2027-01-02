@@ -1,0 +1,200 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "caller_example.py": {
+   "sha256": "b2cb8be07d18701f76a960be70231d2078fc80591b3f47f25911289e4c29fc76",
+   "nodes": [
+    {"kind": "File", "name": "caller_example.py", "lines": [1, 9], "language": "python", "extra": {"interface": "6b82a08c4bbe11f5a754e5481f7b1894"}},
+    {"kind": "Function", "name": "setup_and_run", "lines": [6, 8], "language": "python", "params": "()"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "caller_example.py", "target": "sample_python.py", "line": 3},
+    {"kind": "CONTAINS", "source": "caller_example.py", "target": "caller_example.py::setup_and_run", "line": 6},
+    {"kind": "CALLS", "source": "caller_example.py::setup_and_run", "target": "sample_python.py::create_auth_service", "line": 7}
+   ]
+  },
+  "multi_call_example.py": {
+   "sha256": "617e3c30c3b6109622a2aed576dd810e7eaf55e7dc1d3afc2e3ab5d7ceeba53c",
+   "nodes": [
+    {"kind": "File", "name": "multi_call_example.py", "lines": [1, 14], "language": "python", "extra": {"interface": "7ced989db38548a2f0ac2529a8eb7578"}},
+    {"kind": "Function", "name": "_internal_request", "lines": [4, 5], "language": "python", "params": "(url: str, data: bytes)", "return_type": "dict"},
+    {"kind": "Function", "name": "process_document", "lines": [8, 13], "language": "python", "params": "(content: bytes)", "return_type": "str", "extra": {"docstring": "Calls _internal_request twice on different lines."}}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "multi_call_example.py", "target": "multi_call_example.py::_internal_request", "line": 4},
+    {"kind": "CONTAINS", "source": "multi_call_example.py", "target": "multi_call_example.py::process_document", "line": 8},
+    {"kind": "CALLS", "source": "multi_call_example.py::process_document", "target": "multi_call_example.py::_internal_request", "line": 10},
+    {"kind": "CALLS", "source": "multi_call_example.py::process_document", "target": "get", "line": 11, "extra": {"receiver": "first", "receiver_binding": "unknown"}},
+    {"kind": "CALLS", "source": "multi_call_example.py::process_document", "target": "multi_call_example.py::_internal_request", "line": 12},
+    {"kind": "CALLS", "source": "multi_call_example.py::process_document", "target": "get", "line": 13, "extra": {"receiver": "second", "receiver_binding": "unknown"}}
+   ]
+  },
+  "sample_callback_refs.py": {
+   "sha256": "a0664aefce3fe4ab1f6a37ba775e6538408271d85b45e2375e679f46dfaa8730",
+   "nodes": [
+    {"kind": "File", "name": "sample_callback_refs.py", "lines": [1, 44], "language": "python", "extra": {"interface": "e54ac4de6c1e46cdb8001c7af5b33a54"}},
+    {"kind": "Function", "name": "executor_callback", "lines": [10, 11], "language": "python", "params": "()"},
+    {"kind": "Function", "name": "filter_callback", "lines": [14, 15], "language": "python", "params": "(item)"},
+    {"kind": "Function", "name": "map_callback", "lines": [18, 19], "language": "python", "params": "(item)"},
+    {"kind": "Function", "name": "keyword_callback", "lines": [22, 23], "language": "python", "params": "(args)"},
+    {"kind": "Function", "name": "trigger_executor", "lines": [26, 29], "language": "python", "params": "()"},
+    {"kind": "Function", "name": "trigger_filter", "lines": [32, 34], "language": "python", "params": "()"},
+    {"kind": "Function", "name": "trigger_map", "lines": [37, 39], "language": "python", "params": "()"},
+    {"kind": "Function", "name": "register_keyword_callback", "lines": [42, 43], "language": "python", "params": "(parser)"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_callback_refs.py", "target": "concurrent.futures", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::executor_callback", "line": 10},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::filter_callback", "line": 14},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::map_callback", "line": 18},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::keyword_callback", "line": 22},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::trigger_executor", "line": 26},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_executor", "target": "ThreadPoolExecutor", "line": 27},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_executor", "target": "submit", "line": 28, "extra": {"receiver": "executor", "receiver_binding": "class", "receiver_class": "ThreadPoolExecutor"}},
+    {"kind": "REFERENCES", "source": "sample_callback_refs.py::trigger_executor", "target": "sample_callback_refs.py::executor_callback", "line": 28},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::trigger_filter", "line": 32},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_filter", "target": "filter", "line": 34},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_filter", "target": "list", "line": 34},
+    {"kind": "REFERENCES", "source": "sample_callback_refs.py::trigger_filter", "target": "sample_callback_refs.py::filter_callback", "line": 34},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::trigger_map", "line": 37},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_map", "target": "list", "line": 39},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::trigger_map", "target": "map", "line": 39},
+    {"kind": "REFERENCES", "source": "sample_callback_refs.py::trigger_map", "target": "sample_callback_refs.py::map_callback", "line": 39},
+    {"kind": "CONTAINS", "source": "sample_callback_refs.py", "target": "sample_callback_refs.py::register_keyword_callback", "line": 42},
+    {"kind": "CALLS", "source": "sample_callback_refs.py::register_keyword_callback", "target": "set_defaults", "line": 43, "extra": {"receiver": "parser", "receiver_binding": "unknown"}},
+    {"kind": "REFERENCES", "source": "sample_callback_refs.py::register_keyword_callback", "target": "sample_callback_refs.py::keyword_callback", "line": 43}
+   ]
+  },
+  "sample_databricks_export.py": {
+   "sha256": "2b6e65fbed7da504c0bc4da289c65c0a77a225f1a33b7748a9884a1356878e98",
+   "nodes": [
+    {"kind": "File", "name": "sample_databricks_export.py", "lines": [1, 13], "language": "python", "extra": {"notebook_format": "databricks_py"}},
+    {"kind": "Function", "name": "summarize_data", "lines": [2, 4], "language": "r", "params": "(df)", "extra": {"cell_index": 0}},
+    {"kind": "Function", "name": "load_config", "lines": [5, 6], "language": "python", "params": "()", "extra": {"cell_index": 0}},
+    {"kind": "Function", "name": "process_events", "lines": [9, 11], "language": "python", "params": "(config)", "extra": {"cell_index": 4}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "bronze.events", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "gold.summary", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "os", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "silver.processed", "line": 1},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "silver.users", "line": 1},
+    {"kind": "CONTAINS", "source": "sample_databricks_export.py", "target": "sample_databricks_export.py::summarize_data", "line": 2},
+    {"kind": "IMPORTS_FROM", "source": "sample_databricks_export.py", "target": "pathlib", "line": 2},
+    {"kind": "CALLS", "source": "sample_databricks_export.py::summarize_data", "target": "summary", "line": 3},
+    {"kind": "CONTAINS", "source": "sample_databricks_export.py", "target": "sample_databricks_export.py::load_config", "line": 5},
+    {"kind": "CALLS", "source": "sample_databricks_export.py::load_config", "target": "getenv", "line": 6, "extra": {"receiver": "os"}},
+    {"kind": "CONTAINS", "source": "sample_databricks_export.py", "target": "sample_databricks_export.py::process_events", "line": 9},
+    {"kind": "CALLS", "source": "sample_databricks_export.py::process_events", "target": "Path", "line": 10},
+    {"kind": "CALLS", "source": "sample_databricks_export.py::process_events", "target": "sample_databricks_export.py::load_config", "line": 11}
+   ]
+  },
+  "sample_map_dispatch.py": {
+   "sha256": "cfd4cb14599fcb8ebc0a1ba305ce048a36160c2d72747eb0fc5166426c97e869",
+   "nodes": [
+    {"kind": "File", "name": "sample_map_dispatch.py", "lines": [1, 48], "language": "python", "extra": {"interface": "990afa120887642e2ab3c317e82815e4"}},
+    {"kind": "Function", "name": "handle_create", "lines": [4, 5], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "handle_update", "lines": [8, 9], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "handle_delete", "lines": [12, 13], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "validate_input", "lines": [16, 17], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "process_data", "lines": [20, 21], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "format_output", "lines": [24, 25], "language": "python", "params": "(data)"},
+    {"kind": "Function", "name": "dispatch", "lines": [44, 47], "language": "python", "params": "(action)"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_create", "line": 4},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::handle_create", "target": "print", "line": 5},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_update", "line": 8},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::handle_update", "target": "print", "line": 9},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_delete", "line": 12},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::handle_delete", "target": "print", "line": 13},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::validate_input", "line": 16},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::process_data", "line": 20},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::format_output", "line": 24},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::format_output", "target": "str", "line": 25},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_create", "line": 30},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_update", "line": 31},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::handle_delete", "line": 32},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::format_output", "line": 36},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::process_data", "line": 36},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::validate_input", "line": 36},
+    {"kind": "REFERENCES", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::format_output", "line": 41},
+    {"kind": "CONTAINS", "source": "sample_map_dispatch.py", "target": "sample_map_dispatch.py::dispatch", "line": 44},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::dispatch", "target": "get", "line": 45, "extra": {"receiver": "handlers", "receiver_binding": "builtin"}},
+    {"kind": "CALLS", "source": "sample_map_dispatch.py::dispatch", "target": "handler", "line": 47}
+   ]
+  },
+  "sample_python.py": {
+   "sha256": "2fba7583ee7cdeeb2c1996fcccd1028d72663b9bc63d204145da2c5ca0268f0b",
+   "nodes": [
+    {"kind": "File", "name": "sample_python.py", "lines": [1, 52], "language": "python", "extra": {"interface": "595b5f909ecb26bdf5679e9cad082dc8"}},
+    {"kind": "Class", "name": "BaseService", "lines": [7, 14], "language": "python", "extra": {"docstring": "A base service class."}},
+    {"kind": "Function", "name": "__init__", "lines": [10, 11], "language": "python", "parent_name": "BaseService", "params": "(self, name: str)"},
+    {"kind": "Function", "name": "start", "lines": [13, 14], "language": "python", "parent_name": "BaseService", "params": "(self)", "return_type": "None"},
+    {"kind": "Class", "name": "AuthService", "lines": [17, 28], "language": "python", "extra": {"docstring": "Authentication service."}},
+    {"kind": "Function", "name": "__init__", "lines": [20, 22], "language": "python", "parent_name": "AuthService", "params": "(self, name: str, secret: str)"},
+    {"kind": "Function", "name": "authenticate", "lines": [24, 25], "language": "python", "parent_name": "AuthService", "params": "(self, token: str)", "return_type": "bool"},
+    {"kind": "Function", "name": "_validate_token", "lines": [27, 28], "language": "python", "parent_name": "AuthService", "params": "(self, token: str)", "return_type": "bool"},
+    {"kind": "Function", "name": "create_auth_service", "lines": [31, 33], "language": "python", "params": "()", "return_type": "AuthService"},
+    {"kind": "Function", "name": "process_request", "lines": [36, 39], "language": "python", "params": "(service: AuthService, token: str)", "return_type": "dict"},
+    {"kind": "Function", "name": "_log_action", "lines": [42, 46], "language": "python", "params": "(func)", "extra": {"docstring": "Simple decorator."}},
+    {"kind": "Function", "name": "wrapper", "lines": [44, 45], "language": "python", "params": "(*args, **kwargs)"},
+    {"kind": "Function", "name": "guarded_process", "lines": [50, 51], "language": "python", "params": "(service: AuthService, token: str)", "return_type": "dict", "modifiers": "_log_action", "extra": {"decorators": ["_log_action"], "lines_above": 1}}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample_python.py", "target": "os", "line": 3},
+    {"kind": "IMPORTS_FROM", "source": "sample_python.py", "target": "pathlib", "line": 4},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::BaseService", "line": 7},
+    {"kind": "CONTAINS", "source": "sample_python.py::BaseService", "target": "sample_python.py::BaseService.__init__", "line": 10},
+    {"kind": "CONTAINS", "source": "sample_python.py::BaseService", "target": "sample_python.py::BaseService.start", "line": 13},
+    {"kind": "CALLS", "source": "sample_python.py::BaseService.start", "target": "print", "line": 14},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::AuthService", "line": 17},
+    {"kind": "INHERITS", "source": "sample_python.py::AuthService", "target": "BaseService", "line": 17},
+    {"kind": "REFERENCES", "source": "sample_python.py", "target": "sample_python.py::BaseService", "line": 17},
+    {"kind": "CONTAINS", "source": "sample_python.py::AuthService", "target": "sample_python.py::AuthService.__init__", "line": 20},
+    {"kind": "CALLS", "source": "sample_python.py::AuthService.__init__", "target": "__init__", "line": 21, "extra": {"receiver_form": "expression", "receiver_binding": "unknown"}},
+    {"kind": "CALLS", "source": "sample_python.py::AuthService.__init__", "target": "super", "line": 21},
+    {"kind": "CONTAINS", "source": "sample_python.py::AuthService", "target": "sample_python.py::AuthService.authenticate", "line": 24},
+    {"kind": "CALLS", "source": "sample_python.py::AuthService.authenticate", "target": "sample_python.py::AuthService._validate_token", "line": 25, "extra": {"receiver": "self"}},
+    {"kind": "CONTAINS", "source": "sample_python.py::AuthService", "target": "sample_python.py::AuthService._validate_token", "line": 27},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::create_auth_service", "line": 31},
+    {"kind": "CALLS", "source": "sample_python.py::create_auth_service", "target": "get", "line": 32, "extra": {"receiver_form": "expression", "receiver_binding": "unknown"}},
+    {"kind": "CALLS", "source": "sample_python.py::create_auth_service", "target": "sample_python.py::AuthService", "line": 33},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::process_request", "line": 36},
+    {"kind": "CALLS", "source": "sample_python.py::process_request", "target": "sample_python.py::AuthService.authenticate", "line": 37, "extra": {"receiver": "service", "receiver_type": "AuthService", "receiver_resolution": "typed_receiver"}},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::_log_action", "line": 42},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::wrapper", "line": 44},
+    {"kind": "CALLS", "source": "sample_python.py::wrapper", "target": "func", "line": 45},
+    {"kind": "CONTAINS", "source": "sample_python.py", "target": "sample_python.py::guarded_process", "line": 50},
+    {"kind": "CALLS", "source": "sample_python.py::guarded_process", "target": "sample_python.py::process_request", "line": 51}
+   ]
+  },
+  "test_sample.py": {
+   "sha256": "5438f20d972943c88a5edeb35b704ac842373b796b0c914ce2854d17fb9e8bb3",
+   "nodes": [
+    {"kind": "File", "name": "test_sample.py", "lines": [1, 20], "language": "python", "is_test": true, "extra": {"interface": "661320c2e9fdbd8ece71b901ad51ad5a"}},
+    {"kind": "Test", "name": "test_authenticate_valid", "lines": [6, 8], "language": "python", "params": "()", "is_test": true},
+    {"kind": "Test", "name": "test_authenticate_invalid", "lines": [11, 13], "language": "python", "params": "()", "is_test": true},
+    {"kind": "Test", "name": "test_process_request_ok", "lines": [16, 19], "language": "python", "params": "()", "is_test": true}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "test_sample.py", "target": "tests.fixtures.sample_python", "line": 3},
+    {"kind": "CONTAINS", "source": "test_sample.py", "target": "test_sample.py::test_authenticate_valid", "line": 6},
+    {"kind": "CALLS", "source": "test_sample.py::test_authenticate_valid", "target": "AuthService", "line": 7},
+    {"kind": "TESTED_BY", "source": "AuthService", "target": "test_sample.py::test_authenticate_valid", "line": 7},
+    {"kind": "CALLS", "source": "test_sample.py::test_authenticate_valid", "target": "authenticate", "line": 8, "extra": {"receiver": "service", "receiver_binding": "class", "receiver_class": "AuthService"}},
+    {"kind": "TESTED_BY", "source": "authenticate", "target": "test_sample.py::test_authenticate_valid", "line": 8, "extra": {"receiver": "service", "receiver_binding": "class", "receiver_class": "AuthService"}},
+    {"kind": "CONTAINS", "source": "test_sample.py", "target": "test_sample.py::test_authenticate_invalid", "line": 11},
+    {"kind": "CALLS", "source": "test_sample.py::test_authenticate_invalid", "target": "AuthService", "line": 12},
+    {"kind": "TESTED_BY", "source": "AuthService", "target": "test_sample.py::test_authenticate_invalid", "line": 12},
+    {"kind": "CALLS", "source": "test_sample.py::test_authenticate_invalid", "target": "authenticate", "line": 13, "extra": {"receiver": "service", "receiver_binding": "class", "receiver_class": "AuthService"}},
+    {"kind": "TESTED_BY", "source": "authenticate", "target": "test_sample.py::test_authenticate_invalid", "line": 13, "extra": {"receiver": "service", "receiver_binding": "class", "receiver_class": "AuthService"}},
+    {"kind": "CONTAINS", "source": "test_sample.py", "target": "test_sample.py::test_process_request_ok", "line": 16},
+    {"kind": "CALLS", "source": "test_sample.py::test_process_request_ok", "target": "AuthService", "line": 17},
+    {"kind": "TESTED_BY", "source": "AuthService", "target": "test_sample.py::test_process_request_ok", "line": 17},
+    {"kind": "CALLS", "source": "test_sample.py::test_process_request_ok", "target": "process_request", "line": 18},
+    {"kind": "TESTED_BY", "source": "process_request", "target": "test_sample.py::test_process_request_ok", "line": 18}
+   ]
+  }
+ }
+}

@@ -1,0 +1,38 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.rb": {
+   "sha256": "8471965c50b62f1ca69ce8589d47e1fb3ba7ff9ba040781de839536cfd717a6a",
+   "nodes": [
+    {"kind": "File", "name": "sample.rb", "lines": [1, 39], "language": "ruby"},
+    {"kind": "Class", "name": "Auth", "lines": [3, 38], "language": "ruby"},
+    {"kind": "Class", "name": "User", "lines": [4, 16], "language": "ruby", "parent_name": "Auth"},
+    {"kind": "Function", "name": "initialize", "lines": [7, 11], "language": "ruby", "parent_name": "Auth.User"},
+    {"kind": "Function", "name": "to_s", "lines": [13, 15], "language": "ruby", "parent_name": "Auth.User"},
+    {"kind": "Class", "name": "UserRepository", "lines": [18, 37], "language": "ruby", "parent_name": "Auth"},
+    {"kind": "Function", "name": "initialize", "lines": [19, 21], "language": "ruby", "parent_name": "Auth.UserRepository"},
+    {"kind": "Function", "name": "find_by_id", "lines": [23, 25], "language": "ruby", "parent_name": "Auth.UserRepository"},
+    {"kind": "Function", "name": "save", "lines": [27, 30], "language": "ruby", "parent_name": "Auth.UserRepository"},
+    {"kind": "Function", "name": "create_user", "lines": [32, 36], "language": "ruby", "parent_name": "Auth.UserRepository"}
+   ],
+   "edges": [
+    {"kind": "IMPORTS_FROM", "source": "sample.rb", "target": "json", "line": 1},
+    {"kind": "CONTAINS", "source": "sample.rb", "target": "sample.rb::Auth", "line": 3},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth", "target": "sample.rb::Auth.User", "line": 4},
+    {"kind": "CALLS", "source": "sample.rb", "target": "attr_accessor", "line": 5},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.User", "target": "sample.rb::Auth.User.initialize", "line": 7},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.User", "target": "sample.rb::Auth.User.to_s", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth", "target": "sample.rb::Auth.UserRepository", "line": 18},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.UserRepository", "target": "sample.rb::Auth.UserRepository.initialize", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.UserRepository", "target": "sample.rb::Auth.UserRepository.find_by_id", "line": 23},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.UserRepository", "target": "sample.rb::Auth.UserRepository.save", "line": 27},
+    {"kind": "CALLS", "source": "sample.rb::Auth.UserRepository.save", "target": "id", "line": 28},
+    {"kind": "CALLS", "source": "sample.rb::Auth.UserRepository.save", "target": "puts", "line": 29},
+    {"kind": "CONTAINS", "source": "sample.rb::Auth.UserRepository", "target": "sample.rb::Auth.UserRepository.create_user", "line": 32},
+    {"kind": "CALLS", "source": "sample.rb::Auth.UserRepository.create_user", "target": "new", "line": 33},
+    {"kind": "CALLS", "source": "sample.rb::Auth.UserRepository.create_user", "target": "size", "line": 33},
+    {"kind": "CALLS", "source": "sample.rb::Auth.UserRepository.create_user", "target": "sample.rb::Auth.UserRepository.save", "line": 34}
+   ]
+  }
+ }
+}

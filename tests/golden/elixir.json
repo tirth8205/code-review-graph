@@ -1,0 +1,38 @@
+{
+ "written_by": "CRG_UPDATE_GOLDEN=1 uv run pytest tests/test_golden_graphs.py",
+ "fixtures": {
+  "sample.ex": {
+   "sha256": "95e84e61b37ca3d57fa6ae32aaa39b02087e1a090f9c159404bd11dc3017a340",
+   "nodes": [
+    {"kind": "Class", "name": "Calculator", "lines": [1, 22], "language": "elixir"},
+    {"kind": "File", "name": "sample.ex", "lines": [1, 37], "language": "elixir"},
+    {"kind": "Function", "name": "add", "lines": [6, 8], "language": "elixir", "parent_name": "Calculator", "params": "(a, b)"},
+    {"kind": "Function", "name": "subtract", "lines": [10, 10], "language": "elixir", "parent_name": "Calculator", "params": "(a, b)"},
+    {"kind": "Function", "name": "log", "lines": [12, 15], "language": "elixir", "parent_name": "Calculator", "params": "(msg)"},
+    {"kind": "Function", "name": "compute", "lines": [17, 21], "language": "elixir", "parent_name": "Calculator", "params": "(a, b)"},
+    {"kind": "Class", "name": "MathHelpers", "lines": [24, 36], "language": "elixir"},
+    {"kind": "Function", "name": "double", "lines": [29, 31], "language": "elixir", "parent_name": "MathHelpers", "params": "(x)"},
+    {"kind": "Function", "name": "triple", "lines": [33, 35], "language": "elixir", "parent_name": "MathHelpers", "params": "(x)"}
+   ],
+   "edges": [
+    {"kind": "CONTAINS", "source": "sample.ex", "target": "sample.ex::Calculator", "line": 1},
+    {"kind": "CALLS", "source": "sample.ex", "target": "moduledoc", "line": 2},
+    {"kind": "CONTAINS", "source": "sample.ex::Calculator", "target": "sample.ex::Calculator.add", "line": 6},
+    {"kind": "CONTAINS", "source": "sample.ex::Calculator", "target": "sample.ex::Calculator.subtract", "line": 10},
+    {"kind": "CONTAINS", "source": "sample.ex::Calculator", "target": "sample.ex::Calculator.log", "line": 12},
+    {"kind": "CALLS", "source": "sample.ex::Calculator.log", "target": "puts", "line": 13},
+    {"kind": "CONTAINS", "source": "sample.ex::Calculator", "target": "sample.ex::Calculator.compute", "line": 17},
+    {"kind": "CALLS", "source": "sample.ex::Calculator.compute", "target": "sample.ex::Calculator.add", "line": 18},
+    {"kind": "CALLS", "source": "sample.ex::Calculator.compute", "target": "sample.ex::Calculator.log", "line": 19},
+    {"kind": "CONTAINS", "source": "sample.ex", "target": "sample.ex::MathHelpers", "line": 24},
+    {"kind": "IMPORTS_FROM", "source": "sample.ex", "target": "Calculator", "line": 25},
+    {"kind": "IMPORTS_FROM", "source": "sample.ex", "target": "Calculator", "line": 26},
+    {"kind": "IMPORTS_FROM", "source": "sample.ex", "target": "Logger", "line": 27},
+    {"kind": "CONTAINS", "source": "sample.ex::MathHelpers", "target": "sample.ex::MathHelpers.double", "line": 29},
+    {"kind": "CALLS", "source": "sample.ex::MathHelpers.double", "target": "sample.ex::Calculator.compute", "line": 30},
+    {"kind": "CONTAINS", "source": "sample.ex::MathHelpers", "target": "sample.ex::MathHelpers.triple", "line": 33},
+    {"kind": "CALLS", "source": "sample.ex::MathHelpers.triple", "target": "sample.ex::MathHelpers.double", "line": 34}
+   ]
+  }
+ }
+}
