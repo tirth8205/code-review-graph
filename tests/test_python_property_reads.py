@@ -246,8 +246,9 @@ def test_with_and_comprehension_property_targets_are_not_reads(
     assert [edge.line for edge in property_reads] == [10]
 
 
+@pytest.mark.parametrize("duplicate_name", [True, False])
 def test_nested_function_closure_keeps_instance_receiver_unless_shadowed(
-    tmp_path: Path,
+    tmp_path: Path, duplicate_name: bool,
 ) -> None:
     root = tmp_path / "repo"
     root.mkdir()
@@ -262,10 +263,10 @@ def test_nested_function_closure_keeps_instance_receiver_unless_shadowed(
         "            return self.value\n"
         "        return callback()\n\n"
         "    def shadowed(self):\n"
-        "        def callback():\n"
+        f"        def {'callback' if duplicate_name else 'hidden'}():\n"
         "            self = object()\n"
         "            return self.value\n"
-        "        return callback()\n",
+        f"        return {'callback' if duplicate_name else 'hidden'}()\n",
         encoding="utf-8",
     )
 
@@ -280,8 +281,9 @@ def test_nested_function_closure_keeps_instance_receiver_unless_shadowed(
         for edge in property_reads
     }
 
+    expected_source = "C.read.callback" if duplicate_name else "C.callback"
     assert targets_by_source == {
-        "C.callback": f"{module.resolve().as_posix()}::C.value",
+        expected_source: f"{module.resolve().as_posix()}::C.value",
     }
 
 

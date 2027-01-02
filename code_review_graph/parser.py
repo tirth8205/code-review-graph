@@ -4986,7 +4986,7 @@ class CodeParser:
                 python_receiver_evidence,
                 python_property_read_edges,
             ) = self._collect_python_receiver_evidence(
-                tree.root_node, file_path_str, source,
+                tree.root_node, file_path_str, source, import_map,
             )
         else:
             python_receiver_evidence = {}
@@ -10513,6 +10513,7 @@ class CodeParser:
 
     def _collect_python_receiver_evidence(
         self, root, file_path: str, source: bytes,
+        import_map: Optional[dict[str, str]] = None,
     ) -> tuple[
         dict[tuple[int, str], tuple[str, str]],
         list[EdgeInfo],
@@ -10757,6 +10758,7 @@ class CodeParser:
             depth: int = 0,
             instance_receiver_name: Optional[str] = None,
             class_receiver_name: Optional[str] = None,
+            current_function_parent: Optional[str] = None,
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
@@ -10775,6 +10777,7 @@ class CodeParser:
                     walk(
                         child, class_env, fields, nested_class,
                         current_function, depth + 1, None, class_receiver_name,
+                        current_function_parent,
                     )
                 return
             if node_type == "function_definition":
@@ -10817,10 +10820,15 @@ class CodeParser:
                         else None
                     )
                 )
+                function_parent = current_class
+                parent_key = f"__crg_python_parent__:{node.id}"
+                if import_map is not None and parent_key in import_map:
+                    function_parent = import_map[parent_key] or None
                 for child in node.children:
                     walk(
                         child, scoped, class_fields, current_class,
                         function_name, depth + 1, receiver_name, class_receiver,
+                        function_parent,
                     )
                 return
             if node_type == "assignment":
@@ -10829,7 +10837,7 @@ class CodeParser:
                     walk(
                         child, env, class_fields, current_class,
                         current_function, depth + 1, instance_receiver_name,
-                        class_receiver_name,
+                        class_receiver_name, current_function_parent,
                     )
                 bind_targets(
                     node.child_by_field_name("left"),
@@ -10849,7 +10857,7 @@ class CodeParser:
                     walk(
                         child, env, class_fields, current_class,
                         current_function, depth + 1, instance_receiver_name,
-                        class_receiver_name,
+                        class_receiver_name, current_function_parent,
                     )
                 alias = node.child_by_field_name("alias")
                 value = node.children[0] if node.children else None
@@ -10892,7 +10900,10 @@ class CodeParser:
                         target_file, target_class, _ = definition
                         caller = (
                             self._qualify(
-                                current_function, file_path, current_class,
+                                current_function, file_path,
+                                current_function_parent
+                                if current_function_parent is not None
+                                else current_class,
                             )
                             if current_function
                             else file_path
@@ -10947,7 +10958,7 @@ class CodeParser:
                 walk(
                     child, env, class_fields, current_class,
                     current_function, depth + 1, instance_receiver_name,
-                    class_receiver_name,
+                    class_receiver_name, current_function_parent,
                 )
 
         walk(root, module_env, {})
@@ -18535,26 +18546,66 @@ class CodeParser:
         files (including recursive parsing). The tree is visited once.
 
         Python only: a Ruby class already descends with its full lexical scope,
-        so its methods cannot collide on a leaf.
+        so its methods cannot collide on a leaf. Nested Python functions keep
+        their legacy leaf identity unless another definition in the same file
+        shares that identity; then the enclosing lexical chain disambiguates
+        them without changing top-level or class-method spellings.
         """
         if language != "python":
             return
-        scopes: dict[str, set[str]] = {}
-        methods: list[tuple[int, str, str]] = []
-        pending = [(root, "")]
+        class_types = set(self._class_types[language])
+        function_types = set(self._function_types[language])
+        class_scopes_by_leaf: dict[str, set[str]] = {}
+        records: list[tuple[int, str, tuple[str, ...], Optional[int]]] = []
+        pending: list[tuple[Any, tuple[str, ...], Optional[int]]] = [(root, (), None)]
         while pending:
-            node, scope = pending.pop()
-            if node.type in self._class_types[language]:
+            node, class_scope, enclosing_function = pending.pop()
+            if node.type in class_types:
                 name = self._get_name(node, language, "class")
                 if name:
-                    scope = f"{scope}.{name}" if scope else name
-                    scopes.setdefault(name, set()).add(scope)
-            if node.type in self._function_types[language] and scope:
-                methods.append((node.id, scope.rsplit(".", 1)[-1], scope))
-            pending.extend((child, scope) for child in reversed(node.named_children))
-        for node_id, leaf, scope in methods:
-            if len(scopes.get(leaf, ())) > 1:
-                import_map[f"__crg_method_scope__:{node_id}"] = scope
+                    class_scope = (*class_scope, name)
+                    enclosing_function = None
+                    class_scopes_by_leaf.setdefault(name, set()).add(
+                        ".".join(class_scope),
+                    )
+            if node.type in function_types:
+                name = self._get_name(node, language, "function")
+                if name:
+                    records.append((node.id, name, class_scope, enclosing_function))
+                    enclosing_function = node.id
+            pending.extend(
+                (child, class_scope, enclosing_function)
+                for child in reversed(node.named_children)
+            )
+        legacy_parents: dict[int, Optional[str]] = {}
+        key_counts: dict[tuple[str, str], int] = {}
+        function_name_counts: dict[str, int] = {}
+        for node_id, name, class_scope, enclosing in records:
+            legacy_parent: Optional[str] = None
+            if class_scope:
+                leaf = class_scope[-1]
+                if len(class_scopes_by_leaf.get(leaf, ())) > 1:
+                    legacy_parent = ".".join(class_scope)
+                else:
+                    legacy_parent = leaf
+            legacy_parents[node_id] = legacy_parent
+            key = (legacy_parent or "", name)
+            key_counts[key] = key_counts.get(key, 0) + 1
+            function_name_counts[name] = function_name_counts.get(name, 0) + 1
+            if enclosing is not None:
+                import_map[f"__crg_python_nested_def__:{name}"] = "1"
+        for name, count in function_name_counts.items():
+            if count > 1:
+                import_map[f"__crg_python_duplicate_func__:{name}"] = "1"
+        identities: dict[int, str] = {}
+        for node_id, name, _class_scope, enclosing in records:
+            legacy_parent = legacy_parents[node_id]
+            identity_parent = legacy_parent
+            if enclosing is not None and key_counts[(legacy_parent or "", name)] > 1:
+                identity_parent = identities[enclosing]
+                import_map[f"__crg_python_disambiguated__:{node_id}"] = "1"
+            import_map[f"__crg_python_parent__:{node_id}"] = identity_parent or ""
+            identities[node_id] = f"{identity_parent}.{name}" if identity_parent else name
 
     def _extract_functions(
         self,
@@ -18661,13 +18712,20 @@ class CodeParser:
         parent_name = enclosing_class
         container_scope = enclosing_class
         if language == "python" and import_map is not None:
-            parent_name = import_map.get(f"__crg_method_scope__:{child.id}", parent_name)
+            parent_key = f"__crg_python_parent__:{child.id}"
+            if parent_key in import_map:
+                parent_name = import_map[parent_key] or None
             # A Class node's identity is its direct parent plus its own name,
             # however deep it sits, so CONTAINS must use the same two parts.
-            container_scope = (
-                ".".join(parent_name.split(".")[-2:]) if parent_name else parent_name
-            )
-            enclosing_class = parent_name
+            # A nested function's parent is the enclosing function whose full
+            # identity is already in parent_name.
+            if enclosing_func is not None:
+                container_scope = parent_name
+            else:
+                container_scope = (
+                    ".".join(parent_name.split(".")[-2:]) if parent_name else parent_name
+                )
+                enclosing_class = parent_name
         julia_qualifier: Optional[str] = None
         if language == "julia":
             lexical_parent = self._julia_scope_join(
@@ -19143,8 +19201,13 @@ class CodeParser:
             # create CALLS edges from the enclosing module. Julia needs this
             # lexical source so same-file resolution can find module members.
             if enclosing_func:
+                caller_parent = enclosing_class
+                if language == "python" and import_map is not None:
+                    caller_parent = self._python_caller_parent(
+                        child, import_map or {}, enclosing_class,
+                    )
                 caller = self._qualify(
-                    enclosing_func, file_path, enclosing_class,
+                    enclosing_func, file_path, caller_parent,
                 )
             elif language in ("verilog", "julia") and enclosing_class:
                 caller = self._qualify(
@@ -19273,6 +19336,23 @@ class CodeParser:
             # lives on the receiver's type, not in the current file's scope.
             # The spring_resolver post-pass will do the correct cross-type lookup.
             receiver_name = call_extra.get("receiver")
+            python_lexical = None
+            if (
+                language == "python"
+                and "." not in call_name
+                and "::" not in call_name
+                and not receiver_name
+                and call_extra.get("receiver_form") != "expression"
+                and (
+                    f"__crg_python_duplicate_func__:{call_name}"
+                    in (import_map or {})
+                    or f"__crg_python_nested_def__:{call_name}"
+                    in (import_map or {})
+                )
+            ):
+                python_lexical = self._resolve_py_lexical_definition_call(
+                    child, call_name, file_path, source, import_map or {},
+                )
             if language == "csharp":
                 callee = child.child_by_field_name("function")
                 if callee is not None and callee.type == "identifier":
@@ -19318,12 +19398,47 @@ class CodeParser:
             ):
                 target = class_member
             elif (
+                python_lexical is not None
+                and python_lexical[0] is not None
+                and (
+                    python_lexical[1]
+                    or f"__crg_python_duplicate_func__:{call_name}"
+                    in (import_map or {})
+                )
+            ):
+                # Same-named closures in different lexical scopes need the
+                # exact definition, not the first same-file candidate.
+                target = python_lexical[0]
+                call_extra["shadowed_bare_call"] = _SHADOW_DEFINITION
+            elif (
+                python_lexical is not None
+                and python_lexical[0] is None
+                and python_lexical[2] is None
+                and f"__crg_python_nested_def__:{call_name}"
+                in (import_map or {})
+                and call_name not in (import_map or {})
+                and call_name not in (defined_names or set())
+            ):
+                # A nested definition exists in this file but is not visible
+                # from this call site. Keep it unresolved so the graph-wide
+                # bare resolver cannot bind another function's closure.
+                target = call_name
+                call_extra["shadowed_bare_call"] = (
+                    python_lexical[2] or _SHADOW_DEFINITION
+                )
+                call_extra["unresolved_targets"] = []
+            elif (
                 language in ("python", "javascript", "typescript", "tsx")
                 and "." not in call_name
                 and "::" not in call_name
                 and (
                     call_name in (import_map or {})
                     or call_name in (defined_names or set())
+                    or (
+                        python_lexical is not None
+                        and python_lexical[0] is None
+                        and python_lexical[2] is not None
+                    )
                 )
                 and (
                     shadow := self._bare_call_shadow(
@@ -21071,7 +21186,12 @@ class CodeParser:
 
         # Use enclosing function as source, or the file path for module-scope code.
         if enclosing_func:
-            caller = self._qualify(enclosing_func, file_path, enclosing_class)
+            caller_parent = enclosing_class
+            if language == "python":
+                caller_parent = self._python_caller_parent(
+                    child, imap, enclosing_class,
+                )
+            caller = self._qualify(enclosing_func, file_path, caller_parent)
         else:
             caller = file_path
 
@@ -21148,6 +21268,7 @@ class CodeParser:
         line: int = 0,
         value_node=None,
         enclosing_class: Optional[str] = None,
+        source: Optional[bytes] = None,
     ) -> None:
         """Emit a ``REFERENCES`` edge if *name* is a known function/import.
 
@@ -21162,13 +21283,42 @@ class CodeParser:
         # Skip all-uppercase names (likely constants) and single-char names.
         if name.isupper() or len(name) <= 1:
             return
-        # Must be a known local definition or import to be worth tracking.
-        if language == "python" and enclosing_class and value_node is not None and (
-            class_member := self._py_class_body_target(
+        class_member = None
+        if language == "python" and enclosing_class and value_node is not None:
+            class_member = self._py_class_body_target(
                 value_node, name, file_path, import_map,
             )
+        python_lexical = None
+        if (
+            class_member is None
+            and language == "python"
+            and source is not None
+            and value_node is not None
+            and (
+                f"__crg_python_duplicate_func__:{name}" in import_map
+                or f"__crg_python_nested_def__:{name}" in import_map
+            )
         ):
+            python_lexical = self._resolve_py_lexical_definition_call(
+                value_node, name, file_path, source, import_map,
+            )
+            if python_lexical[0] is None:
+                if python_lexical[2] == _SHADOW_IMPORT:
+                    target, _ = self._resolve_py_local_import_call(
+                        value_node, name, file_path, source, import_map, defined_names,
+                    )
+                    if target == name:
+                        return
+                    python_lexical = (target, False, _SHADOW_IMPORT)
+                elif python_lexical[2] is not None or (
+                    name not in defined_names and name not in import_map
+                ):
+                    return
+        # Must be a known local definition or import to be worth tracking.
+        if class_member is not None:
             target = class_member
+        elif python_lexical is not None and python_lexical[0] is not None:
+            target = python_lexical[0]
         elif name in defined_names or name in import_map:
             target = self._resolve_call_target(
                 name, file_path, language, import_map, defined_names,
@@ -21358,7 +21508,7 @@ class CodeParser:
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
                 line=value_node.start_point[0] + 1, value_node=value_node,
-                enclosing_class=enclosing_class,
+                enclosing_class=enclosing_class, source=source,
             )
 
     def _ref_from_assignment(
@@ -21397,7 +21547,7 @@ class CodeParser:
             name, language, file_path, caller, edges,
             import_map, defined_names,
             line=rhs.start_point[0] + 1, value_node=rhs,
-            enclosing_class=enclosing_class,
+            enclosing_class=enclosing_class, source=source,
         )
 
     def _ref_from_array(
@@ -21420,7 +21570,7 @@ class CodeParser:
                     name, language, file_path, caller, edges,
                     import_map, defined_names,
                     line=ch.start_point[0] + 1, value_node=ch,
-                    enclosing_class=enclosing_class,
+                    enclosing_class=enclosing_class, source=source,
                 )
 
     def _ref_from_arguments(
@@ -21447,7 +21597,7 @@ class CodeParser:
                 name, language, file_path, caller, edges,
                 import_map, defined_names,
                 line=reference_node.start_point[0] + 1, value_node=reference_node,
-                enclosing_class=enclosing_class,
+                enclosing_class=enclosing_class, source=source,
             )
 
     def _extract_solidity_constructs(
@@ -25027,8 +25177,7 @@ class CodeParser:
         )
         if member is None or member.type not in ("function_definition", "class_definition"):
             return None
-        # Set only where two classes of the file share a name (#999).
-        scope = import_map.get(f"__crg_method_scope__:{member.id}")
+        scope = import_map.get(f"__crg_python_parent__:{member.id}")
         return self._qualify(
             name, file_path, scope or self._get_name(cur, "python", "class"),
         )
@@ -25062,6 +25211,69 @@ class CodeParser:
             child = cur
             cur = cur.parent
         return None
+
+    @staticmethod
+    def _python_caller_parent(
+        node, import_map: dict[str, str], fallback: Optional[str],
+    ) -> Optional[str]:
+        """Identity parent of the Python function whose body holds *node*."""
+        current = node
+        while current is not None:
+            if current.type == "function_definition":
+                key = f"__crg_python_parent__:{current.id}"
+                if key in import_map:
+                    return import_map[key] or None
+                break
+            current = current.parent
+        return fallback
+
+    def _resolve_py_lexical_definition_call(
+        self,
+        node,
+        name: str,
+        file_path: str,
+        source: bytes,
+        import_map: dict[str, str],
+    ) -> tuple[Optional[str], bool, Optional[str]]:
+        """Resolve a bare call to its nearest visible Python function definition.
+
+        Returns ``(qualified_name, disambiguated, binding_kind)``. The qualified
+        name is present only when the nearest binding scope defines exactly one
+        function of *name* and that definition has a stored identity. A value or
+        import binding returns no target, with its binding kind, so callers keep
+        the existing shadow handling. A nested definition in another function is
+        not visible here; the caller sees no binding and no target.
+        """
+        cache = self._shadow_scope_cache(source)
+        found = self._py_binding_scope(node, name, cache)
+        if found is None:
+            return None, False, None
+        how, scope = found
+        if how != _SHADOW_DEFINITION:
+            return None, False, how
+        key = ("python-definition-nodes", scope.start_byte, scope.end_byte)
+        definitions = cache.get(key)
+        if definitions is None:
+            definitions = {}
+            self._py_scope_local_bindings(
+                scope.child_by_field_name("body"), set(), set(), set(), set(),
+                definitions=definitions,
+            )
+            cache[key] = definitions
+        matches = [
+            definition for definition in definitions.get(name, ())
+            if definition.type in ("function_definition", "class_definition")
+        ]
+        if len(matches) != 1 or matches[0].type != "function_definition":
+            return None, False, how
+        definition = matches[0]
+        parent_key = f"__crg_python_parent__:{definition.id}"
+        parent = import_map.get(parent_key) or None
+        qualified = self._qualify(name, file_path, parent)
+        disambiguated = (
+            f"__crg_python_disambiguated__:{definition.id}" in import_map
+        )
+        return qualified, disambiguated, how
 
     def _resolve_py_local_import_call(
         self,
