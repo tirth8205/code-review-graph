@@ -198,6 +198,13 @@ migration history are in [schema.md](schema.md).
 
 Nodes are identified by qualified name: the file path for File nodes, `path::name` for
 top-level symbols and `path::Class.method` for members.
+When several definitions share that name, the graph keeps each one. In Python,
+a call through `self` or `cls` can select the last plain definition of the method
+directly in the caller's class body. The parser records its declaration line so
+the call and its `TESTED_BY` edge follow that method even after a reorder.
+Only files with a call to a repeated method need this check. If the running
+Python cannot parse the file, the method has conditional definitions or the
+class writes to an attribute of that name, the call stays ambiguous.
 
 Each full build also records which parser wrote the rows, in `metadata`:
 `PARSER_EPOCH` from `parser_epoch.py`, the tree-sitter-language-pack version and the
