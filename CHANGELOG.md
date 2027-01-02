@@ -141,6 +141,10 @@
 
 ### Fixed
 
+- A file that was deleted, or left out by an ignore rule, and then put back
+  unchanged is in the graph again after the next `update`, with the calls to
+  it. It used to stay out until it was edited or the graph was rebuilt (#1371).
+  Without Git, a deleted file has to be back by the next `update`.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
