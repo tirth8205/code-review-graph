@@ -19,12 +19,17 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "flaky_report.py"
 
 @pytest.fixture(scope="module")
 def flaky():
+    """The script as a module. It is in ``sys.modules`` only while these tests run,
+    as the dataclass in it looks its own module up there."""
     spec = importlib.util.spec_from_file_location("flaky_report", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["flaky_report"] = module
-    spec.loader.exec_module(module)
-    return module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.modules.pop("flaky_report", None)
 
 
 PASS = ""
@@ -91,6 +96,25 @@ def test_a_test_missing_from_one_run_changed_its_answer(flaky, tmp_path: Path):
     assert flaky.compare(runs).changed == {"tests.test_x::b": ["passed", "did not run"]}
 
 
+def test_a_test_written_twice_failed_if_either_entry_failed(flaky, tmp_path: Path):
+    """pytest writes a test twice when its teardown fails after the call passed."""
+    def twice(name: str, first: str, second: str) -> Path:
+        path = tmp_path / name
+        path.write_text(
+            "<testsuites><testsuite>"
+            f'<testcase classname="tests.test_x" name="a">{first}</testcase>'
+            f'<testcase classname="tests.test_x" name="a">{second}</testcase>'
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        return path
+
+    assert flaky.read_report(twice("1.xml", PASS, ERROR)) == {"tests.test_x::a": "failed"}
+    assert flaky.read_report(twice("2.xml", FAIL, PASS)) == {"tests.test_x::a": "failed"}
+    assert flaky.read_report(twice("3.xml", PASS, PASS)) == {"tests.test_x::a": "passed"}
+    assert flaky.read_report(twice("4.xml", SKIP, PASS)) == {"tests.test_x::a": "passed"}
+
+
 def test_a_test_that_failed_every_time_is_listed_apart(flaky, tmp_path: Path):
     runs = [flaky.read_report(report(tmp_path, f"{n}.xml", a=PASS, b=FAIL)) for n in range(3)]
     result = flaky.compare(runs)
@@ -154,8 +178,22 @@ def test_a_run_that_wrote_no_report_fails_the_command(tmp_path: Path):
     good = report(tmp_path, "1.xml", a=PASS)
     done = run_script(good, tmp_path / "missing.xml", good)
     assert done.returncode == 1
-    assert "Run 2 wrote no report" in done.stdout
+    assert "Run 2 gave no answers: missing.xml cannot be read" in done.stdout
     assert "Tests whose answer changed: 0" in done.stdout
+
+
+def test_runs_that_ran_no_test_fail_the_command(tmp_path: Path):
+    """pytest writes a report even when it could not collect one test."""
+    empty = [report(tmp_path, f"{n}.xml") for n in range(3)]
+    done = run_script(*empty)
+    assert done.returncode == 1
+    for number in (1, 2, 3):
+        assert f"Run {number} gave no answers: {number - 1}.xml holds no test" in done.stdout
+    # One empty run beside two good ones fails too.
+    good = report(tmp_path, "good.xml", a=PASS)
+    done = run_script(good, empty[0], good)
+    assert done.returncode == 1
+    assert "Run 2 gave no answers: 0.xml holds no test" in done.stdout
 
 
 def test_one_report_alone_cannot_be_compared(tmp_path: Path):
@@ -172,4 +210,4 @@ def test_a_report_with_a_document_type_is_refused(tmp_path: Path):
     )
     done = run_script(bad, report(tmp_path, "2.xml", a=PASS))
     assert done.returncode == 1
-    assert "Run 1 wrote no report" in done.stdout
+    assert "Run 1 gave no answers: bad.xml declares a document type" in done.stdout

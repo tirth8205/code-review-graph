@@ -80,7 +80,10 @@ jobs:
           HEAD: ${{ steps.refs.outputs.head }}
           BASE: ${{ steps.refs.outputs.base }}
         run: |
-          existing=$(gh pr list --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number')
+          # Stop at the first command that fails. If the pull request cannot be
+          # read, going on would write the empty note over the one a person wrote.
+          set -euo pipefail
+          existing=$(gh pr list --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             # Keep the QA note a person has already written in the pull request.
             gh pr view "$existing" --json body --jq '.body' | tr -d '\r' \

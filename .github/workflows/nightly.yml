@@ -12,6 +12,10 @@
 # Nothing here blocks a merge. The last job keeps one issue up to date and
 # adds a comment to it only when the result changes.
 #
+# A job that fails must show. No job has `continue-on-error`, and no command
+# is followed by `||`, but for the three random-order runs: each of those must
+# go on to the next, and the report after them fails the job.
+#
 # A schedule runs on the default branch, which is `staging`. A fork gets the
 # schedule too, so every job runs in the main repository only.
 # tests/test_workflow_rules.py keeps these rules.
@@ -177,17 +181,35 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The action's output is the list of every version in uv.lock.
+      # The action's output is the list of every version in uv.lock. The tool
+      # is held at one version; what it needs is not in uv.lock and is not held.
       - name: Set up Python and read the locked versions
         id: setup
         uses: ./.github/actions/setup
         with:
           python-version: "3.13"
-          packages: "pip-audit"
+          packages: "pip-audit==2.10.1"
+      # .github/pip-audit-ignore.txt lists the holes a person has looked at
+      # and chosen to leave for now, each with the day to look again and the
+      # reason. From that day on the hole is reported again.
       - name: Look up every locked version
         env:
           LOCKED: ${{ steps.setup.outputs.constraints }}
-        run: pip-audit --requirement "$LOCKED" --no-deps --disable-pip --progress-spinner off
+        run: |
+          set -euo pipefail
+          today=$(date -u +%F)
+          ignore=()
+          while read -r id again reason; do
+            case "$id" in ''|'#'*) continue ;; esac
+            if [[ ! "$again" > "$today" ]]; then
+              echo "::warning::$id was to be looked at again on $again, so it is reported again"
+              continue
+            fi
+            echo "Left out until $again: $id. $reason"
+            ignore+=(--ignore-vuln "$id")
+          done < .github/pip-audit-ignore.txt
+          pip-audit --requirement "$LOCKED" --no-deps --disable-pip --progress-spinner off \
+            ${ignore[@]+"${ignore[@]}"}
 
   npm-audit:
     name: Known holes in the extension's packages
@@ -219,8 +241,8 @@ jobs:
       - name: Run the program in it
         run: docker run --rm code-review-graph:nightly --version
 
-  # The only job that can write, and only to issues. It checks nothing out and
-  # runs none of this repository's code.
+  # The only job that can write, and only to issues. It uses no action, checks
+  # nothing out and runs none of this repository's code.
   report:
     name: Nightly result
     needs:
@@ -235,7 +257,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
       issues: write
     steps:
       # The last line holds each job's result. The next step reads it back
@@ -249,7 +270,7 @@ jobs:
           set -euo pipefail
           state=$(jq -r 'to_entries | sort_by(.key) | map("\(.key)=\(.value.result)") | join(" ")' <<< "$NEEDS")
           {
-            echo "## Nightly run on staging"
+            echo "## Nightly run on ${GITHUB_REF_NAME}"
             echo
             echo "Commit \`${GITHUB_SHA}\`, [run ${GITHUB_RUN_ID}](${RUN_URL}), started by \`${GITHUB_EVENT_NAME}\`."
             echo
@@ -266,17 +287,29 @@ jobs:
       # One issue, found by its exact title. Its text is always the last run.
       # A comment, which sends a notification, is added only when a job's
       # result is not what the last run had.
+      #
+      # Anyone may open an issue with this title and write what they like in
+      # it. So only an issue this workflow opened counts: gh is asked for that
+      # author, and each answer is checked again. Only people who may write to
+      # this repository can change the text of the workflow's own issue.
+      #
+      # The issue is about `staging`. A run started by hand on another branch
+      # leaves it alone; its result is in the run's summary.
       - name: Update the tracking issue
+        if: github.ref == 'refs/heads/staging'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TITLE: "Nightly run on staging"
+          AUTHOR: "app/github-actions"
           STATE: ${{ steps.report.outputs.state }}
         run: |
           set -euo pipefail
-          found=$(gh issue list --state open --search "in:title \"${TITLE}\"" --limit 50 \
-            --json number,title,body \
-            | jq -c --arg title "$TITLE" '[.[] | select(.title == $title)] | sort_by(.number) | .[0] // empty')
+          found=$(gh issue list --state open --author "$AUTHOR" \
+            --search "in:title \"${TITLE}\"" --limit 50 --json number,title,body,author \
+            | jq -c --arg title "$TITLE" --arg author "$AUTHOR" '
+                [.[] | select(.title == $title and .author.login == $author and .author.is_bot == true)]
+                | sort_by(.number) | .[0] // empty')
           if [ -z "$found" ]; then
             url=$(gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/report.md")
             echo "::notice::opened the tracking issue at $url"

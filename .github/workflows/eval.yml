@@ -15,6 +15,8 @@ permissions:
 
 jobs:
   eval:
+    # A fork gets the schedule too, so the job runs in the main repository only.
+    if: github.repository == 'tirth8205/code-review-graph'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

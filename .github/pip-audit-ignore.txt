@@ -1,0 +1,7 @@
+# Known holes in the locked Python packages that the nightly run leaves out.
+# Add a line only after you have read the advisory and chosen to leave it.
+#
+# One line each: the advisory's id, the day to look again (YYYY-MM-DD), then
+# the reason. From that day on the nightly run reports the hole again.
+# tests/test_workflow_rules.py runs the step in nightly.yml that reads this.
+CVE-2026-137940 2027-02-01 pillow 13.0.0 has no fixed release yet. Pillow is here only because matplotlib needs it; matplotlib comes only with the `eval` extra, for the SVG export. No code in this repository opens an image.

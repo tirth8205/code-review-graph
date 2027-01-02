@@ -11,7 +11,8 @@ before it. The report lists each such test with its answer in every run. It
 lists apart the tests that failed in every run: those are broken, not flaky.
 
 Exit codes: 0 when every run agrees and nothing failed, 1 when an answer
-changed, a test failed or a run wrote no report, 2 on a usage problem.
+changed, a test failed, or a run wrote no report or one that holds no test,
+2 on a usage problem.
 """
 
 from __future__ import annotations
@@ -108,7 +109,7 @@ def _listed(lines: list[str]) -> list[str]:
 def render(
     runs: list[dict[str, str]], result: Comparison, unread: dict[int, str] | None = None
 ) -> str:
-    """The report in Markdown. ``unread`` maps a run's number to why it has no report."""
+    """The report in Markdown. ``unread`` maps a run's number to why it has no answers."""
     unread = unread or {}
     numbers = [n for n in range(1, len(runs) + len(unread) + 1) if n not in unread]
     lines = [
@@ -125,7 +126,7 @@ def render(
         )
     lines.append("")
     for number, reason in sorted(unread.items()):
-        lines.append(f"Run {number} wrote no report: {_code(reason)}.")
+        lines.append(f"Run {number} gave no answers: {_code(reason)}.")
     if unread:
         lines.append("")
     lines += [f"### Tests whose answer changed: {len(result.changed)}", ""]
@@ -149,7 +150,12 @@ def main(argv: list[str] | None = None) -> int:
     unread: dict[int, str] = {}
     for number, path in enumerate(args.reports, start=1):
         try:
-            runs.append(read_report(path))
+            answers = read_report(path)
+            # pytest writes a report even when it ran nothing, for example
+            # when it could not collect the suite. That is not a clean run.
+            if not answers:
+                raise ReportError(f"{path.name} holds no test")
+            runs.append(answers)
         except ReportError as exc:
             unread[number] = str(exc)
     result = compare(runs) if runs else Comparison()
