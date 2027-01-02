@@ -71,7 +71,7 @@ embeddings = [
     "numpy>=1.26,<3",
 ]
 google-embeddings = [
-    "google-genai>=1.0.0,<3",
+    "google-genai>=1.0.0,<4",
 ]
 communities = [
     "igraph>=0.11.0",
