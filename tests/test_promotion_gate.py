@@ -469,8 +469,8 @@ def workflow() -> dict:
 
 
 def test_the_gate_never_runs_on_pull_requests(workflow: dict):
-    # Requirement, not taste: every job here takes minutes, and a contributor
-    # must not wait for them.
+    # The gate tests what landed on `testing`. A pull request gets the same
+    # upgrade, packaging and determinism checks from `release-checks` in ci.yml.
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"push", "workflow_dispatch"}
     assert triggers["push"]["branches"] == ["testing"]
@@ -494,16 +494,45 @@ def test_every_check_job_has_a_timeout(workflow: dict):
         assert isinstance(job.get("timeout-minutes"), int), f"{name} has no timeout"
 
 
-def test_every_job_uses_the_pip_cache(workflow: dict):
+def test_every_job_that_runs_this_code_installs_from_the_lock(workflow: dict):
+    """As the pull request jobs do, so a new release of a package cannot fail the gate."""
     for name, job in workflow["jobs"].items():
-        setups = [
-            step
-            for step in job["steps"]
-            if isinstance(step.get("uses"), str) and step["uses"].startswith("actions/setup-python")
-        ]
-        assert setups, f"{name} sets up no Python"
-        for step in setups:
-            assert step["with"]["cache"] == "pip", name
+        uses = [str(step.get("uses", "")) for step in job["steps"]]
+        commands = " ".join(step.get("run", "") for step in job["steps"])
+        assert "pip install" not in commands, name
+        if name == "report":
+            # It runs one script that needs nothing but Python.
+            assert "./.github/actions/setup" not in uses
+            continue
+        assert "./.github/actions/setup" in uses, f"{name} does not install from uv.lock"
+
+
+def test_the_suite_keeps_the_floor_and_the_command_of_the_pull_request_job(workflow: dict):
+    ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
+    (ci_command,) = [
+        step["run"] for step in ci["jobs"]["test"]["steps"] if "--cov" in step.get("run", "")
+    ]
+    steps = workflow["jobs"]["suite"]["steps"]
+    command = next(step["run"] for step in steps if step.get("name") == "Run the full suite")
+    for word in ("--cov=code_review_graph", "--cov-fail-under=89", "-n", "auto", "--dist",
+                 "loadfile"):
+        assert word in ci_command.split(), word
+        assert word in command.split(), word
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "--cov-fail-under=65" not in text and "65%" not in text
+    assert "65%" not in gate.CHECKS["suite"].policy
+    assert "89%" in gate.CHECKS["suite"].policy
+
+
+def test_the_suite_must_run_ten_thousand_tests():
+    """CI passes 11,683. A run that selects far fewer has lost part of the suite."""
+    suite = gate.CHECKS["suite"]
+    assert (suite.min_tests, suite.min_passed) == (10_000, 10_000)
+    totals = gate.Totals(tests=9_999, passed=9_999)
+    (few, few_passed) = gate.apply_canaries(suite, totals, [], REPO_ROOT)
+    assert "only 9999 test(s) were collected" in few
+    assert "only 9999 test(s) passed" in few_passed
+    assert gate.apply_canaries(suite, gate.Totals(tests=10_000, passed=10_000), [], REPO_ROOT) == []
 
 
 def test_the_matrix_legs_named_in_the_registry_are_the_ones_the_workflow_runs(workflow: dict):
@@ -525,3 +554,128 @@ def test_the_report_job_posts_to_the_job_summary_and_one_issue(workflow: dict):
     assert "GITHUB_STEP_SUMMARY" in text
     assert "gh issue" in text
     assert "gh pr create" not in text, "the gate must not open a promotion pull request"
+
+
+# ---------------------------------------------------------------------------
+# the checks before a release is uploaded
+# ---------------------------------------------------------------------------
+
+
+def gate_run(
+    conclusion: str | None = "success",
+    status: str = "completed",
+    started: str = "2026-12-15T20:54:23Z",
+    app: str | None = "github-actions",
+    name: str = "Gate result",
+    run_id: int = 1,
+) -> dict:
+    return {
+        "id": run_id, "name": name, "status": status, "conclusion": conclusion,
+        "started_at": started, "app": {"slug": app} if app else None,
+    }
+
+
+def test_a_release_with_the_right_tag_and_a_passed_gate_goes_ahead():
+    assert gate.release_problems("v2.4.0.1", "2.4.0.1", {"check_runs": [gate_run()]}) == []
+
+
+@pytest.mark.parametrize("tag", ["v2.4.0", "2.4.0.1", "v2.4.0.1rc1", "V2.4.0.1", "v2.4.0.1 ", ""])
+def test_a_tag_that_is_not_the_version_is_refused(tag: str):
+    (problem,) = gate.release_problems(tag, "2.4.0.1", {"check_runs": [gate_run()]})
+    assert "is not v2.4.0.1, the version in pyproject.toml" in problem
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"check_runs": []},
+        {"check_runs": [gate_run(name="ci-result")]},
+        # Anyone can make an app that posts a check with this name.
+        {"check_runs": [gate_run(app="some-other-app")]},
+        {"check_runs": [gate_run(app=None)]},
+        {"message": "Not Found"},
+        [],
+        None,
+    ],
+)
+def test_a_missing_gate_result_is_refused(payload: object):
+    (problem,) = gate.release_problems("v2.4.0.1", "2.4.0.1", payload)
+    assert problem.startswith("no `Gate result` from GitHub Actions")
+
+
+@pytest.mark.parametrize(
+    ("run", "said"),
+    [
+        (gate_run(conclusion="failure"), "ended as failure"),
+        (gate_run(conclusion="cancelled"), "ended as cancelled"),
+        (gate_run(conclusion="skipped"), "ended as skipped"),
+        (gate_run(conclusion=None, status="in_progress"), "has not finished"),
+    ],
+)
+def test_a_failed_gate_result_is_refused(run: dict, said: str):
+    (problem,) = gate.release_problems("v2.4.0.1", "2.4.0.1", {"check_runs": [run]})
+    assert said in problem
+
+
+def test_the_newest_gate_result_is_the_one_that_counts():
+    """To retry a bad run, the maintainer runs the gate on `testing` again."""
+    early, late = "2026-12-15T20:00:00Z", "2026-12-15T22:00:00Z"
+    fixed = [gate_run(conclusion="failure", started=early, run_id=1),
+             gate_run(started=late, run_id=2)]
+    broken = [gate_run(started=early, run_id=1),
+              gate_run(conclusion="failure", started=late, run_id=2)]
+    assert gate.release_problems("v1.0.0", "1.0.0", {"check_runs": fixed}) == []
+    assert gate.release_problems("v1.0.0", "1.0.0", {"check_runs": fixed[::-1]}) == []
+    (problem,) = gate.release_problems("v1.0.0", "1.0.0", {"check_runs": broken})
+    assert "ended as failure" in problem
+
+
+def test_every_problem_is_reported_at_once():
+    problems = gate.release_problems("v9.9.9", "1.0.0", {"check_runs": []})
+    assert len(problems) == 2
+
+
+def test_the_version_is_read_from_pyproject():
+    from code_review_graph import __version__
+
+    assert gate.version_in(REPO_ROOT / "pyproject.toml") == __version__
+
+
+def run_release(tmp_path: Path, tag: str, payload: object) -> subprocess.CompletedProcess[str]:
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "x"\nversion = "2.4.0.1"\n', encoding="utf-8")
+    checks = tmp_path / "check-runs.json"
+    if payload is not None:
+        checks.write_text(
+            payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8"
+        )
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "release", "--tag", tag, "--pyproject", str(pyproject),
+         "--check-runs", str(checks), "--commit", "1e082d82a15d"],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def test_the_release_command_passes_a_good_release(tmp_path: Path):
+    done = run_release(tmp_path, "v2.4.0.1", {"check_runs": [gate_run()]})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "::error" not in done.stdout
+    assert "v2.4.0.1" in done.stdout and "1e082d82a15d" in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("tag", "payload", "said"),
+    [
+        ("v2.4.0", {"check_runs": [gate_run()]}, "is not v2.4.0.1"),
+        ("v2.4.0.1", {"check_runs": []}, "no `Gate result`"),
+        ("v2.4.0.1", {"check_runs": [gate_run(conclusion="failure")]}, "ended as failure"),
+        ("v2.4.0.1", "not json", "no `Gate result`"),
+        ("v2.4.0.1", None, "no `Gate result`"),
+    ],
+    ids=["wrong tag", "no gate result", "failed gate result", "unreadable answer", "no answer"],
+)
+def test_the_release_command_refuses(tmp_path: Path, tag: str, payload: object, said: str):
+    done = run_release(tmp_path, tag, payload)
+    assert done.returncode == 1
+    assert "::error title=Release refused::" in done.stdout
+    assert said in done.stdout

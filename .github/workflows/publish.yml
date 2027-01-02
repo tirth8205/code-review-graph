@@ -4,15 +4,24 @@ on:
   release:
     types: [published]
 
+# `checks: read` lets the job ask whether the promotion gate passed.
 permissions:
   contents: read
+  checks: read
 
+# Nothing is uploaded unless every check below passes:
+#   - the tag is on main;
+#   - the tag is the version in pyproject.toml;
+#   - the promotion gate passed for the code that was promoted;
+#   - twine accepts the built files.
+# tests/test_publish_only_from_main.py runs these steps' own scripts.
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The whole history, so the check below can see main.
           fetch-depth: 0
@@ -33,15 +42,38 @@ jobs:
           echo "Release tag ${TAG} (${commit}) is on main."
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      # A promotion into main is a merge commit. Its second parent is the
+      # commit that came from `testing`, and the gate left its `Gate result`
+      # check there. The script also compares the tag with pyproject.toml.
+      - name: Refuse a release the promotion gate did not pass
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! promoted=$(git rev-parse --verify --quiet "HEAD^2"); then
+            echo "::error title=Release refused::Release tag ${TAG} is not a merge commit, so no promotion made it. Tag the merge commit the promotion made on main."
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${promoted}/check-runs?check_name=Gate%20result&per_page=100" \
+            > "${RUNNER_TEMP}/gate-check-runs.json"
+          python scripts/promotion_gate.py release --tag "${TAG}" --commit "${promoted}" \
+            --check-runs "${RUNNER_TEMP}/gate-check-runs.json"
 
       - name: Install build tools
         run: pip install build twine
 
       - name: Build package
         run: python -m build
+
+      # The description PyPI shows must render, and the file names and
+      # metadata must be ones PyPI takes.
+      - name: Check the built files
+        run: twine check --strict dist/*
 
       - name: Publish to PyPI
         env:

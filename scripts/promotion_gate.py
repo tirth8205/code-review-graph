@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Run one promotion-gate check, then collate every check into one report.
 
+``.github/workflows/publish.yml`` calls ``release`` before it uploads anything.
+It refuses a release whose tag is not the version in ``pyproject.toml``, or
+whose code the gate did not pass.
+
 ``.github/workflows/promotion-gate.yml`` calls this twice per run:
 
 ``run``
@@ -46,6 +50,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,12 +150,13 @@ CHECKS: dict[str, Check] = {
         title="Full suite with coverage",
         blocking=True,
         policy=(
-            "Blocks. The same suite and the same 65% coverage floor the "
+            "Blocks. The same suite and the same 89% coverage floor the "
             "pull-request CI enforces, re-run across 3.11 to 3.13 against the "
             "merged state of testing, which no single pull request ever tested."
         ),
-        min_tests=2500,
-        min_passed=2500,
+        # CI passes 11,683 of these. Far fewer means part of the suite is gone.
+        min_tests=10_000,
+        min_passed=10_000,
         variants=("3.11", "3.12", "3.13"),
     ),
     "e2e": Check(
@@ -676,6 +682,73 @@ def summarize(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+# The job in promotion-gate.yml that gives the gate's answer, and the app that
+# posts it. GitHub records a job as a check with the job's name on the commit
+# it ran for.
+GATE_CHECK = "Gate result"
+GATE_APP = "github-actions"
+
+
+def version_in(pyproject: Path) -> str:
+    """The version ``pyproject.toml`` gives the package."""
+    return str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
+
+
+def release_problems(tag: str, version: str, check_runs: object) -> list[str]:
+    """Why a release may not be uploaded. Empty means it may.
+
+    ``check_runs`` is GitHub's answer to "which checks ran on this commit",
+    asked about the commit that was promoted from ``testing``. Only a
+    ``Gate result`` posted by GitHub Actions counts, as any app can post a
+    check with that name. When the gate ran more than once, the newest run
+    counts: running it again is how a bad run is retried.
+    """
+    problems: list[str] = []
+    if tag != f"v{version}":
+        problems.append(
+            f"tag {clean(tag) or '(empty)'} is not v{version}, the version in pyproject.toml"
+        )
+    listed = check_runs.get("check_runs") if isinstance(check_runs, dict) else None
+    runs = [
+        entry
+        for entry in (listed if isinstance(listed, list) else [])
+        if isinstance(entry, dict)
+        and entry.get("name") == GATE_CHECK
+        and isinstance(entry.get("app"), dict)
+        and entry["app"].get("slug") == GATE_APP
+    ]
+    if not runs:
+        problems.append(
+            f"no `{GATE_CHECK}` from GitHub Actions on the commit promoted from testing: "
+            "the promotion gate did not run for this code"
+        )
+        return problems
+    newest = max(runs, key=lambda entry: (str(entry.get("started_at") or ""), entry.get("id") or 0))
+    if newest.get("status") != "completed":
+        problems.append(f"the newest `{GATE_CHECK}` has not finished")
+    elif newest.get("conclusion") != "success":
+        problems.append(f"the newest `{GATE_CHECK}` ended as {clean(newest.get('conclusion'))}")
+    return problems
+
+
+def release(args: argparse.Namespace) -> int:
+    """Check one release. Print each problem as an error GitHub shows on the run."""
+    version = version_in(Path(args.pyproject))
+    try:
+        check_runs = json.loads(Path(args.check_runs).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        check_runs = None
+    problems = release_problems(args.tag, version, check_runs)
+    for problem in problems:
+        print(f"::error title=Release refused::{problem}")
+    if problems:
+        print("Nothing was uploaded. See docs/RELEASING.md, step 5, for what to do next.")
+        return 1
+    where = f" on {clean(args.commit)}" if args.commit else ""
+    print(f"Release {clean(args.tag)}: the tag is the version, and `{GATE_CHECK}` passed{where}.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="promotion gate runner and reporter")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -701,6 +774,15 @@ def build_parser() -> argparse.ArgumentParser:
     summary.add_argument("--ref", default="")
     summary.add_argument("--run-url", default="")
     summary.add_argument("--event", default="")
+
+    checks = sub.add_parser("release", help="refuse a release the gate did not pass")
+    checks.add_argument("--tag", required=True, help="the release's tag, such as v2.4.0.1")
+    checks.add_argument("--pyproject", default="pyproject.toml")
+    checks.add_argument(
+        "--check-runs", required=True,
+        help="file with GitHub's check runs for the commit promoted from testing",
+    )
+    checks.add_argument("--commit", default="", help="that commit, for the message")
     return parser
 
 
@@ -715,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         args.pytest_args = pytest_args
         return run(args)
+    if args.command == "release":
+        return release(args)
     return summarize(args)
 
 
