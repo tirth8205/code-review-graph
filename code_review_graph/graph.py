@@ -78,9 +78,9 @@ _UPDATE_BATCH = 50_000
 
 # These are the canonical language values stored for the JavaScript ecosystem.
 # JSX files are stored as ``javascript`` and Astro files as ``typescript`` by
-# ``EXTENSION_TO_LANGUAGE``; TSX keeps its own grammar name. Nodes from an HTML
-# page's inline scripts are stored as ``html``, and call into script files.
-_JAVASCRIPT_LANGUAGE_FAMILY = ("javascript", "typescript", "tsx", "html")
+# ``EXTENSION_TO_LANGUAGE``; TSX keeps its own grammar name. Scripts in HTML
+# pages and Vue components keep the language of the containing file.
+_JAVASCRIPT_LANGUAGE_FAMILY = ("javascript", "typescript", "tsx", "html", "vue")
 _JAVASCRIPT_LANGUAGE_FAMILY_SET = frozenset(_JAVASCRIPT_LANGUAGE_FAMILY)
 _COLLISION_SUFFIX_RE = re.compile(
     r"^[0-9a-f]{12}(?::(?:[2-9]|[1-9][0-9]+))?$",
@@ -2647,10 +2647,10 @@ class GraphStore:
         returns nothing.
 
         When ``language`` is given, only edges whose source node has a compatible
-        language are returned. JavaScript, TypeScript, TSX and HTML pages form
+        language are returned. JavaScript, TypeScript, TSX, HTML and Vue form
         one family because calls and inheritance routinely cross those source
-        types (JSX is stored as JavaScript; Astro as TypeScript). Other languages require an
-        exact match. Bare names are ambiguous across the whole graph, so without
+        types (JSX is stored as JavaScript; Astro as TypeScript). Other languages
+        require an exact match. Bare names are ambiguous across the whole graph, so without
         this filter a common method name like ``clone`` can match a same-named
         method in an unrelated language (#708).
         """

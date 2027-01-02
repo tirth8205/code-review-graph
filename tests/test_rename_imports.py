@@ -1017,6 +1017,179 @@ class TestJavaScriptAndTypeScript:
         assert _read(root, "src/util.ts").startswith("export interface GadgetProps {")
 
 
+class TestVueComponents:
+    """A Vue file's ``<script>`` blocks are read like a JS/TS module (#1342).
+
+    Name-only call edges join Vue files to JS/TS symbols, so a rename must
+    read each script to tell a call of the symbol from a call of a
+    same-named import.
+    """
+
+    _COMPOSABLE = "export function useCounter() { return 1 }\n"
+
+    def test_imports_and_auto_imported_calls_are_renamed(self, tmp_path):
+        root = _repo(tmp_path, {
+            "composables/useCounter.ts": self._COMPOSABLE,
+            "pages/auto.vue": (
+                '<script setup lang="ts">\n'
+                "const value = useCounter()\n"
+                "</script>\n"
+                "<template>{{ value }}</template>\n"
+            ),
+            "pages/imported.vue": (
+                "<template>{{ value }}</template>\n"
+                "<script setup>\n"
+                "import { useCounter } from '../composables/useCounter'\n"
+                "const value = useCounter()\n"
+                "</script>\n"
+            ),
+        })
+        _rename_and_apply(root, "useCounter", "useTally")
+        assert _read(root, "pages/auto.vue") == (
+            '<script setup lang="ts">\n'
+            "const value = useTally()\n"
+            "</script>\n"
+            "<template>{{ value }}</template>\n"
+        )
+        assert _read(root, "pages/imported.vue") == (
+            "<template>{{ value }}</template>\n"
+            "<script setup>\n"
+            "import { useTally } from '../composables/useCounter'\n"
+            "const value = useTally()\n"
+            "</script>\n"
+        )
+
+    def test_same_named_import_from_a_package_is_left_alone(self, tmp_path):
+        package_use = (
+            '<script setup lang="ts">\n'
+            "import { useCounter } from '@vueuse/core'\n"
+            "const value = useCounter()\n"
+            "</script>\n"
+        )
+        root = _repo(tmp_path, {
+            "composables/useCounter.ts": self._COMPOSABLE,
+            "pages/other.vue": package_use,
+        })
+        preview = _rename(root, "useCounter", "useTally")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"useCounter.ts"}
+        _apply(root, preview)
+        assert _read(root, "pages/other.vue") == package_use
+
+    def test_function_in_a_component_leaves_package_calls_alone(self, tmp_path):
+        package_use = (
+            "import { format } from 'date-fns'\n"
+            "export const s = format(new Date(), 'y')\n"
+        )
+        root = _repo(tmp_path, {
+            "comps/Clock.vue": (
+                '<script setup lang="ts">\n'
+                "function format(x: number) { return x }\n"
+                "const v = format(1)\n"
+                "</script>\n"
+                "<template>{{ v }}</template>\n"
+            ),
+            "utils/when.ts": package_use,
+        })
+        _rename_and_apply(root, "format", "fmt")
+        assert _read(root, "comps/Clock.vue").splitlines()[1:3] == [
+            "function fmt(x: number) { return x }",
+            "const v = fmt(1)",
+        ]
+        assert _read(root, "utils/when.ts") == package_use
+
+    @pytest.mark.parametrize("name", ["open", "confirm"])
+    def test_function_in_a_component_leaves_global_calls_alone(self, tmp_path, name):
+        ts_use = f"export function go() {{ return {name}('Leave?') }}\n"
+        js_use = f"export function go2() {{ return {name}('Leave?') }}\n"
+        root = _repo(tmp_path, {
+            "comps/Dialog.vue": (
+                '<script setup lang="ts">\n'
+                f"function {name}(msg: string) {{ return msg }}\n"
+                f"const ok = {name}('x')\n"
+                "</script>\n"
+            ),
+            "src/api.ts": ts_use,
+            "src/legacy.js": js_use,
+        })
+        preview = _rename(root, f"comps/Dialog.vue::{name}", "renamed")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"Dialog.vue"}
+        _apply(root, preview)
+        assert _read(root, "comps/Dialog.vue").splitlines()[1:3] == [
+            "function renamed(msg: string) { return msg }",
+            "const ok = renamed('x')",
+        ]
+        assert _read(root, "src/api.ts") == ts_use
+        assert _read(root, "src/legacy.js") == js_use
+
+    def test_options_api_method_leaves_global_calls_alone(self, tmp_path):
+        js_use = "export function go(url) { return open(url, '_blank') }\n"
+        root = _repo(tmp_path, {
+            "comps/Modal.vue": (
+                "<script>\n"
+                "export default {\n"
+                "  methods: {\n"
+                "    open() { this.shown = true },\n"
+                "  },\n"
+                "}\n"
+                "</script>\n"
+            ),
+            "src/links.js": js_use,
+        })
+        preview = _rename(root, "comps/Modal.vue::open", "show")
+        assert {Path(e["file"]).name for e in preview["edits"]} == {"Modal.vue"}
+        _apply(root, preview)
+        assert _read(root, "src/links.js") == js_use
+
+    def test_exported_component_function_is_renamed_where_imported(self, tmp_path):
+        root = _repo(tmp_path, {
+            "comps/Comp.vue": (
+                '<script lang="ts">\n'
+                "export function helper(x: number) { return x }\n"
+                "</script>\n"
+                '<script setup lang="ts">\n'
+                "const v = helper(1)\n"
+                "</script>\n"
+            ),
+            "src/use.ts": (
+                "import { helper } from '../comps/Comp.vue'\n"
+                "export const s = helper(2)\n"
+            ),
+        })
+        _rename_and_apply(root, "helper", "aid")
+        assert _read(root, "src/use.ts") == (
+            "import { aid } from '../comps/Comp.vue'\n"
+            "export const s = aid(2)\n"
+        )
+        assert "helper" not in _read(root, "comps/Comp.vue")
+
+    def test_method_called_through_a_template_ref_is_renamed(self, tmp_path):
+        """A parent calls a child's Options API method without importing it."""
+        root = _repo(tmp_path, {
+            "comps/Modal.vue": (
+                "<template><div v-if=\"shown\" /></template>\n"
+                "<script>\n"
+                "export default { methods: {\n"
+                "  reveal() { this.shown = true } } }\n"
+                "</script>\n"
+            ),
+            "comps/Page.vue": (
+                "<template><Modal ref=\"modal\" /></template>\n"
+                "<script>\n"
+                "export default { methods: {\n"
+                "  go() {\n"
+                "    this.$refs.modal.reveal() } } }\n"
+                "</script>\n"
+            ),
+        })
+        _rename_and_apply(root, "reveal", "show")
+        assert _read(root, "comps/Modal.vue").splitlines()[3] == (
+            "  show() { this.shown = true } } }"
+        )
+        assert _read(root, "comps/Page.vue").splitlines()[4] == (
+            "    this.$refs.modal.show() } } }"
+        )
+
+
 class TestOtherLanguagesStillRename:
     """Languages without import handling keep their definition and calls,
     now matched as whole code tokens."""
