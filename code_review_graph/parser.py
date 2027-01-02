@@ -3603,6 +3603,19 @@ def _php_container_lookup_class(node) -> Optional[str]:
     return class_name or None
 
 
+def _kotlin_package(root_node) -> Optional[str]:
+    """Return the package name declared by a Kotlin file's package_header."""
+    for child in root_node.children:
+        if child.type == "package_header":
+            for sub in child.children:
+                if sub.type == "identifier":
+                    text = sub.text.decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+            break
+    return None
+
+
 def _csharp_namespaces(root_node) -> list[str]:
     """Return all namespaces declared in a C# compilation unit.
 
@@ -4953,6 +4966,10 @@ class CodeParser:
             php_namespaces = _php_namespaces(tree.root_node)
             if php_namespaces:
                 file_extra["php_namespaces"] = php_namespaces
+        if language == "kotlin":
+            kotlin_package = _kotlin_package(tree.root_node)
+            if kotlin_package:
+                file_extra["kotlin_package"] = kotlin_package
         nodes.append(NodeInfo(
             kind="File",
             name=file_path_str,
@@ -5019,7 +5036,13 @@ class CodeParser:
                 file_path_str,
             )
 
-        edges = self._apply_typed_call_targets(edges, typed_call_targets, language)
+        defined_qualified = {
+            self._qualify(n.name, n.file_path, n.parent_name) for n in nodes
+        } if language == "kotlin" else None
+        edges = self._apply_typed_call_targets(
+            edges, typed_call_targets, language,
+            file_path=file_path_str, defined_qualified=defined_qualified,
+        )
         if language == "go":
             self._apply_go_typed_receivers(
                 edges, self._collect_go_typed_receivers(
@@ -10424,6 +10447,9 @@ class CodeParser:
         edges: list[EdgeInfo],
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]],
         language: str,
+        *,
+        file_path: str = "",
+        defined_qualified: Optional[set[str]] = None,
     ) -> list[EdgeInfo]:
         if not targets:
             return edges
@@ -10446,6 +10472,18 @@ class CodeParser:
             )
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
+                if (
+                    language == "kotlin"
+                    and evidence_kind == "typed_receiver"
+                    and target is not None
+                    and defined_qualified is not None
+                    and target.startswith(f"{file_path}::")
+                    and target not in defined_qualified
+                ):
+                    # Same-file Kotlin class has no such member; leave bare so
+                    # graph resolution can match inherited methods or extensions.
+                    target = None
+                    evidence_kind = "typed_receiver_unresolved"
                 extra = dict(edge.extra)
                 extra.update({
                     "receiver_type": type_name,
@@ -18710,6 +18748,10 @@ class CodeParser:
                 c.type == "modifier" and c.text == b"static" for c in child.children
             )
         go_receiver_bindings = None
+        if language == "kotlin" and child.type == "function_declaration":
+            ext_receiver = self._get_kotlin_extension_receiver_type(child)
+            if ext_receiver:
+                method_extra["kotlin_receiver_type"] = ext_receiver
         if language == "go" and child.type == "method_declaration":
             receiver_name = self._get_go_receiver_name(child)
             if receiver_name:
@@ -26176,6 +26218,15 @@ class CodeParser:
             for child in node.children:
                 if child.type == "type_spec":
                     return self._get_name(child, language, kind)
+        return None
+
+    @classmethod
+    def _get_kotlin_extension_receiver_type(cls, node) -> Optional[str]:
+        """Return the base receiver type name for a Kotlin extension function."""
+        for child in node.children:
+            if child.type == "receiver_type":
+                raw = child.text.decode("utf-8", errors="replace")
+                return cls._base_type_name(raw)
         return None
 
     def _get_go_receiver_type(self, node) -> Optional[str]:

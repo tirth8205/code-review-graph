@@ -245,6 +245,24 @@ class InheritanceIndex:
                 ])
         return None
 
+    def ancestor_names(self, class_name: str) -> set[str]:
+        """Short names of all resolved ancestors of class_name."""
+        names: set[str] = set()
+        seen: set[str] = {class_name}
+        stack = [class_name]
+        while stack:
+            current = stack.pop()
+            parents, _ = self._parents_of(current)
+            for parent in parents:
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                short = self._classes.get(parent, ("", "", ""))[0]
+                if short:
+                    names.add(short)
+                stack.append(parent)
+        return names
+
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
 
