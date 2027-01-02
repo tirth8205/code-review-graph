@@ -2105,6 +2105,14 @@ _RUBY_TEST_BLOCK_NAMES = frozenset({
 _RUBY_MEMO_BLOCK_NAMES = frozenset({"let", "let!", "subject", "subject!"})
 _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
+# Blocks without parameters name their arguments ``it`` or ``_1`` to ``_9``.
+_RUBY_IMPLICIT_BLOCK_PARAMETERS = frozenset({"it", *(f"_{n}" for n in range(1, 10))})
+# ``/(?<year>\d+)/ =~ text`` assigns the local ``year``.
+_RUBY_NAMED_CAPTURE_RE = re.compile(r"\(\?<([a-z_]\w*)>")
+# Each of these starts a scope that sees no local from around it.
+_RUBY_SCOPE_TYPES = frozenset({
+    "method", "singleton_method", "class", "module", "singleton_class",
+})
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
 #: The start of a dotted type name in an annotation, in any script.
@@ -5025,6 +5033,12 @@ class CodeParser:
                 node.line_end = min(node.line_end, nodes[0].line_end)
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
+        if language == "ruby":
+            # A script's own statements: ``main`` below ``def main``.
+            self._extract_ruby_bare_calls(
+                tree.root_node, file_path_str, edges, None, None,
+                import_map, defined_names,
+            )
         if language == "ruby" and test_file:
             edges = self._apply_ruby_test_receivers(
                 edges, self._collect_ruby_test_receivers(tree.root_node),
@@ -12558,6 +12572,145 @@ class CodeParser:
         walk(root, {}, None, ())
         return found
 
+    def _ruby_bare_calls(self, scope) -> list:
+        """The names in *scope* that call a method without writing a call.
+
+        ``validate`` alone is an ``identifier`` node, and so is a local. Ruby
+        tells them apart by reading order: a name is a local from the point
+        where a parameter, an assignment, ``rescue => e``, ``for`` or a pattern
+        binds it, and a method call before that. A block sees the locals around
+        it and keeps its own to itself. *scope* is a method or the program;
+        definitions inside it are separate scopes and are left out, as are
+        blocks outside a method, where ``self`` can be anything.
+        """
+        found: list = []
+        in_method = scope.type != "program"
+
+        def text_of(node) -> str:
+            return node.text.decode("utf-8", errors="replace")
+
+        def bind(node, names: set[str], depth: int) -> None:
+            """Add what a parameter list, assignment target or pattern binds."""
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type == "identifier":
+                names.add(text_of(node))
+            elif node.type in ("optional_parameter", "keyword_parameter"):
+                default = node.child_by_field_name("value")
+                if default is not None:
+                    visit(default, names, depth + 1)
+                name = node.child_by_field_name("name")
+                if name is not None:
+                    names.add(text_of(name))
+            elif node.type == "keyword_pattern" and node.child_by_field_name("value") is None:
+                # ``in {name:}`` binds ``name``.
+                key = node.child_by_field_name("key")
+                if key is not None:
+                    names.add(text_of(key))
+            elif node.type in (
+                "call", "element_reference", "variable_reference_pattern",
+                "expression_reference_pattern",
+            ):
+                # ``user.name = x``, ``rows[i] = x`` and ``in ^limit`` bind nothing.
+                visit(node, names, depth + 1)
+            else:
+                for child in node.named_children:
+                    bind(child, names, depth + 1)
+
+        def visit(node, names: set[str], depth: int) -> None:
+            if depth > self._MAX_AST_DEPTH or node.type in _RUBY_SCOPE_TYPES:
+                return
+            if node.type == "identifier":
+                name = text_of(node)
+                if name not in names and name not in _RUBY_IMPLICIT_BLOCK_PARAMETERS:
+                    found.append(node)
+                return
+            if node.type in ("alias", "undef"):
+                return
+            if node.type == "unary" and any(c.type == "defined?" for c in node.children):
+                return
+            if node.type in ("block", "do_block", "lambda"):
+                if not in_method:
+                    return
+                names = set(names)
+            method = node.child_by_field_name("method") if node.type == "call" else None
+            bound = {
+                "assignment": "left", "operator_assignment": "left",
+                "for": "pattern", "in_clause": "pattern",
+                "match_pattern": "pattern", "test_pattern": "pattern",
+                "block": "parameters", "do_block": "parameters", "lambda": "parameters",
+            }.get(node.type)
+            target = node.child_by_field_name(bound) if bound else None
+            if node.type in ("for", "match_pattern", "test_pattern"):
+                # The value is read before the pattern binds its names.
+                value = node.child_by_field_name("value")
+                if value is not None:
+                    visit(value, names, depth + 1)
+                    method = value
+            if target is not None:
+                bind(target, names, depth + 1)
+            for child in node.named_children:
+                if child == target or child == method:
+                    continue
+                if child.type == "exception_variable":
+                    bind(child, names, depth + 1)
+                else:
+                    visit(child, names, depth + 1)
+            if node.type == "binary":
+                left = node.child_by_field_name("left")
+                if left is not None and left.type == "regex":
+                    names.update(_RUBY_NAMED_CAPTURE_RE.findall(text_of(left)))
+
+        scope_names: set[str] = set()
+        name_node = scope.child_by_field_name("name") if in_method else None
+        receiver = scope.child_by_field_name("object") if in_method else None
+        parameters = scope.child_by_field_name("parameters") if in_method else None
+        if parameters is not None:
+            bind(parameters, scope_names, 0)
+        for child in scope.named_children:
+            if child not in (name_node, receiver, parameters):
+                visit(child, scope_names, 0)
+        return found
+
+    def _extract_ruby_bare_calls(
+        self,
+        scope,
+        file_path: str,
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> None:
+        """Add a CALLS edge for each bare name in *scope* that is a method call.
+
+        Such a call is made on ``self``. In a class the target names that class,
+        and the graph-wide pass moves it to the ancestor that declares the
+        method; a same-named method of another class is never the target.
+        """
+        source = (
+            self._qualify(enclosing_func, file_path, enclosing_class)
+            if enclosing_func else file_path
+        )
+        for node in self._ruby_bare_calls(scope):
+            if _is_in_static_dead_guard(node):
+                continue
+            name = node.text.decode("utf-8", errors="replace")
+            edges.append(EdgeInfo(
+                kind="CALLS",
+                source=source,
+                target=(
+                    self._qualify(name, file_path, enclosing_class)
+                    if enclosing_class
+                    else self._resolve_call_target(
+                        name, file_path, "ruby", import_map, defined_names,
+                    )
+                ),
+                file_path=file_path,
+                line=node.start_point[0] + 1,
+                extra={"receiver": "self", "bare_name": True},
+            ))
+
     @staticmethod
     def _apply_ruby_test_receivers(
         edges: list[EdgeInfo],
@@ -12572,7 +12725,8 @@ class CodeParser:
         """
         pending = {key: iter(calls) for key, calls in receivers.items()}
         for edge in edges:
-            if edge.kind != "CALLS":
+            if edge.kind != "CALLS" or edge.extra.get("bare_name"):
+                # A bare name is no ``call`` node, so *receivers* omits it.
                 continue
             method = edge.target.rsplit("::", 1)[-1]
             calls = pending.get((edge.line, method))
@@ -18910,6 +19064,12 @@ class CodeParser:
                                 line=sub.start_point[0] + 1,
                             ))
                             break
+
+        if language == "ruby":
+            self._extract_ruby_bare_calls(
+                child, file_path, edges, enclosing_class, identity_name,
+                import_map or {}, defined_names or set(),
+            )
 
         # Recurse to find calls inside the function
         recursive_class = (
@@ -27413,6 +27573,13 @@ class CodeParser:
                                     break
                         continue
                     bases.append(sub.text.decode("utf-8", errors="replace"))
+        elif language == "ruby":
+            # ``class Job < Base``. ``Struct.new(:id)`` names no class.
+            superclass = node.child_by_field_name("superclass")
+            if superclass is not None and superclass.named_children:
+                path = self._ruby_constant_path(superclass.named_children[0])
+                if path:
+                    bases.append(path)
         elif language == "kotlin":
             # Look for superclass/interfaces in extends/implements clauses
             for child in node.children:
@@ -28249,7 +28416,8 @@ class CodeParser:
         # (`Bar.new.run` -> `run`) and paren calls (`helper_method(1)` ->
         # `helper_method`). `require`/`require_relative` are handled earlier as
         # imports, so they never reach here. Bare implicit-self calls with no
-        # parens parse as plain `identifier` (not `call`) and are not captured.
+        # parens parse as plain `identifier` (not `call`); see
+        # `_extract_ruby_bare_calls`.
         if language == "ruby" and node.type in ("call", "method_call"):
             method_node = node.child_by_field_name("method")
             if method_node is not None:

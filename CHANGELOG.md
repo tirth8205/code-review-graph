@@ -392,6 +392,15 @@
   path, so a repo whose folder is gone no longer stays in the file. If the
   file can't be edited line by line, it is written out again and a warning
   says its comments are gone.
+- A Ruby method called by its bare name, such as `validate` with no `self.`
+  and no parentheses, is now linked to the method, in the class itself or in
+  the class it inherits from, in any file. Before, such calls were missing, so
+  many private methods looked unused. A parameter, a local or a block variable
+  of that name is not taken for a call, and a call never goes to a same-named
+  method of an unrelated class. Ruby superclasses are now in the graph as
+  `INHERITS` edges. The parser epoch is now 3, so the next `update` parses
+  every file again once (on a large graph, `status` asks for one `build`)
+  (#1433).
 
 ### Security
 
