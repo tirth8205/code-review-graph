@@ -605,6 +605,30 @@ class TestCParsing:
         targets = {e.target for e in imports}
         assert "stdio.h" in targets
 
+    def test_struct_use_is_not_a_definition(self):
+        nodes, _ = self.parser.parse_bytes(Path("list.c"), (
+            b"struct node {\n"
+            b"    int value;\n"
+            b"    struct node *next;\n"
+            b"};\n"
+            b"static struct node head;\n"
+            b"struct node *push(struct node *list) {\n"
+            b"    struct node *n = malloc(sizeof(struct node));\n"
+            b"    n->next = list;\n"
+            b"    return n;\n"
+            b"}\n"
+        ))
+        structs = [(n.name, n.line_start, n.line_end) for n in nodes if n.kind == "Class"]
+        assert structs == [("node", 1, 4)]
+
+    def test_nested_and_typedef_structs_are_still_found(self):
+        nodes, _ = self.parser.parse_bytes(Path("conf.c"), (
+            b"struct conf { struct limits { int max; } limits; };\n"
+            b"typedef struct conf conf_t;\n"
+        ))
+        names = [n.name for n in nodes if n.kind == "Class"]
+        assert names == ["conf", "limits", "conf_t"]
+
 
 class TestCppParsing:
     def setup_method(self):
@@ -627,6 +651,18 @@ class TestCppParsing:
 
     def test_finds_inheritance(self):
         assert _named_edges(self.edges, "INHERITS") == {("Dog", "Animal")}
+
+    def test_class_use_is_not_a_definition(self):
+        nodes, _ = self.parser.parse_bytes(Path("widget.cpp"), (
+            b"class Painter;\n"
+            b"class Widget {\n"
+            b"    struct Options *options;\n"
+            b"    void draw(class Painter &painter);\n"
+            b"};\n"
+        ))
+        classes = [(n.name, n.line_start, n.line_end) for n in nodes if n.kind == "Class"]
+        # The forward declaration keeps its node.
+        assert classes == [("Painter", 1, 1), ("Widget", 2, 5)]
 
 
 class TestHhParsing:

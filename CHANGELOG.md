@@ -163,6 +163,10 @@
   or a return value alike. A union of two classes, such as `Pool | Spare`, no
   longer links to the first one. Run `build` once to fix a graph already
   stored (#1303).
+- C and C++: using a struct, as in `struct node *head`, no longer adds a class
+  to the graph. Each use counted as one more definition, so searches listed
+  them all and a query for `node` was ambiguous. The parser epoch is now 4, so
+  the next `update` parses every file again once.
 - Search no longer loses a function when tests that share its name fill the
   first page of matches. A test that matches every word still ranks above a
   function that matches only some of them, and a search that asks for tests
