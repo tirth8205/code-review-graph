@@ -141,6 +141,12 @@
 
 ### Fixed
 
+- Python closures that share a name in one file now keep their enclosing
+  function identity when needed to distinguish them. Calls bind to the
+  visible local definition rather than another test's closure, so test
+  queries retain the correct indirect route without counting it as direct
+  coverage. Unique closure names keep their existing spelling. Existing
+  graphs are marked for re-parsing by the parser epoch change.
 - In a repository with ReScript files, imports and calls in other languages
   no longer point at a `.res` file of the same name. A Python `import Config`
   or a Julia `Config.load()` used to be linked to `Config.res`. Run `build`
