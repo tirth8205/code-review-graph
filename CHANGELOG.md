@@ -392,6 +392,16 @@
   path, so a repo whose folder is gone no longer stays in the file. If the
   file can't be edited line by line, it is written out again and a warning
   says its comments are gone.
+- A C++ method call on a variable is now linked to the method of the class the
+  variable is declared as: `job.run()` on a `Job&` or a local `Job`, and
+  `job->run()` on a `Job*`, a `std::unique_ptr<Job>` or a
+  `std::shared_ptr<Job>`. The class may be in another file, and a method it
+  inherits is found in its base. Fields count inside their class. Before, only
+  static calls were linked, so `callers_of` a C++ method found almost none of
+  its callers. A variable whose type the file does not write out, such as
+  `auto j = make();`, stays unresolved, and overloads are listed rather than
+  guessed. The parser epoch is now 3, so the next `update` parses every file
+  again once (on a large graph, `status` asks for one `build`) (#1435).
 
 ### Security
 

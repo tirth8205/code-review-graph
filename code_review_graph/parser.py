@@ -32,6 +32,7 @@ from typing import Any, NamedTuple, Optional
 
 from .config_keys import is_spring_config_path, normalize_spring_config_key
 from .constants import (
+    CPP_RECEIVER_TARGET_KEY,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
@@ -2104,6 +2105,15 @@ _RUBY_TEST_BLOCK_NAMES = frozenset({
 })
 _RUBY_MEMO_BLOCK_NAMES = frozenset({"let", "let!", "subject", "subject!"})
 _RUBY_DESCRIBING_BLOCK_NAMES = frozenset({"describe", "context"})
+#: The pointers of the standard library whose ``->`` reaches the object itself.
+_CPP_SMART_POINTERS = frozenset({
+    "std.unique_ptr", "std.shared_ptr", "unique_ptr", "shared_ptr",
+})
+_CPP_SMART_POINTER_MAKERS = frozenset({
+    "std.make_unique", "std.make_shared", "make_unique", "make_shared",
+})
+#: A C++ variable's class, ``ns.Job``, and the operator that reaches its members.
+_CppBinding = tuple[str, str]
 _RUBY_CONSTANT_PATH_RE = re.compile(r"^[A-Z]\w*(?:\.[A-Z]\w*)*$")
 #: A Ruby constant as written, with the modules around it, innermost first.
 _RubyClassRef = tuple[str, tuple[str, ...]]
@@ -5045,6 +5055,10 @@ class CodeParser:
             )
 
         edges = self._apply_typed_call_targets(edges, typed_call_targets, language)
+        if language == "cpp":
+            self._apply_cpp_receiver_types(
+                edges, self._collect_cpp_receiver_types(tree.root_node),
+            )
         if language == "go":
             self._apply_go_typed_receivers(
                 edges, self._collect_go_typed_receivers(
@@ -9413,6 +9427,25 @@ class CodeParser:
                     resolved.append(edge)
                     continue
             cpp_lexical_receiver = is_cpp and receiver == "this"
+            receiver_target = edge.extra.get(CPP_RECEIVER_TARGET_KEY)
+            if is_cpp and edge.kind == "CALLS" and isinstance(receiver_target, str):
+                typed = self._cpp_receiver_methods(
+                    receiver_target, source_scopes.get(edge.source),
+                    callable_symbols.get(edge.target, []),
+                )
+                if len(typed) == 1:
+                    resolved.append(EdgeInfo(
+                        kind=edge.kind, source=edge.source, target=typed[0],
+                        file_path=edge.file_path, line=edge.line, extra=edge.extra,
+                    ))
+                    continue
+                if typed:
+                    resolved.append(EdgeInfo(
+                        kind=edge.kind, source=edge.source, target=edge.target,
+                        file_path=edge.file_path, line=edge.line,
+                        extra=cpp_resolution_extra(edge.extra, "ambiguous", typed),
+                    ))
+                    continue
             if (
                 is_cpp
                 and has_receiver
@@ -9628,6 +9661,23 @@ class CodeParser:
                     )
             resolved.append(edge)
         return resolved
+
+    @staticmethod
+    def _cpp_receiver_methods(
+        receiver_target: str,
+        caller_scope: Optional[str],
+        methods: list[tuple[str, Optional[str]]],
+    ) -> list[str]:
+        """The *methods* of the class ``Scope::method`` names, nearest scope first."""
+        scope = receiver_target.rsplit("::", 1)[0].replace("::", ".")
+        while True:
+            wanted = f"{caller_scope}.{scope}" if caller_scope else scope
+            matched = [qualified for qualified, parent in methods if parent == wanted]
+            if matched or not caller_scope:
+                return matched
+            caller_scope = (
+                caller_scope.rsplit(".", 1)[0] if "." in caller_scope else None
+            )
 
     def _resolve_julia_call_targets(
         self,
@@ -10007,6 +10057,288 @@ class CodeParser:
             if expression_calls.get((key[0], key[2])) == 1:
                 targets[key] = value
         return targets
+
+    @staticmethod
+    def _cpp_type_path(node) -> Optional[tuple[str, list]]:
+        """``(dotted path, template arguments)`` of a C++ type that names a class.
+
+        ``ns::Box<int>`` gives ``ns.Box`` and the ``int`` argument. Built-in
+        types, ``auto`` and ``decltype`` name no class and give None.
+        """
+        parts: list[str] = []
+        arguments: list = []
+        while node is not None:
+            if node.type == "qualified_identifier":
+                scope = node.child_by_field_name("scope")
+                if scope is not None:
+                    name = (
+                        scope.child_by_field_name("name")
+                        if scope.type == "template_type" else scope
+                    )
+                    if name is None:
+                        return None
+                    parts.append(name.text.decode("utf-8", errors="replace"))
+                node = node.child_by_field_name("name")
+                continue
+            if node.type in ("template_type", "template_function"):
+                found = node.child_by_field_name("arguments")
+                arguments = found.named_children if found is not None else []
+                node = node.child_by_field_name("name")
+                continue
+            if node.type not in ("type_identifier", "identifier"):
+                return None
+            parts.append(node.text.decode("utf-8", errors="replace"))
+            return ".".join(parts), arguments
+        return None
+
+    def _cpp_declared_binding(self, type_node, declarator) -> tuple[
+        Optional[str], Optional[_CppBinding],
+    ]:
+        """The name one declarator declares, and the class it holds if sure.
+
+        The operator matters: ``->`` on a ``Job*`` or a ``unique_ptr<Job>``
+        calls ``Job``, while ``.`` on a ``unique_ptr<Job>`` calls the pointer.
+        An array, a pointer to a pointer or a function names nothing callable.
+        """
+        value = None
+        pointers = 0
+        certain = True
+        while declarator is not None and declarator.type not in (
+            "identifier", "field_identifier",
+        ):
+            if declarator.type == "init_declarator":
+                value = declarator.child_by_field_name("value")
+            elif declarator.type == "pointer_declarator":
+                pointers += 1
+            elif declarator.type not in ("reference_declarator", "parenthesized_declarator"):
+                certain = False
+            declarator = declarator.child_by_field_name("declarator") or next(
+                (
+                    child for child in declarator.named_children
+                    if child.type.endswith("declarator")
+                    or child.type in ("identifier", "field_identifier")
+                ),
+                None,
+            )
+        if declarator is None:
+            return None, None
+        name = declarator.text.decode("utf-8", errors="replace")
+        if not certain or type_node is None or pointers > 1:
+            return name, None
+
+        if type_node.type == "placeholder_type_specifier":
+            # ``auto j = new Job()`` and ``auto j = std::make_unique<Job>()``
+            # write the class on the right.
+            if value is None:
+                return name, None
+            if value.type == "new_expression":
+                if value.child_by_field_name("declarator") is not None:
+                    return name, None  # ``new Job[3]``
+                made = self._cpp_type_path(value.child_by_field_name("type"))
+                return name, (made[0], "->") if made else None
+            if value.type == "call_expression":
+                maker = self._cpp_type_path(value.child_by_field_name("function"))
+                if maker and maker[0] in _CPP_SMART_POINTER_MAKERS:
+                    return name, self._cpp_pointee(maker[1])
+            return name, None
+
+        declared = self._cpp_type_path(type_node)
+        if declared is None:
+            return name, None
+        path, arguments = declared
+        if path in _CPP_SMART_POINTERS:
+            return name, None if pointers else self._cpp_pointee(arguments)
+        return name, (path, "->" if pointers else ".")
+
+    def _cpp_pointee(self, arguments: list) -> Optional[_CppBinding]:
+        """The class a smart pointer's first template argument names."""
+        if not arguments or arguments[0].type != "type_descriptor":
+            return None
+        descriptor = arguments[0]
+        if descriptor.child_by_field_name("declarator") is not None:
+            return None  # ``unique_ptr<Job[]>``
+        pointee = self._cpp_type_path(descriptor.child_by_field_name("type"))
+        return (pointee[0], "->") if pointee else None
+
+    def _collect_cpp_receiver_types(
+        self, root,
+    ) -> dict[tuple[int, str, str], str]:
+        """Say which class each C++ member call is made on, where the file does.
+
+        Keyed by line, receiver and method as the call extractor writes them;
+        the value is ``Scope::method``. Parameters, locals and the fields of a
+        class are read in their own scopes, and any declaration hides an outer
+        one of its name, whether or not its type names a class. A method
+        defined outside its class sees the fields when the class is in this
+        file. Two calls that share a key but not a class are left out.
+        """
+        found: dict[tuple[int, str, str], Optional[str]] = {}
+        class_types = ("class_specifier", "struct_specifier", "union_specifier")
+        scope_types = frozenset({
+            "compound_statement", "for_statement", "for_range_loop", "if_statement",
+            "while_statement", "switch_statement", "catch_clause",
+            "function_definition", "lambda_expression",
+        })
+        declaration_types = frozenset({
+            "declaration", "parameter_declaration", "optional_parameter_declaration",
+            "for_range_loop",
+        })
+        fields_by_class: dict[str, Optional[dict[str, Optional[_CppBinding]]]] = {}
+
+        def declare(node, names: dict[str, Optional[_CppBinding]]) -> None:
+            type_node = node.child_by_field_name("type")
+            for declarator in node.children_by_field_name("declarator"):
+                if declarator.type == "structured_binding_declarator":
+                    for child in declarator.named_children:
+                        names[child.text.decode("utf-8", errors="replace")] = None
+                    continue
+                name, binding = self._cpp_declared_binding(type_node, declarator)
+                if name:
+                    names[name] = binding
+
+        def class_fields(node) -> dict[str, Optional[_CppBinding]]:
+            fields: dict[str, Optional[_CppBinding]] = {}
+            body = node.child_by_field_name("body")
+            stack = list(body.named_children) if body is not None else []
+            while stack:
+                member = stack.pop()
+                if member.type == "field_declaration":
+                    declare(member, fields)
+                elif member.type.startswith("preproc_"):
+                    stack.extend(member.named_children)
+            return fields
+
+        def index_classes(node, depth: int = 0) -> None:
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type in class_types and node.child_by_field_name("body") is not None:
+                path = self._cpp_type_path(node.child_by_field_name("name"))
+                if path is not None:
+                    leaf = path[0].rsplit(".", 1)[-1]
+                    # Two classes of one name: neither is sure.
+                    fields_by_class[leaf] = (
+                        None if leaf in fields_by_class else class_fields(node)
+                    )
+            for child in node.named_children:
+                # A class inside a function has no methods defined outside it.
+                if child.type != "function_definition":
+                    index_classes(child, depth + 1)
+
+        def owner_fields(function) -> dict[str, Optional[_CppBinding]]:
+            """Fields of the class a ``void Job::run() {}`` belongs to."""
+            declarator = function.child_by_field_name("declarator")
+            while declarator is not None and declarator.type != "function_declarator":
+                declarator = declarator.child_by_field_name("declarator") or next(
+                    (c for c in declarator.named_children if c.type.endswith("declarator")),
+                    None,
+                )
+            name = declarator.child_by_field_name("declarator") if declarator else None
+            scopes: list[str] = []
+            while name is not None and name.type == "qualified_identifier":
+                scope = name.child_by_field_name("scope")
+                path = self._cpp_type_path(
+                    scope.child_by_field_name("name")
+                    if scope is not None and scope.type == "template_type" else scope
+                ) if scope is not None and scope.type != "namespace_identifier" else None
+                if path is not None:
+                    scopes.append(path[0])
+                elif scope is not None:
+                    scopes.append(scope.text.decode("utf-8", errors="replace"))
+                name = name.child_by_field_name("name")
+            return (fields_by_class.get(scopes[-1]) or {}) if scopes else {}
+
+        def record(node, names, fields) -> None:
+            callee = node.child_by_field_name("function")
+            if callee is None or callee.type != "field_expression":
+                return
+            receiver = callee.child_by_field_name("argument")
+            method = callee.child_by_field_name("field")
+            operator = callee.child_by_field_name("operator")
+            if receiver is None or method is None or operator is None:
+                return
+            if receiver.type == "identifier":
+                binding = names.get(receiver.text.decode("utf-8", errors="replace"))
+            elif receiver.type == "field_expression":
+                # ``this->job.run()`` is the field even where a local hides it.
+                base = receiver.child_by_field_name("argument")
+                field = receiver.child_by_field_name("field")
+                if base is None or base.type != "this" or field is None:
+                    return
+                binding = fields.get(field.text.decode("utf-8", errors="replace"))
+            else:
+                return
+            key = (
+                node.start_point[0] + 1,
+                receiver.text.decode("utf-8", errors="replace"),
+                method.text.decode("utf-8", errors="replace"),
+            )
+            target = None
+            if (
+                binding is not None
+                and method.type == "field_identifier"
+                and operator.text.decode() == binding[1]
+                and not binding[0].startswith("std.")
+            ):
+                target = f"{binding[0].replace('.', '::')}::{key[2]}"
+            found[key] = target if found.get(key, target) == target else None
+
+        def walk(node, names, fields, depth: int = 0) -> None:
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type in class_types and node.child_by_field_name("body") is not None:
+                fields = class_fields(node)
+                names = {**names, **fields}
+            elif node.type == "function_definition":
+                own = owner_fields(node)
+                if own:
+                    fields = own
+                names = {**names, **own}
+            elif node.type in scope_types:
+                names = dict(names)
+            if node.type == "call_expression":
+                record(node, names, fields)
+            if node.type == "function_declarator" and not in_signature(node):
+                # ``Job make(Job& j);`` declares a function. Its parameters
+                # are not variables of the scope around it.
+                return
+            if node.type == "declaration":
+                # ``Job j = j0.copy();`` reads ``j0`` before ``j`` exists.
+                for child in node.named_children:
+                    walk(child, names, fields, depth + 1)
+                declare(node, names)
+                return
+            if node.type in declaration_types:
+                declare(node, names)
+            for child in node.named_children:
+                if child.named_child_count or child.type in declaration_types:
+                    walk(child, names, fields, depth + 1)
+
+        def in_signature(declarator) -> bool:
+            parent = declarator.parent
+            while parent is not None and parent.type.endswith("declarator"):
+                parent = parent.parent
+            return parent is not None and parent.type == "function_definition"
+
+        index_classes(root)
+        walk(root, {}, {})
+        return {key: target for key, target in found.items() if target is not None}
+
+    @staticmethod
+    def _apply_cpp_receiver_types(
+        edges: list[EdgeInfo], types: dict[tuple[int, str, str], str],
+    ) -> None:
+        """Put the class a call is made on beside it, as ``Scope::method``.
+
+        The target stays the plain name: the class may be declared in a header,
+        so the same-file pass and then the graph-wide one look it up.
+        """
+        for edge in edges:
+            receiver = edge.extra.get("receiver")
+            if edge.kind != "CALLS" or not receiver:
+                continue
+            target = types.get((edge.line, receiver, edge.target))
+            if target is not None:
+                edge.extra = {**edge.extra, CPP_RECEIVER_TARGET_KEY: target}
 
     def _collect_class_typed_fields(
         self,

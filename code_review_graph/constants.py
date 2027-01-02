@@ -412,6 +412,10 @@ IMPORT_REEXPORT_KEY = "reexport"
 #: ``GraphStore._settle_unbound_endpoints``.
 CLAIMED_ENDPOINT_KEY = "claimed_endpoint"
 
+#: ``Scope::method`` of the class a C++ call's receiver is declared as, on a
+#: CALLS edge whose target stays the plain name until a definition is found.
+CPP_RECEIVER_TARGET_KEY = "cpp_receiver_target"
+
 #: ``edges.extra`` key on an edge moved to the ancestor that declares the method
 #: it calls. It holds the endpoint as the parser wrote it (``<file>::Leaf.run``),
 #: so every later pass can check the move again from scratch. See

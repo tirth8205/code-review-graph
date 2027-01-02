@@ -200,14 +200,9 @@ struct A {
             if edge.kind == "CALLS"
         ]
         assert len(call_edges) == 1
-        assert call_edges[0].target_qualified == "process"
+        # ``b`` is declared a ``B&``, so the call is ``B``'s. See: #1435
+        assert call_edges[0].target_qualified == f"{prefix}::B.process()"
         assert call_edges[0].extra["receiver"] == "b"
-        assert set(call_edges[0].extra["unresolved_targets"]) == {
-            f"{prefix}::A.process()",
-            f"{prefix}::B.process()",
-        }
-        assert call_edges[0].extra["unresolved_target_count"] == 2
-        assert call_edges[0].extra["unresolved_targets_truncated"] is False
     finally:
         store.close()
 
