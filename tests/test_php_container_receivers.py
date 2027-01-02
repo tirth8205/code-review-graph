@@ -23,7 +23,7 @@ import pytest
 
 from code_review_graph.changes import analyze_changes
 from code_review_graph.graph import GraphStore
-from code_review_graph.incremental import full_build
+from code_review_graph.incremental import full_build, incremental_update
 from code_review_graph.parser import CodeParser
 from code_review_graph.postprocessing import run_post_processing
 from code_review_graph.tools.query import query_graph
@@ -391,3 +391,303 @@ def test_a_class_taken_from_the_container_is_not_a_test_gap(tmp_path: Path) -> N
     gaps = {gap["name"] for gap in result["test_gaps"]}
     assert "A" not in gaps
     assert "execute" not in gaps
+
+
+def _build_with_extra(
+    tmp_path: Path,
+    body: str,
+    extra_files: dict[str, str],
+    facade_import: str = _FACADE_IMPORT,
+) -> GraphStore:
+    files = {
+        "composer.json": _COMPOSER,
+        _A: _ACTION.format(name="A"),
+        _B: _ACTION.format(name="B"),
+        _TEST: _test_file(body, facade_import),
+        **extra_files,
+    }
+    for rel, source in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    graph_dir = tmp_path / ".code-review-graph"
+    graph_dir.mkdir(exist_ok=True)
+    store = GraphStore(graph_dir / "graph.db")
+    full_build(tmp_path, store)
+    run_post_processing(store)
+    return store
+
+
+def _container_edge_flags(store: GraphStore) -> tuple[bool, bool]:
+    call_extras = [
+        json.loads(row[0])
+        for row in store._conn.execute("SELECT extra FROM edges WHERE kind = 'CALLS'")
+        if row[0]
+    ]
+    has_lookup = any(e.get("laravel_kind") == "container_lookup" for e in call_extras)
+    has_receiver = any(e.get("receiver_resolution") == "container_receiver" for e in call_extras)
+    return has_lookup, has_receiver
+
+
+def _has_lookup_tested_by(store: GraphStore) -> bool:
+    tb_extras = [
+        json.loads(row[0])
+        for row in store._conn.execute("SELECT extra FROM edges WHERE kind = 'TESTED_BY'")
+        if row[0]
+    ]
+    return any(e.get("laravel_kind") == "container_lookup" for e in tb_extras)
+
+
+@pytest.mark.parametrize(("helper_source", "lookup"), [
+    (
+        "<?php\nfunction resolve(string $name) { return null; }\n",
+        "resolve(A::class)",
+    ),
+    (
+        "<?php\nfunction resolve(string $name) { return null; }\n",
+        "\\resolve(A::class)",
+    ),
+    (
+        "<?php\nfunction app(string $name) { return null; }\n",
+        "app(A::class)",
+    ),
+    (
+        "<?php\nfunction app(string $name) { return null; }\n",
+        "\\app(A::class)",
+    ),
+    (
+        "<?php\nfunction app() { return null; }\n",
+        "app()->make(A::class)",
+    ),
+    (
+        "<?php\nfunction app() { return null; }\n",
+        "app()->makeWith(A::class, [])",
+    ),
+    (
+        "<?php\nif (!function_exists('app')) {\n    function app() { return null; }\n}\n",
+        "app(A::class)",
+    ),
+    (
+        "<?php\nnamespace {\n    function resolve(string $name) { return null; }\n}\n",
+        "resolve(A::class)",
+    ),
+])
+@pytest.mark.parametrize("form", ["variable", "inline"])
+def test_cross_file_global_function_shadows_container_lookup(
+    tmp_path: Path, helper_source: str, lookup: str, form: str,
+) -> None:
+    body = (
+        f"        $service = {lookup};\n        $service->execute(1);\n"
+        if form == "variable"
+        else f"        {lookup}->execute(1);\n"
+    )
+    store = _build_with_extra(tmp_path, body, {"app/helpers.php": helper_source})
+    try:
+        assert _container_edge_flags(store) == (False, False)
+        assert not _has_lookup_tested_by(store)
+    finally:
+        store.close()
+
+    assert _tests_for(tmp_path, _A, "A.execute") == {"test_it_runs": "ambiguous_call"}
+    assert _tests_for(tmp_path, _B, "B.execute") == {"test_it_runs": "ambiguous_call"}
+
+
+def test_cross_file_same_namespace_function_shadows_only_unqualified_calls(
+    tmp_path: Path,
+) -> None:
+    helper = {
+        "tests/Feature/helpers.php": (
+            "<?php\nnamespace Tests\\Feature;\n"
+            "function resolve(string $name) { return null; }\n"
+        ),
+    }
+
+    # Unqualified call in the same namespace is shadowed.
+    store = _build_with_extra(
+        tmp_path / "unqualified",
+        "        resolve(A::class)->execute(1);\n",
+        helper,
+    )
+    try:
+        assert _container_edge_flags(store) == (False, False)
+        assert not _has_lookup_tested_by(store)
+    finally:
+        store.close()
+
+    # Explicitly global call bypasses the namespace-local function.
+    store = _build_with_extra(
+        tmp_path / "global",
+        "        \\resolve(A::class)->execute(1);\n",
+        helper,
+    )
+    try:
+        assert _container_edge_flags(store) == (True, True)
+    finally:
+        store.close()
+
+    # Explicit global use function import bypasses the namespace-local function.
+    store = _build_with_extra(
+        tmp_path / "imported_global",
+        "        resolve(A::class)->execute(1);\n",
+        helper,
+        facade_import="use function resolve;\n",
+    )
+    try:
+        assert _container_edge_flags(store) == (True, True)
+    finally:
+        store.close()
+
+    # Different namespace is unaffected.
+    other_test = {
+        "tests/Feature/OtherTest.php": (
+            "<?php\nnamespace App\\Other;\n"
+            "use App\\Actions\\A;\n"
+            "class OtherTest {\n"
+            "    public function test_other(): void { resolve(A::class)->execute(1); }\n"
+            "}\n"
+        ),
+    }
+    store = _build_with_extra(
+        tmp_path / "other_ns",
+        "        $x = 1;\n",
+        {**helper, **other_test},
+    )
+    try:
+        assert _container_edge_flags(store) == (True, True)
+    finally:
+        store.close()
+
+
+def test_same_file_function_shadows_within_namespace_scope(tmp_path: Path) -> None:
+    src = (
+        "<?php\n"
+        "namespace Demo {\n"
+        "    function resolve(string $name) { return null; }\n"
+        "    function first() { resolve(A::class)->execute(1); }\n"
+        "    function second() { \\resolve(A::class)->execute(1); }\n"
+        "}\n"
+        "namespace Other {\n"
+        "    function third() { resolve(A::class)->execute(1); }\n"
+        "}\n"
+    )
+    _, edges = CodeParser().parse_bytes(tmp_path / "sample.php", src.encode())
+    lookup_lines = [e.line for e in edges if e.extra.get("laravel_kind") == "container_lookup"]
+    assert lookup_lines == [5, 8]
+
+
+@pytest.mark.parametrize(("use_stmt", "call_expr", "pinned"), [
+    ("use function App\\Support\\resolve;\n", "resolve(A::class)", False),
+    ("use function App\\Support\\build as app;\n", "app(A::class)", False),
+    ("use function App\\Support\\build as app;\n", "app()->make(A::class)", False),
+    ("use function \\resolve as app;\n", "app()->make(A::class)", False),
+    ("use function App\\Support\\a, App\\Support\\b as app;\n", "app(A::class)", False),
+    ("use function App\\Support\\{app, resolve as make_it};\n", "app(A::class)", False),
+    (
+        "use App\\Support\\{function resolve, SomeClass, const FOO};\n",
+        "resolve(A::class)",
+        False,
+    ),
+    ("use function \\app;\n", "app(A::class)", True),
+    ("use function resolve;\n", "resolve(A::class)", True),
+])
+def test_use_function_imports_control_container_lookup(
+    tmp_path: Path, use_stmt: str, call_expr: str, pinned: bool,
+) -> None:
+    store = _build_with_extra(
+        tmp_path,
+        f"        $service = {call_expr};\n        $service->execute(1);\n",
+        {},
+        facade_import=use_stmt,
+    )
+    try:
+        assert _container_edge_flags(store) == (pinned, pinned)
+    finally:
+        store.close()
+
+
+def test_class_method_and_unrelated_namespace_do_not_shadow(tmp_path: Path) -> None:
+    extra = {
+        "app/Support/Factory.php": (
+            "<?php\nnamespace App\\Support;\n"
+            "class Factory {\n"
+            "    public function resolve(string $name) { return null; }\n"
+            "    public function app(string $name) { return null; }\n"
+            "}\n"
+        ),
+        "app/Other/helpers.php": (
+            "<?php\nnamespace App\\Other;\n"
+            "function resolve(string $name) { return null; }\n"
+            "function app(string $name) { return null; }\n"
+        ),
+    }
+    store = _build_with_extra(
+        tmp_path,
+        "        $first = resolve(A::class);\n"
+        "        $first->execute(1);\n"
+        "        app(B::class)->execute(2);\n",
+        extra,
+    )
+    try:
+        assert _container_edge_flags(store) == (True, True)
+    finally:
+        store.close()
+    assert _tests_for(tmp_path, _A, "A.execute") == {"test_it_runs": None}
+    assert _tests_for(tmp_path, _B, "B.execute") == {"test_it_runs": None}
+
+
+def test_incremental_update_adds_and_removes_shadowing_function(tmp_path: Path) -> None:
+    store = _build(
+        tmp_path,
+        "        $service = resolve(A::class);\n"
+        "        $service->execute(1);\n",
+    )
+    assert _container_edge_flags(store) == (True, True)
+    assert _tests_for(tmp_path, _A, "A.execute") == {"test_it_runs": None}
+
+    helper = tmp_path / "app/helpers.php"
+    helper.write_text(
+        "<?php\nfunction resolve(string $name) { return null; }\n",
+        encoding="utf-8",
+    )
+    incremental_update(
+        tmp_path, store, changed_files=["app/helpers.php"], reconcile_stale=False,
+    )
+    run_post_processing(store)
+    assert _container_edge_flags(store) == (False, False)
+    assert not _has_lookup_tested_by(store)
+    assert _tests_for(tmp_path, _A, "A.execute") == {"test_it_runs": "ambiguous_call"}
+    assert _tests_for(tmp_path, _B, "B.execute") == {"test_it_runs": "ambiguous_call"}
+
+    helper.unlink()
+    incremental_update(
+        tmp_path, store, changed_files=["app/helpers.php"], reconcile_stale=False,
+    )
+    run_post_processing(store)
+    assert _container_edge_flags(store) == (True, True)
+    assert _has_lookup_tested_by(store)
+    assert _tests_for(tmp_path, _A, "A.execute") == {"test_it_runs": None}
+    assert _tests_for(tmp_path, _B, "B.execute") == {}
+    store.close()
+
+
+def test_non_container_calls_skip_function_scope_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    original = CodeParser._php_container_function_candidates
+
+    def spy(function_node, **kwargs):
+        seen.append(function_node.text.decode())
+        return original(function_node, **kwargs)
+
+    monkeypatch.setattr(
+        CodeParser, "_php_container_function_candidates", staticmethod(spy),
+    )
+    source = (
+        "<?php\nnamespace Demo;\n"
+        "function run() { app('cache'); resolve('key'); mock(A::class); \\app(A::class); }\n"
+    )
+    _, edges = CodeParser().parse_bytes(tmp_path / "sample.php", source.encode())
+
+    assert seen and set(seen) == {"\\app"}
+    assert [e.line for e in edges if e.extra.get("laravel_kind") == "container_lookup"] == [3]

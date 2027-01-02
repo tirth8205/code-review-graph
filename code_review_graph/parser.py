@@ -3521,25 +3521,52 @@ class _PhpContainerBinding(str):
     """A PHP variable's class, read from a Laravel container lookup (#850).
 
     The value is the class text, so every consumer reads it as a plain string;
-    the type only tells the receiver evidence apart from ``new X()``.
+    the type only tells the receiver evidence apart from ``new X()``. When the
+    lookup went through ``app()`` or ``resolve()``, the binding also remembers
+    the function name and candidate namespaces so the graph-wide resolver can
+    drop it if another file defines that free function (#1304).
     """
 
-    __slots__ = ()
+    __slots__ = ("container_function", "container_namespaces")
+
+    container_function: Optional[str]
+    container_namespaces: tuple[str, ...]
+
+    def __new__(
+        cls,
+        value: str,
+        container_function: Optional[str] = None,
+        container_namespaces: tuple[str, ...] = (),
+    ) -> _PhpContainerBinding:
+        obj = super().__new__(cls, value)
+        obj.container_function = container_function
+        obj.container_namespaces = container_namespaces
+        return obj
+
+
+def _php_container_function_node(node):
+    """Return the ``app`` function AST node if *node* is ``app()``, else None."""
+    if node is None or node.type != "function_call_expression":
+        return None
+    function = node.child_by_field_name("function")
+    arguments = node.child_by_field_name("arguments")
+    if (
+        function is not None
+        and function.type in ("name", "qualified_name")
+        and function.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
+        == "app"
+        and (arguments is None or not arguments.named_children)
+    ):
+        return function
+    return None
 
 
 def _php_is_container(node) -> bool:
     """Is *node* the container itself: ``app()`` or ``$this->app``?"""
     if node is None:
         return False
-    if node.type == "function_call_expression":
-        function = node.child_by_field_name("function")
-        arguments = node.child_by_field_name("arguments")
-        return (
-            function is not None
-            and function.text.decode("utf-8", errors="replace").lstrip("\\").casefold()
-            == "app"
-            and (arguments is None or not arguments.named_children)
-        )
+    if _php_container_function_node(node) is not None:
+        return True
     if node.type == "member_access_expression":
         owner = node.child_by_field_name("object")
         name = node.child_by_field_name("name")
@@ -3552,33 +3579,45 @@ def _php_is_container(node) -> bool:
     return False
 
 
-def _php_container_lookup_class(node) -> Optional[str]:
-    """The class a Laravel container lookup of ``X::class`` gives, else None.
+def _php_container_lookup_info(
+    node,
+) -> Optional[tuple[str, Optional[str], tuple[str, ...]]]:
+    """Return ``(class_name, container_function, namespaces)`` for a lookup.
 
     ``app(X::class)``, ``resolve(X::class)``, ``app()->make(X::class)``,
     ``$this->app->make(X::class)`` and ``App::make(X::class)`` (and
     ``makeWith``) return an ``X``, as ``new X()`` does (#850). A string key,
     no argument, or any other shape names no class. ``App`` counts only when
-    the file's namespace and imports make it Laravel's facade (#1304).
+    the file's namespace and imports make it Laravel's facade, and ``app()`` /
+    ``resolve()`` only when they do not resolve to a non-global import or a
+    function defined in the same file (#1304).
     """
     if node is None:
         return None
     facade = None
+    container_fn = None
+    allowed_fns = _PHP_CONTAINER_FUNCTIONS
     if node.type == "function_call_expression":
         function = node.child_by_field_name("function")
         if function is None or function.type not in ("name", "qualified_name"):
             return None
         name = function.text.decode("utf-8", errors="replace").lstrip("\\")
-        if name.casefold() not in _PHP_CONTAINER_FUNCTIONS:
+        if "\\" in name or name.casefold() not in _PHP_CONTAINER_FUNCTIONS:
             return None
+        container_fn = function
     elif node.type in ("member_call_expression", "nullsafe_member_call_expression"):
         method = node.child_by_field_name("name")
         if (
             method is None
             or method.text.decode("utf-8", errors="replace").casefold()
             not in _PHP_CONTAINER_METHODS
-            or not _php_is_container(node.child_by_field_name("object"))
         ):
+            return None
+        obj = node.child_by_field_name("object")
+        container_fn = _php_container_function_node(obj)
+        if container_fn is not None:
+            allowed_fns = frozenset({"app"})
+        elif not _php_is_container(obj):
             return None
     elif node.type == "scoped_call_expression":
         scope = node.child_by_field_name("scope")
@@ -3617,11 +3656,26 @@ def _php_container_lookup_class(node) -> Optional[str]:
     ):
         return None
     class_name = parts[0].text.decode("utf-8", errors="replace").strip("\\")
-    # Reading the facade walks the file's imports, so it comes last:
-    # ``TextInput::make('name')`` is common and has no ``X::class``.
+    if not class_name:
+        return None
+    # Reading imports and file-level declarations comes last so plain calls
+    # like ``TextInput::make('name')`` or ``app('cache')`` skip the walk.
     if facade is not None and not CodeParser._php_is_container_facade(facade):
         return None
-    return class_name or None
+    if container_fn is not None:
+        resolved_fn = CodeParser._php_container_function_candidates(
+            container_fn, allowed=allowed_fns,
+        )
+        if resolved_fn is None:
+            return None
+        return class_name, resolved_fn[0], resolved_fn[1]
+    return class_name, None, ()
+
+
+def _php_container_lookup_class(node) -> Optional[str]:
+    """The class a Laravel container lookup of ``X::class`` gives, else None."""
+    info = _php_container_lookup_info(node)
+    return info[0] if info is not None else None
 
 
 def _csharp_namespaces(root_node) -> list[str]:
@@ -9910,8 +9964,9 @@ class CodeParser:
                     )
                     evidence = "typed_receiver"
                     if isinstance(type_name, _PhpContainerBinding):
-                        # Edge extras hold plain strings.
-                        type_name, evidence = str(type_name), "container_receiver"
+                        # Edge extras hold plain strings; keep metadata on the
+                        # binding until _apply_typed_call_targets writes it out.
+                        evidence = "container_receiver"
                     elif language == "php":
                         evidence = "constructed_receiver"
                     if (
@@ -9982,10 +10037,11 @@ class CodeParser:
                     expression_calls[(line, method)] = (
                         expression_calls.get((line, method), 0) + 1
                     )
-                    looked_up = _php_container_lookup_class(
+                    lookup = _php_container_lookup_info(
                         node.child_by_field_name("object"),
                     )
-                    if looked_up:
+                    if lookup is not None:
+                        looked_up, container_fn, container_ns = lookup
                         target = self._resolve_typed_method_target(
                             looked_up,
                             method,
@@ -9995,8 +10051,11 @@ class CodeParser:
                             defined_names,
                         )
                         if target:
+                            binding = _PhpContainerBinding(
+                                looked_up, container_fn, container_ns,
+                            )
                             container_targets[(line, "", method)] = (
-                                target, looked_up, "container_receiver",
+                                target, binding, "container_receiver",
                             )
 
             for child in node.children:
@@ -10278,10 +10337,10 @@ class CodeParser:
                         result[name] = type_name
             elif name_node is not None and name_node.type == "variable_name":
                 # ``$x = app(X::class)`` gives an ``X`` just as ``new X()`` does.
-                looked_up = _php_container_lookup_class(value_node)
+                lookup = _php_container_lookup_info(value_node)
                 name = name_node.text.decode("utf-8", errors="replace")
-                if name and looked_up:
-                    result[name] = _PhpContainerBinding(looked_up)
+                if name and lookup is not None:
+                    result[name] = _PhpContainerBinding(*lookup)
 
         return result
 
@@ -10481,9 +10540,18 @@ class CodeParser:
                 target, type_name, evidence_kind = evidence
                 extra = dict(edge.extra)
                 extra.update({
-                    "receiver_type": type_name,
+                    "receiver_type": str(type_name),
                     "receiver_resolution": evidence_kind,
                 })
+                if (
+                    evidence_kind == "container_receiver"
+                    and isinstance(type_name, _PhpContainerBinding)
+                    and type_name.container_function
+                ):
+                    extra["container_function"] = type_name.container_function
+                    extra["container_namespaces"] = list(
+                        type_name.container_namespaces,
+                    )
                 resolved_target = target
                 if target is None:
                     # Only the type is known; the target stays as written.
@@ -18742,6 +18810,8 @@ class CodeParser:
             method_extra["csharp_static"] = any(
                 c.type == "modifier" and c.text == b"static" for c in child.children
             )
+        if language == "php" and child.type == "function_definition":
+            method_extra["php_function_namespace"] = self._php_node_namespace(child)
         go_receiver_bindings = None
         if language == "go" and child.type == "method_declaration":
             receiver_name = self._get_go_receiver_name(child)
@@ -19393,12 +19463,20 @@ class CodeParser:
                 line=child.start_point[0] + 1,
                 extra=call_extra,
             ))
-            looked_up = (
-                _php_container_lookup_class(child) if language == "php" else None
+            lookup = (
+                _php_container_lookup_info(child) if language == "php" else None
             )
-            if looked_up:
+            if lookup is not None:
+                looked_up, container_fn, container_ns = lookup
                 # ``app(X::class)`` builds an ``X`` as ``new X()`` does, so it
                 # is a call to the class too (#850).
+                lookup_extra: dict[str, Any] = {
+                    "framework": "laravel",
+                    "laravel_kind": "container_lookup",
+                }
+                if container_fn:
+                    lookup_extra["container_function"] = container_fn
+                    lookup_extra["container_namespaces"] = list(container_ns)
                 edges.append(EdgeInfo(
                     kind="CALLS",
                     source=caller,
@@ -19408,7 +19486,7 @@ class CodeParser:
                     ),
                     file_path=file_path,
                     line=child.start_point[0] + 1,
-                    extra={"framework": "laravel", "laravel_kind": "container_lookup"},
+                    extra=lookup_extra,
                 ))
 
         return False
@@ -20256,16 +20334,85 @@ class CodeParser:
             return f"{namespace}\\{normalized}"
         return normalized
 
-    @classmethod
-    def _php_is_container_facade(cls, reference_node) -> bool:
-        """Recognize the App facade in the call's own PHP namespace scope."""
-        reference = reference_node.text.decode("utf-8", errors="replace")
-        if reference.startswith("\\"):
-            return reference.lstrip("\\").casefold() in _PHP_CONTAINER_FACADES
+    @staticmethod
+    def _php_function_import_bindings(node) -> dict[str, str]:
+        """Return case-insensitive local aliases for PHP ``use function`` clauses."""
+        group = next(
+            (child for child in node.children if child.type == "namespace_use_group"),
+            None,
+        )
+        decl_type_node = node.child_by_field_name("type")
+        decl_type = (
+            decl_type_node.text.decode("utf-8", errors="replace").casefold()
+            if decl_type_node is not None
+            else ""
+        )
+        prefix = ""
+        if group is not None:
+            for child in node.children:
+                if child.type == "namespace_name":
+                    prefix = child.text.decode(
+                        "utf-8", errors="replace",
+                    ).strip("\\")
+                    break
+            clauses = [
+                child for child in group.children
+                if child.type == "namespace_use_clause"
+            ]
+        else:
+            clauses = [
+                child for child in node.children
+                if child.type == "namespace_use_clause"
+            ]
+            # In non-grouped ``use function a, b as c;``, tree-sitter-php puts
+            # ``type: function`` only on the first clause.
+            if not decl_type and clauses:
+                first_type = clauses[0].child_by_field_name("type")
+                if first_type is not None:
+                    decl_type = first_type.text.decode(
+                        "utf-8", errors="replace",
+                    ).casefold()
 
-        # Bracketed namespaces are ancestors of their calls; a file-scoped
+        if decl_type and decl_type != "function":
+            return {}
+
+        bindings: dict[str, str] = {}
+        for clause in clauses:
+            clause_type_node = clause.child_by_field_name("type")
+            clause_type = (
+                clause_type_node.text.decode("utf-8", errors="replace").casefold()
+                if clause_type_node is not None
+                else decl_type
+            )
+            if clause_type != "function":
+                continue
+            imported: Optional[str] = None
+            alias: Optional[str] = None
+            seen_alias = False
+            for child in clause.children:
+                if child.type == "as":
+                    seen_alias = True
+                    continue
+                if imported is None and child.type in ("qualified_name", "name"):
+                    imported = child.text.decode(
+                        "utf-8", errors="replace",
+                    ).strip("\\")
+                    continue
+                if seen_alias and child.type == "name":
+                    alias = child.text.decode("utf-8", errors="replace")
+            if not imported:
+                continue
+            qualified = f"{prefix}\\{imported}" if prefix else imported
+            local_name = alias or qualified.rsplit("\\", 1)[-1]
+            bindings[local_name.casefold()] = qualified
+        return bindings
+
+    @classmethod
+    def _php_namespace_scope(cls, node) -> tuple[str, Any]:
+        """Return ``(enclosing_namespace, scope_node)`` for a PHP AST node."""
+        # Bracketed namespaces are ancestors of their statements; a file-scoped
         # declaration instead affects the later top-level statements.
-        scope = reference_node
+        scope = node
         namespace = ""
         while scope.parent is not None:
             parent = scope.parent
@@ -20273,7 +20420,121 @@ class CodeParser:
                 namespace = cls._php_namespace_name(parent)
                 break
             scope = parent
+        return namespace, scope
 
+    @classmethod
+    def _php_node_namespace(cls, node) -> str:
+        """Return the PHP namespace active at *node*, or ``""`` for global."""
+        namespace, scope = cls._php_namespace_scope(node)
+        for statement in scope.named_children:
+            if statement.start_byte >= node.start_byte:
+                break
+            if statement.type == "namespace_definition" and not any(
+                child.type == "compound_statement" for child in statement.named_children
+            ):
+                namespace = cls._php_namespace_name(statement)
+        return namespace
+
+    @classmethod
+    def _php_scope_function_imports(cls, node) -> tuple[str, dict[str, str]]:
+        """Return ``(namespace, function_imports)`` visible at *node*."""
+        namespace, scope = cls._php_namespace_scope(node)
+        imports: dict[str, str] = {}
+        for statement in scope.named_children:
+            if statement.start_byte >= node.start_byte:
+                break
+            if statement.type == "namespace_definition" and not any(
+                child.type == "compound_statement" for child in statement.named_children
+            ):
+                namespace = cls._php_namespace_name(statement)
+                imports.clear()
+            elif statement.type == "namespace_use_declaration":
+                imports.update(cls._php_function_import_bindings(statement))
+        return namespace, imports
+
+    @classmethod
+    def _php_file_defined_functions(cls, root_node) -> set[tuple[str, str]]:
+        """Collect ``(namespace, name)`` pairs for PHP free functions in a file."""
+        defined: set[tuple[str, str]] = set()
+        stack: list[tuple[Any, str]] = [(root_node, "")]
+        while stack:
+            current, ns = stack.pop()
+            if current.type == "function_definition":
+                name_node = current.child_by_field_name("name")
+                if name_node is not None:
+                    fn_name = name_node.text.decode("utf-8", errors="replace").casefold()
+                    if fn_name:
+                        defined.add((ns, fn_name))
+            # Process children in source order so file-scoped ``namespace``
+            # declarations update ``ns`` for subsequent siblings.
+            active_ns = ns
+            for child in current.named_children:
+                if child.type == "namespace_definition":
+                    child_ns = cls._php_namespace_name(child).casefold()
+                    if any(
+                        sub.type == "compound_statement"
+                        for sub in child.named_children
+                    ):
+                        stack.append((child, child_ns))
+                    else:
+                        active_ns = child_ns
+                    continue
+                if child.type == "method_declaration":
+                    continue
+                stack.append((child, active_ns))
+        return defined
+
+    @classmethod
+    def _php_container_function_candidates(
+        cls,
+        function_node,
+        *,
+        allowed: frozenset[str] = _PHP_CONTAINER_FUNCTIONS,
+    ) -> Optional[tuple[str, tuple[str, ...]]]:
+        """Resolve ``app()``/``resolve()`` if not shadowed in this PHP file.
+
+        Returns ``(function_name, candidate_namespaces)`` for the graph-wide
+        resolver to check against other files, or None when the call targets a
+        non-global imported function or a free function defined in this file.
+        """
+        reference = function_node.text.decode("utf-8", errors="replace")
+        if reference.startswith("\\"):
+            fqn = reference.lstrip("\\")
+            if "\\" in fqn or fqn.casefold() not in allowed:
+                return None
+            func_name = fqn.casefold()
+            candidates: tuple[str, ...] = ("",)
+        else:
+            if "\\" in reference or reference.casefold() not in allowed:
+                return None
+            namespace, func_imports = cls._php_scope_function_imports(function_node)
+            imported = func_imports.get(reference.casefold())
+            if imported is not None:
+                if "\\" in imported or imported.casefold() not in allowed:
+                    return None
+                func_name = imported.casefold()
+                candidates = ("",)
+            else:
+                func_name = reference.casefold()
+                ns_key = namespace.casefold()
+                candidates = (ns_key, "") if ns_key else ("",)
+
+        root = function_node
+        while root.parent is not None:
+            root = root.parent
+        defined = cls._php_file_defined_functions(root)
+        if any((ns, func_name) in defined for ns in candidates):
+            return None
+        return func_name, candidates
+
+    @classmethod
+    def _php_is_container_facade(cls, reference_node) -> bool:
+        """Recognize the App facade in the call's own PHP namespace scope."""
+        reference = reference_node.text.decode("utf-8", errors="replace")
+        if reference.startswith("\\"):
+            return reference.lstrip("\\").casefold() in _PHP_CONTAINER_FACADES
+
+        namespace, scope = cls._php_namespace_scope(reference_node)
         imports: dict[str, str] = {}
         for statement in scope.named_children:
             if statement.start_byte >= reference_node.start_byte:

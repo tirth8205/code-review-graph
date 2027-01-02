@@ -77,6 +77,67 @@ _METHOD_KINDS = ("Function", "Test", "Method")
 # PHP scope receivers (case-insensitive) that mean the enclosing class.
 _PHP_SELF_SCOPES = {"self", "static"}
 
+# PHP helper functions treated as Laravel container lookups when not shadowed.
+_PHP_CONTAINER_FUNCTIONS = ("app", "resolve")
+
+
+def _load_php_namespaces(conn) -> dict[str, set[str]]:
+    """Map each PHP file path to the lower-cased namespaces it declares."""
+    php_namespaces: dict[str, set[str]] = {}
+    for row in conn.execute(
+        "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'php'"
+    ).fetchall():
+        try:
+            file_extra = json.loads(row["extra"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            file_extra = {}
+        declared = file_extra.get("php_namespaces") if isinstance(file_extra, dict) else None
+        if isinstance(declared, list):
+            php_namespaces[row["file_path"]] = {
+                name.casefold() for name in declared if isinstance(name, str)
+            }
+    return php_namespaces
+
+
+def php_container_function_keys(
+    store: GraphStore,
+    php_namespaces: dict[str, set[str]] | None = None,
+) -> set[tuple[str, str]]:
+    """Return ``(namespace, name)`` pairs for repo-defined PHP ``app``/``resolve`` functions.
+
+    Class methods are ignored; only free functions (``php_function_namespace`` in
+    ``extra``, or legacy top-level nodes with no ``parent_name``) shadow the
+    global Laravel container helpers (#1304).
+    """
+    conn = store._conn
+    if php_namespaces is None:
+        php_namespaces = _load_php_namespaces(conn)
+    placeholders = ",".join("?" for _ in _PHP_CONTAINER_FUNCTIONS)
+    defined: set[tuple[str, str]] = set()
+    for row in conn.execute(
+        "SELECT name, file_path, parent_name, extra FROM nodes "
+        "WHERE kind IN ('Function', 'Test') AND language = 'php' "
+        f"AND LOWER(name) IN ({placeholders})",  # nosec B608
+        _PHP_CONTAINER_FUNCTIONS,
+    ).fetchall():
+        fn_name = row["name"].casefold()
+        try:
+            node_extra = json.loads(row["extra"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            node_extra = {}
+        if isinstance(node_extra, dict) and "php_function_namespace" in node_extra:
+            ns = str(node_extra["php_function_namespace"]).casefold()
+            defined.add((ns, fn_name))
+        elif not row["parent_name"]:
+            # Legacy graph rows parsed before ``php_function_namespace`` existed.
+            file_ns = php_namespaces.get(row["file_path"], set())
+            if file_ns:
+                for ns in file_ns:
+                    defined.add((ns, fn_name))
+            else:
+                defined.add(("", fn_name))
+    return defined
+
 # Separators that split an import target into path segments across languages
 # (PHP ``App\Mail\Mailer``, Rust ``crate::mail::Mailer``, resolved paths).
 _IMPORT_SEGMENT_SEPARATORS = ("::", "\\", "/")
@@ -276,7 +337,117 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
         method_map.setdefault(key, []).append(row["qualified_name"])
         file_of[row["qualified_name"]] = row["file_path"]
 
+    scoped_file_list = sorted(file_language.keys())
+    php_namespaces = _load_php_namespaces(conn)
+    defined_php_container_funcs = php_container_function_keys(store, php_namespaces)
+
+    calls_rows = []
+    for start in range(0, len(scoped_file_list), 450):
+        batch = scoped_file_list[start : start + 450]
+        placeholders = ",".join("?" for _ in batch)
+        calls_rows.extend(
+            conn.execute(
+                "SELECT id, source_qualified, target_qualified, extra, file_path, line "
+                f"FROM edges WHERE kind = 'CALLS' AND file_path IN ({placeholders})",
+                batch,
+            ).fetchall()
+        )
+
+    # Reconcile PHP container edges shadowed by repo-defined app()/resolve()
+    # free functions even when method_map is empty (#1304).
+    changed = False
+    remaining_calls = []
+    for row in calls_rows:
+        language = file_language.get(row["file_path"])
+        if language != "php":
+            remaining_calls.append(row)
+            continue
+        try:
+            extra = json.loads(row["extra"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            extra = {}
+        if not isinstance(extra, dict):
+            extra = {}
+        container_fn = extra.get("container_function")
+        container_ns = extra.get("container_namespaces")
+        if (
+            isinstance(container_fn, str)
+            and isinstance(container_ns, list)
+            and any(
+                (str(ns).casefold(), container_fn.casefold())
+                in defined_php_container_funcs
+                for ns in container_ns
+            )
+        ):
+            target = row["target_qualified"]
+            if extra.get("laravel_kind") == "container_lookup":
+                conn.execute("DELETE FROM edges WHERE id = ?", (row["id"],))
+                for tb_row in conn.execute(
+                    "SELECT id, extra FROM edges WHERE kind = 'TESTED_BY' "
+                    "AND source_qualified = ? AND target_qualified = ? "
+                    "AND file_path = ? AND line = ?",
+                    (target, row["source_qualified"], row["file_path"], row["line"]),
+                ).fetchall():
+                    try:
+                        tb_extra = json.loads(tb_row["extra"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        tb_extra = {}
+                    if (
+                        isinstance(tb_extra, dict)
+                        and tb_extra.get("laravel_kind") == "container_lookup"
+                    ):
+                        conn.execute("DELETE FROM edges WHERE id = ?", (tb_row["id"],))
+                changed = True
+                continue
+            if extra.get("receiver_resolution") == "container_receiver":
+                restored_target = target
+                for extra_key in (
+                    "receiver_scope",
+                    "receiver_type",
+                    "receiver_resolution",
+                    "container_function",
+                    "container_namespaces",
+                ):
+                    extra.pop(extra_key, None)
+                if extra.pop("scoped_resolved", None):
+                    extra.pop("scoped_via", None)
+                    raw_target = extra.pop("container_raw_target", None)
+                    if isinstance(raw_target, str) and raw_target:
+                        restored_target = raw_target
+                else:
+                    extra.pop("container_raw_target", None)
+                serialized_extra = json.dumps(extra)
+                conn.execute(
+                    "UPDATE edges SET target_qualified = ?, extra = ?, "
+                    "confidence_tier = 'EXTRACTED' WHERE id = ?",
+                    (restored_target, serialized_extra, row["id"]),
+                )
+                for tb_row in conn.execute(
+                    "SELECT id, extra FROM edges WHERE kind = 'TESTED_BY' "
+                    "AND source_qualified = ? AND target_qualified = ? "
+                    "AND file_path = ? AND line = ?",
+                    (target, row["source_qualified"], row["file_path"], row["line"]),
+                ).fetchall():
+                    try:
+                        tb_extra = json.loads(tb_row["extra"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        tb_extra = {}
+                    if (
+                        isinstance(tb_extra, dict)
+                        and tb_extra.get("receiver_resolution") == "container_receiver"
+                    ):
+                        conn.execute(
+                            "UPDATE edges SET source_qualified = ?, extra = ?, "
+                            "confidence_tier = 'EXTRACTED' WHERE id = ?",
+                            (restored_target, serialized_extra, tb_row["id"]),
+                        )
+                changed = True
+                continue
+        remaining_calls.append(row)
+
     if not method_map:
+        if changed:
+            store.commit()
         return {
             "files_indexed": len(file_language) + csharp_stats["files_indexed"],
             "calls_resolved": csharp_stats["calls_resolved"],
@@ -287,7 +458,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
     # disambiguate between several same-named definitions.
     # ------------------------------------------------------------------
     imports_by_file: dict[str, set[str]] = {}
-    scoped_file_list = sorted(file_language.keys())
     for start in range(0, len(scoped_file_list), 450):
         batch = scoped_file_list[start : start + 450]
         placeholders = ",".join("?" for _ in batch)
@@ -347,22 +517,6 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return next(iter(matched_by_suffix))
         return None
 
-    # php_namespaces: PHP file → the namespaces it declares. A class in the
-    # caller's own namespace needs no ``use``.
-    php_namespaces: dict[str, set[str]] = {}
-    for row in conn.execute(
-        "SELECT file_path, extra FROM nodes WHERE kind = 'File' AND language = 'php'"
-    ).fetchall():
-        try:
-            file_extra = json.loads(row["extra"] or "{}")
-        except (json.JSONDecodeError, TypeError):
-            file_extra = {}
-        declared = file_extra.get("php_namespaces") if isinstance(file_extra, dict) else None
-        if isinstance(declared, list):
-            php_namespaces[row["file_path"]] = {
-                name.casefold() for name in declared if isinstance(name, str)
-            }
-
     def php_namespace_backs(candidate_file: str, caller_file: str, scope: str) -> bool:
         """Is the class the scope names in the candidate's namespace?"""
         theirs = php_namespaces.get(candidate_file, set())
@@ -406,20 +560,8 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             return php_namespace_backs(candidate_file, caller_file, scope)
         return False
 
-    calls_rows = []
-    for start in range(0, len(scoped_file_list), 450):
-        batch = scoped_file_list[start : start + 450]
-        placeholders = ",".join("?" for _ in batch)
-        calls_rows.extend(
-            conn.execute(
-                "SELECT id, source_qualified, target_qualified, extra, file_path, line "
-                f"FROM edges WHERE kind = 'CALLS' AND file_path IN ({placeholders})",
-                batch,
-            ).fetchall()
-        )
-
     resolved = 0
-    for row in calls_rows:
+    for row in remaining_calls:
         language = file_language.get(row["file_path"])
         if language is None:
             continue
@@ -477,6 +619,8 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
                 continue
             via = "import"
 
+        if isinstance(extra.get("container_function"), str):
+            extra["container_raw_target"] = target
         extra["scoped_resolved"] = True
         extra["scoped_via"] = via
         serialized_extra = json.dumps(extra)
@@ -510,7 +654,7 @@ def resolve_scoped_calls(store: GraphStore, repo_root: Path | None = None) -> di
             resolution_target, new_target, via,
         )
 
-    if resolved:
+    if resolved or changed:
         store.commit()
 
     logger.info(
