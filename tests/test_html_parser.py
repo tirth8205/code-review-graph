@@ -7,7 +7,7 @@ A hand-written page mixes prose with a small script. Both were invisible: a
 from __future__ import annotations
 
 import subprocess
-import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +18,7 @@ from code_review_graph.incremental import full_build, get_db_path
 from code_review_graph.parser import CodeParser, normalize_file_path
 from code_review_graph.postprocessing import run_post_processing
 from code_review_graph.tools.query import query_graph, semantic_search_nodes
+from tests.growth import assert_time_grows_with_size
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_html.html"
 
@@ -434,25 +435,157 @@ def test_deeply_nested_html_does_not_overflow_the_stack():
     assert "#deep" in _sections(_parse(source)[0])
 
 
-def test_twice_the_nesting_takes_about_twice_as_long_to_read():
-    def seconds(depth):
-        """The least time to read a parsed page: the grammar's time is not ours."""
-        source = b"<div>" * depth + b'<div id="deep"></div>' + b"</div>" * depth
+def _nested_page(depth):
+    return b"<div>" * depth + b'<div id="deep"></div>' + b"</div>" * depth
+
+
+# The two depths the count below reads: the second is 8 times the first.
+_SHALLOW, _DEEP = 500, 4_000
+
+# The two depths the timed test reads: the second is 16 times the first.
+_TIMED_SHALLOW, _TIMED_DEEP = 1_000, 16_000
+
+
+class _CountedNode:
+    """A parsed node that counts the steps its reader takes on the tree.
+
+    A count is the same on a slow machine and on a fast one; a time is not.
+    Reading a field is one step. Listing the children is one more for each
+    child. The parent or a sibling is one more for each level above the node:
+    the grammar finds them by walking down from the root.
+
+    Copying the text is one more for each byte. A byte costs far less than a
+    field (about 0.015 ns against 30 ns here), so this is stricter than a clock,
+    on purpose: an element's text holds every element inside it, so copying it
+    for each element grows with the square of the depth, and a clock at these
+    depths does not see that yet.
+    """
+
+    # Each of these takes the same time on a node at any depth (measured).
+    _FIELDS = frozenset({
+        "type", "start_point", "end_point", "start_byte", "end_byte", "byte_range", "range",
+        "child_count", "named_child_count", "descendant_count", "id", "kind_id", "grammar_id",
+        "grammar_name", "is_named", "is_missing", "is_extra", "is_error", "has_error",
+        "has_changes",
+    })
+    _FOUND_FROM_THE_ROOT = frozenset({
+        "parent", "next_sibling", "prev_sibling", "next_named_sibling", "prev_named_sibling",
+    })
+
+    def __init__(self, node, depth, steps):
+        self._node = node
+        self._depth = depth
+        self._steps = steps
+
+    def __getattr__(self, name):
+        value = getattr(self._node, name)
+        self._steps["fields read"] += 1
+        if name in self._FIELDS:
+            return value
+        if name == "text":
+            self._steps["bytes of text copied"] += len(value or b"")
+            return value
+        if name in ("children", "named_children"):
+            self._steps["children listed"] += len(value)
+            return [_CountedNode(child, self._depth + 1, self._steps) for child in value]
+        if name in self._FOUND_FROM_THE_ROOT:
+            self._steps["levels walked to a parent or sibling"] += self._depth
+            depth = self._depth - 1 if name == "parent" else self._depth
+            return None if value is None else _CountedNode(value, depth, self._steps)
+        raise AssertionError(f"say what Node.{name} costs here before the page reader uses it")
+
+
+class _CountedTree:
+    """The parsed page, with only its root to start from."""
+
+    def __init__(self, root_node):
+        self.root_node = root_node
+
+    def __getattr__(self, name):
+        raise AssertionError(f"say what Tree.{name} costs here before the page reader uses it")
+
+
+def _names_and_links(nodes, edges):
+    return [node.name for node in nodes], [(edge.kind, edge.target) for edge in edges]
+
+
+_DEEP_SECTION_ONLY = (
+    ["/repo/page.html", "#deep"], [("CONTAINS", "/repo/page.html::#deep")],
+)
+
+
+def test_steps_to_read_a_nested_page_grow_in_line_with_its_depth():
+    """Eight times the nesting takes about eight times the steps: counted, not timed.
+
+    A count is the same on a busy machine, so only slow code can fail this.
+    Asking each tag for its parent, as the reader once did, takes 55 times the
+    steps on the deeper page. The limit of 16 times sits between the two: the
+    grammar does not shape every level of a deep page alike, so the steps are
+    not exactly 8 times as many.
+
+    Only steps on the tree are counted. Slow work that stays off it, such as
+    copying the list of nodes still to visit, passes here: the next test times
+    the reader to catch that.
+    """
+    def steps(depth):
+        source = _nested_page(depth)
         parser = CodeParser()
         tree = parser._get_parser("html").parse(source)
-        parser._parsers["html"] = SimpleNamespace(parse=lambda source: tree)
-        times = []
-        for _ in range(5):
-            started = time.perf_counter()
-            nodes, edges = parser.parse_bytes(Path("/repo/page.html"), source)
-            times.append(time.perf_counter() - started)
-            assert [node.name for node in nodes] == ["/repo/page.html", "#deep"]
-            assert [(edge.kind, edge.target) for edge in edges] == [
-                ("CONTAINS", "/repo/page.html::#deep"),
-            ]
-        return min(times)
+        count = Counter()
+        counted = _CountedTree(_CountedNode(tree.root_node, 0, count))
+        parser._parsers["html"] = SimpleNamespace(parse=lambda source: counted)
+        assert _names_and_links(*parser.parse_bytes(Path("/repo/page.html"), source)) == (
+            _DEEP_SECTION_ONLY
+        )
+        return count
 
-    assert seconds(10_000) < 3 * seconds(5_000)
+    shallow, deep = steps(_SHALLOW), steps(_DEEP)
+    small, large = sum(shallow.values()), sum(deep.values())
+
+    assert small > _SHALLOW, "the reader did not walk the counted tree"
+    by_kind = ", ".join(
+        f"{kind} {shallow[kind]} then {deep[kind]}"
+        for kind in sorted(deep, key=lambda kind: deep[kind] - shallow[kind], reverse=True)
+    )
+    assert large <= 16 * small, (
+        f"8 times the nesting took {large} steps after {small}, {large / small:.1f} times "
+        "as many: more than 16 times means the steps do not grow in line with the depth. "
+        f"The steps by kind, most growth first: {by_kind}"
+    )
+
+
+def test_time_to_read_a_nested_page_grows_in_line_with_its_depth():
+    """Sixteen times the nesting takes about sixteen times as long, off the tree too.
+
+    The count above cannot see work the reader does away from the tree. Here
+    two deeper pages, 1,000 and 16,000 levels, are read against the clock, by
+    the check the other growth tests use: the CPU time of this thread, so
+    waiting on a busy machine does not count, and a limit of 64 times over a
+    usual 16. The grammar's own time is left out, as the tree is parsed first.
+
+    Caught: extra work for each node that grows with the depth, down to a copy
+    of the levels above the node, which gives about 127 here.
+
+    Not caught: a cheaper copy than that, one that only moves memory. Taking
+    the next node from the front of the list, ``stack.pop(0)``, moves the whole
+    list each time and still gives only about 51 here, under the limit. That is
+    accepted: it adds about a tenth of a second at 16,000 levels, and a limit
+    low enough to catch it would leave little room above 16 on a busy runner.
+    """
+    parser = CodeParser()
+    grammar = parser._get_parser("html")
+    shallow, deep = _nested_page(_TIMED_SHALLOW), _nested_page(_TIMED_DEEP)
+    trees = {source: grammar.parse(source) for source in (shallow, deep)}
+    parser._parsers["html"] = SimpleNamespace(parse=trees.__getitem__)
+
+    def read(source):
+        return _names_and_links(*parser.parse_bytes(Path("/repo/page.html"), source))
+
+    answers = assert_time_grows_with_size(
+        read, shallow, deep, times=_TIMED_DEEP // _TIMED_SHALLOW,
+    )
+
+    assert answers == (_DEEP_SECTION_ONLY, _DEEP_SECTION_ONLY)
 
 
 def test_style_blocks_add_nothing():
