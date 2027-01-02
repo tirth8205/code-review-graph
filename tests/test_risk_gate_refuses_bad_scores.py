@@ -296,6 +296,54 @@ def test_real_token_counts_are_still_shown():
     assert "**Token savings:** this graph-backed report used ~1,234 fewer tokens (~56%)" in body
 
 
+def test_a_zero_with_a_minus_sign_shows_as_zero(tmp_path: Path):
+    code, body = _run(tmp_path, _report_text("-0.0"), "--fail-on-risk", "high")
+    assert code == 0
+    assert "**Overall risk: 0.00 (LOW)**" in body
+    assert "-0.00" not in body
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _report_text("1" * 5000),
+        '{"risk_score": 0.1, "deep": ' + "[" * 100_000 + "]" * 100_000 + "}",
+    ],
+    ids=["a-score-of-5000-digits", "nested-100000-deep"],
+)
+@pytest.mark.parametrize("level", ["none", "high"])
+def test_a_report_too_large_to_read_counts_as_not_analysed(
+    tmp_path: Path, text: str, level: str
+):
+    """These ended in a traceback; exit code 4 says the risk is not known."""
+    assert render.load_report(text) is None
+    code, body = _run(tmp_path, text, "--fail-on-risk", level)
+    assert code == 4
+    assert body == render._artifact_text(render.render_not_analyzed(text))
+
+
+def test_a_row_that_is_not_an_object_is_left_out():
+    entry = {
+        "qualified_name": "src/a.py::f", "file": "src/a.py", "line_start": 1,
+        "risk_score": 0.2,
+    }
+    flow = {"name": "flow", "criticality": 0.5, "node_count": math.nan, "file_count": {"a": 1}}
+    body = render.render_markdown(
+        {
+            "risk_score": 0.2,
+            "changed_functions": [entry, "text", None],
+            "review_priorities": ["text", 3, entry, [entry]],
+            "test_gaps": [None, "text"],
+            "affected_flows": [7, flow, {"name": "two", "node_count": 2.0, "file_count": True}],
+        }
+    )
+    assert "**Overall risk: 0.20 (LOW)** — 1 changed function(s)/class(es)" in body
+    assert body.count("| src/a.py::f |") == 1
+    assert "- **flow** — criticality 0.50, ? node(s) across ? file(s)" in body
+    assert "- **two** — criticality n/a, 2 node(s) across ? file(s)" in body
+    assert "nan" not in body and "{'a': 1}" not in body
+
+
 def test_the_report_fixture_is_valid_json_with_a_score():
     """Teeth: the good path above reads a real score out of a real report."""
     fixture = REPO_ROOT / "tests" / "fixtures" / "detect_changes_sample.json"

@@ -8,13 +8,13 @@ only in the opt-in ``exports`` suite before, as an expected failure.
 matplotlib comes with the ``eval`` extra, which the default test job does not
 install. So the first test here puts a stand-in for matplotlib in place and
 checks the two settings the export hands over; it always runs. The second
-draws a real picture twice where matplotlib is installed, as it is in the
-``opt-in-suites`` job.
+draws a real picture twice. It is marked ``exports`` and runs only when the
+run asks for that marker, as the ``opt-in-suites`` job does. That job
+installs matplotlib, and the test fails there if matplotlib is missing.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -105,11 +105,14 @@ def test_export_sets_a_fixed_salt_and_leaves_the_date_out(
     }
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("matplotlib") is None,
-    reason="matplotlib is in the eval extra; the opt-in-suites job installs it",
-)
-def test_two_real_exports_are_the_same_bytes(tmp_path: Path):
+@pytest.mark.exports
+def test_two_real_exports_are_the_same_bytes(tmp_path: Path, request):
+    if "exports" not in (request.config.getoption("markexpr") or ""):
+        pytest.skip(
+            "draws with matplotlib, which the default run does not install. Run: "
+            "uv run --python 3.13 --with matplotlib python -m pytest "
+            "tests/test_svg_export_is_the_same_each_run.py -m exports -q"
+        )
     store = _store(tmp_path / "graph.db")
     try:
         first = exports.export_svg(store, tmp_path / "a.svg").read_bytes()

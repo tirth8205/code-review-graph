@@ -101,7 +101,7 @@ def _score(value: Any) -> float | None:
         return None
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         return None
-    return number
+    return number + 0.0  # -0.0 becomes 0.0, so it is never shown as "-0.00"
 
 
 def _row_score(entry: dict[str, Any]) -> float | None:
@@ -125,6 +125,14 @@ def _whole(value: Any) -> int | None:
         return int(value)
     except (OverflowError, ValueError):  # Infinity or NaN
         return None
+
+
+def _count(value: Any) -> str:
+    """A count for the comment: a whole number, text escaped, or ``?``."""
+    if isinstance(value, str):
+        return md_escape(value)
+    whole = _whole(value)
+    return "?" if whole is None else str(whole)
 
 
 def _shown(value: Any) -> str:
@@ -285,8 +293,8 @@ def _flows_section(flows: list[dict[str, Any]], max_flows: int) -> list[str]:
             if criticality is not None
             else "criticality n/a"
         )
-        node_count = md_escape(flow.get("node_count", "?"))
-        file_count = md_escape(flow.get("file_count", "?"))
+        node_count = _count(flow.get("node_count"))
+        file_count = _count(flow.get("file_count"))
         lines.append(
             f"- **{name}** — {crit_txt}, {node_count} node(s) across {file_count} file(s)"
         )
@@ -441,10 +449,11 @@ def render_markdown(
     report carries.
     """
     score = _score(report.get("risk_score"))
-    changed = report.get("changed_functions") or []
-    flows = report.get("affected_flows") or []
-    gaps = report.get("test_gaps") or []
-    priorities = report.get("review_priorities") or changed
+    # A row that is not an object is left out, so it cannot stop the comment.
+    changed = _rows(report.get("changed_functions"))
+    flows = _rows(report.get("affected_flows"))
+    gaps = _rows(report.get("test_gaps"))
+    priorities = _rows(report.get("review_priorities")) or changed
     gap_names = {
         str(g.get("qualified_name") or g.get("name") or "") for g in gaps
     }
@@ -1041,10 +1050,12 @@ def load_report(text: str) -> dict[str, Any] | None:
 
     ``detect-changes`` prints the plain string ``No changes detected.``
     instead of JSON when the diff is empty, so non-JSON input is expected.
+    A number of more digits than Python reads, or nesting too deep to read,
+    is not a report either.
     """
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # a JSON error is a ValueError
         return None
     if not isinstance(data, dict):
         return None

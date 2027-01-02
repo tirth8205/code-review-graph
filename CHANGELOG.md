@@ -402,14 +402,17 @@
 - `scripts/render_pr_comment.py` no longer stops with a traceback when a
   score or a flow's criticality in the report is text or an object. That row
   shows `?` (or `criticality n/a`) and the rest of the comment is written.
-  Token counts that are not numbers are left out.
+  Token counts that are not numbers are left out, as is a row that is not an
+  object. A report Python cannot read, with a number of more than 4300 digits
+  or nested thousands deep, is reported as not analysed.
 - A line number in the report that is text, such as `1 | x | 9`, can no
   longer add columns to a table in the PR comment. Line numbers and flow
   counts are escaped like every other cell.
 - `export --format neo4j` keeps one statement per line. A name or path
   holding a newline, a carriage return or a tab was written as it was, so
   its statement spilled over two lines; these are now written as `\n`, `\r`
-  and `\t`.
+  and `\t`. A form feed and the other line-break characters, such as U+2028,
+  are escaped too.
 - `export --format svg` gives the same file each time for the same graph. It
   used to hold the date and ids that changed on every run.
 - `install` then `uninstall` no longer leaves an empty config file in the
@@ -419,8 +422,10 @@
   each file it creates, and `uninstall` removes one only when that record
   names it and no setting and no comment is left in it. A config file you
   made yourself is never removed, even an empty one: an empty, untracked
-  `.mcp.json` of yours in the repository used to be deleted. An install made
-  by 2.4.0.1 or earlier has no such record, so its emptied files stay.
+  `.mcp.json` of yours in the repository used to be deleted. If you put your
+  own file where `install` had made one and run `install` again, it counts
+  as yours from then on. An install made by 2.4.0.1 or earlier has no such
+  record, so its emptied files stay.
 - `build`, `update` and the rename preview now finish on a Perl file that
   ends in a comment with no final line break. It used to run for ever. A C++
   parameter with many `*` and a long row of `*` in a Robot Framework file no

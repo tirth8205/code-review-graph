@@ -35,6 +35,11 @@ STORED_NAME = ODD_NAME.replace("\r", "")
         ("a'b", "a\\'b"),
         ("plain", "plain"),
         ("", ""),
+        ("a\fb", "a\\fb"),
+        ("a\x0bb", "a\\u000Bb"),
+        ("a\x1cb\x1dc\x1ed", "a\\u001Cb\\u001Dc\\u001Ed"),
+        ("a\x85b", "a\\u0085b"),
+        ("a\u2028b\u2029c", "a\\u2028b\\u2029c"),
         (ODD_NAME, "it\\'s a \\\\n that is text\\nthen a real newline\\r\\n\\ta tab"),
     ],
 )
@@ -44,12 +49,15 @@ def test_cypher_escape(raw: str, escaped: str):
 
 def _unescape(literal: str) -> str:
     """Read the inside of a Cypher single-quoted literal back into its text."""
-    escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "'", "\\": "\\"}
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "'": "'", "\\": "\\"}
     out: list[str] = []
     index = 0
     while index < len(literal):
         char = literal[index]
-        if char == "\\":
+        if char == "\\" and literal[index + 1] == "u":
+            out.append(chr(int(literal[index + 2:index + 6], 16)))
+            index += 6
+        elif char == "\\":
             out.append(escapes[literal[index + 1]])
             index += 2
         else:
@@ -58,9 +66,23 @@ def _unescape(literal: str) -> str:
     return "".join(out)
 
 
-@pytest.mark.parametrize("raw", ["a\nb", "a\rb", "a\tb", "a\\nb", "a'b\\", ODD_NAME])
+# Every character ``str.splitlines`` ends a line at.
+LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+@pytest.mark.parametrize(
+    "raw", ["a\nb", "a\rb", "a\tb", "a\\nb", "a'b\\", ODD_NAME, LINE_BREAKS, "\\u2028"]
+)
 def test_an_escaped_literal_reads_back_as_the_same_text(raw: str):
     assert _unescape(_cypher_escape(raw)) == raw
+
+
+def test_no_line_break_character_is_left_in_an_escaped_literal():
+    escaped = _cypher_escape("a" + "b".join(LINE_BREAKS) + "c")
+    assert escaped.splitlines() == [escaped]
+    assert escaped == (
+        "a\\nb\\rb\\u000Bb\\fb\\u001Cb\\u001Db\\u001Eb\\u0085b\\u2028b\\u2029c"
+    )
 
 
 def _node(name: str, path: str) -> NodeInfo:

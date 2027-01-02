@@ -237,21 +237,28 @@ def export_neo4j_cypher(store: GraphStore, output_path: Path) -> Path:
     return output_path
 
 
+# The backslash, the quote, the tab, and every character a reader may take
+# for the end of a line.
+_CYPHER_ESCAPES = str.maketrans({
+    "\\": "\\\\",
+    "'": "\\'",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\f": "\\f",
+    **{char: f"\\u{ord(char):04X}" for char in "\x0b\x1c\x1d\x1e\x85\u2028\u2029"},
+})
+
+
 def _cypher_escape(s: str) -> str:
     """Escape a string for Cypher single-quoted literals.
 
     A newline, a carriage return and a tab are written as ``\\n``, ``\\r``
-    and ``\\t``, so a name that holds one cannot spill its statement over
-    two lines: the file is one statement per line. The backslash goes first,
-    or it would double the ones added here.
+    and ``\\t``, a form feed as ``\\f``, and the other line-break characters
+    (such as U+2028) as ``\\uXXXX``. So a name that holds one cannot spill its
+    statement over two lines: the file is one statement per line.
     """
-    return (
-        s.replace("\\", "\\\\")
-        .replace("'", "\\'")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
+    return s.translate(_CYPHER_ESCAPES)
 
 
 def _cypher_props(d: dict) -> str:
