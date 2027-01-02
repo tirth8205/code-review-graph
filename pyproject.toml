@@ -47,7 +47,7 @@ dependencies = [
     # fails to build from source on Python 3.12 and newer.
     "pyyaml>=6.0.2,<7",
     "networkx>=3.2,<4",
-    "watchdog>=4.0.0,<7",
+    "watchdog>=4.0.0,<8",
 ]
 
 [project.urls]
