@@ -8334,7 +8334,9 @@ class CodeParser:
         # dependencies live in Jinja calls the FROM/JOIN regex cannot see,
         # and the plain-SQL passes below would only pick up CTE names as
         # phantom IMPORTS_FROM targets. Handle it separately and skip them.
-        dbt_refs = list(_DBT_REF_RE.finditer(text))
+        # Jinja ignores template comments and emits raw blocks literally.
+        # SQL comments can still contain intentional dbt depends_on refs.
+        dbt_refs = list(self._dbt_active_refs(text))
         dbt_model_path = self._is_dbt_model_path(path)
         if dbt_model_path is True or (dbt_model_path is None and dbt_refs):
             self._extract_dbt_model(
@@ -8713,6 +8715,27 @@ class CodeParser:
         )
         self._dbt_model_paths_cache[project_file] = model_paths
         return model_paths
+
+    _DBT_DISABLED_START = re.compile(r"\{#|\{%-?\s*raw\s*-?%\}")
+    _DBT_RAW_END = re.compile(r"\{%-?\s*endraw\s*-?%\}")
+
+    @classmethod
+    def _dbt_active_refs(cls, text: str) -> Iterator[re.Match]:
+        """Scan active template spans once, preserving original match positions."""
+        start = 0
+        while marker := cls._DBT_DISABLED_START.search(text, start):
+            yield from _DBT_REF_RE.finditer(text, start, marker.start())
+            if marker.group() == "{#":
+                end = text.find("#}", marker.end())
+                if end < 0:
+                    return
+                start = end + 2
+            else:
+                closing = cls._DBT_RAW_END.search(text, marker.end())
+                if not closing:
+                    return
+                start = closing.end()
+        yield from _DBT_REF_RE.finditer(text, start)
 
     def _extract_dbt_model(
         self,
