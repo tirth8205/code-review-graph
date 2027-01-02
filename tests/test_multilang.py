@@ -1366,7 +1366,7 @@ class TestRubyParsing:
         command calls (``puts ...``) and member calls (``User.new`` /
         ``@users.size``) are all captured. Bare implicit-self calls with no
         parens (e.g. a lone ``helper``) parse as ``identifier`` rather than
-        ``call`` and are intentionally not covered here.
+        ``call``; ``test_ruby_bare_calls.py`` covers them.
         """
         calls = [e for e in self.edges if e.kind == "CALLS"]
         assert len(calls) >= 1
