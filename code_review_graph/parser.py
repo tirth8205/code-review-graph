@@ -8175,6 +8175,38 @@ class CodeParser:
             i += 1
         return " ".join(text[sig_start:].split())
 
+    @staticmethod
+    def _sql_reference_text(root: Any, source: bytes, text: str) -> str:
+        """Blank parsed comments and string literals for the table-reference pass.
+
+        Use the grammar's token boundaries so a quote in a comment does not
+        swallow the following statement. Keep line and character offsets intact.
+        """
+        if not any(mark in source for mark in (b"'", b"--", b"/*", b"$", b"#")):
+            return text
+        parts: list[str] = []
+        offset = 0
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type not in ("comment", "marginalia", "literal"):
+                stack.extend(reversed(node.children))
+                continue
+            if node.type == "literal" and not node.text.startswith((b"'", b"$", b"E'", b"e'")):
+                continue
+            parts.append(source[offset:node.start_byte].decode("utf-8", "replace"))
+            masked = re.sub(".", " ", node.text.decode("utf-8", "replace"))
+            # Unlike a comment, a literal must not join the tokens on either
+            # side. Keep its opening delimiter as a non-identifier boundary.
+            if node.type == "literal":
+                masked = "'" + masked[1:]
+            parts.append(masked)
+            offset = node.end_byte
+        if not parts:
+            return text
+        parts.append(source[offset:].decode("utf-8", "replace"))
+        return "".join(parts)
+
     @classmethod
     def _sql_dollar_statement_ends(
         cls, root: Any, source: bytes,
@@ -8633,6 +8665,9 @@ class CodeParser:
                     member_qualified, file_path_str, edges,
                     line_at(member_start),
                 )
+
+        if parser and not is_plsql:
+            clean_text = self._sql_reference_text(tree.root_node, source, text)
 
         # --- table-reference pass (FROM / JOIN targets) ---
         # Uses clean_text too: PL/SQL dynamic SQL commonly builds statements
