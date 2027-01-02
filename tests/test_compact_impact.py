@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from code_review_graph import cli, main
+from code_review_graph import cli, graph, main
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import EdgeInfo, NodeInfo
-from code_review_graph.tools import query
+from code_review_graph.tools import query, review
 
 
 @pytest.fixture
@@ -272,3 +272,36 @@ def test_compact_files_follow_best_first_node_order(impact_repo):
     first = standard["impacted_nodes"][0]["file_path"]
     compact = query.get_impact_radius(**args, detail_level="compact", max_files=1)
     assert compact["impacted_files"] == [Path(first).relative_to(impact_repo).as_posix()]
+
+
+@pytest.mark.parametrize("engine", ["sql", "networkx"])
+def test_display_limits_keep_the_files_of_the_best_nodes(tmp_path, monkeypatch, engine):
+    """A limit on impacted files cuts a ranked list, the same one in every process."""
+    monkeypatch.setattr(graph, "BFS_ENGINE", engine)
+    core = tmp_path / "core.py"
+    store = GraphStore(tmp_path / ".code-review-graph" / "graph.db")
+    store.upsert_node(NodeInfo(
+        kind="Function", name="execute", file_path=str(core),
+        line_start=1, line_end=2, language="python",
+    ))
+    for i in range(20):
+        path = tmp_path / f"caller_{i:02}.py"
+        store.upsert_node(NodeInfo(
+            kind="Function", name="run", file_path=str(path),
+            line_start=1, line_end=2, language="python",
+        ))
+        store.upsert_edge(EdgeInfo(
+            kind="CALLS", source=f"{path.as_posix()}::run",
+            target=f"{core.as_posix()}::execute", file_path=str(path), line=1,
+        ))
+    store.commit()
+    store.close()
+    args = {"repo_root": str(tmp_path), "changed_files": ["core.py"]}
+
+    radius = query.get_impact_radius(**args)
+    context = review.get_review_context(**args, max_files=3)["context"]
+
+    ranked = list(dict.fromkeys(n["file_path"] for n in radius["impacted_nodes"]))
+    assert len(ranked) == 20
+    assert radius["impacted_files"] == ranked
+    assert context["impacted_files"] == ranked[:3]

@@ -148,6 +148,10 @@
 - A path given to a review matches only whole parts of a stored path, so
   `core.py` no longer picks up `score.py`. An empty path is listed as
   unmatched instead of counting every file as changed.
+- `impacted_files` in `get_impact_radius_tool` and `get_review_context_tool` is
+  ordered best-first, like the impacted nodes. Its order used to change with
+  every start of the server, so a display limit such as `max_files` kept
+  different files each time.
 - When `Box` and `Box<T>` share a C# file, `update` now links `new Box()` as
   a new build does. Removing `Box` no longer links the call to `Box<T>` with
   confidence 1.0, and removing `Box<T>` or swapping the two gives the same
