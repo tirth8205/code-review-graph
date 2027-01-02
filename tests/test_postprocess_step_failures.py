@@ -208,7 +208,7 @@ def test_the_healthy_graph_has_something_in_every_part(repo, monkeypatch, tmp_pa
 
     root = repo.root.as_posix()
     assert (f"{root}/main.py::step", f"{root}/util.py::helper", "direct") in derived["calls"]
-    assert derived["signatures"][f"{root}/util.py::helper"] == "def helper((name))"
+    assert derived["signatures"][f"{root}/util.py::helper"] == "def helper(name)"
     assert f"{root}/util.py::helper" in derived["search"]["helper"]
     assert (f"{root}/cmd/run.go::Run", f"{root}/store/store.go::Load", "direct") in (
         derived["calls"]

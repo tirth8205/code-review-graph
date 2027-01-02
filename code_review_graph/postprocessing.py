@@ -103,6 +103,24 @@ def _resolve_bare_endpoints(
         )
 
 
+def node_signature(name: str, kind: str, params: str | None, ret: str | None) -> str:
+    """Return the one-line signature stored for a node.
+
+    The parser stores a parameter list as written, parentheses included, and a
+    TypeScript return type with its leading colon.
+    """
+    if kind in ("Function", "Test"):
+        shown = params or "()"
+        sig = f"def {name}{shown if shown.startswith('(') else f'({shown})'}"
+        if ret:
+            sig += f" -> {ret.removeprefix(':').strip()}"
+    elif kind == "Class":
+        sig = f"class {name}"
+    else:
+        sig = name
+    return sig[:512]
+
+
 def _compute_signatures(
     store: GraphStore,
     result: dict[str, Any],
@@ -120,15 +138,7 @@ def _compute_signatures(
                 row[3],
                 row[4],
             )
-            if kind in ("Function", "Test"):
-                sig = f"def {name}({params or ''})"
-                if ret:
-                    sig += f" -> {ret}"
-            elif kind == "Class":
-                sig = f"class {name}"
-            else:
-                sig = name
-            signature_rows.append((sig[:512], node_id))
+            signature_rows.append((node_signature(name, kind, params, ret), node_id))
         # Single transaction via executemany instead of one autocommitted
         # UPDATE per node (issue #721).
         store.update_node_signatures(signature_rows)
