@@ -77,7 +77,7 @@ To turn the review into a merge gate:
 |-------|----------|---------|-------------|
 | `github-token` | yes | none | Token used to post the sticky PR comment via the GitHub API. The workflow's default `GITHUB_TOKEN` works when the job has `pull-requests: write`. A personal access token or a GitHub App installation token also works; see [Which comment gets updated](#which-comment-gets-updated). |
 | `comment` | no | `true` | Post (and keep updated) the sticky PR comment. This happens only on `pull_request` events; on any other event (including `pull_request_target`) no comment is posted. Set to `false` to run analysis and gating without commenting. |
-| `fail-on-risk` | no | `none` | Fail the job when the overall risk score reaches a level: `none` (never fail), `high` (risk >= 0.70), `critical` (risk >= 0.85). |
+| `fail-on-risk` | no | `none` | Fail the job when the overall risk score reaches a level: `none` (never fail), `high` (risk >= 0.70), `critical` (risk >= 0.85). With `high` or `critical`, a score that is not a number from 0 to 1 fails the job too. |
 | `python-version` | no | `3.12` | Python version used to run code-review-graph (3.11 or newer). |
 | `details` | no | empty | Extra graph context for the comment, as a comma-separated list of `risk`, `communities`, `hubs`, `coupling`, `impact`, `gaps`, `graph`, or `all`. Empty leaves the comment byte for byte as it is. See [Graph context](#graph-context-opt-in). |
 
@@ -291,7 +291,7 @@ code-review-graph detect-changes --base origin/main | \
   python scripts/render_pr_comment.py            # markdown to stdout
 
 python scripts/render_pr_comment.py --input report.json \
-  --fail-on-risk high --quiet                    # gate only: exit 3 on breach
+  --fail-on-risk high --quiet                    # gate only: exit 3 when it fails
 
 code-review-graph detect-changes --base origin/main --details all | \
   python scripts/render_pr_comment.py --details all   # with graph context
@@ -301,8 +301,15 @@ Options: `--input` (JSON file or `-` for stdin, default `-`), `--output`
 (file or `-` for stdout, default `-`), `--fail-on-risk none|high|critical`,
 `--max-functions` (default 10), `--max-flows` (default 5), `--details`
 (graph context sections, default none), `--quiet` (skip writing the body). Exit codes: 0 rendered and gate passed or disabled, 2 the
-input file could not be read or the output file could not be written, 3 risk gate breached, 4 `detect-changes`
+input file could not be read or the output file could not be written, 3 risk gate failed, 4 `detect-changes`
 produced no analysis at all.
+
+The gate fails when the overall risk reaches the level. It also fails when the
+report's `risk_score` is missing or is not a number from 0 to 1 (text,
+`Infinity`, `NaN`, 7): such a value cannot be shown to be under the level. The
+comment then reads `Overall risk: unknown`. Without `--fail-on-risk` the
+script still exits 0 for such a report. A row whose own score or criticality
+is not such a number shows `?` or `n/a`.
 
 Exit 4 is deliberately distinct from 0. `detect-changes` prints exactly
 `No changes detected.` for a tree it read and found unchanged; anything else

@@ -1612,7 +1612,7 @@ def test_missing_report_file_exits_two_without_a_traceback():
 
 
 # ---------------------------------------------------------------------------
-# Known-bad failure paths (xfail: the expectation below is the correct one)
+# Failure paths that were once known bugs
 # ---------------------------------------------------------------------------
 
 
@@ -1691,45 +1691,46 @@ def test_cached_graph_with_foreign_tables_falls_back_to_a_full_build(
     assert report.get("changed_functions") is not None, report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: render_pr_comment.py raises an uncaught ValueError/TypeError on a "
-        "non-numeric risk_score or criticality, so a malformed report turns the "
-        "render step red with a traceback instead of degrading."
-    ),
-)
 @pytest.mark.parametrize("bad", ["not-a-number", {"a": 1}])
 def test_malformed_risk_score_degrades_instead_of_crashing(tmp_path: Path, bad: Any):
+    """A score or criticality that is not a number gives a report, not a traceback."""
     report = {
         "risk_score": bad,
         "changed_functions": [],
         "review_priorities": [],
         "test_gaps": [],
-        "affected_flows": [],
+        "affected_flows": [{"name": "flow", "criticality": bad}],
     }
     result = render_report(tmp_path, report)
     assert "Traceback" not in result.stderr, result.stderr
-    assert result.returncode in (0, 2), result.stderr
+    assert result.returncode == 0, result.stderr
+    body = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "**Overall risk: unknown**" in body
+    assert "- **flow** — criticality n/a, " in body
+    gate = render_report(tmp_path, report, "--fail-on-risk", "high", "--quiet")
+    assert gate.returncode == 3, gate.stderr
+    assert "Traceback" not in gate.stderr, gate.stderr
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: JSON Infinity/NaN reach the risk gate unchecked. The comment "
-        "renders 'Overall risk: inf (CRITICAL)' and --fail-on-risk fails the "
-        "job on a value that is not a score."
-    ),
-)
-@pytest.mark.parametrize("literal", ["Infinity", "NaN"])
+@pytest.mark.parametrize("literal", ["Infinity", "-Infinity", "NaN"])
 def test_non_finite_risk_score_is_rejected(tmp_path: Path, literal: str):
+    """Infinity and NaN are not scores: no level in the comment, and the gate fails.
+
+    NaN is the one that mattered: it is not above any level, so a report
+    carrying it used to pass ``fail-on-risk``.
+    """
     raw = (
         '{"risk_score": %s, "changed_functions": [], "review_priorities": [], '
         '"test_gaps": [], "affected_flows": []}' % literal
     )
     result = render_report(tmp_path, raw)
-    body = (tmp_path / "out.md").read_text(encoding="utf-8") if result.returncode == 0 else ""
+    assert result.returncode == 0, result.stderr
+    body = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "**Overall risk: unknown**" in body
     assert "inf" not in body.lower() and "nan" not in body.lower(), body
+    for level in ("high", "critical"):
+        gate = render_report(tmp_path, raw, "--fail-on-risk", level, "--quiet")
+        assert gate.returncode == 3, (level, gate.stderr)
 
 
 def test_truncated_report_is_accepted_by_the_trusted_workflow(tmp_path: Path):
@@ -1784,15 +1785,8 @@ def test_report_at_the_byte_cap_is_accepted_by_the_trusted_workflow(
     assert HEADING in wrapped
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: _location() interpolates line_start into a table cell without "
-        "md_escape, so a non-integer line number adds columns and breaks the "
-        "row. It is the only table field that skips escaping."
-    ),
-)
 def test_line_start_is_escaped_like_every_other_cell(tmp_path: Path):
+    """A line number that is text must not add columns to its table row."""
     entry = {
         "name": "f",
         "qualified_name": "src/a.py::f",

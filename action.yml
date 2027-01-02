@@ -25,6 +25,8 @@ inputs:
     description: >-
       Fail the job when the overall risk score reaches this level:
       none (never fail), high (risk >= 0.70), or critical (risk >= 0.85).
+      With high or critical, a score that is not a number from 0 to 1
+      fails the job too.
     required: false
     default: "none"
   python-version:

@@ -492,11 +492,52 @@ def test_markdown_injection_in_names_is_escaped(report):
 
 
 def test_empty_report_renders_minimal_body():
+    """A report with no score says so: it used to read 0.00 (LOW)."""
     body = render.render_markdown({})
     assert body.startswith(render.MARKER)
-    assert "**Overall risk: 0.00 (LOW)**" in body
+    assert "**Overall risk: unknown**" in body
+    assert "LOW" not in body
     assert "### Risk-scored changes" not in body
     assert "Powered by [code-review-graph]" in body
+
+
+def test_report_with_a_zero_score_renders_low():
+    body = render.render_markdown({"risk_score": 0})
+    assert "**Overall risk: 0.00 (LOW)**" in body
+    assert "unknown" not in body
+
+
+def test_line_numbers_are_escaped_like_every_other_cell():
+    """A line number that is text cannot add columns to a table row."""
+    entry = {
+        "qualified_name": "src/a.py::f",
+        "file_path": "src/a.py",
+        "line_start": "1 | injected | 9",
+        "risk_score": 0.2,
+    }
+    removed = {
+        "qualified_name": "src/a.py::gone",
+        "file": "src/a.py",
+        "old_line_start": "2 | injected | 8",
+        "risk_score": 0.2,
+    }
+    flow = {"name": "flow", "criticality": 0.5, "node_count": "3 **x**", "file_count": "<b>"}
+    body = render.render_markdown(
+        {
+            "risk_score": 0.2,
+            "changed_functions": [entry],
+            "review_priorities": [entry],
+            "removed_symbols": [removed],
+            "affected_flows": [flow],
+        }
+    )
+    assert "| 0.20 | low | src/a.py::f | src/a.py:1 \\| injected \\| 9 | yes |" in body
+    assert (
+        "| 0.20 | low | src/a.py::gone | src/a.py:2 \\| injected \\| 8 | nothing found |"
+    ) in body
+    assert (
+        "- **flow** — criticality 0.50, 3 \\*\\*x\\*\\* node(s) across \\<b\\> file(s)"
+    ) in body
 
 
 def test_body_size_capped():
