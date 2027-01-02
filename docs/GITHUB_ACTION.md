@@ -57,8 +57,10 @@ jobs:
 The default `GITHUB_TOKEN` is enough. No PAT, API key or third-party service
 is needed.
 
-The action's own steps use `actions/setup-python@v7` and `actions/cache@v6`,
-which run on Node 24. Self-hosted runners must be version `2.327.1` or newer.
+The action's own steps use `actions/setup-python` v7.1.0 and `actions/cache`
+v6.1.0, each pinned to its full commit SHA in `action.yml`, so a moved tag
+cannot change what runs. Both run on Node 24. Self-hosted runners must be
+version `2.327.1` or newer.
 
 To turn the review into a merge gate:
 

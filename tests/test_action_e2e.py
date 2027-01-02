@@ -1961,11 +1961,33 @@ def test_interpolation_canary_would_catch_a_regression(path: Path):
         assert "${{" not in poisoned, "canary"
 
 
-def test_action_steps_pin_third_party_actions_to_a_major_version():
-    for step in action_doc()["runs"]["steps"]:
-        uses = step.get("uses")
-        if uses:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@v\d+", uses), uses
+# The ``uses:`` lines of action.yml, exactly. Each names a full commit SHA and
+# the release it belongs to, so a moved tag cannot change what runs.
+_ACTION_USES = [
+    "      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
+    "      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+]
+
+
+def test_action_steps_pin_third_party_actions_to_a_full_commit():
+    used = [
+        step["uses"] for step in action_doc()["runs"]["steps"] if step.get("uses")
+    ]
+    assert len(used) == len(_ACTION_USES)
+    for uses in used:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", uses), uses
+    lines = [
+        line.rstrip()
+        for line in ACTION_YML.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("uses:")
+    ]
+    assert lines == _ACTION_USES
+
+
+@pytest.mark.parametrize("ref", ["v7", "v7.1.0", "main", "6d4fd22", "6D4FD22B" + "0" * 32])
+def test_the_pin_check_refuses_a_tag_a_branch_and_a_short_sha(ref: str):
+    """Teeth: what the check above accepts is 40 lower-case hex digits only."""
+    assert not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", f"actions/setup-python@{ref}")
 
 
 def test_docs_security_claims_match_the_workflows():
